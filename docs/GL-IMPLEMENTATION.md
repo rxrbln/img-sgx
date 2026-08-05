@@ -26,7 +26,7 @@ Companion documents: `BINARY-STACK-INVENTORY.md` (what is proprietary),
 | Shader ISA and toolchain | usable — GLSL to USSE works for this core |
 | Constant-colour blend factors | **complete** |
 | Per-draw state block internals | **complete** (10 of 32 mask bits observed) |
-| Mipmaps, multi-texture units | **complete** (to 3 units) |
+| Mipmaps, texture targets, 8 texture units | **complete** |
 | FBO / render-to-texture | **complete** |
 | PDS: descriptors, program layout, instruction encoding | **complete** |
 
@@ -388,10 +388,86 @@ despite two units being enabled — use `GL_MODULATE`. And the render-state bloc
 carries derived counts: `marker+0x3C` high byte is floats-per-vertex,
 `marker+0x18` low byte is 1 + sampled units.
 
-Not determined: field widths in the log2 encoding (only 3..8 observed), whether
-`bits[30:29]` is one 2-bit mode or two bits, any pitch field for linear textures,
-LOD bias/min-LOD, behaviour beyond 3 units, and the upper bits of the address-list
-control words.
+### Texture targets — `bits[30:29]` is a target/mode field
+
+Swept to eight units and across every target this GL exposes:
+
+```
+0b11  2D, non-mipmapped     (W-1) << 12 | (H-1)
+0b00  2D, mipmapped         log2(W) << 16 | log2(H)      twiddled
+0b10  CUBE MAP              log2(W) << 16 | log2(H)      bits[21:16] / [5:0]
+0b01  3D                    log2(W)<<16 | log2(D)<<12 | log2(H)
+```
+
+- **Cube maps**: one BO, **one relocation**; six faces contiguous at stride `W*H*4`
+  in GL enum order (verified by per-face seed bytes). 64x64 cube = 98304 bytes.
+  Face offsets are computed in hardware. Texcoord set is 4 floats.
+- **1D has no distinct encoding** — emitted as non-mipmapped 2D with height 1
+  (`0x6c03f000` for 64x1).
+- **3D** adds a depth field at bits[15:12]; one BO of `W*H*D*4`, one relocation,
+  slices contiguous. Texcoord set 4 floats.
+- **NPOT 2D is native** — the `(W-1)/(H-1)` form needs no extra machinery. Backing
+  storage is padded to the next power of two while the descriptor records the true
+  dimensions (48x40 stored as 64x64).
+
+**Wrap is three 3-bit fields, not two bits.** The 3D case exposed one more bit:
+`R[2:0]`, `S[5:3]`, `T[8:6]`, with 0 = REPEAT, 2 = CLAMP_TO_EDGE — so the previously
+noted "bits 4 and 7" are the S and T fields. The R split is *inferred*: R was never
+driven with REPEAT in isolation.
+
+**`GL_TEXTURE_RECTANGLE` takes a different path entirely** (relocs 77 → 81). The
+descriptor array is left empty; the texture state becomes **shader constant data**
+delivered by an extra PDS DMA, together with `1/W` and `1/H` floats so the shader
+normalises unnormalised coordinates (`0x3caaaaab` = 1/48). The state words are the
+same non-mip 2D encoding — there is no rectangle target bit, only a different
+delivery mechanism. Still hardware, no software fallback.
+
+### Scaling past three texture units
+
+The layout **reorganises** — it is not one flat stride-8 array. Descriptors and the
+address list interleave in 32-byte chunks:
+
+```
+0x348  descriptors units 0,1,2      0x360  address chunk 0
+0x380  descriptors units 3,4,5,6    0x3a0  address chunk 1
+0x3c0  descriptor  unit 7           0x3e0  address chunk 2
+```
+
+The address list does not move; the descriptor array spills past it. Texture-address
+relocation `where` per unit 0..7: `0x368, 0x370, 0x378, 0x3a0, 0x3a8, 0x3b0, 0x3b8,
+0x3e0`.
+
+**Vertex stride grows +12 bytes per unit all the way to 8** (44 → 128 bytes), with
+texcoord set *n* at byte `32 + 12n` throughout — verified against actual vertex data
+at 8 units.
+
+**The attribute-DMA split rule is decoded** — it is not a 16-dword cap:
+
+```
+bits[3:0]   burst size - 1 (dwords, max 16)     bits[8:4]  repeat count - 1
+bits[15:12] destination attribute offset / 16    bit31      last chunk
+total dwords = (burst) * (repeat)
+```
+
+So 17, 23 and 29 dwords split (16+1, 16+7, 16+13) precisely because they are **prime
+and greater than 16**; 20 = 10x2 and 32 = 8x4 do not. Relocation count is therefore
+`76 + units + (1 if split)`. Confirmed independently by an 18-dword cube+2D case
+(9x2, single chunk).
+
+Nothing falls back to software at any unit count — 8 descriptors, 8 address entries
+and 8 SMP instructions in the shader, `glGetError() == 0` throughout. An 8-unit
+`GL_MODULATE` chain simply goes dark from `0.5^7` and progressive fixed-point loss.
+
+**Correction to an earlier note in this document:** the claim that
+"render-state block marker+0x18 low byte = 1 + sampled units" could **not** be
+reproduced — a 128 KB scan across four buffers found no byte tracking that value.
+The unit-count-dependent state that *was* located is the vertex stride word and
+`bo5+0x50` holding `ceil(vertex_dwords/4)`.
+
+Not determined: the log2 field widths (only 3..8 observed), whether `bits[30:29]` is
+one field or two, any pitch field for linear textures, LOD bias/min-LOD, the
+address-list control word bits that make unit 0 differ positionally, the `0x00000020`
+header dword, and the rectangle path's control words.
 
 ### Render-state block — depth, stencil, cull **decoded**
 
@@ -590,12 +666,84 @@ factor is selected.
 single-instruction path and ignore the factors** — driver behaviour or hardware
 limitation, not distinguished.
 
-Still not determined: the invariant bits (31, 27, 23, 18, 0) of the factor word,
-the encoding of the constant-load instruction itself, and alpha-channel operand
-selects (the visual has no destination alpha, so they were never varied).
+### There are three blend instruction encodings, not one
 
-Related flag: `heap+0x344` bit 27 is set whenever the driver appends the blend
-instruction (clear for no-blend *and* for the ONE/ZERO identity case).
+The "factor word" above is the **high** word of a 64-bit instruction pair, and its
+opcode is `hi[31:27]` (the Eurasia `USE1_OP` position):
+
+| `hi[31:27]` | form | selected when |
+| --- | --- | --- |
+| 0x12 | **SOPWM** — one operand pair for all four channels + write mask | RGB and alpha factors are the same operand |
+| 0x10 | **SOP2** — independent colour and alpha operand selects | RGB and alpha factors differ |
+| 0x11 | **SOP3** — three sources | any `CONSTANT_*` factor |
+
+Everything documented above is the SOPWM case: `glBlendFunc` forces RGB == alpha
+factors, so all 41 earlier captures took that one path. `heap+0x344` refines to
+`0x08000000` = SOPWM or SOP2, `0x10000000` = single SOP3, `0x18000000` = SOP3
+multi-instruction fallback, `0` = blend eliminated — bits 27 and 28 can be set
+together, so they are not two alternatives.
+
+**SOP2 field layout** (the separate-factor form):
+
+```
+hi[8:6]   CSEL1   colour factor-1 select      hi[24]     CMOD1 (complement)
+hi[5:3]   CSEL2   colour factor-2 select      hi[15]     CMOD2
+hi[21:20] ASEL1   alpha  factor-1 select      hi[11]     AMOD1
+hi[10:9]  ASEL2   alpha  factor-2 select      hi[2]      AMOD2
+lo[19:18] COP     0 ADD 1 SUB 2 MIN 3 MAX
+lo[17:16] AOP     0 ADD 1 SUB 2 MIN 3 MAX
+lo[14]    reverse the alpha subtraction only
+lo[30] vs lo[28]  swap the two source registers (this is how RSUB is built)
+```
+
+**ASEL is only 2 bits** — there is no colour/alpha distinction on the alpha side,
+since a factor's alpha component is the same either way: `0` ZERO/ONE, `1` SRC,
+`2` DST, with the complement bit supplying the `1-x` forms. `SRC_ALPHA_SATURATE`
+appears as ZERO+complement purely because its alpha component is 1 by definition.
+
+SOP2 uses a **different CSEL enum** from the other two forms: `0 ZERO, 1 SRC1.rgb,
+2 SRC2.rgb, 3 SRC1.a, 4 SRC2.a, 5 min(SRC1.a, 1-SRC2.a)`. Under the register swap
+the SRC1/SRC2 roles exchange and the driver rewrites the codes to match.
+
+SOP3 has yet another alpha layout: `ASEL1 = hi[13:12]` (`0 ZERO, 1 CONSTANT,
+2 SRC1.a, 3 SRC2.a`), `AMOD1 = hi[14]`, and **no alpha factor-2 field** — the alpha
+destination factor implicitly reuses CSEL2/CMOD2's alpha channel.
+
+**Separate colour and alpha equations work in both forms.** `glBlendEquationSeparate`
+is not exported by this libGL and must be reached via
+`glXGetProcAddressARB("glBlendEquationSeparateEXT")`. Full 5x5 matrices captured:
+SOPWM puts COP at `hi[21:20]` and AOP at `hi[10:9]`; SOP2 at `lo[19:18]` / `lo[17:16]`.
+`REVERSE_SUBTRACT` remains a register swap rather than a fifth opcode — and mixed
+SUB/RSUB, the one combination a swap cannot express, forces SOP2 and uses `lo[14]`
+to reverse the alpha subtraction alone.
+
+**Corrections to earlier notes in this section.** The suspected `bit24`/`bit14`
+coupling was a **spurious correlation**: `bit24` is purely CMOD1, while in SOPWM
+`hi[14:11]` is a 4-bit channel write mask, constant `0xF` because all four channels
+are written. The related "`[13:12]` duplicates `[8:7]`" observation was the same
+artefact. `SRC_ALPHA_SATURATE` is **not** an inverted ZERO — it has its own select
+code (1 in SOPWM/SOP3, 5 in SOP2) with CMOD1 clear.
+
+Also: **the default GLX visual does have 8 destination alpha bits.**
+`GL_ALPHA_BITS` returns 8 with or without `GLX_ALPHA_SIZE`, and destination alpha is
+live — `dstRGB=DST_ALPHA` renders identically to `ONE` (Ad=1.0 from the clear) and
+`SRC_ALPHA_SATURATE` correctly yields black. The earlier "no destination alpha" note
+was wrong; the real reason those bits never varied is that `glBlendFunc` cannot
+produce differing RGB/alpha factors.
+
+**Validated**: model-vs-capture over 146 new captures, **0 mismatches** across 73
+SOP2, 35 SOPWM and 18 single-instruction SOP3, cross-checked against the ~30 earlier
+captures, with pixel readback matching predicted arithmetic to +-1 LSB.
+
+The one genuine limitation: with a constant factor, SOP3 cannot express an alpha
+destination factor different from the RGB one, and the driver emits a 3-instruction
+fallback (12 captures) that is **not decoded**.
+
+Still not determined: the invariant bits (31, 23, 18, 0) of the factor word, the
+encoding of the constant-load instruction, SOPWM select codes 4/5 (any constant
+factor forces SOP3, so they were never observed), SOP2 code 5's exact formula,
+`lo[14]` in SOP3, and whether alpha is physically stored in the back buffer
+(`glReadPixels` was `GL_RGB` throughout, so only Ad=1.0 was exercised).
 
 ## 4. Shaders (USSE) — **usable now**
 
@@ -835,9 +983,9 @@ Remaining work — all residual, none blocking:
   pitch field.
 - **22 of 32 per-draw presence-mask bits** never observed set.
 - **`INCR_WRAP` / `DECR_WRAP` and two-sided stencil** — absent from this Mesa.
-- **Alpha-channel blend operand selects** — the visual has no destination alpha.
-- **Multiple colour attachments, cube maps, texture arrays; >3 texture units**
-  (hardware reports 8).
+- **The 3-instruction constant-as-alpha-destination blend fallback**, and SOPWM
+  select codes 4/5 (unreachable — constants always force SOP3).
+- **Multiple colour attachments and texture arrays.**
 
 None of these prevents writing a driver: every path a GL/GLES implementation
 actually takes is decoded, and the remaining items are either alternative encodings
