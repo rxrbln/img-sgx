@@ -23,15 +23,38 @@ Companion documents: `BINARY-STACK-INVENTORY.md` (what is proprietary),
 | Face culling | enable + face-select known |
 | Blending: enable, factors, equations | **complete** (equation is in the shader) |
 | Scissor | **complete** |
-| Shader ISA and toolchain | usable — GLSL to USSE works for this core |
+| Shader ISA | **complete** — 59 of 75 opcodes to full operand text |
 | Constant-colour blend factors | **complete** |
-| Per-draw state block internals | **complete** (10 of 32 mask bits observed) |
+| Per-draw state block internals | **complete** (14 of 32 mask bits observed) |
 | Mipmaps, texture targets, 8 texture units | **complete** |
 | FBO / render-to-texture | **complete** |
-| PDS: descriptors, program layout, instruction encoding | **complete** |
+| PDS: descriptors, program layout, instruction encoding | **complete** + toolchain |
+| USSE assembler / disassembler | **complete** — 21504/21504 vs reference |
+| GLSL ES to USSE compiler | **working** — 38/38 corpus, 0 failures |
+| Fixed-function shader generation | fragment verified against the driver; vertex has no oracle |
+| Shader input/uniform ABI (literal pool, varying bindings) | **open** — the gap between compiling and running |
 
 Everything marked complete was swept across its value range and, where noted,
 validated by *predicting* an unseen encoding and confirming it bit-exactly.
+
+### What actually runs today
+
+Two freestanding programs drive the hardware with no libGL, libX11, libdrm or
+DRI driver — libc and the kernel only:
+
+- **`test/drmquad.c`** — a textured, rotating quad; the program that established
+  the submission protocol. `-F prog.usse` loads a fragment program from a file,
+  which makes it a shader test rig on real silicon.
+- **`test/drmgears.c`** — the glxgears scene: three gears at glxgears' own
+  parameters, positions, rotation rates and colours, **720 triangles per frame**,
+  Gouraud shaded, animating on screen.
+
+And a compiler, `tools/usse-cc/`, that turns GLSL ES 1.00 into SGX535 machine
+code — every emitted word decoding under Imagination's own disassembler.
+
+The honest boundary between them: compiled shaders are not yet *wired into* the
+renderers, because the shader input ABI is undecided. See the ABI note in
+section 4.
 
 ---
 
@@ -393,11 +416,55 @@ carries derived counts: `marker+0x3C` high byte is floats-per-vertex,
 Swept to eight units and across every target this GL exposes:
 
 ```
+word1 bits[31:29]  target class    0x6 1D/2D/RECT   0x4 cube   0x2 3D   0x0 mipmapped
+word1 bits[28:24]  pixel format    5 bits (bit 31 never observed set)
+
 0b11  2D, non-mipmapped     (W-1) << 12 | (H-1)
 0b00  2D, mipmapped         log2(W) << 16 | log2(H)      twiddled
 0b10  CUBE MAP              log2(W) << 16 | log2(H)      bits[21:16] / [5:0]
 0b01  3D                    log2(W)<<16 | log2(D)<<12 | log2(H)
 ```
+
+The **format field is 5 bits at [28:24]**, not 3 — real formats set bits 24 and 25
+(`0x02` RGBA4, `0x05` RGB5, `0x07` LUMINANCE_ALPHA, `0x09` DEPTH_COMPONENT), and the
+driver's descriptor builder is a jump table whose arms are literally
+`mov $0xNN000000,%eax`. `word0` (0x348) carries no format bits at all — it was
+`0x03fe0090` in all 44 non-mip captures regardless of format.
+
+| code | format | B/texel | reachable from GL |
+| --- | --- | --- | --- |
+| 0x00 | L8 / A8 / I8 | 1 | yes |
+| 0x02 | ARGB4444 | 2 | yes |
+| 0x04 | ARGB1555 | 2 | yes |
+| 0x05 | RGB565 | 2 | yes |
+| 0x07 | AL88 | 2 | yes |
+| 0x09 | Z16 | 2 | yes |
+| 0x0c | ARGB8888 | 4 | yes |
+| 0x0d | RGBA8888_REV | 4 | **no** |
+| 0x14 / 0x15 / 0x16 | DXT1 / DXT3 / DXT5 | — | **no** |
+| 0x1c / 0x1d | YCBCR_REV / YCBCR | 2 | **no** |
+
+Codes 0x0d, 0x14-0x16 and 0x1c-0x1d were read out of the driver's jump table and
+**never captured** — the extension string has `GL_ARB_texture_compression` but no
+S3TC and no PVRTC (`glCompressedTexImage2D` with DXT1 returns `GL_INVALID_ENUM` and
+allocates nothing), and there is no `GL_MESA_ycbcr_texture`. Every other Mesa format
+enum hits `__assert_fail`.
+
+`GL_ALPHA`, `GL_LUMINANCE` and `GL_INTENSITY` all share code 0x00 yet render
+differently, so **the channel swizzle lives in the fragment program, not the
+descriptor**. `GL_BGRA`/`GL_ABGR_EXT` leave the descriptor byte-identical — they are
+CPU-side swizzles at upload. Many internal formats are silently promoted (RGB8/10/12/16
+and both `COMPRESSED_*` to ARGB8888, RGB4 to RGB565, ALPHA16 to 8-bit). The client
+*type* does matter: internalformat 4 gives 0x0c with `UNSIGNED_BYTE`, 0x02 with
+`UNSIGNED_SHORT_4_4_4_4`, 0x04 with `UNSIGNED_SHORT_5_5_5_1`.
+
+**There is no pitch field.** Full 7.5 MB heap diffs across 96x64, 100x64, 101x64,
+128x64 and 100x32 differ in **only bytes 0x34c-0x34e** — inside `word1`. The width
+field holds the true `W-1`; stride is implicit, `ALIGN(next_pow2(W), 32)` texels.
+Mip levels are packed contiguously with no per-level padding: a 7-level 64x64 chain
+is exactly `5461 * bpp` rounded up to 4 KiB, and the descriptor carries no level
+offsets. The mipmapped form has a third subfield ORed in at bit 12 which was 0 in
+every capture — content not determined.
 
 - **Cube maps**: one BO, **one relocation**; six faces contiguous at stride `W*H*4`
   in GL enum order (verified by per-face seed bytes). 64x64 cube = 98304 bytes.
@@ -455,7 +522,7 @@ and greater than 16**; 20 = 10x2 and 32 = 8x4 do not. Relocation count is theref
 (9x2, single chunk).
 
 Nothing falls back to software at any unit count — 8 descriptors, 8 address entries
-and 8 SMP instructions in the shader, `glGetError() == 0` throughout. An 8-unit
+and 8 combine instructions in the shader, `glGetError() == 0` throughout. An 8-unit
 `GL_MODULATE` chain simply goes dark from `0.5^7` and progressive fixed-point loss.
 
 **Correction to an earlier note in this document:** the claim that
@@ -558,7 +625,11 @@ mismatches**:
 | bit | words | meaning |
 | --- | --- | --- |
 | 0 | 1 | ISP depth/stencil control |
+| 1 | 1 | ISP depth-bias / visibility test |
 | 2 | 1 | stencil function and masks |
+| 3 | 1 | ISP control, **second face** |
+| 4 | 1 | ISP depth-bias, second face |
+| 5 | 1 | stencil function and masks, second face |
 | 6 | 3 | shader uniform + pixel-shader descriptor (2 pointers, both relocated) |
 | 7 | 2 | unknown, only on the clear descriptor |
 | 8 | 6 | viewport transform (floats) |
@@ -570,15 +641,59 @@ mismatches**:
 
 ```
 bit 0    [24:22] depth compare func (func - GL_NEVER)   [20] depth WRITE DISABLE
-         [8] stencil test enable                        [7:0] stencil reference
-bit 2    [27:25] stencil compare func   [15:8] compare mask   [7:0] write mask
-bit 8    W/2, W/2, H/2, -H/2, 0.5, 0.5   (y-flip; last two are the depth range)
-bit 12   [1:0] 0 = no cull, 1 = cull CCW-front, 2 = cull CW-front
+         [9]  a depth-bias word (bit 1/4) follows        [11] two-sided: a second
+         [8]  stencil test enable                             ISP set follows
+         [7:0] stencil reference
+bit 1    [24:20] polygon-offset FACTOR, signed 5-bit
+         [19:15] polygon-offset UNITS,  signed 5-bit
+         [3:0]   visibility-test enable (0x8 while an occlusion query is active)
+bit 2    [27:25] stencil compare func (GL enum - 0x0200)
+         [24:22] sfail op   [21:19] zfail op   [18:16] zpass op
+         [15:8]  compare mask                  [7:0]   write mask
+         ops: 0 KEEP 1 ZERO 2 REPLACE 3 INCR 4 DECR 5 INVERT 6 INCR_WRAP 7 DECR_WRAP
+bit 8    x + W/2, W/2, H/2 - y, -H/2, (n+f)/2, (f-n)/2      (y-flip)
+bit 10   [28:24] vertex output dwords (8 base, +3 per texture unit)
+         [12:8]  0x18 base, 0x19 point size, 0x1a fog, 0x1c secondary colour
+bit 12   [1:0]   0 = no cull, 1 = cull CCW-front, 2 = cull CW-front
+         [18:16] shading: 1 = smooth, 7 = flat
+bit 14   3 bits per texture coordinate set, LSB = set 0
+         0b101 = 2-component, 0b111 = 3-component (cube / rect / 3D / shadow)
 ```
 
-Viewport verified at three window sizes (128x128, 64x32, 256x64). This stream is
-the same structure the render-state section describes; the presence mask is why
-offsets shift when a feature is enabled.
+Viewport verified against `glViewport(8,16,64,32)` (giving 40, 32, 0, -16) and
+`glDepthRange` sweeps, at three window sizes. Polygon offset verified across
+factor 1/2/4/-1 and units 1/16/-2; `glPolygonOffset(0,0)` omits the word entirely.
+
+**Two-sided state is selected by winding order, not by GL front/back.** With default
+CCW, GL-*back* state lands in bits 0/2 and GL-*front* in bits 3/5; `glFrontFace(GL_CW)`
+swaps them exactly. The second face is reached only through `ATI_separate_stencil`
+(`glStencilFuncSeparate` and friends) — `GL_EXT_stencil_two_side` is absent from this
+libGL, `glActiveStencilFaceEXT` is not exported.
+
+**`descriptor+0x04`'s count field is not authoritative — it saturates.** Two-sided
+runs carry `01e0000f` (15) for streams of 16 and 18 words, and one capture carries
+`81000018` where the real length is 17. **The presence mask plus group sizes is the
+only reliable length**; a decoder that trusts the count silently drops every
+two-sided draw.
+
+This stream is the same structure the render-state section describes; the presence
+mask is why offsets shift when a feature is enabled.
+
+**30 features produce no mask change at all** — they are handled in the shader, on
+the CPU, or ignored: alpha-to-coverage, `GL_MULTISAMPLE`, anisotropic filtering, LOD
+bias, `glClipPlane`, `glDrawBuffer(GL_FRONT)`, lighting, line/point smoothing, line
+stipple, `glLineWidth`, `glPointSize`, point sprites, dither, `GL_POINTS`/`GL_LINES`,
+`glPolygonMode(GL_LINE)`, scissor test and texgen. A further 33 change word *values*
+within the same mask (alpha test, fog, logic op, colour mask, env combine, secondary
+colour, FBO, cube/3D/rect/shadow textures) — riding in the ISP control word, the PDS
+shader pointer or the output-select word rather than adding a group.
+
+**Bits 13, 15 and 16-31 were never set in any of 297 records.** Eight simultaneous
+texture units, 3-component coordinate sets, every texture target, secondary colour,
+fog coordinate, stencil wrap, occlusion queries, FBO targets and every fixed-function
+toggle the driver advertises all leave them clear. On the evidence **this driver
+cannot express them**; reaching them would need ARB assembly programs or direct
+command-stream construction. Their meaning is not guessed at here.
 
 **Texture state is not in this stream** — it lives in the pixel-shader descriptor
 pointed at by the bit-6 group (base `B` = heap+`0x340` for the first draw):
@@ -774,6 +889,255 @@ which interpolated varying), and how the shader is told about samplers.
 
 ---
 
+### The compiler — `tools/usse-cc/`, working end to end
+
+GLSL ES 1.00 source through `glsl/glslc` to the shared IR, then `backend/usse-cg`
+to SGX535 machine code. **38 of 38 corpus shaders compile and every emitted word
+decodes under Imagination's own disassembler; 0 failures.**
+
+| check | result |
+| --- | --- |
+| conformance corpus, GLSL to machine code | **38/38 pass, 0 fail** |
+| accept/reject agreement with Imagination's compiler | **150/150** (42 corpus + 108 probes, 53 of them invalid) |
+| every generated word, through Imagination's disassembler | **8761/8761 decode as intended** |
+| golden SGX535 words re-encoded by the backend | 155 modelled; 104 bit-exact, 51 equivalent, **0 mismatched** |
+| cross-check against the independent `isa-usse` encoder | 8712 agree, 49 unmodelled there, **0 disagree** |
+| IR round-trip, `uir_print`/`uir_parse` | 21/21 |
+| semantic execution in an IR interpreter | 56/56 |
+| generated code size against golden | **2.00x** (627 vs 313 words) |
+
+The two independent encoders — the backend's own and `isa-usse`'s — **disagree on
+nothing**, which was the point of having them written separately.
+
+**Code size is 2.00x Imagination's, not the 3-4x predicted.** The whole remaining
+gap is `EFO` selection: 30% of their output, none of ours. Eleven shaders exceed
+2x for understood reasons — loops (they unroll, we emit real branches), the
+alpha-test hardware path, and two vertex goldens that are *truncated*, being the
+final USP block only rather than the whole shader.
+
+**Not lowered**, named at runtime and errors under `-strict`: `UIR_KILL` (needs
+`ATST8`), `UIR_TEXLOD` (needs `SMPREPLACE`'s LOD operand), `UIR_BRC` (the `TEST`
+condition field was located at `word1[11:7]` but which encoding means which
+comparison was not resolved). Never emitted: `EFO`, `SOP2/3`, `SOPWM`, `FMAD16`
+and the integer forms.
+
+**Stated as assumptions rather than results**: the branch offset base, fragment
+output byte order (BGRA, inferred from two shaders), and one `sa` quad per
+sampler. Five golden words "round-trip" only because the same unmodelled field is
+dropped in both directions.
+
+#### Executing generated code on hardware
+
+Generated code **runs on real Poulsbo silicon** — `drmquad -F` loaded a
+three-instruction compiled fragment program which executed and filled exactly the
+quad area, with no hang.
+
+It did not produce the *intended* colour. **The cause is not yet established.**
+An attempt to isolate it by running Imagination's own compiled shader as a
+control was invalid — that shader is a `sop2` whose `.end` flag (bit 50) is
+clear, and a program without `.end` runs on into whatever follows, which is the
+documented way to hang this GPU. It very likely did: the next submission failed
+and the hardware needed a reboot. Its pixel output is not evidence of anything,
+and an earlier draft of this section wrongly drew a conclusion from it.
+
+What *is* established, by reading the generated code rather than by experiment:
+a compiled shader expects its constants in a **literal pool in the
+secondary-attribute bank**, and `drmquad` uploads none. `gl_FragColor =
+vec4(0,1,0,1)` compiles to `mov.repeat4 r16, sa0` plus packing — so the shader
+reads whatever happens to be in `sa0..sa3`. `uir_codegen_result` has nowhere to
+return that pool, so any shader containing a constant cannot run until the driver
+uploads it; the backend exposes `usse_codegen_ex()` as a stopgap.
+
+The varying binding is a separate open question: whether `pa0` under `drmquad`
+holds what a compiled shader expects has not been determined. Establishing it
+needs a control shader that is known to terminate, which means decoding `SOP2`'s
+`.end` bit first.
+
+#### Known-good end flag
+
+The `.end` flag is **bit 50** (`word1[18]`) for the `PCKUNPCK` form — determined
+by sweeping all 64 bits through the disassembler, not assumed. Bit 26, which
+looks plausible, is a predicate field. The backend does not set `.end`; programs
+must be finalised before submission, and `drmquad -F` warns when it is missing.
+
+### Fixed-function shader generator — `tools/usse-cc/ffgen/`
+
+Generates vertex and fragment shaders from a 328-byte GL state key: the texture
+env chain (all six modes plus the COMBINE space), format swizzle, colour sum,
+fog, alpha test and blend on the fragment side; transform, the full lighting
+equation (8 lights, directional/positional/spot, two-sided, colour material,
+separate specular), texgen, texture matrix, fog coordinate and point size on the
+vertex side. Plus a hash cache keyed on the whole struct, since regenerating per
+draw would be unacceptable.
+
+**Fragment instruction count against the binary driver, 21 cases with an oracle:
+12 exact matches, 6 fewer, 3 more — and each of the 3 is more by exactly one.**
+All 72 generated shaders pass `uir_validate()`, under both the local and the
+canonical IR implementation.
+
+| | cases |
+| --- | --- |
+| match | notex, tex-modulate, tex-replace-rgba, multitexture at 2/3/4/8 units, secondary colour, luminance, two blend cases |
+| fewer | fog-linear 4 vs 13, fog-exp 5 vs 14, DOT3 5 vs 9, texrect 3 vs 7, alpha test 4 vs 5 |
+| more by 1 | tex-replace-rgb, blend-alpha, blend-constant |
+
+Each of the three overruns is one hardware instruction the IR cannot express as a
+single op, and each needs one backend peephole: two masked `MOV`s to the same
+output collapsing into a `SOP2`; `SUB` then `MAD` collapsing into a `SOPWM` via
+the factor-invert bit; and compare-then-`KILL` collapsing into `ATST8`.
+
+The oracle was rebuilt independently rather than taken from this document: the
+USSE code BO was fetched from 79 capture directories, the pixel program located
+as group 8 of the non-zero 32-byte slots, and disassembled with `isa-usse`.
+
+Verified against captures: env REPLACE and MODULATE at 1/2/3/4/8 units,
+COMBINE/DOT3_RGB, formats RGBA/RGB/LUMINANCE, targets 2D and RECT, alpha test
+GREATER, fog LINEAR and EXP, several blend factor and equation combinations,
+secondary colour, and the zero-instruction shader. Generated but **unverified**:
+env DECAL/BLEND/ADD, the rest of the COMBINE space, the remaining formats and
+targets, fog EXP2, most of the blend matrix — **and the entire vertex generator**,
+which has no oracle because the binary driver has none.
+
+Not implemented: user clip planes, point-sprite coordinate replacement,
+per-coordinate texgen modes, and the undecoded constant-as-alpha-destination
+blend fallback.
+
+Two things the IR contract cannot express, worked around by convention rather
+than by editing the header: naming the destination colour for blending (modelled
+as a reserved input slot), and saying "no code needed" when the patched sample
+writes the output directly (modelled as an output binding on an otherwise empty
+shader).
+
+### USSE toolchain — `tools/isa-usse/`
+
+`usse-dis`, `usse-as` and `usse-cc` (a small expression language), C99, no
+libraries, `make check` verifies without a GPU or a vendor binary. The ISA was
+recovered by bit-flipping probes through Imagination's own decoder rather than by
+trusting the archived table, with the corpora used to *check* the probing.
+
+Measured against all four SGX540 microkernel binaries, 21504 lines:
+
+| | lines | |
+| --- | --- | --- |
+| identical | 19982 | 92.92% |
+| branch rendering | 1512 | 7.03%, a reference-build difference |
+| `lock`/`invalid_mutex_number` | 10 | 0.05%, a validity-check change |
+
+**Excluding those two documented build differences: 21504/21504.** The branch case
+was confirmed independently — the reference's older build printed `word0[2:0]` as a
+*signed 3-bit* value where both the current vendor build and `usse-dis` print the
+real 12-bit `word0[11:0]`: `0xF800000000000039` gives `ba #0x00000039` from both.
+
+Round-trip is **21504/21504 (100%)** in `-R` mode; plain-text mode reaches 92.55%,
+and every one of the 638 distinct failures is a bit the *vendor syntax* does not
+render (a source-2 bank on a plain `mov`, an `ldad` without `.rangeenable`) — an
+encoding fact rather than a decode error, which `-R` covers with a `.fix` XOR.
+
+Vendor cross-check via the shim: **all 3612 distinct corpus words 100%**, and
+311/313 of the SGX535 compiler corpus. Coverage of the 75 opcodes: 59 decoded to
+full operand text, 14 classified but emitted as `.word` (round-tripping exactly),
+and `SETM`, which Imagination's own decoder rejects on every Series5 core.
+
+**EFO is decoded** — the gap flagged below as blocking good code generation. All
+93 golden instances decode exactly, after correcting internal-register aliasing at
+the top of the temp bank; the full routing of both adders, both multipliers, the
+source routing and the per-output selection is documented in the tool's README.
+`PCKUNPCK` (all 47 instances) and `SOPWM` are done too; `sop2` and `sop3` are the
+two remaining golden misses.
+
+Not modelled, opcode identified but operands not decoded: SOP2, SOP3, IMA8, ADIF,
+BILIN, FIRV, FIRH, DOT3/4, FPMA and the four SMP variants. `PCKUNPCK` and `SOPWM`
+match every real instance but only about half of random words, and no bit
+controlling the `PCKUNPCK` rounding mode was found.
+
+**On `USSE_ISA.txt`'s reliability**: the annotation questioning Imagination's
+AND/OR discriminator was resolved empirically rather than by picking a reading.
+The table's *field* (`word1[3]`) is correct; the annotation describes a quirk in
+one vendor routine, not the encoding. `word1[3]=1` disassembles as `or`, confirmed
+by both the decoder and the microkernel (`0x5000100802000811` = `or r16, r16,
+r17`), and the same bit selects `rol`/`asr` in neighbouring groups. Also recorded:
+XOR's group rejects `word1[3]=1`, and the decoder never spells `release` — it
+prints `lock` for both.
+
+### What the real instruction mix looks like
+
+Compiling a 42-shader GLSL ES corpus through Imagination's compiler retargeted to
+SGX535 gives 313 instruction words, all of which decode cleanly:
+
+```
+ 93 efo          69 fmad        24 pcku8f32     23 pcku8f16    19 fmad16
+ 15 mov          14 smlsi        9 fddp          7 movc         6 frsq
+  5 fmax          4 fmsa         4 fexp          3 fsubflr      3 frcp
+  3 flog          2 sop2wm       2 setfc         2 fmin         1 unpckc10c10
+```
+
+**`efo` is 30% of all real code** — two adders, two multipliers, configurable
+source routing and a separate choice of which internal result reaches each of the
+three outputs. `USSE_ISA.txt` documents only its opcode field and repeat count.
+**Now decoded** by `tools/isa-usse/` against all 93 golden instances; a backend
+limited to `fmad` would be roughly 3-4x larger than Imagination's on
+transform-heavy shaders.
+
+Output packing (`pcku8f32`/`pcku8f16`, 47 words) is unavoidable: every fragment
+shader pays it converting float results to the packed 8-bit output format.
+
+`smlsi` sets MOE repeat/swizzle state, which is how the compiler vectorises across
+registers — and the driver's own programs lean on it hard: `mov.skipinv.repeat11
+o0, pa0` copies eleven registers in one instruction, so the vertex-emit programs
+are two instructions regardless of how much data they move.
+
+### Texture sampling is not done by the fragment program
+
+**Correction to an earlier claim in this document.** The 8-unit case was recorded
+as emitting "8 SMP instructions in the shader". It does not. Disassembling the
+pixel program from the `U_n8` capture's code buffer gives seven `sop2wm` and one
+`SOP3`:
+
+```
+0x90807182A0200080   sop2wm.skipinv pa1.bytemask0111, pa1, pa0, s2, zero, add, add
+0x90807182A0200101   sop2wm.skipinv pa1.bytemask0111, pa2, pa1, s2, zero, add, add
+0x89A41005A0020001   SOP3
+```
+
+The opcode field `bits[31:27]` of the high word is `0x12` (SOPWM) and `0x11`
+(SOP3) — not a sample. Across **79 capture code buffers, exactly two contain an
+`SMP` at all**: `M_texrect` and `U_rect`, one each.
+
+So on this hardware **the PDS/TAG samples the texture and delivers the result
+pre-sampled into primary attributes**; the fragment program only *combines*
+already-sampled values. That holds for 2D, 3D, cube, 1D and mipmapped textures at
+up to 8 units. Only `GL_TEXTURE_RECTANGLE` issues a dependent read, which is
+consistent with its separate path described in section 3.
+
+This explains several earlier observations at once: why a pure `texture2D` shader
+compiles to no code, why texture state travels through a PDS DMA, and why the
+sampler descriptors live in PDS memory rather than in the shader.
+
+### The binary driver has no fixed-function vertex shader
+
+Every non-pixel program across all 79 captures — **1677 instructions** — is
+`mov`, `emit`, `ptoff` or `nop`. Mesa/psb performs transform, lighting, texgen
+and clipping **on the CPU** and feeds the result through as vertex data.
+
+This is a driver choice rather than a hardware limit: the USSE is perfectly
+capable of vertex work, and a GLES 2.0 implementation must do it there. But it
+means captures provide **no oracle for generated vertex shaders** — only the
+fragment path can be validated against the binary driver.
+
+### Shaders that emit no USSE code at all
+
+A fragment shader whose entire body is one texture fetch compiles to **zero USSE
+instructions**. Confirmed on both SGX535 and SGX540 with Imagination's own
+compiler for three separate cases — `texture2D`, `textureCube` and
+`texture2DProj`. The PDS and the iterators do the work, and because USP is a
+*patcher* format the sample instruction is filled in later, once the texture
+format is known.
+
+This matters for driver structure: the most common fixed-function case — one
+texture, `GL_REPLACE` — needs no shader code, so a driver that assumes every draw
+carries a USSE program will be wrong on the common path. See
+`tools/usse-cc/tests/README.md` for the corpus and the evidence.
+
 ## 5. PDS — **substantially decoded**
 
 **Correction to a premise used earlier in this document.** The three-block buffer I
@@ -901,6 +1265,47 @@ FLOW   TSTZ ✓  TSTN  BRA ✓  CALL  RTN  HALT ✓  NOP  ALUM
 LOGIC  OR ✓  AND ✓  XOR  NOT  NOR  NAND  SHL ✓  SHR
 ```
 
+### PDS toolchain — `tools/isa-pds/`
+
+A working assembler, disassembler and generator now exist: `pds-dis` (with `-d`
+data-segment resolution and `-V` corpus verification), `pds-as` (labels, `.data` /
+`.ds0` / `.ds1` / `.dsize`), and `pds-gen`, which emits the four program shapes a
+driver actually needs — null, launch-USE-task, DMA-then-launch, texture-state — from
+payload words rather than replayed captures. C99, no libraries, `make check`.
+
+Measured: **4936 corpus words, 29 distinct — 100% decoded, 100% exact round-trip, no
+`.word` fallback.** A strided sweep of ~877k words across the defined field space of
+all 28 opcodes round-trips exactly, with one correct exception (`TSTZ`/`TSTN` with
+predicate 3..7, which has no encoding — only p0/p1/p2 exist). `pds-gen --selftest`
+rebuilds three captured programs **byte for byte**, data-segment interleave included;
+the `dma` shape differs from its capture in exactly one dead field, where the driver
+left a stale `SRC2=24` in the DOUTD word.
+
+`pds_opcode_provenance()` carries the verified/header-only split in the code, and
+`pds-dis -V` labels every word — so a caller can never silently rely on an encoding
+that was read from a header but never seen on hardware.
+
+**Two corrections to the `pdsdis_pds2.c` prototype**, both cases where it was wrong:
+`MUL` sources are **16-bit halves**, not dwords (`ir0.l`, `ds1[0].l` — confirmed by
+`MUL_SRC1_IR0L/IR0H`, `SRC1_DS0_LIMIT=0x7f`, and the DDK's own `src>>1` + `.l`/`.h`),
+and it discards the stale `SRC2` field in `07030223`, so it cannot round-trip that
+word. A decoder defect was also found and fixed during verification: `SHL`/`SHR`
+SRCSEL is bits `[23:22]`, not shift 23 — the wrong shift made all 228 shift words
+undecodable.
+
+Also recorded rather than guessed: `DOUTU` word 0 bits `[3:0] = 0xc` in every
+capture are **undocumented for SGX535** — the `!USE_UNLIMITED_PHASES` branch defines
+only COFF`[7:4]` and EXE`[18:8]`.
+
+Three questions stay open and are marked as such in the README: the **BRA target
+base** (both corpus instances live in heap-scanned segments with no state descriptor,
+so no data-segment size is known — `pds-as` resolves labels code-segment-relative as
+a documented assembler *convention*, not a hardware claim); **`MOVS` bit 4**
+(undefined on SGX535, zero in every capture, surfaced as a `u4` operand so it
+survives round-trip); and the **`ds0`/`ds1` bank size** (header says `PERBANKSIZE=64`,
+`TEMPSTART=48`, consistent with observed `ds0[48..51]` writes but not verified on
+silicon).
+
 **The decisive evidence was multi-texture.** One texture emits one `07042364`; two
 emit a second `07084364` with SRC1 and SRC2 both incremented, resolving to the
 second texture's state block at a different address and size (`6c01f01f` 32x32 vs
@@ -981,8 +1386,10 @@ Remaining work — all residual, none blocking:
   The BRA target base and the `ds0`/`ds1` register-file size are likewise open.
 - **Texture pixel formats** beyond RGBA8888 / LUMINANCE8, and any linear-surface
   pitch field.
-- **22 of 32 per-draw presence-mask bits** never observed set.
-- **`INCR_WRAP` / `DECR_WRAP` and two-sided stencil** — absent from this Mesa.
+- **Presence-mask bits 13, 15 and 16-31** — unreachable through this driver at all
+  (297 records, every advertised feature driven).
+- **Texture format codes 0x0d, 0x14-0x16, 0x1c-0x1d** — read from the driver's jump
+  table, but no GL path on this stack selects them.
 - **The 3-instruction constant-as-alpha-destination blend fallback**, and SOPWM
   select codes 4/5 (unreachable — constants always force SOP3).
 - **Multiple colour attachments and texture arrays.**
