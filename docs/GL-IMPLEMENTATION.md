@@ -714,8 +714,14 @@ command-stream construction. Their meaning is not guessed at here.
 
 **Texture state is not in this stream** — it lives in the pixel-shader descriptor
 pointed at by the bit-6 group (base `B` = heap+`0x340` for the first draw):
-`B+0x00` USSE program address, `B+0x04` blend flags, `B+0x08` sampler control,
-`B+0x0c` size, `B+0x28` texture base address (relocated), `B+0x40` blend constant.
+`B+0x00` USSE program address, `B+0x04` USE task control (see "Blending" below),
+`B+0x08` sampler control, `B+0x0c` size, `B+0x28` texture base address (relocated),
+`B+0x40` blend constant.
+
+`Xpsb.so` writes the pair at `B+0x24`/`B+0x28` the other way round — address first,
+then control — and its PDS program sources the slot it uses, so both orderings are
+self-consistent (`tools/xpsb-open/disasm/emit-pixel-shader.md` §2). The order above
+is the one this driver's captures show; it is not an error in either.
 
 ### Blending — **decoded; the equation lives in the shader**
 
@@ -814,6 +820,15 @@ factors, so all 41 earlier captures took that one path. `heap+0x344` refines to
 `0x08000000` = SOPWM or SOP2, `0x10000000` = single SOP3, `0x18000000` = SOP3
 multi-instruction fallback, `0` = blend eliminated — bits 27 and 28 can be set
 together, so they are not two alternatives.
+
+**`heap+0x344` is not a blend field.** It is `B+0x04`, and `Xpsb.so` builds the same
+dword as `useRegs << 27`, a DOUTU temp-register / phase count
+(`tools/xpsb-open/disasm/emit-pixel-shader.md` §4, `ds0[1] = shinfo[6] << 27`; the
+YUV blit passes 4 and the composite path 0). The four values seen here are exactly
+0, 1, 2 and 3 in bits[29:27], which fits a count that grows with the number of blend
+instructions the shader needs rather than a blend-mode selector. The correlation
+with the blend path above is real and usable as a discriminator; the *name* is not —
+a decoder must not treat this dword as blend state.
 
 **SOP2 field layout** (the separate-factor form):
 
