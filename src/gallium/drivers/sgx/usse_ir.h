@@ -1,0 +1,191 @@
+/*
+ * usse_ir.h - shared IR contract for the SGX535 USSE compiler
+ *
+ * This header is the interface between the three halves of the compiler:
+ * the GLSL ES front end and the fixed-function generator both PRODUCE it,
+ * the backend CONSUMES it. It is deliberately fixed: change it only by
+ * agreement, because three independent implementations depend on it.
+ *
+ * Design notes:
+ *  - Vector-first. SGX535 is a 4-wide float unit with per-channel write
+ *    masks and source swizzles, so the IR keeps vectors intact rather than
+ *    scalarising and asking the backend to re-vectorise.
+ *  - Virtual registers, unbounded. The backend allocates to the real banks
+ *    (temporary r, primary attribute pa, secondary attribute sa, output o).
+ *  - Not SSA. Straight-line GL shaders gain little from it and the backend
+ *    needs live ranges, not phi nodes. Blocks exist for control flow only.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef USSE_IR_H
+#define USSE_IR_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define UIR_MAX_SRC 4
+
+/* Register classes. The backend maps UIR_REG_VIRT onto real banks; the other
+ * classes are fixed by the hardware ABI and must not be reallocated. */
+enum uir_regclass {
+	UIR_REG_VIRT = 0,	/* virtual, backend-allocated                */
+	UIR_REG_IN,		/* shader input: pa bank (iterated/attribute)*/
+	UIR_REG_UNIFORM,	/* constant: sa bank, PDS-loaded             */
+	UIR_REG_OUT,		/* shader output: position / colour          */
+	UIR_REG_IMM,		/* literal, see uir_ref.imm                  */
+	UIR_REG_TEXCOORD,	/* iterated texture coordinate set           */
+	UIR_REG_SAMPLER		/* texture unit index, SMP operand only      */
+};
+
+/* Scalar type of a value. SGX535 has native f32 plus packed integer formats;
+ * GLSL ES 1.00 needs only float/int/bool, but the packed types matter for
+ * texture results and for the blend/combine chain, which runs in i8. */
+enum uir_type {
+	UIR_F32 = 0,
+	UIR_I32,
+	UIR_I16,
+	UIR_I8,		/* the fixed-function combine chain works here */
+	UIR_I10
+};
+
+/* One operand. A swizzle is 8 bits, 2 per channel, selecting src channel
+ * 0..3 for dst channel x,y,z,w -- identity is 0xe4 (w=3,z=2,y=1,x=0). */
+struct uir_ref {
+	enum uir_regclass cls;
+	uint32_t index;		/* register number within the class      */
+	uint8_t swizzle;	/* 0xe4 = .xyzw identity                 */
+	uint8_t negate;		/* apply unary minus after swizzle       */
+	uint8_t absolute;	/* apply abs() before negate             */
+	float imm[4];		/* valid only when cls == UIR_REG_IMM    */
+};
+
+enum uir_op {
+	UIR_NOP = 0,
+	UIR_MOV,
+	UIR_ADD, UIR_SUB, UIR_MUL, UIR_MAD,	/* MAD = a*b + c           */
+	UIR_MIN, UIR_MAX,
+	UIR_FRC, UIR_FLOOR,
+	UIR_RCP, UIR_RSQ, UIR_LOG2, UIR_EXP2, UIR_SQRT,
+	UIR_DP3, UIR_DP4,			/* replicate to dst mask   */
+	UIR_CROSS, UIR_NRM,
+	UIR_SLT, UIR_SGE, UIR_SEQ, UIR_SNE,	/* 1.0 / 0.0 result        */
+	UIR_CMP,				/* src0 < 0 ? src1 : src2  */
+	UIR_TEX,		/* sample: src0 = coord, src1 = UIR_REG_SAMPLER */
+	UIR_TEXPROJ,		/* as TEX, coord divided by .w                  */
+	UIR_TEXLOD,		/* as TEX, src2.x = explicit LOD                */
+	UIR_KILL,		/* discard if src0 < 0 (alpha test, discard)    */
+	UIR_EMIT,		/* emit the shader output; backend places it    */
+	UIR_BR,			/* unconditional, target = branch_target        */
+	UIR_BRC,		/* branch if src0 != 0                          */
+	UIR_LABEL,
+	UIR_RET,
+	UIR_OP_COUNT
+};
+
+struct uir_insn {
+	enum uir_op op;
+	enum uir_type type;	/* precision the op runs at              */
+	struct uir_ref dst;
+	uint8_t writemask;	/* bit0=x .. bit3=w; 0xf = all           */
+	uint8_t saturate;	/* clamp result to [0,1]                 */
+	struct uir_ref src[UIR_MAX_SRC];
+	unsigned nsrc;
+	uint32_t branch_target;	/* label id for UIR_BR / UIR_BRC         */
+	uint32_t label_id;	/* for UIR_LABEL                         */
+	const char *comment;	/* optional, carried into asm output     */
+};
+
+enum uir_stage {
+	UIR_STAGE_VERTEX = 0,
+	UIR_STAGE_FRAGMENT
+};
+
+/* Declares what the shader expects the driver to have set up: which pa
+ * registers hold which iterated value, which sa registers hold which
+ * uniform. The driver needs this to build the PDS program, so it is part
+ * of the compiler's output, not a side note. */
+struct uir_binding {
+	enum uir_regclass cls;
+	uint32_t index;		/* register index within the class       */
+	uint32_t slot;		/* attribute slot / uniform offset       */
+	uint8_t components;	/* 1..4                                  */
+	const char *name;	/* may be NULL for fixed-function        */
+};
+
+struct uir_shader {
+	enum uir_stage stage;
+	struct uir_insn *insns;
+	size_t ninsns;
+	size_t insns_cap;
+
+	struct uir_binding *bindings;
+	size_t nbindings;
+	size_t bindings_cap;
+
+	uint32_t nvirt;		/* number of virtual registers used      */
+	uint32_t next_label;
+
+	/* Fragment only: set if the shader can discard, which forces the
+	 * backend to keep the depth write until after the kill. */
+	uint8_t uses_kill;
+};
+
+/* --- construction helpers; implemented in usse_ir.c ------------------- */
+
+struct uir_shader *uir_shader_new(enum uir_stage stage);
+void		   uir_shader_free(struct uir_shader *s);
+struct uir_insn	  *uir_emit(struct uir_shader *s, enum uir_op op);
+uint32_t	   uir_alloc_virt(struct uir_shader *s);
+uint32_t	   uir_alloc_label(struct uir_shader *s);
+int		   uir_add_binding(struct uir_shader *s,
+				   const struct uir_binding *b);
+
+/* Reference builders. */
+struct uir_ref	   uir_reg(enum uir_regclass cls, uint32_t index);
+struct uir_ref	   uir_imm4(float x, float y, float z, float w);
+struct uir_ref	   uir_imm1(float v);
+struct uir_ref	   uir_swz(struct uir_ref r, uint8_t swizzle);
+struct uir_ref	   uir_neg(struct uir_ref r);
+
+#define UIR_SWZ(x, y, z, w)  ((uint8_t)((x) | ((y) << 2) | ((z) << 4) | ((w) << 6)))
+#define UIR_SWZ_XYZW	     UIR_SWZ(0, 1, 2, 3)	/* 0xe4 */
+#define UIR_SWZ_XXXX	     UIR_SWZ(0, 0, 0, 0)
+#define UIR_SWZ_WWWW	     UIR_SWZ(3, 3, 3, 3)
+
+/* Text form, for tests and for eyeballing front-end output. Round-trips:
+ * uir_print then uir_parse must produce an identical shader. */
+int		   uir_print(const struct uir_shader *s, char *buf, size_t n);
+struct uir_shader *uir_parse(const char *text, char *err, size_t errn);
+
+/* Structural validation: operand counts, mask/swizzle sanity, undefined
+ * register reads, branches to missing labels. Returns 0 on success. */
+int		   uir_validate(const struct uir_shader *s,
+				char *err, size_t errn);
+
+/* --- backend entry point ---------------------------------------------- */
+
+struct uir_codegen_opts {
+	int optimise;		/* 0 = none, 1 = peephole, 2 = full      */
+	int max_temps;		/* hardware temp budget; 0 = default      */
+	int allow_dual_issue;
+};
+
+/* Emits 64-bit USSE instructions into out[], returns the count written,
+ * or negative on failure. The backend also fills the PDS-relevant register
+ * counts the driver needs to build its data segment. */
+struct uir_codegen_result {
+	uint32_t ntemps;	/* r registers used                       */
+	uint32_t nprimattr;	/* pa registers read                      */
+	uint32_t nsecattr;	/* sa registers read                      */
+	uint32_t ninsns;
+};
+
+int uir_codegen(const struct uir_shader *s,
+		const struct uir_codegen_opts *opts,
+		uint64_t *out, size_t out_cap,
+		struct uir_codegen_result *res,
+		char *err, size_t errn);
+
+#endif /* USSE_IR_H */

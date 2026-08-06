@@ -1,0 +1,114 @@
+/*
+ * usse_isa.h - SGX535 USSE instruction encoder/decoder
+ *
+ * Field layout recovered by exhaustive single-bit differential disassembly
+ * against Imagination's own USSE disassembler at SGX535 rev 1.2.1; see
+ * backend/README.md for the derivation and the residual unknowns.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef USSE_ISA_H
+#define USSE_ISA_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* Logical register banks. The hardware numbers them differently for the
+ * destination and for sources (slots 3 and 4 are swapped), so callers use
+ * this enum and the encoder maps it. */
+enum usse_bank {
+	USSE_TEMP = 0,
+	USSE_OUT,
+	USSE_PA,
+	USSE_SA,
+	USSE_CONST,
+	USSE_IMMB,
+	USSE_INTERNAL,
+	USSE_INDEX,
+	USSE_BANK_COUNT
+};
+
+/* Hardwired float constants, confirmed from vendor codegen: c48..c51 read
+ * 0.0 and c52..c55 read 1.0. See README "hardware constants". */
+#define USSE_C_ZERO	48
+#define USSE_C_ONE	52
+
+enum usse_op {
+	USSE_MAD = 0,	/* dst = s0 * s1 + s2                       */
+	USSE_ADM,	/* semantics not determined                 */
+	USSE_MSA,	/* semantics not determined                 */
+	USSE_SUBFLR,	/* dst = s1 - floor(s2)                     */
+	USSE_RCP, USSE_RSQ, USSE_LOG, USSE_EXP,
+	USSE_DP,	/* iteration count = term count             */
+	USSE_MIN, USSE_MAX,
+	USSE_MOV,
+	USSE_MOVC,	/* dst = test(s0) ? s1 : s2                 */
+	USSE_PCKU8F32,
+	USSE_SMP,
+	USSE_LIMM,
+	USSE_SMLSI,
+	USSE_EMIT,
+	USSE_NOP,
+	USSE_BA, USSE_BR,
+	USSE_OP_COUNT
+};
+
+/* MOVC test on src0, float form. */
+enum usse_movc_test { USSE_MOVC_TZ = 0, USSE_MOVC_TNZ, USSE_MOVC_TN };
+
+enum usse_emit_target { USSE_EMIT_PIX2 = 0, USSE_EMIT_STATE = 4,
+			USSE_EMIT_VTX = 5, USSE_EMIT_PRIM = 6 };
+
+struct usse_operand {
+	uint8_t bank;
+	uint8_t num;
+	uint8_t neg;
+	uint8_t abs;
+	uint8_t comp;	/* PCK only: which f32 of the source pair */
+};
+
+struct usse_insn {
+	uint8_t op;
+	struct usse_operand dst;
+	struct usse_operand src[3];
+
+	uint8_t mask;		/* iteration mask, used when repeat == 0 */
+	uint8_t repeat;		/* 1..16 iterations; 0 selects mask mode */
+	uint8_t skipinv, nosched, end, syncstart;
+	uint8_t pred;		/* 0 none, 1..4 = p0..p3, 5..6 = !p0,!p1 */
+
+	uint8_t movc_test;
+	uint8_t smp_dim;	/* 1,2,3 */
+	uint8_t smp_drc;
+	uint8_t bytemask;	/* PCK destination byte mask             */
+	uint8_t scale;		/* PCK: scale f32 [0,1] to the byte range */
+	uint8_t emit_target;
+	uint8_t emit_freep;
+
+	uint32_t imm;		/* LIMM */
+	int32_t offset;		/* BA/BR, in instructions */
+
+	int8_t moe_inc[4];	/* SMLSI: dst, s0, s1, s2                */
+	uint8_t moe_swz[4];
+	uint8_t moe_isswz[4];
+};
+
+/* Encode one instruction. Returns 0, or -1 with *err set to a static string
+ * when the request cannot be represented. */
+int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err);
+
+/* Decode. Returns 0 when the word is one of the forms modelled here, -1 when
+ * the opcode is outside that subset (not an error, just unmodelled). */
+int usse_decode(uint64_t word, struct usse_insn *out);
+
+/* Render in Imagination's disassembly syntax, for oracle comparison. */
+void usse_text(const struct usse_insn *in, char *buf, size_t n);
+
+const char *usse_op_name(unsigned op);
+int usse_op_has_skipinv(unsigned op);
+unsigned usse_op_srcs(unsigned op);	/* bitmask of source slots used */
+int usse_op_has_srcmod(unsigned op);	/* form carries negate/absolute bits */
+
+#endif /* USSE_ISA_H */

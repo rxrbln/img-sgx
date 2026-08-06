@@ -1,0 +1,738 @@
+/*
+ * usse_isa.c - SGX535 USSE instruction encoder, decoder and printer
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "usse_isa.h"
+
+#define GRP(w1)		(((w1) >> 27) & 0x1F)
+
+/* The destination and source bank numberings agree except that the vendor
+ * decoder swaps slots 3 and 4 between them. */
+static const uint8_t src_bank_code[USSE_BANK_COUNT] = { 0, 1, 2, 3, 5, 6, 7, 4 };
+static const uint8_t dst_bank_code[USSE_BANK_COUNT] = { 0, 1, 2, 4, 5, 0xFF, 7, 3 };
+static const uint8_t src_bank_from[8] = { USSE_TEMP, USSE_OUT, USSE_PA, USSE_SA,
+					  USSE_INDEX, USSE_CONST, USSE_IMMB,
+					  USSE_INTERNAL };
+static const uint8_t dst_bank_from[8] = { USSE_TEMP, USSE_OUT, USSE_PA, USSE_INDEX,
+					  USSE_SA, USSE_CONST, USSE_INTERNAL,
+					  USSE_INTERNAL };
+/* SMP takes its coordinate from an extended src0 bank with its own order. */
+static const uint8_t smp_s0_code[USSE_BANK_COUNT] = { 0, 2, 1, 3, 0xFF, 0xFF, 0xFF, 0xFF };
+static const uint8_t smp_s0_from[4] = { USSE_TEMP, USSE_PA, USSE_OUT, USSE_SA };
+
+/* Which source slots each modelled opcode reads. */
+static const uint8_t op_srcs[USSE_OP_COUNT] = {
+	0x7, 0x7, 0x7, 0x6,		/* MAD ADM MSA SUBFLR   */
+	0x2, 0x2, 0x2, 0x2,		/* RCP RSQ LOG EXP      */
+	0x6,				/* DP                   */
+	0x6, 0x6,			/* MIN MAX              */
+	0x2, 0x7,			/* MOV MOVC             */
+	0x6,				/* PCKU8F32             */
+	0x3,				/* SMP: src0 + src1     */
+	0x0, 0x0, 0x0, 0x0, 0x0, 0x0	/* LIMM SMLSI EMIT NOP BA BR */
+};
+
+static const char *const op_names[USSE_OP_COUNT] = {
+	"fmad", "fadm", "fmsa", "fsubflr",
+	"frcp", "frsq", "flog", "fexp",
+	"fdp", "fmin", "fmax",
+	"mov", "movc", "pcku8f32", "smp", "mov", "smlsi", "emit", "nop",
+	"ba", "br"
+};
+
+const char *usse_op_name(unsigned op)
+{
+	return op < USSE_OP_COUNT ? op_names[op] : "?";
+}
+
+unsigned usse_op_srcs(unsigned op)
+{
+	return op < USSE_OP_COUNT ? op_srcs[op] : 0;
+}
+
+int usse_op_has_skipinv(unsigned op)
+{
+	switch (op) {
+	case USSE_SMLSI: case USSE_EMIT: case USSE_NOP:
+	case USSE_BA: case USSE_BR:
+		return 0;
+	default:
+		return op < USSE_OP_COUNT;
+	}
+}
+
+/* Only the arithmetic forms carry per-source negate and absolute bits; MOV,
+ * MOVC, the pack and the sample forms reuse those bits for other fields. */
+int usse_op_has_srcmod(unsigned op)
+{
+	switch (op) {
+	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
+	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
+	case USSE_DP: case USSE_MIN: case USSE_MAX:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* Which optional fields each form actually has a home for. The encoder and
+ * the printer both consult this, so they cannot disagree. */
+#define F_MASK	0x01
+#define F_SYNCS	0x02
+#define F_NOSCH	0x04
+#define F_END	0x08
+#define F_PRED	0x10
+
+static unsigned op_feat(unsigned op)
+{
+	switch (op) {
+	case USSE_MOV: case USSE_MOVC:
+	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
+	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
+	case USSE_DP: case USSE_MIN: case USSE_MAX: case USSE_PCKU8F32:
+		return F_MASK | F_SYNCS | F_NOSCH | F_END | F_PRED;
+	case USSE_SMP:
+		return F_MASK | F_SYNCS | F_PRED;
+	case USSE_LIMM:
+		return F_NOSCH | F_END | F_PRED;
+	case USSE_EMIT:
+		return F_END;
+	case USSE_NOP:
+		return F_SYNCS;
+	case USSE_BA: case USSE_BR:
+		return F_PRED;
+	default:
+		return 0;
+	}
+}
+
+static int op_has_repeat(unsigned op)
+{
+	return (op_feat(op) & F_MASK) != 0;
+}
+
+static void putf(uint32_t *w, unsigned hi, unsigned lo, uint32_t v)
+{
+	uint32_t m = (hi - lo == 31) ? 0xFFFFFFFFu : (((1u << (hi - lo + 1)) - 1) << lo);
+	*w = (*w & ~m) | ((v << lo) & m);
+}
+
+static uint32_t getf(uint32_t w, unsigned hi, unsigned lo)
+{
+	return (w >> lo) & ((hi - lo == 31) ? 0xFFFFFFFFu : ((1u << (hi - lo + 1)) - 1));
+}
+
+/* Group and sub-selector for the plain ALU forms. */
+static int alu_group(unsigned op, unsigned *grp, unsigned *sub)
+{
+	switch (op) {
+	case USSE_MAD:    *grp = 0x00; *sub = 0; return 0;
+	case USSE_ADM:    *grp = 0x00; *sub = 1; return 0;
+	case USSE_MSA:    *grp = 0x00; *sub = 2; return 0;
+	case USSE_SUBFLR: *grp = 0x00; *sub = 3; return 0;
+	case USSE_RCP:    *grp = 0x01; *sub = 0; return 0;
+	case USSE_RSQ:    *grp = 0x01; *sub = 1; return 0;
+	case USSE_LOG:    *grp = 0x01; *sub = 2; return 0;
+	case USSE_EXP:    *grp = 0x01; *sub = 3; return 0;
+	case USSE_DP:     *grp = 0x02; *sub = 0; return 0;
+	case USSE_MIN:    *grp = 0x03; *sub = 0; return 0;
+	case USSE_MAX:    *grp = 0x03; *sub = 1; return 0;
+	default: return -1;
+	}
+}
+
+static int enc_src(uint32_t *w0, uint32_t *w1, unsigned slot,
+		   const struct usse_operand *s, const char **err)
+{
+	unsigned code;
+
+	if (s->bank >= USSE_BANK_COUNT) { *err = "bad source bank"; return -1; }
+	code = src_bank_code[s->bank];
+	if (s->num > 127) { *err = "source register number exceeds 7 bits"; return -1; }
+
+	switch (slot) {
+	case 0:
+		if (s->bank != USSE_TEMP && s->bank != USSE_PA) {
+			*err = "src0 can only address the temporary or primary attribute bank";
+			return -1;
+		}
+		putf(w0, 20, 14, s->num);
+		putf(w1, 2, 2, s->bank == USSE_PA);
+		putf(w1, 7, 7, s->neg);
+		putf(w1, 8, 8, s->abs);
+		return 0;
+	case 1:
+		putf(w0, 13, 7, s->num);
+		putf(w0, 31, 30, code & 3);
+		putf(w1, 17, 17, code >> 2);
+		putf(w1, 5, 5, s->neg);
+		putf(w1, 6, 6, s->abs);
+		return 0;
+	default:
+		putf(w0, 6, 0, s->num);
+		putf(w0, 29, 28, code & 3);
+		putf(w1, 16, 16, code >> 2);
+		putf(w1, 3, 3, s->neg);
+		putf(w1, 4, 4, s->abs);
+		return 0;
+	}
+}
+
+static void dec_src(uint32_t w0, uint32_t w1, unsigned slot, struct usse_operand *s)
+{
+	memset(s, 0, sizeof *s);
+	switch (slot) {
+	case 0:
+		s->num = getf(w0, 20, 14);
+		s->bank = getf(w1, 2, 2) ? USSE_PA : USSE_TEMP;
+		s->neg = getf(w1, 7, 7);
+		s->abs = getf(w1, 8, 8);
+		break;
+	case 1:
+		s->num = getf(w0, 13, 7);
+		s->bank = src_bank_from[getf(w0, 31, 30) | (getf(w1, 17, 17) << 2)];
+		s->neg = getf(w1, 5, 5);
+		s->abs = getf(w1, 6, 6);
+		break;
+	default:
+		s->num = getf(w0, 6, 0);
+		s->bank = src_bank_from[getf(w0, 29, 28) | (getf(w1, 16, 16) << 2)];
+		s->neg = getf(w1, 3, 3);
+		s->abs = getf(w1, 4, 4);
+		break;
+	}
+}
+
+static int enc_dst(uint32_t *w0, uint32_t *w1, const struct usse_operand *d,
+		   const char **err)
+{
+	unsigned code;
+
+	if (d->bank >= USSE_BANK_COUNT || dst_bank_code[d->bank] == 0xFF) {
+		*err = "bad destination bank";
+		return -1;
+	}
+	if (d->num > 127) { *err = "destination register number exceeds 7 bits"; return -1; }
+	code = dst_bank_code[d->bank];
+	putf(w0, 27, 21, d->num);
+	putf(w1, 1, 0, code & 3);
+	putf(w1, 19, 19, code >> 2);
+	return 0;
+}
+
+/* Iteration control: repeat mode counts, mask mode gates four iterations. */
+static int enc_rep(uint32_t *w1, const struct usse_insn *in, const char **err)
+{
+	if (in->repeat) {
+		if (in->repeat > 16) { *err = "repeat count above 16"; return -1; }
+		putf(w1, 21, 21, 1);
+		putf(w1, 15, 12, in->repeat - 1);
+	} else {
+		if (in->mask > 0xF) { *err = "write mask above 4 bits"; return -1; }
+		putf(w1, 15, 12, in->mask);
+	}
+	return 0;
+}
+
+static void enc_common(uint32_t *w1, const struct usse_insn *in)
+{
+	putf(w1, 11, 11, in->nosched);
+	putf(w1, 18, 18, in->end);
+	putf(w1, 20, 20, in->syncstart);
+	putf(w1, 23, 23, in->skipinv);
+	putf(w1, 26, 24, in->pred);
+}
+
+int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
+{
+	uint32_t w0 = 0, w1 = 0;
+	unsigned grp, sub, i;
+	const char *dummy = "";
+
+	if (!err) err = &dummy;
+	*err = NULL;
+	if (in->op >= USSE_OP_COUNT) { *err = "unknown opcode"; return -1; }
+
+	/* Refuse rather than silently drop a modifier the form cannot hold. */
+	if (!usse_op_has_srcmod(in->op))
+		for (i = 0; i < 3; i++)
+			if (in->src[i].neg || in->src[i].abs) {
+				*err = "this form has no source negate/absolute";
+				return -1;
+			}
+
+	if (alu_group(in->op, &grp, &sub) == 0) {
+		putf(&w1, 31, 27, grp);
+		putf(&w1, 10, 9, sub);
+		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err))
+			return -1;
+		for (i = 0; i < 3; i++)
+			if ((op_srcs[in->op] >> i) & 1)
+				if (enc_src(&w0, &w1, i, &in->src[i], err))
+					return -1;
+		enc_common(&w1, in);
+		*out = ((uint64_t)w1 << 32) | w0;
+		return 0;
+	}
+
+	switch (in->op) {
+	case USSE_MOV:
+		putf(&w1, 31, 27, 0x05);
+		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err) ||
+		    enc_src(&w0, &w1, 1, &in->src[1], err))
+			return -1;
+		enc_common(&w1, in);
+		break;
+
+	case USSE_MOVC:
+		putf(&w1, 31, 27, 0x05);
+		putf(&w1, 10, 8, 4);		/* float32 test data type */
+		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err) ||
+		    enc_src(&w0, &w1, 1, &in->src[1], err) ||
+		    enc_src(&w0, &w1, 2, &in->src[2], err))
+			return -1;
+		if (in->src[0].bank != USSE_TEMP && in->src[0].bank != USSE_PA) {
+			*err = "movc condition must be a temporary or primary attribute";
+			return -1;
+		}
+		putf(&w0, 20, 14, in->src[0].num);
+		putf(&w1, 2, 2, in->src[0].bank == USSE_PA);
+		putf(&w1, 7, 7, in->movc_test == USSE_MOVC_TNZ);
+		putf(&w1, 22, 22, in->movc_test == USSE_MOVC_TN);
+		enc_common(&w1, in);
+		break;
+
+	case USSE_PCKU8F32:
+		putf(&w1, 31, 27, 0x08);
+		putf(&w1, 8, 6, 0);		/* destination format u8  */
+		putf(&w1, 11, 9, 6);		/* source format f32      */
+		putf(&w1, 5, 2, in->bytemask);
+		putf(&w0, 18, 18, in->scale);
+		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err))
+			return -1;
+		putf(&w0, 13, 7, in->src[1].num);
+		putf(&w0, 31, 30, src_bank_code[in->src[1].bank] & 3);
+		putf(&w1, 17, 17, src_bank_code[in->src[1].bank] >> 2);
+		putf(&w0, 17, 16, in->src[1].comp);
+		putf(&w0, 6, 0, in->src[2].num);
+		putf(&w0, 29, 28, src_bank_code[in->src[2].bank] & 3);
+		putf(&w1, 16, 16, src_bank_code[in->src[2].bank] >> 2);
+		putf(&w0, 15, 14, in->src[2].comp);
+		putf(&w1, 22, 22, in->nosched);
+		putf(&w1, 18, 18, in->end);
+		putf(&w1, 20, 20, in->syncstart);
+		putf(&w1, 23, 23, in->skipinv);
+		putf(&w1, 26, 24, in->pred);
+		break;
+
+	case USSE_SMP:
+		putf(&w1, 31, 27, 0x1C);
+		if (in->smp_dim < 1 || in->smp_dim > 3) {
+			*err = "sample coordinate dimension must be 1, 2 or 3";
+			return -1;
+		}
+		putf(&w1, 11, 10, in->smp_dim - 1);
+		putf(&w1, 1, 0, in->smp_drc & 3);
+		if (in->dst.bank != USSE_TEMP && in->dst.bank != USSE_PA) {
+			*err = "sample destination must be a temporary or primary attribute";
+			return -1;
+		}
+		putf(&w0, 27, 21, in->dst.num);
+		putf(&w1, 7, 7, in->dst.bank == USSE_PA);
+		if (smp_s0_code[in->src[0].bank] == 0xFF) {
+			*err = "sample coordinate bank not addressable by src0";
+			return -1;
+		}
+		putf(&w0, 20, 14, in->src[0].num);
+		putf(&w1, 2, 2, smp_s0_code[in->src[0].bank] & 1);
+		putf(&w1, 18, 18, smp_s0_code[in->src[0].bank] >> 1);
+		putf(&w0, 13, 7, in->src[1].num);
+		putf(&w0, 31, 30, src_bank_code[in->src[1].bank] & 3);
+		putf(&w1, 17, 17, src_bank_code[in->src[1].bank] >> 2);
+		if (enc_rep(&w1, in, err))
+			return -1;
+		putf(&w1, 20, 20, in->syncstart);
+		putf(&w1, 23, 23, in->skipinv);
+		putf(&w1, 26, 24, in->pred);
+		break;
+
+	case USSE_LIMM:
+		putf(&w1, 31, 27, 0x1F);
+		putf(&w1, 26, 24, 4);
+		putf(&w1, 21, 20, 2);
+		if (enc_dst(&w0, &w1, &in->dst, err))
+			return -1;
+		putf(&w0, 20, 0, in->imm & 0x1FFFFF);
+		putf(&w1, 8, 4, (in->imm >> 21) & 0x1F);
+		putf(&w1, 17, 12, (in->imm >> 26) & 0x3F);
+		putf(&w1, 11, 9, in->pred);
+		putf(&w1, 18, 18, in->end);
+		putf(&w1, 22, 22, in->nosched);
+		putf(&w1, 23, 23, in->skipinv);
+		break;
+
+	case USSE_SMLSI:
+		putf(&w1, 31, 27, 0x1F);
+		putf(&w1, 26, 24, 2);
+		putf(&w1, 21, 20, 1);
+		for (i = 0; i < 4; i++) {
+			unsigned byte = in->moe_isswz[i] ? in->moe_swz[i]
+							 : (unsigned)(in->moe_inc[i] & 0xFF);
+			putf(&w0, 31 - 8 * i, 24 - 8 * i, byte);
+			putf(&w1, 3 - i, 3 - i, in->moe_isswz[i] != 0);
+		}
+		break;
+
+	case USSE_EMIT:
+		putf(&w1, 31, 27, 0x1F);
+		putf(&w1, 26, 24, 3);
+		putf(&w1, 21, 20, 2);
+		putf(&w1, 17, 16, 3);		/* constant in every captured emit */
+		putf(&w1, 14, 12, in->emit_target);
+		putf(&w1, 18, 18, in->end);
+		putf(&w0, 31, 31, 1);
+		putf(&w0, 29, 29, 1);
+		putf(&w0, 21, 21, in->emit_freep);
+		break;
+
+	case USSE_NOP:	/* word1 bit 23 is SyncStart here, not the end flag */
+		putf(&w1, 31, 27, 0x1F);
+		putf(&w1, 8, 6, 5);
+		putf(&w1, 23, 23, in->syncstart);
+		break;
+
+	case USSE_BA:
+	case USSE_BR:
+		putf(&w1, 31, 27, 0x1F);
+		putf(&w1, 8, 6, in->op == USSE_BA ? 0 : 1);
+		putf(&w1, 26, 24, in->pred);
+		if (in->offset < -2048 || in->offset > 2047) {
+			*err = "branch offset outside the 12-bit signed range";
+			return -1;
+		}
+		putf(&w0, 11, 0, (uint32_t)in->offset & 0xFFF);
+		break;
+
+	default:
+		*err = "opcode has no encoder";
+		return -1;
+	}
+
+	*out = ((uint64_t)w1 << 32) | w0;
+	return 0;
+}
+
+static void dec_common(uint32_t w1, struct usse_insn *o)
+{
+	o->nosched = getf(w1, 11, 11);
+	o->end = getf(w1, 18, 18);
+	o->syncstart = getf(w1, 20, 20);
+	o->skipinv = getf(w1, 23, 23);
+	o->pred = getf(w1, 26, 24);
+	if (getf(w1, 21, 21))
+		o->repeat = getf(w1, 15, 12) + 1;
+	else
+		o->mask = getf(w1, 15, 12);
+}
+
+int usse_decode(uint64_t word, struct usse_insn *o)
+{
+	uint32_t w0 = (uint32_t)word, w1 = (uint32_t)(word >> 32);
+	unsigned grp = GRP(w1), sub = getf(w1, 10, 9), i;
+
+	memset(o, 0, sizeof *o);
+
+	switch (grp) {
+	case 0x00: o->op = USSE_MAD + sub; break;
+	case 0x01: o->op = USSE_RCP + sub; break;
+	case 0x02: if (sub) return -1; o->op = USSE_DP; break;
+	case 0x03: if (sub > 1) return -1; o->op = USSE_MIN + sub; break;
+	case 0x05:
+		if (getf(w1, 10, 8) == 0)
+			o->op = USSE_MOV;
+		else if (getf(w1, 10, 8) == 4)
+			o->op = USSE_MOVC;
+		else
+			return -1;
+		break;
+	case 0x08:
+		if (getf(w1, 8, 6) != 0 || getf(w1, 11, 9) != 6)
+			return -1;
+		o->op = USSE_PCKU8F32;
+		break;
+	case 0x1C:
+		if (getf(w1, 9, 8) != 0 || getf(w1, 11, 10) == 3)
+			return -1;
+		o->op = USSE_SMP;
+		break;
+	case 0x1F:
+		if (getf(w1, 21, 20) == 0 && getf(w1, 8, 6) == 0) o->op = USSE_BA;
+		else if (getf(w1, 21, 20) == 0 && getf(w1, 8, 6) == 1) o->op = USSE_BR;
+		else if (getf(w1, 21, 20) == 0 && getf(w1, 8, 6) == 5) o->op = USSE_NOP;
+		else if (getf(w1, 21, 20) == 1 && getf(w1, 26, 24) == 2) o->op = USSE_SMLSI;
+		else if (getf(w1, 21, 20) == 2 && getf(w1, 26, 24) == 4) o->op = USSE_LIMM;
+		else if (getf(w1, 21, 20) == 2 && getf(w1, 26, 24) == 3) o->op = USSE_EMIT;
+		else return -1;
+		break;
+	default:
+		return -1;
+	}
+
+	switch (o->op) {
+	case USSE_LIMM:
+		o->dst.num = getf(w0, 27, 21);
+		o->dst.bank = dst_bank_from[getf(w1, 1, 0) | (getf(w1, 19, 19) << 2)];
+		o->imm = getf(w0, 20, 0) | (getf(w1, 8, 4) << 21) | (getf(w1, 17, 12) << 26);
+		o->pred = getf(w1, 11, 9);
+		o->end = getf(w1, 18, 18);
+		o->nosched = getf(w1, 22, 22);
+		o->skipinv = getf(w1, 23, 23);
+		return 0;
+	case USSE_SMLSI:
+		for (i = 0; i < 4; i++) {
+			unsigned byte = getf(w0, 31 - 8 * i, 24 - 8 * i);
+			o->moe_isswz[i] = getf(w1, 3 - i, 3 - i);
+			if (o->moe_isswz[i])
+				o->moe_swz[i] = (uint8_t)byte;
+			else
+				o->moe_inc[i] = (int8_t)byte;
+		}
+		return 0;
+	case USSE_EMIT:
+		o->emit_target = getf(w1, 14, 12);
+		o->end = getf(w1, 18, 18);
+		o->emit_freep = getf(w0, 21, 21);
+		return 0;
+	case USSE_NOP:
+		o->syncstart = getf(w1, 23, 23);
+		return 0;
+	case USSE_BA:
+	case USSE_BR:
+		o->pred = getf(w1, 26, 24);
+		o->offset = (int32_t)(getf(w0, 11, 0) << 20) >> 20;
+		return 0;
+	case USSE_SMP:
+		o->smp_dim = getf(w1, 11, 10) + 1;
+		o->smp_drc = getf(w1, 1, 0);
+		o->dst.num = getf(w0, 27, 21);
+		o->dst.bank = getf(w1, 7, 7) ? USSE_PA : USSE_TEMP;
+		o->src[0].num = getf(w0, 20, 14);
+		o->src[0].bank = smp_s0_from[getf(w1, 2, 2) | (getf(w1, 18, 18) << 1)];
+		o->src[1].num = getf(w0, 13, 7);
+		o->src[1].bank = src_bank_from[getf(w0, 31, 30) | (getf(w1, 17, 17) << 2)];
+		o->syncstart = getf(w1, 20, 20);
+		o->skipinv = getf(w1, 23, 23);
+		o->pred = getf(w1, 26, 24);
+		if (getf(w1, 21, 21)) o->repeat = getf(w1, 15, 12) + 1;
+		else o->mask = getf(w1, 15, 12);
+		return 0;
+	case USSE_PCKU8F32:
+		o->dst.num = getf(w0, 27, 21);
+		o->dst.bank = dst_bank_from[getf(w1, 1, 0) | (getf(w1, 19, 19) << 2)];
+		o->bytemask = getf(w1, 5, 2);
+		o->scale = getf(w0, 18, 18);
+		o->src[1].num = getf(w0, 13, 7);
+		o->src[1].bank = src_bank_from[getf(w0, 31, 30) | (getf(w1, 17, 17) << 2)];
+		o->src[1].comp = getf(w0, 17, 16);
+		o->src[2].num = getf(w0, 6, 0);
+		o->src[2].bank = src_bank_from[getf(w0, 29, 28) | (getf(w1, 16, 16) << 2)];
+		o->src[2].comp = getf(w0, 15, 14);
+		o->end = getf(w1, 18, 18);
+		o->syncstart = getf(w1, 20, 20);
+		o->nosched = getf(w1, 22, 22);
+		o->skipinv = getf(w1, 23, 23);
+		o->pred = getf(w1, 26, 24);
+		if (getf(w1, 21, 21)) o->repeat = getf(w1, 15, 12) + 1;
+		else o->mask = getf(w1, 15, 12);
+		return 0;
+	default:
+		break;
+	}
+
+	o->dst.num = getf(w0, 27, 21);
+	o->dst.bank = dst_bank_from[getf(w1, 1, 0) | (getf(w1, 19, 19) << 2)];
+	for (i = 0; i < 3; i++)
+		if ((op_srcs[o->op] >> i) & 1)
+			dec_src(w0, w1, i, &o->src[i]);
+	dec_common(w1, o);
+	if (o->op == USSE_MOVC) {
+		o->src[0].num = getf(w0, 20, 14);
+		o->src[0].bank = getf(w1, 2, 2) ? USSE_PA : USSE_TEMP;
+		o->src[0].neg = o->src[0].abs = 0;
+		o->movc_test = getf(w1, 22, 22) ? USSE_MOVC_TN
+			     : (getf(w1, 7, 7) ? USSE_MOVC_TNZ : USSE_MOVC_TZ);
+	}
+	return 0;
+}
+
+/* --- text, in Imagination's disassembly syntax ------------------------- */
+
+static const char *const bank_pfx[USSE_BANK_COUNT] = {
+	"r", "o", "pa", "sa", "c", "#", "i", "r[il + #"
+};
+
+static char *put(char *p, char *end, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (p >= end)
+		return p;
+	va_start(ap, fmt);
+	n = vsnprintf(p, (size_t)(end - p), fmt, ap);
+	va_end(ap);
+	return n < 0 ? p : (p + n > end ? end : p + n);
+}
+
+/* The vendor renders the upper half of the constant bank as the global bank. */
+static char *put_reg(char *p, char *end, unsigned bank, unsigned num)
+{
+	if (bank == USSE_INDEX)
+		return put(p, end, "r[il + #%u]", num);
+	if (bank == USSE_CONST && num >= 64)
+		return put(p, end, "g%u", num - 64);
+	return put(p, end, "%s%u", bank_pfx[bank], num);
+}
+
+static char *put_src(char *p, char *end, const struct usse_operand *s, int pck)
+{
+	p = put_reg(p, end, s->bank, s->num);
+	if (pck)
+		p = put(p, end, ".%u", s->comp);
+	if (s->neg)
+		p = put(p, end, ".neg");
+	if (s->abs)
+		p = put(p, end, ".abs");
+	return p;
+}
+
+static char *put_dst(char *p, char *end, const struct usse_insn *in)
+{
+	static const char ch[4] = { 'x', 'y', 'z', 'w' };
+	unsigned i;
+
+	p = put_reg(p, end, in->dst.bank, in->dst.num);
+	if (in->op == USSE_PCKU8F32)
+		p = put(p, end, ".bytemask%u%u%u%u", (in->bytemask >> 3) & 1,
+			(in->bytemask >> 2) & 1, (in->bytemask >> 1) & 1,
+			in->bytemask & 1);
+	if ((op_feat(in->op) & F_MASK) && !in->repeat && in->mask != 1) {
+		p = put(p, end, ".");
+		for (i = 0; i < 4; i++)
+			if (in->mask & (1u << i))
+				p = put(p, end, "%c", ch[i]);
+	}
+	return p;
+}
+
+void usse_text(const struct usse_insn *in, char *buf, size_t n)
+{
+	static const char *const pred_pfx[8] = {
+		"", "p0 ", "p1 ", "p2 ", "p3 ", "!p0 ", "!p1 ", "Pn "
+	};
+	static const char *const movc_sfx[3] = { ".tz", ".tnz", ".tn" };
+	char *p = buf, *end = buf + n;
+	unsigned i, feat;
+
+	if (!n)
+		return;
+	buf[0] = 0;
+	feat = op_feat(in->op);
+
+	if (in->op == USSE_SMLSI) {
+		p = put(p, end, "smlsi ");
+		for (i = 0; i < 4; i++) {
+			if (in->moe_isswz[i]) {
+				static const char c[4] = { 'x', 'y', 'z', 'w' };
+				p = put(p, end, "swizzle(%c%c%c%c)",
+					c[in->moe_swz[i] & 3], c[(in->moe_swz[i] >> 2) & 3],
+					c[(in->moe_swz[i] >> 4) & 3], c[(in->moe_swz[i] >> 6) & 3]);
+			} else {
+				p = put(p, end, "#%d", in->moe_inc[i]);
+			}
+			p = put(p, end, ", ");
+		}
+		for (i = 0; i < 4; i++)
+			p = put(p, end, "%s, ", in->moe_isswz[i] ? "swizzlemode"
+								 : "incrementmode");
+		put(p, end, "#0, #0, #0");
+		return;
+	}
+
+	if (in->op == USSE_EMIT) {
+		static const char *const tgt[8] = {
+			"emitpix2", "emitpix2", "emitpix2", "emitpix2",
+			"emitst", "emitvtx", "emitprimitive", "?"
+		};
+		p = put(p, end, "%s", tgt[in->emit_target & 7]);
+		if (in->end) p = put(p, end, ".end");
+		if (in->emit_freep) p = put(p, end, ".freep");
+		/* The pixel form carries extra operands whose fields are not
+		 * decoded; every encoding we can produce leaves them zero. */
+		if (in->emit_target < 4)
+			put(p, end, " #0 /* incp */, r0, #0, #0, #0x00000000");
+		else
+			put(p, end, " #0 /* incp */, #0");
+		return;
+	}
+
+	p = put(p, end, "%s", (feat & F_PRED) ? pred_pfx[in->pred & 7] : "");
+
+	if (in->op == USSE_SMP)
+		p = put(p, end, "smp%ud", in->smp_dim);
+	else
+		p = put(p, end, "%s", op_names[in->op]);
+
+	if (in->skipinv && usse_op_has_skipinv(in->op)) p = put(p, end, ".skipinv");
+	if (in->syncstart && (feat & F_SYNCS)) p = put(p, end, ".syncs");
+	if (in->nosched && (feat & F_NOSCH)) p = put(p, end, ".nosched");
+	if (in->end && (feat & F_END)) p = put(p, end, ".end");
+	if (in->op == USSE_MOVC) p = put(p, end, ".flt");
+	if (in->op == USSE_PCKU8F32 && in->scale) p = put(p, end, ".scale");
+	if (in->repeat > 1 && op_has_repeat(in->op))
+		p = put(p, end, ".repeat%u", in->repeat);
+	if (in->op == USSE_MOVC) p = put(p, end, "%s", movc_sfx[in->movc_test % 3]);
+
+	if (in->op == USSE_NOP)
+		return;
+
+	if (in->op == USSE_BA || in->op == USSE_BR) {
+		if (in->offset < 0)
+			put(p, end, " -#0x%08X", (unsigned)-in->offset);
+		else
+			put(p, end, " #0x%08X", (unsigned)in->offset);
+		return;
+	}
+
+	p = put(p, end, " ");
+	p = put_dst(p, end, in);
+
+	if (in->op == USSE_LIMM) {
+		put(p, end, ", #0x%08X", in->imm);
+		return;
+	}
+	if (in->op == USSE_SMP) {
+		p = put(p, end, ", ");
+		p = put_src(p, end, &in->src[0], 0);
+		p = put(p, end, ", ");
+		p = put_src(p, end, &in->src[1], 0);
+		put(p, end, ", drc%u", in->smp_drc);
+		return;
+	}
+
+	for (i = 0; i < 3; i++) {
+		if (!((op_srcs[in->op] >> i) & 1))
+			continue;
+		p = put(p, end, ", ");
+		p = put_src(p, end, &in->src[i], in->op == USSE_PCKU8F32);
+	}
+	if (in->op == USSE_PCKU8F32)
+		put(p, end, ", nearest");
+}

@@ -1,0 +1,1177 @@
+/*
+ * usse_cg.c - instruction selection, register allocation and code emission
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "usse_backend.h"
+
+#define QUAD		4		/* hardware registers per IR value */
+#define NOREG		0xFFFFFFFFu
+#define DEFAULT_TEMPS	64
+
+/* MOE per-slot request: increment 1, increment 0, or a swizzle. */
+#define MOE_INC1	0x0000
+#define MOE_INC0	0x0001
+#define MOE_SWZ(b)	(0x100 | (b))
+
+struct opnd {
+	uint8_t bank;
+	uint8_t base;
+	uint8_t swz;
+	uint8_t neg, abs;
+};
+
+struct cg {
+	const struct uir_shader *s;
+	struct uir_codegen_opts opts;
+	uint64_t *out;
+	size_t cap, n;
+	struct usse_insn *listing;
+	size_t lcap;
+	struct usse_layout *lay;
+	char *err;
+	size_t errn;
+	int failed, allow_unlowered, fragment;
+
+	uint32_t *vbase, *vfirst, *vlast;
+	uint8_t *vwidth;
+	uint32_t nvirt;
+
+	uint32_t nin, ntc, nuni, nout, nsamp;
+	uint32_t tc_base;		/* pa base of the first texcoord set */
+	uint32_t ntemps, npa, nsa;
+	uint32_t scratch;		/* two scratch quads               */
+	uint32_t fragout;		/* stand-in for the fragment output */
+
+	uint16_t moe[4];
+	int moe_known;
+
+	uint32_t *labelpc;
+	struct { uint32_t at, target; } *fix;
+	size_t nfix, fix_cap;
+};
+
+static void fail(struct cg *c, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (c->failed)
+		return;
+	c->failed = 1;
+	if (c->err && c->errn) {
+		va_start(ap, fmt);
+		vsnprintf(c->err, c->errn, fmt, ap);
+		va_end(ap);
+	}
+}
+
+static void unlowered(struct cg *c, const char *what)
+{
+	if (!c->allow_unlowered) {
+		fail(c, "no lowering for %s", what);
+		return;
+	}
+	if (c->lay) {
+		c->lay->nunlowered++;
+		if (!strstr(c->lay->unlowered, what)) {
+			size_t l = strlen(c->lay->unlowered);
+			snprintf(c->lay->unlowered + l, sizeof c->lay->unlowered - l,
+				 "%s%s", l ? ", " : "", what);
+		}
+	}
+}
+
+/* Register counts are what the driver builds its PDS data segment from, so
+ * they track what the code actually references, not what was reserved. */
+static void note_use(struct cg *c, const struct usse_operand *o)
+{
+	uint32_t top = (uint32_t)o->num + 1;
+
+	switch (o->bank) {
+	case USSE_TEMP: if (top > c->ntemps) c->ntemps = top; break;
+	case USSE_PA:   if (top > c->npa)    c->npa = top;    break;
+	case USSE_SA:   if (top > c->nsa)    c->nsa = top;    break;
+	default: break;
+	}
+}
+
+static void emit(struct cg *c, struct usse_insn *in)
+{
+	const char *e = NULL;
+	unsigned slots, i, span;
+	uint64_t w;
+
+	if (c->failed)
+		return;
+	in->skipinv = 1;
+
+	slots = usse_op_srcs(in->op);
+	if (in->repeat)
+		span = in->repeat;
+	else	/* mask mode stops after the highest enabled iteration */
+		span = in->mask & 8 ? 4 : (in->mask & 4 ? 3 :
+			(in->mask & 2 ? 2 : (in->mask & 1 ? 1 : 0)));
+	if (span) {
+		struct usse_operand o = in->dst;
+
+		o.num = (uint8_t)(o.num + span - 1);
+		note_use(c, &o);
+		note_use(c, &in->dst);
+		for (i = 0; i < 3; i++) {
+			if (!((slots >> i) & 1))
+				continue;
+			note_use(c, &in->src[i]);
+			o = in->src[i];
+			o.num = (uint8_t)(o.num + span - 1);
+			note_use(c, &o);
+		}
+	}
+	if (usse_encode(in, &w, &e) != 0) {
+		fail(c, "instruction %zu: %s (%s)", c->n, e ? e : "encode failed",
+		     usse_op_name(in->op));
+		return;
+	}
+	if (c->listing && c->n < c->lcap)
+		c->listing[c->n] = *in;
+	if (c->out && c->n < c->cap)
+		c->out[c->n] = w;
+	else if (c->out && c->n >= c->cap) {
+		fail(c, "output buffer holds %zu instructions, need more", c->cap);
+		return;
+	}
+	c->n++;
+}
+
+/* Reconcile the MOE to what the next instruction needs. */
+static void set_moe(struct cg *c, const uint16_t want[4])
+{
+	struct usse_insn in;
+	unsigned i;
+
+	if (c->moe_known && !memcmp(c->moe, want, 4 * sizeof want[0]))
+		return;
+	memset(&in, 0, sizeof in);
+	in.op = USSE_SMLSI;
+	for (i = 0; i < 4; i++) {
+		if (want[i] & 0x100) {
+			in.moe_isswz[i] = 1;
+			in.moe_swz[i] = (uint8_t)(want[i] & 0xFF);
+		} else {
+			in.moe_inc[i] = (want[i] == MOE_INC0) ? 0 : 1;
+		}
+	}
+	emit(c, &in);
+	memcpy(c->moe, want, 4 * sizeof want[0]);
+	c->moe_known = 1;
+}
+
+static unsigned popcount4(unsigned m)
+{
+	return ((m >> 0) & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1);
+}
+
+static unsigned chan(unsigned swz, unsigned k)
+{
+	return (swz >> (2 * k)) & 3;
+}
+
+/* Emit one IR-level vector operation. slots is a bitmask of the USSE source
+ * slots used; a single-channel mask is resolved to plain scalar registers so
+ * no MOE programming is needed. */
+static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
+		     unsigned mask, const struct opnd s[3], unsigned slots,
+		     const struct usse_insn *proto)
+{
+	struct usse_insn in = *proto;
+	uint16_t want[4] = { MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1 };
+	unsigned i, identity = 1;
+
+	if (!mask)
+		return;
+	in.op = (uint8_t)uop;
+
+	/* MOV has no source negate/absolute; min(x,x) applies them and takes
+	 * any bank, so it is the cheapest legal carrier. */
+	if (uop == USSE_MOV && (s[1].neg || s[1].abs)) {
+		struct opnd s2[3];
+
+		memcpy(s2, s, sizeof s2);
+		s2[2] = s2[1];
+		emit_vec(c, USSE_MIN, d, mask, s2, 0x6, proto);
+		return;
+	}
+
+	if (popcount4(mask) == 1) {
+		unsigned k = mask & 1 ? 0 : (mask & 2 ? 1 : (mask & 4 ? 2 : 3));
+
+		in.mask = 1;
+		in.repeat = 0;
+		in.dst.bank = d->bank;
+		in.dst.num = (uint8_t)(d->base + k);
+		for (i = 0; i < 3; i++) {
+			if (!((slots >> i) & 1))
+				continue;
+			in.src[i].bank = s[i].bank;
+			in.src[i].num = (uint8_t)(s[i].base + chan(s[i].swz, k));
+			in.src[i].neg = s[i].neg;
+			in.src[i].abs = s[i].abs;
+		}
+		set_moe(c, want);
+		emit(c, &in);
+		return;
+	}
+
+	for (i = 0; i < 3; i++)
+		if (((slots >> i) & 1) && s[i].swz != UIR_SWZ_XYZW)
+			identity = 0;
+	if (!identity)
+		for (i = 0; i < 3; i++)
+			if ((slots >> i) & 1)
+				want[i + 1] = MOE_SWZ(s[i].swz);
+
+	if (mask == 0xF) {
+		in.repeat = 4;
+		in.mask = 0;
+	} else {
+		in.repeat = 0;
+		in.mask = (uint8_t)mask;
+	}
+	in.dst.bank = d->bank;
+	in.dst.num = (uint8_t)d->base;
+	for (i = 0; i < 3; i++) {
+		if (!((slots >> i) & 1))
+			continue;
+		in.src[i].bank = s[i].bank;
+		in.src[i].num = (uint8_t)s[i].base;
+		in.src[i].neg = s[i].neg;
+		in.src[i].abs = s[i].abs;
+	}
+	set_moe(c, want);
+	emit(c, &in);
+}
+
+static struct opnd konst(unsigned num, int neg)
+{
+	struct opnd o;
+
+	memset(&o, 0, sizeof o);
+	o.bank = USSE_CONST;
+	o.base = (uint8_t)num;
+	o.swz = UIR_SWZ_XYZW;
+	o.neg = (uint8_t)(neg != 0);
+	return o;
+}
+
+static struct opnd temp(unsigned base)
+{
+	struct opnd o;
+
+	memset(&o, 0, sizeof o);
+	o.bank = USSE_TEMP;
+	o.base = (uint8_t)base;
+	o.swz = UIR_SWZ_XYZW;
+	return o;
+}
+
+/* src0 of the MAD family and the MOVC condition can only name the temporary
+ * or primary attribute bank; anything else is copied into a scratch quad. */
+static struct opnd legal_src0(struct cg *c, struct opnd v, unsigned scratch_no,
+			      unsigned mask)
+{
+	struct usse_insn proto;
+	struct opnd s[3], t;
+
+	if (v.bank == USSE_TEMP || v.bank == USSE_PA)
+		return v;
+	memset(&proto, 0, sizeof proto);
+	memset(s, 0, sizeof s);
+	t = temp(c->scratch + QUAD * scratch_no);
+	s[1] = v;
+	emit_vec(c, USSE_MOV, &t, mask ? mask : 0xF, s, 0x2, &proto);
+	return t;
+}
+
+/* Copy a value into scratch so that forms without source modifiers, or that
+ * need consecutive registers, can use it. */
+static struct opnd flatten(struct cg *c, struct opnd v, unsigned scratch_no,
+			   unsigned mask)
+{
+	struct usse_insn proto;
+	struct opnd s[3], t;
+
+	if (!v.neg && !v.abs && v.swz == UIR_SWZ_XYZW)
+		return v;
+	memset(&proto, 0, sizeof proto);
+	memset(s, 0, sizeof s);
+	t = temp(c->scratch + QUAD * scratch_no);
+	s[1] = v;
+	emit_vec(c, USSE_MOV, &t, mask ? mask : 0xF, s, 0x2, &proto);
+	return t;
+}
+
+/* --- register layout --------------------------------------------------- */
+
+static void note_map(struct cg *c, enum uir_regclass cls, uint32_t idx, uint32_t base)
+{
+	struct usse_map_entry *m;
+
+	if (!c->lay)
+		return;
+	if (c->lay->nmap == c->lay->map_cap) {
+		size_t nc = c->lay->map_cap ? c->lay->map_cap * 2 : 16;
+		m = realloc(c->lay->map, nc * sizeof *m);
+		if (!m)
+			return;
+		c->lay->map = m;
+		c->lay->map_cap = nc;
+	}
+	m = &c->lay->map[c->lay->nmap++];
+	m->cls = cls;
+	m->index = idx;
+	m->base = base;
+	m->count = QUAD;
+}
+
+static uint32_t pool_add(struct cg *c, const float v[4])
+{
+	size_t i;
+
+	if (!c->lay) {
+		fail(c, "immediate operands need the extended code generator");
+		return 0;
+	}
+	for (i = 0; i < c->lay->npool; i++)
+		if (!memcmp(c->lay->pool[i].v, v, 4 * sizeof(float)))
+			return c->lay->pool[i].sa_base;
+	if (c->lay->npool == USSE_MAX_POOL) {
+		fail(c, "constant pool full (%d vec4 entries)", USSE_MAX_POOL);
+		return 0;
+	}
+	memcpy(c->lay->pool[c->lay->npool].v, v, 4 * sizeof(float));
+	c->lay->pool[c->lay->npool].sa_base = c->lay->pool_base +
+					      (uint32_t)(QUAD * c->lay->npool);
+	return c->lay->pool[c->lay->npool++].sa_base;
+}
+
+static struct opnd resolve(struct cg *c, const struct uir_ref *r)
+{
+	struct opnd o;
+
+	memset(&o, 0, sizeof o);
+	o.swz = r->swizzle;
+	o.neg = r->negate;
+	o.abs = r->absolute;
+
+	switch (r->cls) {
+	case UIR_REG_VIRT:
+		if (r->index >= c->nvirt || c->vbase[r->index] == NOREG) {
+			fail(c, "virtual register v%u was never defined", r->index);
+			o.bank = USSE_TEMP;
+			return o;
+		}
+		o.bank = USSE_TEMP;
+		o.base = (uint8_t)c->vbase[r->index];
+		return o;
+	case UIR_REG_IN:
+		o.bank = USSE_PA;
+		o.base = (uint8_t)(QUAD * r->index);
+		return o;
+	case UIR_REG_TEXCOORD:
+		o.bank = USSE_PA;
+		o.base = (uint8_t)(c->tc_base + QUAD * r->index);
+		return o;
+	case UIR_REG_UNIFORM:
+		o.bank = USSE_SA;
+		o.base = (uint8_t)(QUAD * r->index);
+		return o;
+	case UIR_REG_OUT:
+		if (c->fragment) {
+			o.bank = USSE_TEMP;
+			o.base = (uint8_t)c->fragout;
+		} else {
+			o.bank = USSE_OUT;
+			o.base = (uint8_t)(QUAD * r->index);
+		}
+		return o;
+	case UIR_REG_IMM:
+		o.bank = USSE_SA;
+		o.base = (uint8_t)pool_add(c, r->imm);
+		return o;
+	default:
+		fail(c, "register class %d cannot be used as a value", (int)r->cls);
+		o.bank = USSE_TEMP;
+		return o;
+	}
+}
+
+/* Widest channel any read of this reference can touch. */
+static unsigned swz_reach(const struct uir_ref *r)
+{
+	unsigned i, m = 0;
+
+	for (i = 0; i < 4; i++)
+		if (chan(r->swizzle, i) + 1 > m)
+			m = chan(r->swizzle, i) + 1;
+	return m;
+}
+
+static void scan(struct cg *c)
+{
+	const struct uir_shader *s = c->s;
+	size_t i, j;
+
+	c->nvirt = s->nvirt;
+	c->vbase = malloc((c->nvirt + 1) * sizeof *c->vbase);
+	c->vfirst = malloc((c->nvirt + 1) * sizeof *c->vfirst);
+	c->vlast = malloc((c->nvirt + 1) * sizeof *c->vlast);
+	c->vwidth = malloc((c->nvirt + 1) * sizeof *c->vwidth);
+	if (!c->vbase || !c->vfirst || !c->vlast || !c->vwidth) {
+		fail(c, "out of memory");
+		return;
+	}
+	for (i = 0; i < c->nvirt; i++) {
+		c->vbase[i] = NOREG;
+		c->vfirst[i] = NOREG;
+		c->vlast[i] = 0;
+		c->vwidth[i] = 1;
+	}
+
+	for (i = 0; i < s->ninsns; i++) {
+		const struct uir_insn *n = &s->insns[i];
+
+		if (n->dst.cls == UIR_REG_VIRT && n->dst.index < c->nvirt) {
+			unsigned w = n->writemask & 8 ? 4 : (n->writemask & 4 ? 3 :
+				     (n->writemask & 2 ? 2 : 1));
+
+			if (c->vfirst[n->dst.index] == NOREG)
+				c->vfirst[n->dst.index] = (uint32_t)i;
+			c->vlast[n->dst.index] = (uint32_t)i;
+			if (w > c->vwidth[n->dst.index])
+				c->vwidth[n->dst.index] = (uint8_t)w;
+		}
+		if (n->dst.cls == UIR_REG_OUT && n->dst.index + 1 > c->nout)
+			c->nout = n->dst.index + 1;
+		for (j = 0; j < n->nsrc; j++) {
+			const struct uir_ref *r = &n->src[j];
+
+			switch (r->cls) {
+			case UIR_REG_VIRT:
+				if (r->index < c->nvirt) {
+					unsigned w = swz_reach(r);
+
+					if (c->vfirst[r->index] == NOREG)
+						c->vfirst[r->index] = (uint32_t)i;
+					c->vlast[r->index] = (uint32_t)i;
+					if (w > c->vwidth[r->index])
+						c->vwidth[r->index] = (uint8_t)w;
+				}
+				break;
+			case UIR_REG_IN:
+				if (r->index + 1 > c->nin) c->nin = r->index + 1;
+				break;
+			case UIR_REG_TEXCOORD:
+				if (r->index + 1 > c->ntc) c->ntc = r->index + 1;
+				break;
+			case UIR_REG_UNIFORM:
+				if (r->index + 1 > c->nuni) c->nuni = r->index + 1;
+				break;
+			case UIR_REG_SAMPLER:
+				if (r->index + 1 > c->nsamp) c->nsamp = r->index + 1;
+				break;
+			default:
+				break;
+			}
+			(void)swz_reach(r);
+		}
+	}
+
+	for (i = 0; i < s->nbindings; i++) {
+		const struct uir_binding *b = &s->bindings[i];
+
+		switch (b->cls) {
+		case UIR_REG_IN:       if (b->index + 1 > c->nin) c->nin = b->index + 1; break;
+		case UIR_REG_TEXCOORD: if (b->index + 1 > c->ntc) c->ntc = b->index + 1; break;
+		case UIR_REG_UNIFORM:  if (b->index + 1 > c->nuni) c->nuni = b->index + 1; break;
+		case UIR_REG_OUT:      if (b->index + 1 > c->nout) c->nout = b->index + 1; break;
+		default: break;
+		}
+	}
+
+	/* A forward branch stays inside the linear range it spans, but a
+	 * backward one means a value defined late can be read again early, so
+	 * anything live inside a loop is extended to cover the whole loop. */
+	for (i = 0; i < s->ninsns; i++) {
+		const struct uir_insn *n = &s->insns[i];
+		size_t lo;
+		int found = 0;
+
+		if (n->op != UIR_BR && n->op != UIR_BRC)
+			continue;
+		for (lo = 0; lo < i; lo++)
+			if (s->insns[lo].op == UIR_LABEL &&
+			    s->insns[lo].label_id == n->branch_target) {
+				found = 1;
+				break;
+			}
+		if (!found)
+			continue;
+		for (j = 0; j < c->nvirt; j++) {
+			if (c->vfirst[j] == NOREG)
+				continue;
+			if (c->vlast[j] < lo || c->vfirst[j] > i)
+				continue;
+			if (c->vfirst[j] > lo) c->vfirst[j] = (uint32_t)lo;
+			if (c->vlast[j] < i) c->vlast[j] = (uint32_t)i;
+		}
+	}
+}
+
+static int alloc_regs(struct cg *c)
+{
+	uint32_t budget = c->opts.max_temps ? (uint32_t)c->opts.max_temps : DEFAULT_TEMPS;
+	uint32_t *freeat;
+	uint32_t i, k, next = 0, peak = 0;
+
+	c->tc_base = QUAD * c->nin;
+
+	freeat = calloc(budget + 1, sizeof *freeat);
+	if (!freeat) { fail(c, "out of memory"); return -1; }
+	for (i = 0; i < budget; i++)
+		freeat[i] = NOREG;
+
+	/* Values take only as many registers as any use of them reaches. */
+	for (i = 0; i < c->nvirt; i++) {
+		uint32_t w = c->vwidth[i];
+
+		if (c->vfirst[i] == NOREG)
+			continue;
+		for (k = next; k + w <= budget; k++) {
+			uint32_t q, ok = 1;
+
+			for (q = 0; q < w; q++)
+				if (freeat[k + q] != NOREG && freeat[k + q] >= c->vfirst[i])
+					ok = 0;
+			if (!ok)
+				continue;
+			c->vbase[i] = k;
+			for (q = 0; q < w; q++)
+				freeat[k + q] = c->vlast[i];
+			if (k + w > peak)
+				peak = k + w;
+			break;
+		}
+		if (c->vbase[i] == NOREG) {
+			fail(c, "out of temporary registers: v%u needs %u of the "
+				"%u available (raise uir_codegen_opts.max_temps)",
+			     i, w, budget);
+			free(freeat);
+			return -1;
+		}
+	}
+	free(freeat);
+
+	/* Scratch and the fragment output stand-in sit above the allocated
+	 * values, so a shader that needs neither pays for neither. */
+	c->scratch = peak;
+	peak += 4 * QUAD;
+	if (c->fragment) { c->fragout = peak; peak += QUAD; }
+	if (peak > budget) {
+		fail(c, "out of temporary registers: %u needed, %u available "
+			"(raise uir_codegen_opts.max_temps)", peak, budget);
+		return -1;
+	}
+
+	for (i = 0; i < c->nin; i++)
+		note_map(c, UIR_REG_IN, i, QUAD * i);
+	for (i = 0; i < c->ntc; i++)
+		note_map(c, UIR_REG_TEXCOORD, i, c->tc_base + QUAD * i);
+	for (i = 0; i < c->nuni; i++)
+		note_map(c, UIR_REG_UNIFORM, i, QUAD * i);
+	for (i = 0; i < c->nout; i++)
+		note_map(c, UIR_REG_OUT, i, QUAD * i);
+	/* sa layout: uniforms, then one texture state block per sampler, then
+	 * the literal pool. Sampler blocks are sized at one quad; the real
+	 * descriptor width is not established, see README. */
+	for (i = 0; i < c->nsamp; i++)
+		note_map(c, UIR_REG_SAMPLER, i, QUAD * (c->nuni + i));
+	if (c->lay)
+		c->lay->pool_base = QUAD * (c->nuni + c->nsamp);
+	c->nsa = QUAD * (c->nuni + c->nsamp);
+	return 0;
+}
+
+/* --- lowering ---------------------------------------------------------- */
+
+static void lower_saturate(struct cg *c, const struct opnd *d, unsigned mask)
+{
+	struct usse_insn proto;
+	struct opnd s[3];
+
+	memset(&proto, 0, sizeof proto);
+	memset(s, 0, sizeof s);
+	s[1] = *d;
+	s[1].swz = UIR_SWZ_XYZW;
+	s[2] = konst(USSE_C_ZERO, 0);
+	emit_vec(c, USSE_MAX, d, mask, s, 0x6, &proto);
+	s[2] = konst(USSE_C_ONE, 0);
+	emit_vec(c, USSE_MIN, d, mask, s, 0x6, &proto);
+}
+
+static void lower_dot(struct cg *c, const struct uir_insn *n, unsigned terms)
+{
+	struct usse_insn proto;
+	struct opnd s[3], t, d;
+	uint16_t want[4];
+	unsigned i, single;
+
+	memset(&proto, 0, sizeof proto);
+	memset(s, 0, sizeof s);
+	s[1] = resolve(c, &n->src[0]);
+	s[2] = resolve(c, &n->src[1]);
+	d = resolve(c, &n->dst);
+
+	/* A single-channel result can be accumulated straight into the
+	 * destination register, as the vendor does; otherwise it lands in a
+	 * scratch and is replicated. */
+	single = popcount4(n->writemask) == 1;
+	if (single) {
+		unsigned k = n->writemask & 1 ? 0 : (n->writemask & 2 ? 1 :
+			     (n->writemask & 4 ? 2 : 3));
+
+		t = d;
+		t.base = (uint8_t)(d.base + k);
+	} else {
+		t = temp(c->scratch);
+	}
+
+	/* The dot accumulates over `terms` iterations into one register, so the
+	 * destination must not advance. Confirmed by vendor code (f06-dot). */
+	want[0] = MOE_INC0;
+	for (i = 0; i < 2; i++)
+		want[i + 2] = s[i + 1].swz == UIR_SWZ_XYZW ? MOE_INC1
+							   : MOE_SWZ(s[i + 1].swz);
+	want[1] = MOE_INC1;
+	set_moe(c, want);
+
+	proto.repeat = (uint8_t)terms;
+	proto.op = USSE_DP;
+	proto.dst.bank = t.bank;
+	proto.dst.num = t.base;
+	proto.src[1].bank = s[1].bank; proto.src[1].num = s[1].base;
+	proto.src[1].neg = s[1].neg;   proto.src[1].abs = s[1].abs;
+	proto.src[2].bank = s[2].bank; proto.src[2].num = s[2].base;
+	proto.src[2].neg = s[2].neg;   proto.src[2].abs = s[2].abs;
+	emit(c, &proto);
+	if (single)
+		return;
+
+	/* Replicate the scalar across the destination mask. */
+	memset(&proto, 0, sizeof proto);
+	memset(s, 0, sizeof s);
+	s[1] = t;
+	s[1].swz = UIR_SWZ_XXXX;
+	emit_vec(c, USSE_MOV, &d, n->writemask, s, 0x2, &proto);
+}
+
+static void lower_cmpset(struct cg *c, const struct uir_insn *n, unsigned test,
+			 int swap)
+{
+	struct usse_insn proto;
+	struct opnd s[3], t, d;
+	struct opnd a = resolve(c, &n->src[swap ? 1 : 0]);
+	struct opnd b = resolve(c, &n->src[swap ? 0 : 1]);
+
+	memset(&proto, 0, sizeof proto);
+	memset(s, 0, sizeof s);
+	t = temp(c->scratch);
+	d = resolve(c, &n->dst);
+
+	/* t = a - b */
+	s[0] = legal_src0(c, a, 1, n->writemask);
+	s[1] = konst(USSE_C_ONE, 0);
+	s[2] = b;
+	s[2].neg = !s[2].neg;
+	emit_vec(c, USSE_MAD, &t, n->writemask, s, 0x7, &proto);
+
+	memset(&proto, 0, sizeof proto);
+	memset(s, 0, sizeof s);
+	proto.movc_test = (uint8_t)test;
+	s[0] = t;
+	s[1] = konst(USSE_C_ONE, 0);
+	s[2] = konst(USSE_C_ZERO, 0);
+	emit_vec(c, USSE_MOVC, &d, n->writemask, s, 0x7, &proto);
+}
+
+static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
+{
+	struct usse_insn proto;
+	struct opnd s[3], d, t;
+	unsigned mask = n->writemask;
+
+	memset(&proto, 0, sizeof proto);
+	memset(s, 0, sizeof s);
+
+	switch (n->op) {
+	case UIR_NOP:
+	case UIR_RET:
+		return;
+
+	case UIR_LABEL:
+		if (n->label_id < c->s->next_label)
+			c->labelpc[n->label_id] = (uint32_t)c->n;
+		c->moe_known = 0;	/* a join point: state is not known here */
+		return;
+
+	case UIR_MOV:
+		d = resolve(c, &n->dst);
+		s[1] = resolve(c, &n->src[0]);
+		emit_vec(c, USSE_MOV, &d, mask, s, 0x2, &proto);
+		break;
+
+	case UIR_ADD:
+	case UIR_SUB:
+		d = resolve(c, &n->dst);
+		s[0] = legal_src0(c, resolve(c, &n->src[0]), 0, mask);
+		s[1] = konst(USSE_C_ONE, 0);
+		s[2] = resolve(c, &n->src[1]);
+		if (n->op == UIR_SUB)
+			s[2].neg = !s[2].neg;
+		emit_vec(c, USSE_MAD, &d, mask, s, 0x7, &proto);
+		break;
+
+	case UIR_MUL:
+		d = resolve(c, &n->dst);
+		s[0] = resolve(c, &n->src[0]);
+		s[1] = resolve(c, &n->src[1]);
+		if (s[0].bank != USSE_TEMP && s[0].bank != USSE_PA &&
+		    (s[1].bank == USSE_TEMP || s[1].bank == USSE_PA)) {
+			struct opnd tmp = s[0]; s[0] = s[1]; s[1] = tmp;
+		}
+		s[0] = legal_src0(c, s[0], 0, mask);
+		s[2] = konst(USSE_C_ZERO, 1);
+		emit_vec(c, USSE_MAD, &d, mask, s, 0x7, &proto);
+		break;
+
+	case UIR_MAD:
+		d = resolve(c, &n->dst);
+		s[0] = resolve(c, &n->src[0]);
+		s[1] = resolve(c, &n->src[1]);
+		if (s[0].bank != USSE_TEMP && s[0].bank != USSE_PA &&
+		    (s[1].bank == USSE_TEMP || s[1].bank == USSE_PA)) {
+			struct opnd tmp = s[0]; s[0] = s[1]; s[1] = tmp;
+		}
+		s[0] = legal_src0(c, s[0], 0, mask);
+		s[2] = resolve(c, &n->src[2]);
+		emit_vec(c, USSE_MAD, &d, mask, s, 0x7, &proto);
+		break;
+
+	case UIR_MIN:
+	case UIR_MAX:
+		d = resolve(c, &n->dst);
+		s[1] = resolve(c, &n->src[0]);
+		s[2] = resolve(c, &n->src[1]);
+		emit_vec(c, n->op == UIR_MIN ? USSE_MIN : USSE_MAX, &d, mask,
+			 s, 0x6, &proto);
+		break;
+
+	case UIR_FRC:
+		d = resolve(c, &n->dst);
+		s[1] = s[2] = resolve(c, &n->src[0]);
+		emit_vec(c, USSE_SUBFLR, &d, mask, s, 0x6, &proto);
+		break;
+
+	case UIR_FLOOR:
+		d = resolve(c, &n->dst);
+		t = temp(c->scratch);
+		s[1] = s[2] = resolve(c, &n->src[0]);
+		emit_vec(c, USSE_SUBFLR, &t, mask, s, 0x6, &proto);
+		memset(s, 0, sizeof s);
+		s[0] = legal_src0(c, resolve(c, &n->src[0]), 1, mask);
+		s[1] = konst(USSE_C_ONE, 0);
+		s[2] = t;
+		s[2].neg = 1;
+		emit_vec(c, USSE_MAD, &d, mask, s, 0x7, &proto);
+		break;
+
+	case UIR_RCP:
+	case UIR_RSQ:
+	case UIR_LOG2:
+	case UIR_EXP2: {
+		unsigned uop = n->op == UIR_RCP ? USSE_RCP :
+			       n->op == UIR_RSQ ? USSE_RSQ :
+			       n->op == UIR_LOG2 ? USSE_LOG : USSE_EXP;
+
+		d = resolve(c, &n->dst);
+		s[1] = resolve(c, &n->src[0]);
+		emit_vec(c, uop, &d, mask, s, 0x2, &proto);
+		break;
+	}
+
+	case UIR_SQRT:
+		d = resolve(c, &n->dst);
+		t = temp(c->scratch);
+		s[1] = resolve(c, &n->src[0]);
+		emit_vec(c, USSE_RSQ, &t, mask, s, 0x2, &proto);
+		memset(s, 0, sizeof s);
+		s[1] = t;
+		emit_vec(c, USSE_RCP, &d, mask, s, 0x2, &proto);
+		break;
+
+	case UIR_DP3:
+		lower_dot(c, n, 3);
+		break;
+	case UIR_DP4:
+		lower_dot(c, n, 4);
+		break;
+
+	case UIR_NRM: {
+		struct uir_insn dot = *n;
+
+		d = resolve(c, &n->dst);
+		dot.src[1] = dot.src[0];
+		dot.dst.cls = UIR_REG_VIRT;
+		dot.writemask = 1;
+		/* dot3 of the source with itself, into scratch quad 1 */
+		{
+			struct usse_insn p2;
+			struct opnd ds[3], sc = temp(c->scratch + QUAD);
+			uint16_t want[4];
+			unsigned i;
+
+			memset(&p2, 0, sizeof p2);
+			memset(ds, 0, sizeof ds);
+			ds[1] = ds[2] = resolve(c, &n->src[0]);
+			want[0] = MOE_INC0;
+			want[1] = MOE_INC1;
+			for (i = 0; i < 2; i++)
+				want[i + 2] = ds[i + 1].swz == UIR_SWZ_XYZW
+					    ? MOE_INC1 : MOE_SWZ(ds[i + 1].swz);
+			set_moe(c, want);
+			p2.op = USSE_DP;
+			p2.repeat = 3;
+			p2.dst.bank = sc.bank; p2.dst.num = sc.base;
+			p2.src[1].bank = ds[1].bank; p2.src[1].num = ds[1].base;
+			p2.src[2].bank = ds[2].bank; p2.src[2].num = ds[2].base;
+			emit(c, &p2);
+
+			memset(&p2, 0, sizeof p2);
+			memset(ds, 0, sizeof ds);
+			ds[1] = sc;
+			emit_vec(c, USSE_RSQ, &sc, 1, ds, 0x2, &p2);
+
+			memset(&p2, 0, sizeof p2);
+			memset(ds, 0, sizeof ds);
+			ds[0] = legal_src0(c, resolve(c, &n->src[0]), 0, mask);
+			ds[1] = sc;
+			ds[1].swz = UIR_SWZ_XXXX;
+			ds[2] = konst(USSE_C_ZERO, 1);
+			emit_vec(c, USSE_MAD, &d, mask, ds, 0x7, &p2);
+		}
+		break;
+	}
+
+	case UIR_CROSS: {
+		static const unsigned ai[3] = { 1, 2, 0 }, bi[3] = { 2, 0, 1 };
+		struct opnd a = resolve(c, &n->src[0]), b = resolve(c, &n->src[1]);
+		unsigned k;
+
+		d = resolve(c, &n->dst);
+		t = temp(c->scratch);
+		for (k = 0; k < 3; k++) {
+			struct usse_insn p2;
+			struct opnd cs[3];
+			unsigned dm = 1u << k;
+
+			if (!(mask & dm))
+				continue;
+			memset(&p2, 0, sizeof p2);
+			memset(cs, 0, sizeof cs);
+			/* t.k = a[ai] * b[bi] */
+			cs[0] = a; cs[0].swz = (uint8_t)(chan(a.swz, ai[k]) * 0x55);
+			cs[0] = legal_src0(c, cs[0], 1, dm);
+			cs[1] = b; cs[1].swz = (uint8_t)(chan(b.swz, bi[k]) * 0x55);
+			cs[2] = konst(USSE_C_ZERO, 1);
+			emit_vec(c, USSE_MAD, &t, dm, cs, 0x7, &p2);
+
+			memset(&p2, 0, sizeof p2);
+			memset(cs, 0, sizeof cs);
+			/* d.k = -a[bi] * b[ai] + t.k */
+			cs[0] = a; cs[0].swz = (uint8_t)(chan(a.swz, bi[k]) * 0x55);
+			cs[0] = legal_src0(c, cs[0], 1, dm);
+			cs[0].neg = !cs[0].neg;
+			cs[1] = b; cs[1].swz = (uint8_t)(chan(b.swz, ai[k]) * 0x55);
+			cs[2] = t;
+			emit_vec(c, USSE_MAD, &d, dm, cs, 0x7, &p2);
+		}
+		break;
+	}
+
+	case UIR_SLT: lower_cmpset(c, n, USSE_MOVC_TN, 0); break;
+	case UIR_SGE: lower_cmpset(c, n, USSE_MOVC_TN, 1); break;
+	case UIR_SEQ: lower_cmpset(c, n, USSE_MOVC_TZ, 0); break;
+	case UIR_SNE: lower_cmpset(c, n, USSE_MOVC_TNZ, 0); break;
+
+	case UIR_CMP:
+		d = resolve(c, &n->dst);
+		proto.movc_test = USSE_MOVC_TN;
+		s[1] = flatten(c, resolve(c, &n->src[1]), 1, mask);
+		s[2] = flatten(c, resolve(c, &n->src[2]), 2, mask);
+		/* movc has no modifiers on the condition either */
+		s[0] = legal_src0(c, flatten(c, resolve(c, &n->src[0]), 3, mask),
+				  0, mask);
+		emit_vec(c, USSE_MOVC, &d, mask, s, 0x7, &proto);
+		break;
+
+	case UIR_TEX:
+	case UIR_TEXPROJ: {
+		struct opnd coord = resolve(c, &n->src[0]);
+
+		if (n->src[1].cls != UIR_REG_SAMPLER) {
+			fail(c, "instruction %zu: tex needs a sampler operand", idx);
+			return;
+		}
+		d = resolve(c, &n->dst);
+		if (n->op == UIR_TEXPROJ) {
+			struct usse_insn p2;
+			struct opnd ps[3], q = temp(c->scratch + QUAD);
+
+			memset(&p2, 0, sizeof p2);
+			memset(ps, 0, sizeof ps);
+			ps[1] = coord;
+			ps[1].swz = UIR_SWZ_WWWW;
+			emit_vec(c, USSE_RCP, &q, 1, ps, 0x2, &p2);
+			memset(&p2, 0, sizeof p2);
+			memset(ps, 0, sizeof ps);
+			ps[0] = legal_src0(c, coord, 0, 3);
+			ps[1] = q;
+			ps[1].swz = UIR_SWZ_XXXX;
+			ps[2] = konst(USSE_C_ZERO, 1);
+			emit_vec(c, USSE_MAD, &q, 3, ps, 0x7, &p2);
+			coord = q;
+		}
+		/* The sample form reads consecutive registers and carries no
+		 * source modifiers, so anything else is copied to scratch. */
+		coord = flatten(c, coord, 3, 3);
+		if (d.bank != USSE_TEMP && d.bank != USSE_PA) {
+			fail(c, "instruction %zu: sample destination must be a "
+				"temporary", idx);
+			return;
+		}
+		if (coord.bank == USSE_CONST || coord.bank == USSE_IMMB) {
+			fail(c, "instruction %zu: sample coordinate bank not "
+				"addressable", idx);
+			return;
+		}
+		{
+			uint16_t want[4] = { MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1 };
+
+			set_moe(c, want);
+			memset(&proto, 0, sizeof proto);
+			proto.op = USSE_SMP;
+			proto.smp_dim = 2;
+			proto.smp_drc = 0;
+			proto.mask = 1;
+			proto.dst.bank = d.bank;
+			proto.dst.num = d.base;
+			proto.src[0].bank = coord.bank;
+			proto.src[0].num = coord.base;
+			proto.src[1].bank = USSE_SA;
+			proto.src[1].num = (uint8_t)(QUAD * (c->nuni + n->src[1].index));
+			proto.syncstart = 1;
+			emit(c, &proto);
+		}
+		break;
+	}
+
+	case UIR_TEXLOD:
+		unlowered(c, "UIR_TEXLOD (SMPREPLACE LOD operand not decoded)");
+		break;
+
+	case UIR_KILL:
+		unlowered(c, "UIR_KILL (ATST8 not decoded)");
+		break;
+
+	case UIR_BRC:
+		unlowered(c, "UIR_BRC (predicate-setting TEST form not decoded)");
+		break;
+
+	case UIR_BR:
+		if (c->nfix == c->fix_cap) {
+			size_t nc = c->fix_cap ? c->fix_cap * 2 : 8;
+			void *p = realloc(c->fix, nc * sizeof *c->fix);
+
+			if (!p) { fail(c, "out of memory"); return; }
+			c->fix = p;
+			c->fix_cap = nc;
+		}
+		c->fix[c->nfix].at = (uint32_t)c->n;
+		c->fix[c->nfix].target = n->branch_target;
+		c->nfix++;
+		memset(&proto, 0, sizeof proto);
+		proto.op = USSE_BR;
+		emit(c, &proto);
+		c->moe_known = 0;
+		break;
+
+	case UIR_EMIT:
+		if (c->fragment) {
+			static const struct { unsigned bm, s1, s2; } pk[2] = {
+				{ 0x6, 1, 0 }, { 0x9, 2, 3 }
+			};
+			unsigned k;
+
+			for (k = 0; k < 2; k++) {
+				memset(&proto, 0, sizeof proto);
+				proto.op = USSE_PCKU8F32;
+				proto.mask = 1;
+				proto.scale = 1;
+				proto.bytemask = (uint8_t)pk[k].bm;
+				proto.dst.bank = USSE_OUT;
+				proto.dst.num = 0;
+				proto.src[1].bank = USSE_TEMP;
+				proto.src[1].num = (uint8_t)(c->fragout + pk[k].s1);
+				proto.src[2].bank = USSE_TEMP;
+				proto.src[2].num = (uint8_t)(c->fragout + pk[k].s2);
+				emit(c, &proto);
+			}
+		} else {
+			memset(&proto, 0, sizeof proto);
+			proto.op = USSE_EMIT;
+			proto.emit_target = USSE_EMIT_VTX;
+			proto.emit_freep = 1;
+			proto.end = 1;
+			emit(c, &proto);
+		}
+		break;
+
+	default:
+		fail(c, "instruction %zu: opcode %d has no lowering", idx, (int)n->op);
+		return;
+	}
+
+	if (n->saturate && n->op != UIR_EMIT && n->op != UIR_KILL) {
+		struct opnd sd = resolve(c, &n->dst);
+
+		lower_saturate(c, &sd, mask);
+	}
+}
+
+/* --- entry points ------------------------------------------------------ */
+
+int usse_codegen_ex(const struct uir_shader *s,
+		    const struct uir_codegen_opts *opts,
+		    uint64_t *out, size_t out_cap,
+		    struct uir_codegen_result *res,
+		    struct usse_layout *lay,
+		    struct usse_insn *listing, size_t listing_cap,
+		    int allow_unlowered,
+		    char *err, size_t errn)
+{
+	struct cg c;
+	size_t i;
+	int rc;
+
+	if (!s) {
+		if (err && errn) snprintf(err, errn, "no shader");
+		return -1;
+	}
+	memset(&c, 0, sizeof c);
+	c.s = s;
+	if (opts) c.opts = *opts;
+	c.out = out;
+	c.cap = out_cap;
+	c.listing = listing;
+	c.lcap = listing_cap;
+	c.lay = lay;
+	c.err = err;
+	c.errn = errn;
+	c.allow_unlowered = allow_unlowered;
+	c.fragment = s->stage == UIR_STAGE_FRAGMENT;
+	c.moe_known = 1;	/* reset state is increment 1 on every slot */
+	if (err && errn) err[0] = 0;
+
+	c.labelpc = calloc(s->next_label + 1, sizeof *c.labelpc);
+	if (!c.labelpc) {
+		if (err && errn) snprintf(err, errn, "out of memory");
+		return -1;
+	}
+
+	scan(&c);
+	if (!c.failed)
+		alloc_regs(&c);
+
+	for (i = 0; i < s->ninsns && !c.failed; i++)
+		lower_insn(&c, &s->insns[i], i);
+
+	/* Branch offsets are relative to the following instruction; the base is
+	 * an assumption, see README "what is not verified". */
+	for (i = 0; i < c.nfix && !c.failed; i++) {
+		struct usse_insn b;
+		uint64_t w;
+		const char *e = NULL;
+		long off;
+
+		if (c.fix[i].target > s->next_label) {
+			fail(&c, "branch to undefined label %u", c.fix[i].target);
+			break;
+		}
+		off = (long)c.labelpc[c.fix[i].target] - (long)c.fix[i].at - 1;
+		memset(&b, 0, sizeof b);
+		b.op = USSE_BR;
+		b.skipinv = 1;
+		b.offset = (int32_t)off;
+		if (usse_encode(&b, &w, &e) != 0) {
+			fail(&c, "branch: %s", e ? e : "encode failed");
+			break;
+		}
+		if (out && c.fix[i].at < out_cap)
+			out[c.fix[i].at] = w;
+		if (listing && c.fix[i].at < listing_cap)
+			listing[c.fix[i].at] = b;
+	}
+
+	if (res) {
+		res->ntemps = c.ntemps;
+		res->nprimattr = c.npa;
+		res->nsecattr = QUAD * c.nuni + (lay ? (uint32_t)(QUAD * lay->npool) : 0);
+		res->ninsns = (uint32_t)c.n;
+	}
+	rc = c.failed ? -1 : (int)c.n;
+
+	free(c.vbase);
+	free(c.vfirst);
+	free(c.vlast);
+	free(c.vwidth);
+	free(c.labelpc);
+	free(c.fix);
+	return rc;
+}
+
+int uir_codegen(const struct uir_shader *s, const struct uir_codegen_opts *opts,
+		uint64_t *out, size_t out_cap, struct uir_codegen_result *res,
+		char *err, size_t errn)
+{
+	struct usse_layout lay;
+	int rc;
+
+	memset(&lay, 0, sizeof lay);
+	rc = usse_codegen_ex(s, opts, out, out_cap, res, &lay, NULL, 0, 0, err, errn);
+	usse_layout_free(&lay);
+	return rc;
+}
+
+void usse_layout_free(struct usse_layout *lay)
+{
+	if (!lay)
+		return;
+	free(lay->map);
+	lay->map = NULL;
+	lay->nmap = lay->map_cap = 0;
+}
