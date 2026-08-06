@@ -1,0 +1,1808 @@
+/* Open replacement for Xpsb.so - the SGX frame renderer.
+ *
+ * Moved out of test/drmcube.c with the words it emits unchanged. The heap,
+ * the rastgeom records, the draw records, the four register/value streams and
+ * the two relocation lists are generated, not replayed; the buffer table is
+ * carried across as the literal it is there. Constants whose bit-level
+ * meaning is not decoded are carried verbatim and named by region.
+ *
+ * Beyond drmcube: the destination and the sampled texture can be replaced by
+ * caller-supplied surfaces, the cube mesh by a single quad, and the two
+ * clearing draws can be dropped. The clear is on by default because that path
+ * is the one that renders on this silicon today; nothing here has run without
+ * it. test_frame.c holds every buffer to drmcube's output dword for dword
+ * wherever behaviour should not have changed.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#define _GNU_SOURCE
+#define _LARGEFILE64_SOURCE
+#include <errno.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "xpsb_frame.h"
+#include "xpsb_pds.h"
+
+/* ---- psb / DRM ABI ----
+ *
+ * Mirrored from the GPL kernel module's drm.h and psb_drm.h. The command
+ * argument is the form without PSB_DETEAR, which is what drmcube submits and
+ * what the running kernel accepts; DRM dispatches on the ioctl number alone,
+ * so the size encoded here only has to cover the fields the driver reads. */
+#define DRM_IOCTL_BASE 'd'
+#define DRM_COMMAND_BASE 0x40
+#define DRM_IOWR(nr, sz) ((3u << 30) | (DRM_IOCTL_BASE << 8) | (nr) | ((sz) << 16))
+
+#define DRM_BO_FLAG_READ      (1ULL << 0)
+#define DRM_BO_FLAG_WRITE     (1ULL << 1)
+#define DRM_BO_FLAG_MAPPABLE  (1ULL << 5)
+#define DRM_BO_FLAG_MEM_LOCAL (1ULL << 24)
+#define DRM_BO_FLAG_MEM_TT    (1ULL << 25)
+
+struct bo_create_req { uint64_t mask, size, buffer_start; unsigned hint, page_alignment; };
+struct bo_info_rep {
+	uint64_t flags, mask, size, offset, arg_handle, buffer_start;
+	unsigned handle, fence_flags, rep_flags, page_alignment;
+	unsigned desired_tile_stride, hw_tile_stride, tile_info, pad64;
+	uint64_t expand_pad[4];
+};
+struct bo_info_req {
+	uint64_t mask, flags;
+	unsigned handle, hint, fence_class, desired_tile_stride, tile_info, pad64;
+	uint64_t presumed_offset;
+};
+union bo_create_arg { struct bo_create_req req; struct bo_info_rep rep; };
+union bo_map_arg { struct bo_info_req req; struct bo_info_rep rep; };
+struct bo_handle_arg { unsigned handle; };
+struct bo_arg_rep { struct bo_info_rep bo_info; int ret; unsigned pad; };
+struct bo_op_req { int op; unsigned arg_handle; struct bo_info_req bo_req; };
+struct bo_op_arg {
+	uint64_t next;
+	union { struct bo_op_req req; struct bo_arg_rep rep; } d;
+	int handled; unsigned pad64;
+};
+struct fence_arg {
+	unsigned handle, fence_class, type, flags, signaled, error, sequence, pad64;
+	uint64_t expand_pad[2];
+};
+/* The trailing sVideoInfo is the PSB_DETEAR form, 144 bytes rather than 116.
+ * drm_unlocked_ioctl copies _IOC_SIZE(cmd) bytes into a fixed 512-byte stack
+ * buffer and its size check is #if 0'd out, so the short form is accepted -
+ * but it leaves sVideoInfo as uninitialised kernel stack. psb_cmdbuf_2d reads
+ * that flag, and a value of PSB_DELAYED_2D_BLIT makes the kernel spin waiting
+ * for a display interrupt that will never come. Engines 2 and 3 never reach
+ * that read, which is why the short form worked; sending the full form zeroed
+ * is safe against either kernel build and is required once anything here
+ * submits on engine 0. */
+struct psb_video_info {
+	uint32_t flag;
+	uint32_t x, y, w, h;
+	uint32_t pFBBOHandle;
+	void *pFBVirtAddr;
+};
+struct psb_cmdbuf_arg {
+	uint64_t buffer_list, clip_rects, scene_arg, fence_arg;
+	uint32_t ta_flags, ta_handle, ta_offset, ta_size;
+	uint32_t oom_handle, oom_offset, oom_size;
+	uint32_t cmdbuf_handle, cmdbuf_offset, cmdbuf_size;
+	uint32_t reloc_handle, reloc_offset, num_relocs;
+	int32_t damage; uint32_t fence_flags, engine;
+	uint32_t feedback_ops, feedback_handle, feedback_offset;
+	uint32_t feedback_breakpoints, feedback_size;
+	struct psb_video_info sVideoInfo;
+};
+
+#define IOC_BO_CREATE      DRM_IOWR(0xcd, sizeof(union bo_create_arg))
+#define IOC_BO_MAP         DRM_IOWR(0xcf, sizeof(union bo_map_arg))
+#define IOC_BO_UNMAP       DRM_IOWR(0xd0, sizeof(struct bo_handle_arg))
+#define IOC_BO_UNREFERENCE DRM_IOWR(0xd2, sizeof(union bo_map_arg))
+#define IOC_FENCE_WAIT     DRM_IOWR(0xca, sizeof(struct fence_arg))
+#define IOC_FENCE_UNREF    DRM_IOWR(0xc7, sizeof(struct fence_arg))
+#define IOC_PSB_CMDBUF     DRM_IOWR(DRM_COMMAND_BASE + 0x00, sizeof(struct psb_cmdbuf_arg))
+
+/* ---- the captured buffer set ---- */
+const struct xpsb_fb_desc xpsb_frame_bufs[XPSB_FRAME_NBUF] = {
+	{    7864320ull, 0x0000000020000021ull, 0x0000000000ull, 0x0000000000ull },  /* 0 */
+	{      65536ull, 0x0000000004000023ull, 0x0016000000ull, 0x00ff000000ull },  /* 1 */
+	{     131072ull, 0x0008000020000021ull, 0x0000000000ull, 0x0000000000ull },  /* 2 */
+	{      98304ull, 0x0000000080000021ull, 0x0000000000ull, 0x0000000000ull },  /* 3 */
+	{    2097152ull, 0x00000000010000a4ull, 0x0000000000ull, 0x0000000000ull },  /* 4 */
+	{    4554752ull, 0x0001000010000021ull, 0x0000000000ull, 0x0000000000ull },  /* 5 */
+	{      65536ull, 0x0000000004000023ull, 0x0000000000ull, 0x0000000000ull },  /* 6 */
+	{      16384ull, 0x0000000004000023ull, 0x0000000000ull, 0x0000000000ull },  /* 7 */
+};
+const int xpsb_ta_list[XPSB_FRAME_NBUF] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+const int xpsb_raster_list[XPSB_RAS_LIST_LEN] = { 0, -1, 2, 1, 3, 4 };
+/* per-pass validate flags for the raster list (may differ from TA) */
+const uint64_t xpsb_raster_vflags[XPSB_RAS_LIST_LEN] = {
+	0x0ull, 0x16000000ull, 0x0ull, 0x16000000ull, 0x0ull, 0x0ull
+};
+const uint64_t xpsb_raster_vmask[XPSB_RAS_LIST_LEN] = {
+	0x0ull, 0xff000000ull, 0x0ull, 0xff000000ull, 0x0ull, 0x0ull
+};
+
+/* ---- relocation descriptors, carried from test/reloc_tables.h ---- */
+const struct xpsb_reloc xpsb_ta_relocs[XPSB_NUM_TA_RELOCS] = {
+	/* op, where, buffer, mask, shift, pre_add, background, dst_buffer, arg0, arg1 */
+	{ XPSB_RELOC_OP_OFFSET     , 0x000001,  1, 0xfffffffc, 0x20002,      0x0,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00000a,  0, 0xffffffff, 0x0,      0x0,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x00000c,  2, 0x0000000f, 0x0,      0x0,   0x200000,  0,  0x10, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x00000c,  2, 0x000000f0, 0xf0004,      0x0,        0x0,  0,  0x10, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x00000c,  2, 0x0007ff00, 0x40008,      0x0,        0x0,  0,  0x10, 1 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x000008,  2, 0x0000000f, 0x0,     0x20,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x000008,  2, 0x000000f0, 0xf0004,     0x20,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x000008,  2, 0x0007ff00, 0x40008,     0x20,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x000030,  2, 0x0000000f, 0x0,     0x40,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x000030,  2, 0x000000f0, 0xf0004,     0x40,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x000030,  2, 0x0007ff00, 0x40008,     0x40,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000000,  0, 0x00ffffff, 0x40000,    0x100,        0x0,  3,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000002,  0, 0x00ffffff, 0x40000,     0xc0,  0xc000000,  3,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x000048,  2, 0x0000000f, 0x0,     0x60,   0x100000,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x000048,  2, 0x000000f0, 0xf0004,     0x60,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x000048,  2, 0x0007ff00, 0x40008,     0x60,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000052,  1, 0xffffffff, 0x0,      0x0,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000014,  0, 0x00ffffff, 0x40000,    0x160,        0x0,  3,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000016,  0, 0x00ffffff, 0x40000,    0x120,  0xc000000,  3,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000060,  0, 0xffffffff, 0x0,    0x164,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x000062,  2, 0x0000000f, 0x0,     0x80,   0x200000,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x000062,  2, 0x000000f0, 0xf0004,     0x80,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x000062,  2, 0x0007ff00, 0x40008,     0x80,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00000d,  5, 0xffffffff, 0x0,      0x0,        0x0,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000025,  6, 0xf0000000, 0x0,      0x0,        0x0,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000027,  6, 0x0ffffff0, 0x0,      0x0,        0x0,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000029,  6, 0x0ffffff0, 0x0,      0x0,        0x0,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00002b,  6, 0x0ffffff0, 0x0,      0x0,        0x0,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00002d,  6, 0x0ffffff0, 0x0,      0x0,        0x0,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000031,  3, 0x00ffffff, 0x40000,      0x0,  0x2000000,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00003d,  0, 0xffffffff, 0x40004,     0x20,        0x0,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000043,  3, 0x00ffffff, 0x40000,     0x50,  0x2000000,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000088,  0, 0xffffffff, 0x0,    0x1bc,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x00008c,  2, 0x0000000f, 0x0,     0xa0,   0x200000,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x00008c,  2, 0x000000f0, 0xf0004,     0xa0,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x00008c,  2, 0x0007ff00, 0x40008,     0xa0,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x0000a0,  2, 0x0000000f, 0x0,     0xc0,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x0000a0,  2, 0x000000f0, 0xf0004,     0xc0,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x0000a0,  2, 0x0007ff00, 0x40008,     0xc0,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x0000b4,  0, 0x00ffffff, 0x40000,    0x2c0,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x0000b6,  0, 0x00ffffff, 0x40000,    0x280,  0xc000000,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x0000c0,  0, 0xffffffff, 0x0,    0x2c4,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x0000c2,  2, 0x0000000f, 0x0,     0xe0,   0x200000,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x0000c2,  2, 0x000000f0, 0xf0004,     0xe0,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x0000c2,  2, 0x0007ff00, 0x40008,     0xe0,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000000,  0, 0x0fffffff, 0x40000,    0x300, 0x40000000,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000003,  0, 0xffffffff, 0x0,    0x1fc,        0x0,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000005,  0, 0x0fffffff, 0x40000,    0x220,        0x0,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x0000da,  7, 0xffffffff, 0x0,      0x0,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x0000d0,  2, 0x0000000f, 0x0,    0x100,   0x180000,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x0000d0,  2, 0x000000f0, 0xf0004,    0x100,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x0000d0,  2, 0x0007ff00, 0x40008,    0x100,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x0000e8,  5, 0xffffffff, 0x0,  0x45800,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x0000ec,  2, 0x0000000f, 0x0,    0x140,   0x200000,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x0000ec,  2, 0x000000f0, 0xf0004,    0x140,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x0000ec,  2, 0x0007ff00, 0x40008,    0x140,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x001120,  0, 0xffffffff, 0x0,   0x43e4,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x001124,  2, 0x0000000f, 0x0,    0x160,   0x200000,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x001124,  2, 0x000000f0, 0xf0004,    0x160,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x001124,  2, 0x0007ff00, 0x40008,    0x160,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x001138,  0, 0xffffffff, 0x0,   0x44c4,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x00113a,  2, 0x0000000f, 0x0,    0x180,   0x200000,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x00113a,  2, 0x000000f0, 0xf0004,    0x180,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x00113a,  2, 0x0007ff00, 0x40008,    0x180,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000007,  0, 0x0fffffff, 0x40000,   0x44e0, 0x40000000,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00000a,  0, 0xffffffff, 0x0,   0x4464,        0x0,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00000c,  0, 0x0fffffff, 0x40000,   0x4480,        0x0,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x001149,  0, 0x00ffffff, 0x40000,    0x380,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00114b,  0, 0x00ffffff, 0x40000,    0x340,  0xc000000,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x001158,  0, 0xffffffff, 0x0,   0x451c,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x00115a,  2, 0x0000000f, 0x0,    0x1a0,   0x200000,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x00115a,  2, 0x000000f0, 0xf0004,    0x1a0,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x00115a,  2, 0x0007ff00, 0x40008,    0x1a0,        0x0,  0,  0x10, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x00000e,  0, 0x0fffffff, 0x40000,   0x4560, 0x40000000,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000011,  0, 0xffffffff, 0x0,    0x3e4,        0x0,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000013,  0, 0x0fffffff, 0x40000,    0x3a0,        0x0,  5,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000015,  0, 0x0fffffff, 0x40000,    0x180, 0x60000000,  5,   0x0, 0 },
+};
+
+const struct xpsb_reloc xpsb_raster_relocs[XPSB_NUM_RAS_RELOCS] = {
+	/* op, where, buffer, mask, shift, pre_add, background, dst_buffer, arg0, arg1 */
+	{ XPSB_RELOC_OP_OFFSET     , 0x010001,  1, 0xfffffffc, 0x20002,      0x0,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x01000a,  0, 0xffffffff, 0x0,  0x40000,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x01000c,  2, 0x0000000f, 0x0,   0x2000,   0x200000,  0,  0x10, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x01000c,  2, 0x000000f0, 0xf0004,   0x2000,        0x0,  0,  0x10, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x01000c,  2, 0x0007ff00, 0x40008,   0x2000,        0x0,  0,  0x10, 1 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x010008,  2, 0x0000000f, 0x0,   0x2020,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x010008,  2, 0x000000f0, 0xf0004,   0x2020,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x010008,  2, 0x0007ff00, 0x40008,   0x2020,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_REG    , 0x010030,  2, 0x0000000f, 0x0,   0x2040,   0x100000,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x010030,  2, 0x000000f0, 0xf0004,   0x2040,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_USE_OFFSET , 0x010030,  2, 0x0007ff00, 0x40008,   0x2040,        0x0,  0,   0x8, 1 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x01003a,  3, 0xffffffff, 0x0,      0x0,        0x0,  0,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000400,  0, 0x00ffffff, 0x40000,  0x40100,        0x0,  4,   0x0, 0 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x000402,  0, 0x00ffffff, 0x40000,  0x400c0,  0xc000000,  4,   0x8, 1 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x008003,  4, 0x00ffffff, 0x40000,   0x1000,  0x2000000,  5,   0x8, 1 },
+	{ XPSB_RELOC_OP_OFFSET     , 0x008017,  0, 0xffffffff, 0x40004,  0x40020,        0x0,  5,   0x8, 1 },
+};
+
+/* Buffer 0 is the parameter heap. Every non-zero dword is written from this
+ * table rather than replayed as a byte blob, so the layout is visible and the
+ * size-dependent fields are computed rather than carried.
+ *
+ * Decoded and computed by xpsb_gen_heap(): the two render-target surface
+ * descriptors (0x000/0x003/0x04b), the tile-count shadow (0x05a), twelve size
+ * floats, the present rectangle and the viewport quad (0x114c..0x114f).
+ *
+ * The remaining entries are constants whose bit-level meaning is not fully
+ * decoded. They are named by region rather than understood field by field -
+ * stated plainly rather than dressed up as generation. */
+struct heap_dw { uint32_t at; uint32_t v; };
+static const struct heap_dw heap_init[] = {
+	/* render-target surface descriptors and scene header */
+	{ 0x0000, 0x003f8000 }, { 0x0001, 0x804ca000 }, { 0x0003, 0x0007f07f },
+	{ 0x0008, 0x00000225 }, { 0x000a, 0x20010000 }, { 0x000b, 0x80000003 },
+	{ 0x000c, 0x00200025 }, { 0x0010, 0x00000008 }, { 0x0012, 0x00000002 },
+	{ 0x0013, 0x10000000 }, { 0x0014, 0x0007f800 }, { 0x0015, 0x07f00000 },
+	{ 0x0016, 0x08000000 }, { 0x0018, 0xcf820030 }, { 0x0019, 0x87600000 },
+	{ 0x001a, 0x90000005 }, { 0x001b, 0x070003e5 }, { 0x001c, 0xaf000000 },
+	{ 0x001d, 0xcf820830 }, { 0x001e, 0x87600000 }, { 0x001f, 0x90000014 },
+	{ 0x0020, 0x07042363 }, { 0x0021, 0x170086e0 }, { 0x0022, 0xf7800b31 },
+	{ 0x0023, 0xcf621031 }, { 0x0024, 0xc762c070 }, { 0x0025, 0xf7800b32 },
+	{ 0x0026, 0xcf641432 }, { 0x0027, 0xc764c070 }, { 0x0028, 0xf7811933 },
+	{ 0x0029, 0xcf661833 }, { 0x002a, 0xc766c070 }, { 0x002b, 0x070b0345 },
+	{ 0x002c, 0xaf000000 }, { 0x0030, 0x00000425 }, { 0x0038, 0x00000020 },
+	{ 0x003c, 0x07000345 }, { 0x003d, 0xaf000000 }, { 0x0040, 0xaf000000 },
+	{ 0x0048, 0x00100625 }, { 0x004a, 0x001e0092 }, { 0x004b, 0x6c07f07f },
+	{ 0x0050, 0x00000020 }, { 0x0051, 0x0000f800 }, { 0x0052, 0x804ca000 },
+	{ 0x0054, 0x07000345 }, { 0x0055, 0x070418a2 }, { 0x0056, 0x07042364 },
+	{ 0x0057, 0xaf000000 }, { 0x0058, 0xaf000000 }, { 0x0059, 0x00002000 },
+	{ 0x005a, 0x00080008 },
+	/* size floats and viewport constants */
+	{ 0x0060, 0x20010164 }, { 0x0061, 0x80200001 }, { 0x0062, 0x00200824 },
+	{ 0x006c, 0x07030223 }, { 0x006d, 0x07042345 }, { 0x006e, 0xaf000000 },
+	{ 0x0071, 0x3f800000 }, { 0x0072, 0x3f800000 }, { 0x0073, 0x43000000 },
+	{ 0x0075, 0x3f800000 }, { 0x0076, 0x3f800000 }, { 0x0078, 0x43000000 },
+	{ 0x0079, 0x3f800000 }, { 0x007a, 0x3f800000 }, { 0x007b, 0x43000000 },
+	{ 0x007c, 0x43000000 }, { 0x007d, 0x3f800000 }, { 0x007e, 0x3f800000 },
+	{ 0x007f, 0x00010000 }, { 0x0080, 0x00030002 }, { 0x0081, 0x00010002 },
+	{ 0x0088, 0x200101bc }, { 0x0089, 0x80600003 }, { 0x008c, 0x00200a24 },
+	{ 0x0090, 0x00000010 }, { 0x0094, 0x67800070 }, { 0x0095, 0x2f030343 },
+	{ 0x0096, 0x030803e5 }, { 0x0097, 0xaf000000 }, { 0x0098, 0xaf000000 },
+	{ 0x00a0, 0x00000c25 }, { 0x00a8, 0x00000020 }, { 0x00ac, 0x07000345 },
+	{ 0x00ad, 0xaf000000 }, { 0x00b0, 0xaf000000 }, { 0x00b1, 0x000054c5 },
+	{ 0x00b2, 0x01e00100 }, { 0x00b3, 0x0e000000 }, { 0x00b4, 0x0000102c },
+	{ 0x00b5, 0x00030000 }, { 0x00b6, 0x0c001028 }, { 0x00b9, 0x04001000 },
+	{ 0x00ba, 0x00010000 },
+	/* PDS programs and state */
+	{ 0x00c0, 0x200102c4 }, { 0x00c1, 0x8140000a }, { 0x00c2, 0x00200e24 },
+	{ 0x00cc, 0x07030223 }, { 0x00cd, 0x07042345 }, { 0x00ce, 0xaf000000 },
+	{ 0x00d0, 0x00181025 }, { 0x00d2, 0x03fe0090 }, { 0x00d3, 0x6c03f03f },
+	{ 0x00d8, 0x00000020 }, { 0x00d9, 0x0fc0aa00 }, { 0x00da, 0x804ea000 },
+	{ 0x00dc, 0x07000345 }, { 0x00dd, 0x070418a2 }, { 0x00de, 0x07042364 },
+	{ 0x00df, 0xaf000000 }, { 0x00e0, 0xaf000000 }, { 0x00e8, 0x40047800 },
+	{ 0x00e9, 0x8140000a }, { 0x00ec, 0x00201424 }, { 0x00f0, 0x0000002c },
+	{ 0x00f4, 0x67800070 }, { 0x00f5, 0x2f030343 }, { 0x00f6, 0x030803e5 },
+	{ 0x00f7, 0xaf000000 }, { 0x00f8, 0xaf000000 }, { 0x00f9, 0x00010000 },
+	{ 0x00fa, 0x00010003 }, { 0x00fb, 0x00030002 },
+	/* second scene block: state streams and descriptors */
+	{ 0x10fb, 0x3f800000 }, { 0x10fc, 0x3f800000 }, { 0x10fd, 0x43000000 },
+	{ 0x10ff, 0x3f800000 }, { 0x1100, 0x3f800000 }, { 0x1102, 0x43000000 },
+	{ 0x1103, 0x3f800000 }, { 0x1104, 0x3f800000 }, { 0x1105, 0x43000000 },
+	{ 0x1106, 0x43000000 }, { 0x1107, 0x3f800000 }, { 0x1108, 0x3f800000 },
+	{ 0x110b, 0x3f800000 }, { 0x110c, 0x3f800000 }, { 0x110d, 0x43000000 },
+	{ 0x110f, 0x3f800000 }, { 0x1110, 0x3f800000 }, { 0x1112, 0x43000000 },
+	{ 0x1113, 0x3f800000 }, { 0x1114, 0x3f800000 }, { 0x1115, 0x43000000 },
+	{ 0x1116, 0x43000000 }, { 0x1117, 0x3f800000 }, { 0x1118, 0x3f800000 },
+	{ 0x1119, 0x00010000 }, { 0x111a, 0x00030002 }, { 0x111b, 0x00010002 },
+	{ 0x1120, 0x200143e4 }, { 0x1121, 0x80600003 }, { 0x1124, 0x00201624 },
+	{ 0x1128, 0x00000010 }, { 0x112c, 0x67800070 }, { 0x112d, 0x2f030343 },
+	{ 0x112e, 0x030803e5 }, { 0x112f, 0xaf000000 }, { 0x1130, 0xaf000000 },
+	{ 0x1131, 0x00000045 }, { 0x1132, 0x07f00100 }, { 0x1133, 0x02000000 },
+	{ 0x1138, 0x200144c4 }, { 0x1139, 0x80a00005 }, { 0x113a, 0x00201824 },
+	{ 0x1144, 0x07030223 }, { 0x1145, 0x07042345 }, { 0x1146, 0xaf000000 },
+	{ 0x1147, 0x00004f41 }, { 0x1148, 0x01d00000 }, { 0x1149, 0x00001038 },
+	{ 0x114a, 0x30030002 }, { 0x114b, 0x0c001034 }, { 0x114c, 0x42800000 },
+	{ 0x114d, 0x42800000 }, { 0x114e, 0x42800000 }, { 0x114f, 0xc2800000 },
+	{ 0x1150, 0x3f000000 }, { 0x1151, 0x3f000000 }, { 0x1153, 0x0b001800 },
+	{ 0x1154, 0x358637bd }, { 0x1155, 0x00000005 }, { 0x1158, 0x2001451c },
+	{ 0x1159, 0x81c0000e }, { 0x115a, 0x00201a24 }, { 0x1164, 0x07030223 },
+	{ 0x1165, 0x07042345 }, { 0x1166, 0xaf000000 },
+	/* third block: PDS data segment */
+	{ 0x10000, 0x031f8000 }, { 0x10001, 0x80000000 }, { 0x10002, 0x0005003c },
+	{ 0x10003, 0x000cf0bb }, { 0x10008, 0x67676767 }, { 0x1000a, 0x20050000 },
+	{ 0x1000b, 0x80000003 }, { 0x1000c, 0x67676767 }, { 0x10010, 0x00000008 },
+	{ 0x10012, 0x00000002 }, { 0x10013, 0x10000000 }, { 0x10014, 0x0007f800 },
+	{ 0x10015, 0x07f00000 }, { 0x10016, 0x08000000 }, { 0x10018, 0xcf820030 },
+	{ 0x10019, 0x87600000 }, { 0x1001a, 0x90000005 }, { 0x1001b, 0x070003e5 },
+	{ 0x1001c, 0xaf000000 }, { 0x1001d, 0xcf820830 }, { 0x1001e, 0x87600000 },
+	{ 0x1001f, 0x90000014 }, { 0x10020, 0x07042363 }, { 0x10021, 0x170086e0 },
+	{ 0x10022, 0xf7800b31 }, { 0x10023, 0xcf621031 }, { 0x10024, 0xc762c070 },
+	{ 0x10025, 0xf7800b32 }, { 0x10026, 0xcf641432 }, { 0x10027, 0xc764c070 },
+	{ 0x10028, 0xf7811933 }, { 0x10029, 0xcf661833 }, { 0x1002a, 0xc766c070 },
+	{ 0x1002b, 0x070b0345 }, { 0x1002c, 0xaf000000 }, { 0x10030, 0x67676767 },
+	{ 0x10032, 0x001e0092 }, { 0x10033, 0x6c07f07f }, { 0x10038, 0x00000020 },
+	{ 0x10039, 0x0000f800 }, { 0x1003a, 0x804ca000 }, { 0x1003c, 0x07000345 },
+	{ 0x1003d, 0x070418a2 }, { 0x1003e, 0x07042364 }, { 0x1003f, 0xaf000000 },
+	{ 0x10040, 0xaf000000 },
+};
+
+/* Everything in the heap that describes the render target: the two surface
+ * descriptors, the tile shadow, the twelve size floats, the present rectangle
+ * and the viewport quad. sp is a stride in pixels. */
+static void heap_dest_fields(uint32_t *h, int w, int hgt, unsigned sp,
+			     uint32_t fmt)
+{
+	/* The twelve size floats are the x and y of three full-screen quads -
+	 * (x, y, z, w) records at heap+0x1bc, +0x43e4 and +0x4424, vertices
+	 * (0,0), (w,0), (0,h), (w,h) - so six carry w and six carry h. */
+	static const unsigned w_floats[6] = {
+		0x073, 0x07b, 0x10fd, 0x1105, 0x110d, 0x1115
+	};
+	static const unsigned h_floats[6] = {
+		0x078, 0x07c, 0x1102, 0x1106, 0x1112, 0x1116
+	};
+	float fw = (float)w, fh = (float)hgt;
+	float hw2 = fw * 0.5f, hh2 = fh * 0.5f, nh2 = -hh2;
+	unsigned i;
+
+	h[0x000] = (sp - 1u) << 15;
+	h[0x003] = ((unsigned)(hgt - 1) << 12) | (sp - 1u);
+	h[0x04b] = XPSB_SURF_FMT(fmt) |
+		   ((unsigned)(w - 1) << 12) | (unsigned)(hgt - 1);
+	h[0x05a] = ((((unsigned)w + 15u) / 16u) << 16) |
+		   (((unsigned)hgt + 15u) / 16u);
+	for (i = 0; i < 6; i++) {
+		memcpy(&h[w_floats[i]], &fw, 4);
+		memcpy(&h[h_floats[i]], &fh, 4);
+	}
+	/* Present destination: origin, extent and surface size. The tile range
+	 * that actually bounds the blit is in the raster stream. */
+	h[0x10002] = ((unsigned)XPSB_PRESENT_Y << 12) | (unsigned)XPSB_PRESENT_X;
+	h[0x10003] = (((unsigned)(XPSB_PRESENT_Y + hgt) - 1u) << 12) |
+		     ((unsigned)(XPSB_PRESENT_X + w) - 1u);
+	h[0x10033] = XPSB_SURF_FMT(fmt) |
+		     ((unsigned)(w - 1) << 12) | (unsigned)(hgt - 1);
+	memcpy(&h[0x114c], &hw2, 4);
+	memcpy(&h[0x114d], &hw2, 4);
+	memcpy(&h[0x114e], &hh2, 4);
+	memcpy(&h[0x114f], &nh2, 4);
+}
+
+void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test)
+{
+	unsigned sp = stride ? stride : (((unsigned)w + 31u) & ~31u), i;
+
+	for (i = 0; i < sizeof heap_init / sizeof heap_init[0]; i++)
+		h[heap_init[i].at] = heap_init[i].v;
+
+	heap_dest_fields(h, w, hgt, sp, XPSB_FMT_8888);
+
+	/* The per-draw ISP word 0x1148 was captured as 0x01d00000: compare func
+	 * [24:22] = ALWAYS with depth write-disable [20] set. A depth buffer is
+	 * attached, so enabling the test is a compare function (3 = LEQUAL). */
+	if (depth_test)
+		h[0x1148] = (h[0x1148] & ~(7u << 22) & ~(1u << 20)) | (3u << 22);
+}
+
+/* The enable is the whole of blending in the heap: captures with ONE/ONE,
+ * SRC_ALPHA and equation MIN differ by no dwords at all, because the factors
+ * and the equation are compiled into the pixel program. */
+void xpsb_heap_set_blend(uint32_t *h, int on)
+{
+	if (on)
+		h[XPSB_HEAP_ISP] |= XPSB_ISP_BLEND;
+	else
+		h[XPSB_HEAP_ISP] &= ~XPSB_ISP_BLEND;
+}
+
+/* DOUTI iterator control words, one per sampled unit, from the two captures
+ * that have this plumbing shape: tools/isa-pds/pds_corpus.txt P_mt2 for one
+ * unit and P_mt3 for two. Bits 3:0 are the texture coordinate set, and that is
+ * the only field this stream differs from the captures in - P_mt2 samples set
+ * 1 where the working stream samples set 0, and P_mt3 samples sets 1 and 2
+ * where our vertex record carries 0 and 1. Everything else is verbatim: unit 0
+ * of two drops the last-texture-issue bit and unit 1 carries no USE issue,
+ * because the iterated colour goes with the first unit's iterator. */
+static const uint32_t pds_itr[XPSB_NTEX_MAX][XPSB_NTEX_MAX] = {
+	{ 0x0fc0aa00 },
+	{ 0x0fc0a200, 0x0c00fa01 },
+};
+
+/* Placeholder texture addresses. The RC_TEX relocation replaces the whole
+ * dword, so only unit 0's is the value the captured heap carried. */
+static const uint32_t pds_tex_addr[XPSB_NTEX_MAX] = { 0x804ea000, 0x804ef000 };
+
+static unsigned pri_pds_dwords(unsigned ntex)
+{
+	struct xpsb_pds_tex tex[XPSB_NTEX_MAX] = { { 0, 0, 0, 0 } };
+	uint32_t use[3] = { 0 }, data[XPSB_PDS_MAX_DATA];
+	uint32_t code[XPSB_PDS_MAX_CODE];
+	unsigned nd = 0, nc, off;
+
+	xpsb_pds_gen_primary(ntex, tex, use, data, &nd, code, &nc, &off);
+	return nd;
+}
+
+/* Rebuilds the primary PDS program in place. The USE task words and the
+ * texture state words are read back out of the heap rather than carried here,
+ * so whatever xpsb_frame_set_texture() wrote survives and the ntex == 1 form
+ * regenerates the captured dwords exactly. */
+static void heap_set_pri_pds(uint32_t *h, unsigned ntex)
+{
+	struct xpsb_pds_tex tex[XPSB_NTEX_MAX];
+	uint32_t data[XPSB_PDS_MAX_DATA], code[XPSB_PDS_MAX_CODE], use[3];
+	unsigned nd, nc, off, u;
+
+	use[0] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 0)];
+	use[1] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 1)];
+	use[2] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(1, 0)];
+	for (u = 0; u < ntex; u++) {
+		unsigned s = u * XPSB_TEX_UNIT_STEP;
+
+		tex[u].ctl = h[(XPSB_TEXCTL_OFF + s) / 4];
+		tex[u].fmt = h[(XPSB_TEXSTATE_OFF + s) / 4];
+		tex[u].addr = pds_tex_addr[u];
+		tex[u].itr = pds_itr[ntex - 1][u];
+	}
+	if (xpsb_pds_gen_primary(ntex, tex, use, data, &nd, code, &nc, &off))
+		return;
+
+	memset(h + XPSB_PRI_PDS_DW, 0,
+	       (XPSB_PDS_MAX_DATA + XPSB_PDS_MAX_CODE) * 4);
+	memcpy(h + XPSB_PRI_PDS_DW, data, nd * 4);
+	memcpy(h + XPSB_PRI_PDS_DW + off / 4, code, nc * 4);
+	/* the bare secondary program shares heap+0x380, which the code segment
+	 * only reaches at two units */
+	if (XPSB_PRI_PDS_OFF + off + nc * 4 <= XPSB_SEC_PDS_NULL)
+		h[XPSB_SEC_PDS_NULL / 4] = XPSB_PDS_HALT;
+
+	h[XPSB_HEAP_PDS_CTL] = (h[XPSB_HEAP_PDS_CTL] & ~XPSB_VARYING_MASK) |
+			       ((1u + ntex) & XPSB_VARYING_MASK);
+	h[XPSB_HEAP_PDS_PRI] = (h[XPSB_HEAP_PDS_PRI] & 0x00ffffffu) | (nd << 24);
+}
+
+/* The vertex-fetch DMA descriptor's control word counts dwords, and the stride
+ * the fetch program multiplies the index by is in bytes. Both are derived from
+ * the record the caller writes, so they cannot drift from it. */
+void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex)
+{
+	unsigned nfloat = xpsb_vtx_stride(ntex);
+
+	if (ntex < 1 || ntex > XPSB_NTEX_MAX) return;
+	h[XPSB_VTXDMA_DW] = XPSB_DMA_CTL(nfloat);
+	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
+	heap_set_pri_pds(h, ntex);
+}
+
+void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords)
+{
+	uint32_t *w = u + XPSB_USSE_VTX_OFF / 4;
+
+	w[1] = (w[1] & ~XPSB_USSE_VTX_MASK) |
+	       (((dwords - 1u) << 12) & XPSB_USSE_VTX_MASK);
+}
+
+/* ---- caller-supplied surfaces ---- */
+
+unsigned xpsb_format_bpp(uint32_t format)
+{
+	switch (format) {
+	case XPSB_FMT_A8:      return 1;
+	case XPSB_FMT_1555:
+	case XPSB_FMT_565:
+	case XPSB_FMT_YUY2:
+	case XPSB_FMT_UYVY:    return 2;
+	case XPSB_FMT_8888:
+	case XPSB_FMT_BGR8888: return 4;
+	default:               return 0;
+	}
+}
+
+/* There is no pitch field anywhere in the texture state, so the hardware reads
+ * a surface at exactly this stride. A caller whose surface differs has to be
+ * refused rather than sampled wrongly. */
+int xpsb_surface_check(const struct xpsb_surface_desc *s)
+{
+	unsigned bpp = xpsb_format_bpp(s->format);
+
+	if (!bpp || !s->w || !s->h || s->w > 4096 || s->h > 4096) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (s->stride != bpp * ((s->w + 31u) & ~31u)) {
+		errno = EINVAL;
+		return -1;
+	}
+	return 0;
+}
+
+/* Word 1 agrees with both decodes bit for bit. Word 0 does not: the captured
+ * GL stream has bits 25:21 set and bit 1 clear, Xpsb the reverse, so a
+ * clamp/nearest 8888 texture is 0x03fe0090 there and 0x001e0092 here.
+ *
+ * The capture wins by default, for three reasons. The dword this writes is
+ * heap+0x348, and 0x03fe0090 is what drmcube's tex_ctl() puts there in the
+ * stream that renders on this silicon - emitting anything else would be an
+ * unforced divergence from the one working reference, in the exact slot it
+ * proves. GL-IMPLEMENTATION.md:445 has bits 25:21 set in all 44 non-mip
+ * captures regardless of format, so the capture side is a wide sample and not
+ * one frame. And the disassembly's own note (disasm/emit-pixel-shader.md
+ * section 9 item 1) records the difference as unsettled rather than as an
+ * error in the capture.
+ *
+ * Both words do occur in the working frame, which is the reason this is a mode
+ * and not a constant: heap+0x348 - the user draw's texture - is 0x03fe0090,
+ * while heap+0x4a and heap+0x10032 - the render target sampled by the clear
+ * and present programs - are 0x001e0092, Xpsb's word exactly. So neither form
+ * is untried on this hardware, and these are still the first bits to move if a
+ * sampled quad misbehaves. */
+int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
+			const struct xpsb_surface_desc *s, int mode)
+{
+	static const uint32_t addr_code[3] = { 0, 2, 7 };
+	static const uint32_t filter_code[2] = { 0, 1 };
+	uint32_t base;
+
+	if (mode != XPSB_TEXCTL_CAPTURE && mode != XPSB_TEXCTL_XPSB) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (xpsb_surface_check(s)) return -1;
+	if (s->umode > 2 || s->vmode > 2 ||
+	    s->minfilter > 1 || s->magfilter > 1) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	base = mode == XPSB_TEXCTL_XPSB ? 0x001e0002u : 0x03fe0000u;
+	*w0 = base
+	    | ((addr_code[s->umode] << 6) & 0x000001c0u)
+	    | ((addr_code[s->vmode] << 3) & 0x00000038u)
+	    | ((filter_code[s->minfilter] << 10) & 0x00000c00u)
+	    | ((filter_code[s->magfilter] << 12) & 0x00003000u)
+	    | (xpsb_format_bpp(s->format) == 1 ? 0x40000000u : 0u);
+	*w1 = XPSB_SURF_FMT(s->format)
+	    | (((s->w - 1u) << 12) & 0x00fff000u)
+	    | ((s->h - 1u) & 0x00000fffu);
+	return 0;
+}
+
+int xpsb_tex_state(uint32_t *w0, uint32_t *w1,
+		   const struct xpsb_surface_desc *s)
+{
+	return xpsb_tex_state_mode(w0, w1, s, XPSB_TEXCTL_CAPTURE);
+}
+
+int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d)
+{
+	unsigned bpp = xpsb_format_bpp(d->format);
+
+	if (xpsb_surface_check(d)) return -1;
+	heap_dest_fields(h, (int)d->w, (int)d->h, d->stride / bpp, d->format);
+	return 0;
+}
+
+/* Buffer 3 (MEM_RASTGEOM) holds three geometry records the rasteriser uses for
+ * the clear and the present blit. Screen coordinates are 12.4 fixed point
+ * biased 0x4000, so 0x48004000 is (128.0, 0.0). Each record is a header, a
+ * vertex count, then three (packed_xy, 1.0f) pairs. Only the coordinates
+ * depend on render size; the header words are heap offsets. */
+#define FIX124(v) ((uint32_t)(((int)((v) * 16.0f)) + 0x4000))
+#define XY(x, y)  ((FIX124(x) << 16) | FIX124(y))
+
+/* Records 0 and 1 clear the target; record 2 is the present blit. The two
+ * header words are heap addresses, so off0/offc are both the placeholder the
+ * record carries and the pre_add of the relocation that overwrites it. */
+static const struct { unsigned at, vtx; uint32_t h1, off0, offc, ox, oy; }
+rast_rec[3] = {
+	{ 0x000, 0x00b, 0x00030000, 0x00100, 0x000c0, 0, 0 },
+	{ 0x014, 0x01f, 0x00030001, 0x00160, 0x00120, 0, 0 },
+	{ 0x400, 0x40b, 0x00030001, 0x40100, 0x400c0,
+	  XPSB_PRESENT_X, XPSB_PRESENT_Y },
+};
+
+#define RAST_H0(o) (((XPSB_HEAP_ADDR + (o)) >> 4) & 0x00ffffffu)
+
+void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
+{
+	unsigned r;
+
+	for (r = first; r < 3; r++) {
+		uint32_t *p = b + rast_rec[r].at;
+		float ox = (float)rast_rec[r].ox, oy = (float)rast_rec[r].oy;
+		p[0] = RAST_H0(rast_rec[r].off0);
+		p[1] = rast_rec[r].h1;
+		p[2] = 0x0c000000u | RAST_H0(rast_rec[r].offc);
+		b[rast_rec[r].vtx - 2] = 0x00000002;	/* three vertices */
+		p = b + rast_rec[r].vtx;
+		p[0] = XY(ox, oy);              p[1] = 0x3f800000;
+		p[2] = XY(ox + (float)w, oy);   p[3] = 0x3f800000;
+		p[4] = XY(ox, oy + (float)h);   p[5] = 0x3f800000;
+	}
+	/* records 1 and 2 carry two extra 1.0f words the first one does not */
+	if (first < 2) { b[0x019] = 0x3f800000; b[0x01c] = 0x3f800000; }
+	b[0x405] = 0x3f800000; b[0x408] = 0x3f800000;
+}
+
+void xpsb_gen_rastgeom(uint32_t *b, int w, int h)
+{
+	xpsb_gen_rastgeom_from(b, w, h, 0);
+}
+
+/* Buffer 5 opens with the draw-record array: four records describing the
+ * draws in the frame. The first three are 7 dwords (stride 0x1C); the last is
+ * a 4-dword terminator whose word 2 is 0xc0000000.
+ *
+ *   +0x00  0x?2001xxx  record header, low 12 bits a heap offset
+ *   +0x04  0x0c02a2NN  NN counts down 3,2,4,1 across the records
+ *   +0x08  draw command: 0x81400000 | index_count
+ *   +0x0c  index-buffer address (relocated)
+ *   +0x14  primitive-descriptor address
+ *   +0x18  0x02000103 / 0x06000303  draw kind
+ *
+ * Record 2 is the user geometry: the caller overwrites its draw command with
+ * the live index count and the kernel relocates its index pointer, which is
+ * why XPSB_DRAW_CMD_OFF is 0x40 - word 2 of the third record.
+ *
+ * Words 0, 3 and 5 are the three relocated dwords, so their heap offsets live
+ * in the descriptor and feed both the placeholder here and the pre_add of the
+ * matching relocation. Descriptor 3 is the terminator. */
+const struct xpsb_draw_desc xpsb_draw_descs[4] = {
+	{ 0x40000000, 0x0300, 3, 0x01fc, 0x0220, 0x02000103, 6 },
+	{ 0x40000000, 0x44e0, 2, 0x4464, 0x4480, 0x02000103, 6 },
+	{ 0x40000000, 0x4560, 4, 0x03e4, 0x03a0, 0x06000303, 6 },
+	{ 0x60000000, 0x0180, 1, 0,      0,      0,          0 },
+};
+
+static void put_draw_record(uint32_t *p, const struct xpsb_draw_desc *d,
+			    int terminator)
+{
+	p[0] = d->hdr_bg | (((XPSB_HEAP_ADDR + d->state) >> 4) & 0x0fffffffu);
+	p[1] = 0x0c02a200u | d->seq;
+	if (terminator) {
+		p[2] = 0xc0000000u;
+		p[3] = 0;
+		return;
+	}
+	p[2] = XPSB_DRAW_CMD_TAG | d->nidx;
+	p[3] = XPSB_HEAP_ADDR + d->idx;
+	p[4] = 0;
+	p[5] = ((XPSB_HEAP_ADDR + d->prim) >> 4) & 0x0fffffffu;
+	p[6] = d->kind;
+}
+
+unsigned xpsb_gen_draw_records_from(uint32_t *b, unsigned first)
+{
+	unsigned r, n = 0;
+
+	if (first > XPSB_USER_DRAW) return 0;
+	for (r = first; r < XPSB_NUM_DRAW; r++)
+		put_draw_record(b + n++ * XPSB_DRAW_STRIDE,
+				&xpsb_draw_descs[r], 0);
+	put_draw_record(b + n * XPSB_DRAW_STRIDE, &xpsb_draw_descs[3], 1);
+	return n + 1;
+}
+
+unsigned xpsb_gen_draw_records_n(uint32_t *b, unsigned first, unsigned ntex)
+{
+	unsigned n = xpsb_gen_draw_records_from(b, first);
+
+	if (!n || ntex < 1 || ntex > XPSB_NTEX_MAX) return 0;
+	b[(XPSB_USER_DRAW - first) * XPSB_DRAW_STRIDE + 6] =
+		XPSB_DRAW_KIND((xpsb_vtx_stride(ntex) + 3) / 4);
+	return n;
+}
+
+void xpsb_gen_draw_records(uint32_t *b)
+{
+	xpsb_gen_draw_records_from(b, 0);
+}
+
+unsigned xpsb_draw_cmd_off(unsigned first)
+{
+	return (XPSB_USER_DRAW - first) * XPSB_DRAW_STRIDE * 4 + 8;
+}
+
+/* The vertex record is 11 floats: position, colour, texture coordinate. z, w
+ * and q are the constants drmquad.c feeds for a screen-space quad. Corners run
+ * (x0,y0) (x1,y0) (x1,y1) (x0,y1), which is drmquad.c:749-750's winding, and
+ * the indices triangulate it the way the driver does. */
+unsigned xpsb_vtx_stride(unsigned ntex)
+{
+	return 8 + 3 * ntex;
+}
+
+unsigned xpsb_gen_quad_n(float *vtx, uint16_t *idx, const struct xpsb_quad *q,
+			 unsigned ntex, unsigned *nvtx)
+{
+	static const uint16_t tri[6] = { 0, 1, 3, 1, 2, 3 };
+	const float x[4] = { q->x0, q->x1, q->x1, q->x0 };
+	const float y[4] = { q->y0, q->y0, q->y1, q->y1 };
+	const float u[4] = { q->u0, q->u1, q->u1, q->u0 };
+	const float v[4] = { q->v0, q->v0, q->v1, q->v1 };
+	const float m[4] = { q->m0, q->m1, q->m1, q->m0 };
+	const float n[4] = { q->n0, q->n0, q->n1, q->n1 };
+	unsigned stride = xpsb_vtx_stride(ntex), k;
+
+	if (ntex < 1 || ntex > XPSB_NTEX_MAX) return 0;
+	for (k = 0; k < 4; k++) {
+		float *o = vtx + (size_t)k * stride;
+		o[0] = x[k]; o[1] = y[k]; o[2] = 0.5f; o[3] = 1.0f;
+		o[4] = q->r; o[5] = q->g; o[6] = q->b; o[7] = q->a;
+		o[8] = u[k]; o[9] = v[k]; o[10] = 1.0f;
+		if (ntex > 1) {
+			o[11] = m[k]; o[12] = n[k]; o[13] = 1.0f;
+		}
+	}
+	if (idx) memcpy(idx, tri, sizeof tri);
+	if (nvtx) *nvtx = 4;
+	return 6;
+}
+
+unsigned xpsb_gen_quad(float *vtx, uint16_t *idx, const struct xpsb_quad *q,
+		       unsigned *nvtx)
+{
+	return xpsb_gen_quad_n(vtx, idx, q, 1, nvtx);
+}
+
+/* Sixteen USSE programs in 32-byte slots, carried from test/drmcube.c as the
+ * 64-bit instruction words they are there. Only two are parameterised: the
+ * clear colour's 21-bit immediate, and the fragment slot, which the composite
+ * path overwrites. */
+unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
+{
+	static const struct { unsigned off; uint64_t insn[4]; }
+	slots[XPSB_USSE_NSLOT] = {
+		{ 0x0000, { 0xfb20000484208180ull, 0xfb24004481200080ull } },
+		{ 0x0020, { 0xf834800000000000ull } },
+		{ 0x0040, { 0xfca7f18100000000ull } },	/* clear colour, below */
+		{ 0x0060, { 0x28851001a0000000ull } },
+		{ 0x0080, { 0x28a11001a0000000ull, 0xfb274000a0200100ull } },
+		{ 0x00a0, { 0x28a13001a0000000ull, 0xfb275000a0200000ull } },
+		{ 0x00c0, { 0xfca7f1810000ff00ull } },
+		{ 0x00e0, { 0x28a1a001a0000000ull, 0xfb274000a0200580ull } },
+		{ 0x0100, { 0x81840005a0000080ull } },	/* fragment */
+		{ 0x0140, { 0x28a1a001a0000000ull, 0xfb275000a0200000ull } },
+		{ 0x0160, { 0x28a13001a0000000ull, 0xfb275000a0200000ull } },
+		{ 0x0180, { 0x28a15001a0000000ull, 0xfb274000a0200300ull } },
+		{ 0x01a0, { 0x28a1e001a0000000ull, 0xfb274000a0200780ull } },
+		{ 0x2000, { 0xfb20000484208180ull, 0xfb24004481200080ull } },
+		{ 0x2020, { 0xf834800000000000ull } },
+		{ 0x2040, { 0x28851001a0000000ull } },
+	};
+	unsigned k, j;
+
+	memset(u, 0, XPSB_USSE_DW * 4);
+	for (k = 0; k < XPSB_USSE_NSLOT; k++) {
+		uint32_t *w = u + slots[k].off / 4;
+		uint64_t i0 = slots[k].insn[0];
+
+		if (slots[k].off == 0x0040) i0 |= clear & 0x1fffffu;
+		w[0] = (uint32_t)i0;
+		w[1] = (uint32_t)(i0 >> 32);
+		for (j = 1; j < 4; j++) {
+			w[j * 2]     = (uint32_t)slots[k].insn[j];
+			w[j * 2 + 1] = (uint32_t)(slots[k].insn[j] >> 32);
+		}
+	}
+	return XPSB_USSE_DW;
+}
+
+unsigned xpsb_usse_video(uint32_t *u, uint32_t fourcc)
+{
+	const uint32_t *prog;
+	unsigned n = 0;
+
+	prog = xpsb_vidshader(fourcc, &n);
+	if (!prog || n > XPSB_USSE_VID_SLOT)
+		return 0;
+	memset(u + XPSB_USSE_VID_OFF / 4, 0, XPSB_USSE_VID_SLOT * 4);
+	memcpy(u + XPSB_USSE_VID_OFF / 4, prog, n * 4);
+	return n;
+}
+
+/* Instructions 0, 1 and 2 of the packed program are the only PCKUNPCKs in it,
+ * at dwords 0, 2 and 4; their high words are untouched. Checked against
+ * tools/isa-usse/usse-dis, which reads 0xa0400082 as pa1 and reports no other
+ * field changed. */
+int xpsb_usse_video_pa(uint32_t *u, uint32_t fourcc, unsigned pa)
+{
+	uint32_t *w = u + XPSB_USSE_VID_OFF / 4;
+	unsigned i;
+
+	if (xpsb_vidshader_offset(fourcc) != XPSB_USSE_OFF_PACKED ||
+	    pa > (XPSB_PCK_SRC1_MASK >> XPSB_PCK_SRC1_SHIFT)) {
+		errno = EINVAL;
+		return -1;
+	}
+	for (i = 0; i < 3; i++)
+		w[2 * i] = (w[2 * i] & ~XPSB_PCK_SRC1_MASK) |
+			   (pa << XPSB_PCK_SRC1_SHIFT);
+	return 0;
+}
+
+void xpsb_heap_set_video(uint32_t *h, const float *conv)
+{
+	h[XPSB_HEAP_USE_TEMPS] = conv ? XPSB_VID_TEMPS : 0;
+	if (conv)
+		memcpy(h + XPSB_VID_CONST_DW, conv,
+		       XPSB_VID_CONST_N * sizeof *conv);
+	else
+		memset(h + XPSB_VID_CONST_DW, 0,
+		       XPSB_VID_CONST_N * sizeof *conv);
+}
+
+/* offset / 16 in bits [18:8] is read off the captured word, 0x00181025 for the
+ * program at 0x100: derived, but the relocation's 0x0007ff00 mask replaces the
+ * whole field before the stream is read. */
+void xpsb_heap_set_frag_use(uint32_t *h, uint32_t off)
+{
+	uint32_t o = off ? off : XPSB_USSE_FRAG_OFF;
+
+	h[XPSB_PRI_PDS_DW] = (h[XPSB_PRI_PDS_DW] & ~0x0007ff00u) |
+			     (((o >> 4) << 8) & 0x0007ff00u);
+}
+
+/* Both constant routes into the secondary attribute bank are the same PDS
+ * program shape, so the video path's emitter builds the composite scalar too:
+ * one constant is its n == 1 case, eleven its DMA case. */
+unsigned xpsb_gen_sec_pds(uint32_t *out, const float *consts, unsigned n,
+			  uint32_t const_addr, unsigned *dsize)
+{
+	struct xpsb_vidshader_sa_pds pds;
+
+	if (!n || xpsb_vidshader_emit_sa_pds(&pds, consts, n, const_addr))
+		return 0;
+	memcpy(out, pds.prog, pds.n_prog * 4);
+	if (dsize)
+		*dsize = pds.data_dwords;
+	return pds.n_prog;
+}
+
+void xpsb_heap_set_sec_pds(uint32_t *h, uint32_t off, unsigned dsize,
+			   unsigned nattr)
+{
+	uint32_t at = off ? off : XPSB_SEC_PDS_NULL;
+	uint32_t blocks = (nattr + 0x7fu) >> 7;
+
+	h[XPSB_HEAP_PDS_SEC] = (((XPSB_HEAP_ADDR + at) >> 4) & 0x00ffffffu) |
+			       ((uint32_t)dsize << 24);
+	h[XPSB_HEAP_PDS_CTL] = (h[XPSB_HEAP_PDS_CTL] & ~XPSB_SA_BLOCK_MASK) |
+			       ((blocks << 18) & XPSB_SA_BLOCK_MASK);
+}
+
+void xpsb_usse_default_frag(uint32_t *slot)
+{
+	memset(slot, 0, XPSB_USSE_SLOT_DW * 4);
+	slot[0] = XPSB_FRAG_DEFAULT_LO;
+	slot[1] = XPSB_FRAG_DEFAULT_HI;
+}
+
+/* The composite shader is two SOP2 instructions, low word first, in the same
+ * 32-byte slot the captured single-instruction program occupies. */
+int xpsb_usse_composite(uint32_t *slot, int op,
+			const struct xpsb_shader_flags *fl)
+{
+	uint32_t w[4];
+
+	if (!fl || xpsb_composite_shader(op, fl, w)) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(slot, 0, XPSB_USSE_SLOT_DW * 4);
+	memcpy(slot, w, sizeof w);
+	return 0;
+}
+
+/* ---- relocation emitters ----
+ *
+ * The 77 TA records are not a repeating pattern: most of them address heap
+ * state blocks whose contents are captured constants, and those are carried
+ * verbatim in the order they appear. Only three classes vary, and each is
+ * derived from the same descriptor as the dword it patches:
+ *
+ *   RC_DRAW   three records per draw block, at dwords 7r+0, +3 and +5
+ *   RC_CLEAR  two records per clearing rastgeom record
+ *   RC_TEX    one record per texture unit, at heap dword 0xda + 2u
+ *   RC_PRI    the primary PDS binding, whose background is that program's
+ *             data-segment size and so follows the texture unit count
+ *   RC_FRAG   the user draw's fragment USE task, whose pre_add is the byte
+ *             offset of the program in buffer 2 and whose arg0 is its size
+ *
+ * arg0 is the size psb_grab_use_base() reserves in the USE window. All thirteen
+ * captured USE relocations carry eight bytes per instruction of the program
+ * they name - 0x8 for the one-instruction slots, 0x10 for the two-instruction
+ * ones - so it is the program size in bytes.
+ *
+ * RC_DEST and RC_TEX also carry the caller's surface offset as pre_add, which
+ * is the only reason a caller-supplied surface touches this table at all. */
+#define RC_BASE  0
+#define RC_SKIP  1	/* generated together with the preceding RC_DRAW */
+#define RC_DEST  2
+#define RC_CLEAR 3
+#define RC_DRAW  4
+#define RC_TERM  5
+#define RC_TEX   6
+#define RC_SEC   7	/* the pixel binding's secondary PDS program */
+#define RC_PRI   8	/* the pixel binding's primary PDS program */
+#define RC_FRAG  9	/* the user draw's fragment USE task, three records */
+
+static const struct { unsigned at, cls, arg; } ta_reloc_class[] = {
+	{  0, RC_DEST,  0 },
+	{ 11, RC_CLEAR, 0 }, { 12, RC_CLEAR, 0 },
+	{ 16, RC_DEST,  0 },
+	{ 17, RC_CLEAR, 1 }, { 18, RC_CLEAR, 1 },
+	{ 45, RC_DRAW,  0 }, { 46, RC_SKIP, 0 }, { 47, RC_SKIP, 0 },
+	{ 48, RC_TEX,   0 },
+	{ 49, RC_FRAG,  0 }, { 50, RC_FRAG, 0 }, { 51, RC_FRAG, 0 },
+	{ 64, RC_DRAW,  1 }, { 65, RC_SKIP, 0 }, { 66, RC_SKIP, 0 },
+	{ 67, RC_SEC,   0 }, { 68, RC_PRI, 0 },
+	{ 73, RC_DRAW,  2 }, { 74, RC_SKIP, 0 }, { 75, RC_SKIP, 0 },
+	{ 76, RC_TERM,  0 },
+};
+
+static unsigned reloc_class(unsigned at, unsigned *arg)
+{
+	unsigned i;
+
+	for (i = 0; i < sizeof ta_reloc_class / sizeof ta_reloc_class[0]; i++)
+		if (ta_reloc_class[i].at == at) {
+			*arg = ta_reloc_class[i].arg;
+			return ta_reloc_class[i].cls;
+		}
+	return RC_BASE;
+}
+
+static void put_draw_relocs(struct xpsb_reloc *o, unsigned slot,
+			    const struct xpsb_draw_desc *d, int terminator)
+{
+	unsigned w = slot * XPSB_DRAW_STRIDE;
+
+	memset(o, 0, (terminator ? 1 : 3) * sizeof o[0]);
+	o[0].reloc_op = XPSB_RELOC_OP_OFFSET;
+	o[0].where = w;
+	o[0].buffer = XPSB_BUF_HEAP;
+	o[0].mask = 0x0fffffff;
+	o[0].shift = 0x40000;
+	o[0].pre_add = d->state;
+	o[0].background = d->hdr_bg;
+	o[0].dst_buffer = XPSB_BUF_VTX;
+	if (terminator) return;
+
+	o[1].reloc_op = XPSB_RELOC_OP_OFFSET;
+	o[1].where = w + 3;
+	o[1].buffer = XPSB_BUF_HEAP;
+	o[1].mask = 0xffffffff;
+	o[1].pre_add = d->idx;
+	o[1].dst_buffer = XPSB_BUF_VTX;
+
+	o[2].reloc_op = XPSB_RELOC_OP_OFFSET;
+	o[2].where = w + 5;
+	o[2].buffer = XPSB_BUF_HEAP;
+	o[2].mask = 0x0fffffff;
+	o[2].shift = 0x40000;
+	o[2].pre_add = d->prim;
+	o[2].dst_buffer = XPSB_BUF_VTX;
+}
+
+unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
+			    const struct xpsb_reloc_cfg *c)
+{
+	unsigned i, n = 0, cls, arg;
+
+	/* Two clears or none: dropping only one leaves a rastgeom record with
+	 * no draw. Past two texture units the descriptor array spills past the
+	 * address list and the attribute DMA splits, which adds a relocation
+	 * this emitter does not produce. */
+	if (c->first_draw != 0 && c->first_draw != XPSB_USER_DRAW) return 0;
+	if (c->ntex < 1 || c->ntex > XPSB_NTEX_MAX) return 0;
+
+	for (i = 0; i < XPSB_NUM_TA_RELOCS; i++) {
+		cls = reloc_class(i, &arg);
+		switch (cls) {
+		case RC_SKIP:
+			break;
+		case RC_CLEAR:
+			if (c->first_draw) break;
+			out[n++] = xpsb_ta_relocs[i];
+			break;
+		case RC_DEST:
+			out[n] = xpsb_ta_relocs[i];
+			out[n++].pre_add = c->dest_offset;
+			break;
+		case RC_DRAW:
+			if (arg < c->first_draw) break;
+			put_draw_relocs(out + n, arg - c->first_draw,
+					&xpsb_draw_descs[arg], 0);
+			n += 3;
+			break;
+		case RC_TERM:
+			put_draw_relocs(out + n, XPSB_NUM_DRAW - c->first_draw,
+					&xpsb_draw_descs[3], 1);
+			n += 1;
+			break;
+		case RC_SEC:
+			out[n] = xpsb_ta_relocs[i];
+			if (c->sec_pds_off) {
+				out[n].pre_add = c->sec_pds_off;
+				out[n].background =
+					(uint32_t)c->sec_pds_dwords << 24;
+			}
+			n++;
+			/* The DOUTD source is data dword 0 of that program, and
+			 * it is a heap address: the same whole-dword form as the
+			 * captured DMA descriptors at heap+0x60, +0x88 and
+			 * +0xc0, each of which carries one of these. */
+			if (c->sec_const_off) {
+				memset(&out[n], 0, sizeof out[n]);
+				out[n].reloc_op = XPSB_RELOC_OP_OFFSET;
+				out[n].where = c->sec_pds_off / 4;
+				out[n].buffer = XPSB_BUF_HEAP;
+				out[n].mask = 0xffffffff;
+				out[n].pre_add = c->sec_const_off;
+				out[n].dst_buffer = XPSB_BUF_HEAP;
+				n++;
+			}
+			break;
+		case RC_FRAG:
+			out[n] = xpsb_ta_relocs[i];
+			if (c->frag_use_off) {
+				out[n].pre_add = c->frag_use_off;
+				out[n].arg0 = c->frag_use_size;
+			}
+			n++;
+			break;
+		case RC_PRI:
+			out[n] = xpsb_ta_relocs[i];
+			out[n++].background = pri_pds_dwords(c->ntex) << 24;
+			break;
+		case RC_TEX: {
+			unsigned u;
+
+			for (u = 0; u < c->ntex; u++) {
+				out[n] = xpsb_ta_relocs[i];
+				out[n].where = XPSB_TEXADDR_DW + 2 * u;
+				out[n].buffer = XPSB_BUF_TEX + u;
+				out[n++].pre_add = c->tex_offset[u];
+			}
+			break;
+		}
+		default:
+			out[n++] = xpsb_ta_relocs[i];
+			break;
+		}
+	}
+	return n;
+}
+
+/* The raster pass has no draw records: it blits the render target, which is at
+ * validate position 3 there, so only that one record follows the caller's
+ * destination offset. */
+unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
+				const struct xpsb_reloc_cfg *c)
+{
+	unsigned i;
+
+	for (i = 0; i < XPSB_NUM_RAS_RELOCS; i++) {
+		out[i] = xpsb_raster_relocs[i];
+		if (out[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
+		    out[i].where == 0x01003a && out[i].buffer == 3)
+			out[i].pre_add = c->dest_offset;
+	}
+	return XPSB_NUM_RAS_RELOCS;
+}
+
+/* SGX register/value pair streams. psb_memcpy_check() copies size>>3 pairs, so
+ * the stream is (reg,value) dwords; the kernel validates reg < 0x1000 against a
+ * deny-list. None of the TA values are relocated - they are literals. The only
+ * relocated value in either stream is raster reg 0x4c4, patched by the kernel.
+ * Values a relocation patches are written as captured constants. */
+unsigned xpsb_gen_ta_stream(uint32_t *p)
+{
+	static const uint32_t s[] = {
+		0x0204, 0x00000000,  0x0218, 0x00400000,
+		0x023c, 0x00000082,  0x0240, 0x358637bd,
+		0x0244, 0x358637bd,  0x0250, 0x00000088,
+		0x0238, 0x40002000,			/* relocated: src buffer 5 */
+	};
+	memcpy(p, s, sizeof s);
+	return sizeof s / 4;			/* dwords */
+}
+
+unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
+{
+	uint32_t s[] = {
+		0x0400, 0x00ffff80,  0x0404, 0x00000000,
+		0x040c, 0x00000000,  0x0410, 0x00000000,	/* tile counts, below */
+		0x0414, 0x00000100,  0x0418, 0x00000001,
+		0x041c, 0x0da24260,  0x0420, 0x00000000,
+		0x0424, 0x0000fbf4,  0x042c, 0x00000000,
+		0x0480, 0x00450000,  0x0cb0, 0x80000000,	/* width, below */
+		0x0484, 0x004da000,  0x0488, 0x004da000,	/* relocated: buffer 6 */
+		0x048c, 0x004da000,  0x0490, 0x004da000,
+		0x0494, 0x000000ff,  0x04c4, 0x02008000,	/* relocated: buffer 3 */
+		0x04bc, 0x00000200,  0x04b8, 0x3f800000,
+		0x04c8, 0x00000088,  0x04dc, 0x00000000,
+		0x0800, 0x00000000,  0x0a5c, 0x20010020,	/* relocated: buffer 0 */
+		0x0a60, 0x00000004,  0x0a64, 0x00004fff,
+	};
+	s[7] = ((uint32_t)(w / 16) << 16) | (uint32_t)(h / 16);
+	/* 0x480: [23:16] depth format (0x45 = D24S8), [15:0] = (w-3) << 4 */
+	s[21] = 0x00450000u | ((uint32_t)((w - 3) << 4) & 0xffffu);
+	memcpy(p, s, sizeof s);
+	return sizeof s / 4;
+}
+
+/* The planar video route delivers its nine coefficients as hardware filter
+ * taps, appended to this list; the packed route uses the secondary attributes
+ * instead and appends nothing. */
+unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
+					  const uint32_t *sgx_coeffs)
+{
+	unsigned n = xpsb_gen_ta_raster_stream(p, w, h);
+
+	if (!sgx_coeffs)
+		return n;
+	return n + xpsb_vidshader_emit_coeff_regs(p + n, sgx_coeffs);
+}
+
+unsigned xpsb_gen_oom_stream(uint32_t *p)
+{
+	static const uint32_t s[] = {
+		0x04c4, 0x02008005,			/* relocated */
+		0x04bc, 0x00000200,
+		0x04b8, 0x3f800000,
+	};
+	memcpy(p, s, sizeof s);
+	return sizeof s / 4;
+}
+
+/* The present blit's destination is a rectangle of 16-pixel screen tiles,
+ * carried by raster registers 0x40c (first tile) and 0x410 (last tile) - not
+ * by anything in the heap. Confirmed by capturing the binary stack at two
+ * window sizes and diffing. */
+unsigned xpsb_gen_raster_stream(uint32_t *p, int w, int h)
+{
+	uint32_t s[] = {
+		0x0480, 0x00000000,  0x04c4, 0x02008100,	/* relocated */
+		0x04bc, 0x00000300,  0x04dc, 0x00000000,
+		0x04b8, 0x3f800000,  0x0404, 0x00000003,
+		0x0414, 0x00000100,  0x041c, 0x00000000,
+		0x0420, 0x00000000,  0x04c8, 0x00000088,
+		0x042c, 0x00000000,  0x0a5c, 0x20050020,	/* relocated */
+		0x0a60, 0x00000004,  0x0a64, 0x00004fff,
+		0x040c, 0x00000000,  0x0410, 0x00000000,	/* tile range, below */
+	};
+	s[29] = ((uint32_t)(XPSB_PRESENT_X / 16) << 16) |
+		(uint32_t)(XPSB_PRESENT_Y / 16);
+	s[31] = ((uint32_t)((XPSB_PRESENT_X + w - 1) / 16) << 16) |
+		(uint32_t)((XPSB_PRESENT_Y + h - 1) / 16);
+	memcpy(p, s, sizeof s);
+	return sizeof s / 4;
+}
+
+/* ---- buffer objects ---- */
+
+static int drm_call(int fd, unsigned long req, void *arg)
+{
+	int rc;
+	do { rc = ioctl(fd, req, arg); } while (rc == -1 && errno == EINTR);
+	return rc;
+}
+
+static int bo_new(struct xpsb_frame *f, struct xpsb_bo *b, uint64_t size,
+		  uint64_t create)
+{
+	union bo_create_arg c;
+
+	memset(&c, 0, sizeof c);
+	c.req.size = size;
+	c.req.mask = create;
+	c.req.page_alignment = 1;
+	if (drm_call(f->fd, IOC_BO_CREATE, &c)) return -1;
+	b->handle = c.rep.handle; b->size = c.rep.size; b->gpu = c.rep.offset;
+	b->create = create;
+	b->token = c.rep.arg_handle; b->start = c.rep.buffer_start;
+	b->base = mmap64(NULL, (size_t)(b->size + b->start), PROT_READ | PROT_WRITE,
+			 MAP_SHARED, f->fd, (off64_t)b->token);
+	if (b->base == MAP_FAILED) { b->base = NULL; return -1; }
+	b->cpu = (char *)b->base + b->start;
+	return 0;
+}
+
+/* CPU access is bracketed by BO_MAP/BO_UNMAP separately from the mmap. */
+static int bo_begin(struct xpsb_frame *f, struct xpsb_bo *b)
+{
+	union bo_map_arg m;
+
+	memset(&m, 0, sizeof m);
+	m.req.handle = b->handle;
+	m.req.mask = DRM_BO_FLAG_READ | DRM_BO_FLAG_WRITE;
+	if (drm_call(f->fd, IOC_BO_MAP, &m)) return -1;
+	b->gpu = m.rep.offset;
+	return 0;
+}
+
+static void bo_end(struct xpsb_frame *f, struct xpsb_bo *b)
+{
+	struct bo_handle_arg h;
+
+	h.handle = b->handle;
+	drm_call(f->fd, IOC_BO_UNMAP, &h);
+}
+
+static void bo_free(struct xpsb_frame *f, struct xpsb_bo *b)
+{
+	struct bo_handle_arg h;
+
+	if (b->base) munmap(b->base, (size_t)(b->size + b->start));
+	if (b->handle) {
+		h.handle = b->handle;
+		drm_call(f->fd, IOC_BO_UNREFERENCE, &h);
+	}
+	memset(b, 0, sizeof *b);
+}
+
+int xpsb_frame_map(struct xpsb_frame *f, unsigned idx)
+{
+	if (idx > XPSB_FRAME_SUBST) { errno = EINVAL; return -1; }
+	return bo_begin(f, &f->bo[idx]);
+}
+
+void xpsb_frame_unmap(struct xpsb_frame *f, unsigned idx)
+{
+	if (idx <= XPSB_FRAME_SUBST) bo_end(f, &f->bo[idx]);
+}
+
+static void build_list(struct xpsb_frame *f, struct bo_op_arg *v, const int *idx,
+		       unsigned n, const uint64_t *vf, const uint64_t *vm)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++) {
+		int b = idx[i] < 0 ? XPSB_FRAME_SUBST : idx[i];
+		memset(&v[i], 0, sizeof v[0]);
+		v[i].d.req.op = 0;
+		v[i].d.req.bo_req.handle = idx[i] < 0 ? f->bo[b].handle
+						     : f->vhandle[b];
+		v[i].d.req.bo_req.flags = vf ? vf[i] : xpsb_frame_bufs[idx[i]].vflags;
+		v[i].d.req.bo_req.mask  = vm ? vm[i] : xpsb_frame_bufs[idx[i]].vmask;
+		v[i].next = (i + 1 < n) ? (uint64_t)(uintptr_t)&v[i + 1] : 0;
+	}
+}
+
+static int write_relocs(struct xpsb_frame *f)
+{
+	struct xpsb_reloc ta[XPSB_MAX_TA_RELOCS], ras[XPSB_NUM_RAS_RELOCS];
+	unsigned i, n, patched = 0;
+
+	n = xpsb_gen_ta_relocs(ta, &f->rcfg);
+	if (!n) { errno = EINVAL; return -1; }
+	/* heap+0x3e4 has room for 14 indices, so retarget the one relocation
+	 * that produces the index address into free space in buffer 5. */
+	for (i = 0; i < n; i++)
+		if (ta[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
+		    ta[i].buffer == XPSB_BUF_HEAP && ta[i].pre_add == 0x3e4 &&
+		    ta[i].dst_buffer == XPSB_BUF_VTX) {
+			ta[i].buffer = XPSB_BUF_VTX;
+			ta[i].pre_add = XPSB_IDX_OFF;
+			patched++;
+		}
+	if (patched != 1) { errno = EINVAL; return -1; }
+	f->nta_reloc = n;
+	f->nras_reloc = xpsb_gen_raster_relocs(ras, &f->rcfg);
+
+	if (bo_begin(f, &f->relbo)) return -1;
+	memcpy((char *)f->relbo.cpu + XPSB_TA_RELOC_OFF, ta, n * sizeof ta[0]);
+	memcpy((char *)f->relbo.cpu + XPSB_RAS_RELOC_OFF, ras,
+	       f->nras_reloc * sizeof ras[0]);
+	bo_end(f, &f->relbo);
+	return 0;
+}
+
+/* Writes the secondary PDS program and points the binding at it. It leaves
+ * heap+0x380 either because it carries constants and needs a data segment, or
+ * because a second sampled unit has pushed the primary code segment onto that
+ * address; both land in the same free block.
+ *
+ * The video path's eleven conversion floats and a composite's single scalar are
+ * the same emitter's two cases and the same bank, so they cannot both be on. */
+static int frame_write_sec_pds(struct xpsb_frame *f, uint32_t *h)
+{
+	uint32_t prog[XPSB_SEC_PDS_MAX], off, const_off = 0;
+	unsigned n = 0, dsize = 0, nattr = 0;
+
+	if (f->video_on) {
+		const_off = XPSB_VID_CONST_OFF;
+		nattr = XPSB_VID_CONST_N;
+		n = xpsb_gen_sec_pds(prog, f->video_conv, XPSB_VID_CONST_N,
+				     XPSB_HEAP_ADDR + const_off, &dsize);
+	} else if (f->scalar_on) {
+		nattr = 1;
+		n = xpsb_gen_sec_pds(prog, (const float *)&f->scalar, 1, 0,
+				     &dsize);
+	}
+	if (nattr && !n) { errno = EINVAL; return -1; }
+	off = (n || f->rcfg.ntex > 1) ? XPSB_SEC_PDS_OFF : 0;
+
+	memset(h + XPSB_SEC_PDS_OFF / 4, 0, XPSB_SEC_PDS_MAX * 4);
+	if (n)
+		memcpy(h + XPSB_SEC_PDS_OFF / 4, prog, n * 4);
+	else if (off)
+		h[XPSB_SEC_PDS_OFF / 4] = XPSB_PDS_HALT;
+
+	xpsb_heap_set_sec_pds(h, off, dsize, nattr);
+	f->rcfg.sec_pds_off = off;
+	f->rcfg.sec_pds_dwords = dsize;
+	f->rcfg.sec_const_off = const_off;
+	return 0;
+}
+
+int xpsb_frame_set_geometry(struct xpsb_frame *f, int w, int h,
+			    uint32_t stride, int depth_test)
+{
+	uint32_t sp = stride ? stride : (((uint32_t)w + 31u) & ~31u);
+
+	if (w < 16 || h < 16 || sp < (uint32_t)w) { errno = EINVAL; return -1; }
+	if ((uint64_t)sp * (uint32_t)h * 4 > f->bo[XPSB_BUF_RT].size) {
+		errno = ENOSPC;
+		return -1;
+	}
+
+	f->w = w; f->h = h; f->stride = sp; f->depth_test = depth_test;
+	f->scene.w = (uint32_t)w; f->scene.h = (uint32_t)h;
+	f->dest.handle = f->bo[XPSB_BUF_RT].handle;
+	f->dest.offset = 0;
+	f->dest.w = (uint32_t)w; f->dest.h = (uint32_t)h;
+	f->dest.stride = sp * 4;
+	f->dest.format = XPSB_FMT_8888;
+	f->vhandle[XPSB_BUF_RT] = f->bo[XPSB_BUF_RT].handle;
+
+	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) return -1;
+	xpsb_gen_heap(f->bo[XPSB_BUF_HEAP].cpu, w, h, sp, depth_test);
+	/* the heap is regenerated from scratch, so re-apply the state that does
+	 * not come from the geometry */
+	xpsb_heap_set_blend(f->bo[XPSB_BUF_HEAP].cpu, f->blend);
+	xpsb_heap_set_ntex(f->bo[XPSB_BUF_HEAP].cpu, f->rcfg.ntex);
+	xpsb_heap_set_video(f->bo[XPSB_BUF_HEAP].cpu,
+			    f->video_on ? f->video_conv : NULL);
+	xpsb_heap_set_frag_use(f->bo[XPSB_BUF_HEAP].cpu, f->rcfg.frag_use_off);
+	if (frame_write_sec_pds(f, f->bo[XPSB_BUF_HEAP].cpu)) {
+		xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+		return -1;
+	}
+	xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+
+	if (xpsb_frame_map(f, XPSB_BUF_RASTGEOM)) return -1;
+	xpsb_gen_rastgeom_from(f->bo[XPSB_BUF_RASTGEOM].cpu, w, h,
+			       f->rcfg.first_draw);
+	xpsb_frame_unmap(f, XPSB_BUF_RASTGEOM);
+
+	if (xpsb_frame_map(f, XPSB_BUF_VTX)) return -1;
+	f->ndraw = xpsb_gen_draw_records_n(f->bo[XPSB_BUF_VTX].cpu,
+					   f->rcfg.first_draw, f->rcfg.ntex);
+	f->draw_cmd_off = xpsb_draw_cmd_off(f->rcfg.first_draw);
+	xpsb_frame_unmap(f, XPSB_BUF_VTX);
+
+	if (xpsb_frame_map(f, XPSB_BUF_CMD)) return -1;
+	{
+		char *c = f->bo[XPSB_BUF_CMD].cpu;
+		f->nta  = xpsb_gen_ta_stream((uint32_t *)(c + XPSB_TA_TA_OFF));
+		f->ncmd = xpsb_gen_ta_raster_stream((uint32_t *)(c + XPSB_TA_CMD_OFF), w, h);
+		f->noom = xpsb_gen_oom_stream((uint32_t *)(c + XPSB_TA_OOM_OFF));
+		f->nras = xpsb_gen_raster_stream((uint32_t *)(c + XPSB_RAS_CMD_OFF), w, h);
+	}
+	xpsb_frame_unmap(f, XPSB_BUF_CMD);
+	return 0;
+}
+
+int xpsb_frame_init(struct xpsb_frame *f, int drmfd, int w, int h)
+{
+	uint32_t sp = ((uint32_t)w + 31u) & ~31u;
+	int err;
+	unsigned i;
+
+	memset(f, 0, sizeof *f);
+	f->fd = drmfd;
+	f->scene.num_buffers = XPSB_SCENE_NB;
+	f->rcfg.first_draw = 0;
+	f->rcfg.ntex = 1;
+	f->texctl_mode = XPSB_TEXCTL_CAPTURE;
+	f->blend_op = -1;
+
+	for (i = 0; i < XPSB_FRAME_NBUF; i++) {
+		uint64_t sz = xpsb_frame_bufs[i].size;
+		uint64_t need = (uint64_t)sp * (uint32_t)h * 4;
+
+		if ((i == XPSB_BUF_RT || i == XPSB_BUF_DEPTH) && sz < need) sz = need;
+		if (i == XPSB_BUF_TEX && sz < XPSB_TEX_BYTES) sz = XPSB_TEX_BYTES;
+		if (bo_new(f, &f->bo[i], sz, xpsb_frame_bufs[i].create)) goto fail;
+		f->vhandle[i] = f->bo[i].handle;
+	}
+	/* The raster pass writes into a buffer the X server owns; until the
+	 * caller supplies one, a private BO stands in. */
+	if (bo_new(f, &f->bo[XPSB_FRAME_SUBST], 4u << 20,
+		   DRM_BO_FLAG_MEM_TT | DRM_BO_FLAG_READ | DRM_BO_FLAG_WRITE |
+		   DRM_BO_FLAG_MAPPABLE)) goto fail;
+	if (bo_new(f, &f->relbo, 1u << 20,
+		   DRM_BO_FLAG_MEM_LOCAL | DRM_BO_FLAG_READ | DRM_BO_FLAG_WRITE |
+		   DRM_BO_FLAG_MAPPABLE)) goto fail;
+	if (xpsb_frame_map(f, XPSB_BUF_USSE)) goto fail;
+	xpsb_gen_usse(f->bo[XPSB_BUF_USSE].cpu, XPSB_CLEAR_DEFAULT);
+	xpsb_frame_unmap(f, XPSB_BUF_USSE);
+	if (xpsb_frame_set_geometry(f, w, h, 0, 1)) goto fail;
+	if (write_relocs(f)) goto fail;
+	return 0;
+fail:
+	err = errno;
+	xpsb_frame_fini(f);
+	errno = err;
+	return -1;
+}
+
+void xpsb_frame_fini(struct xpsb_frame *f)
+{
+	unsigned i;
+
+	for (i = 0; i <= XPSB_FRAME_SUBST; i++) bo_free(f, &f->bo[i]);
+	bo_free(f, &f->relbo);
+}
+
+/* ---- caller-supplied surfaces, quad and clear ---- */
+
+int xpsb_frame_set_dest(struct xpsb_frame *f, const struct xpsb_surface_desc *d)
+{
+	unsigned bpp = xpsb_format_bpp(d->format);
+
+	if (xpsb_surface_check(d)) return -1;
+	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) return -1;
+	if (xpsb_heap_set_dest(f->bo[XPSB_BUF_HEAP].cpu, d)) {
+		int e = errno;
+		xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+		errno = e;
+		return -1;
+	}
+	xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+
+	f->dest = *d;
+	f->w = (int)d->w; f->h = (int)d->h;
+	f->stride = d->stride / bpp;
+	f->scene.w = d->w; f->scene.h = d->h;
+	f->vhandle[XPSB_BUF_RT] = d->handle;
+	f->rcfg.dest_offset = d->offset;
+	return write_relocs(f);
+}
+
+int xpsb_frame_set_texctl_mode(struct xpsb_frame *f, int mode)
+{
+	if (mode != XPSB_TEXCTL_CAPTURE && mode != XPSB_TEXCTL_XPSB) {
+		errno = EINVAL;
+		return -1;
+	}
+	f->texctl_mode = mode;
+	return 0;
+}
+
+/* Everything a second sampled unit needs, in the order the stream carries it:
+ * the descriptor at heap+0x350/0x354, the address slot and its relocation at
+ * where=0x370 against validate position 8, the primary PDS program grown to a
+ * 16-dword data segment and a six-dword code segment, the two binding words
+ * that declare that size and the extra iterated varying, the secondary program
+ * displaced out of heap+0x380, the vertex record 44 -> 56 bytes with its DMA
+ * control word, emit count and draw-record granule count following it.
+ *
+ * Three of those are derived rather than captured, and each says so where it is
+ * written: the two iterator control words' coordinate-set nibble, the vertex
+ * USE program's emit count, and the draw record's granule count.
+ * xpsb_3d.c holds XPSB_3D_CAP_MASK_TEX closed until they are confirmed on
+ * hardware; the frame layer itself no longer refuses the configuration. */
+int xpsb_frame_set_ntex(struct xpsb_frame *f, unsigned n)
+{
+	if (n < 1 || n > XPSB_NTEX_MAX) { errno = EINVAL; return -1; }
+	if (f->rcfg.ntex == n) return 0;
+	f->rcfg.ntex = n;
+
+	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) return -1;
+	xpsb_heap_set_ntex(f->bo[XPSB_BUF_HEAP].cpu, n);
+	if (frame_write_sec_pds(f, f->bo[XPSB_BUF_HEAP].cpu)) {
+		xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+		return -1;
+	}
+	xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+
+	if (xpsb_frame_map(f, XPSB_BUF_USSE)) return -1;
+	xpsb_usse_set_vtx_dwords(f->bo[XPSB_BUF_USSE].cpu, xpsb_vtx_stride(n));
+	xpsb_frame_unmap(f, XPSB_BUF_USSE);
+
+	if (xpsb_frame_map(f, XPSB_BUF_VTX)) return -1;
+	f->ndraw = xpsb_gen_draw_records_n(f->bo[XPSB_BUF_VTX].cpu,
+					   f->rcfg.first_draw, n);
+	xpsb_frame_unmap(f, XPSB_BUF_VTX);
+	return write_relocs(f);
+}
+
+int xpsb_frame_set_texture(struct xpsb_frame *f, int unit,
+			   const struct xpsb_surface_desc *t)
+{
+	uint32_t w0, w1, *h;
+
+	if (unit < 0 || unit >= (int)f->rcfg.ntex) { errno = EINVAL; return -1; }
+	if (xpsb_tex_state_mode(&w0, &w1, t, f->texctl_mode)) return -1;
+
+	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) return -1;
+	h = f->bo[XPSB_BUF_HEAP].cpu;
+	h[(XPSB_TEXCTL_OFF + unit * XPSB_TEX_UNIT_STEP) / 4] = w0;
+	h[(XPSB_TEXSTATE_OFF + unit * XPSB_TEX_UNIT_STEP) / 4] = w1;
+	xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+
+	f->tex[unit] = *t;
+	f->vhandle[XPSB_BUF_TEX + unit] = t->handle;
+	f->rcfg.tex_offset[unit] = t->offset;
+	return write_relocs(f);
+}
+
+int xpsb_frame_set_quad(struct xpsb_frame *f, const struct xpsb_quad *q)
+{
+	float vtx[4 * XPSB_VTX_STRIDE_MAX];
+	size_t bytes = 4 * xpsb_vtx_stride(f->rcfg.ntex) * sizeof vtx[0];
+	uint16_t idx[6];
+	char *b;
+
+	f->nidx = xpsb_gen_quad_n(vtx, idx, q, f->rcfg.ntex, NULL);
+	if (!f->nidx) { errno = EINVAL; return -1; }
+	if (xpsb_frame_map(f, XPSB_BUF_VTX)) return -1;
+	b = f->bo[XPSB_BUF_VTX].cpu;
+	memcpy(b + XPSB_VTX_OFF, vtx, bytes);
+	memcpy(b + XPSB_IDX_OFF, idx, sizeof idx);
+	*(uint32_t *)(b + f->draw_cmd_off) = XPSB_DRAW_CMD_TAG | f->nidx;
+	xpsb_frame_unmap(f, XPSB_BUF_VTX);
+	return 0;
+}
+
+/* Dropping the clear changes the draw-record array, the rastgeom array and ten
+ * relocations at once. Nothing in test/ has ever submitted that stream, so the
+ * clear stays on until a readback on hardware shows the destination's prior
+ * contents surviving outside the quad. */
+int xpsb_frame_set_clear(struct xpsb_frame *f, int on)
+{
+	unsigned want = on ? 0 : XPSB_USER_DRAW;
+
+	if (f->rcfg.first_draw == want) return 0;
+	f->rcfg.first_draw = want;
+
+	if (xpsb_frame_map(f, XPSB_BUF_RASTGEOM)) return -1;
+	memset(f->bo[XPSB_BUF_RASTGEOM].cpu, 0, 0x400 * 4);
+	xpsb_gen_rastgeom_from(f->bo[XPSB_BUF_RASTGEOM].cpu, f->w, f->h, want);
+	xpsb_frame_unmap(f, XPSB_BUF_RASTGEOM);
+
+	if (xpsb_frame_map(f, XPSB_BUF_VTX)) return -1;
+	memset(f->bo[XPSB_BUF_VTX].cpu, 0,
+	       (XPSB_NUM_DRAW + 1) * XPSB_DRAW_STRIDE * 4);
+	f->ndraw = xpsb_gen_draw_records_n(f->bo[XPSB_BUF_VTX].cpu, want,
+					   f->rcfg.ntex);
+	f->draw_cmd_off = xpsb_draw_cmd_off(want);
+	xpsb_frame_unmap(f, XPSB_BUF_VTX);
+
+	return write_relocs(f);
+}
+
+/* Blending touches exactly two places: enable bit 25 of the per-draw ISP word,
+ * and the fragment slot, which carries the Porter-Duff factors as the two SOP2
+ * instructions xpsb_composite_shader() emits. Nothing else in the heap moves -
+ * captures that differ only in blend factors differ by no heap dwords at all.
+ *
+ * Never submitted on this hardware by our code, so it stays off by default and
+ * the caller has to ask for it by operator. */
+static int frame_write_frag(struct xpsb_frame *f, const uint32_t *slot)
+{
+	if (xpsb_frame_map(f, XPSB_BUF_USSE)) return -1;
+	memcpy((char *)f->bo[XPSB_BUF_USSE].cpu + XPSB_USSE_FRAG_OFF, slot,
+	       XPSB_USSE_SLOT_DW * 4);
+	xpsb_frame_unmap(f, XPSB_BUF_USSE);
+	return 0;
+}
+
+int xpsb_frame_set_composite(struct xpsb_frame *f, int op,
+			     const struct xpsb_shader_flags *fl)
+{
+	uint32_t slot[XPSB_USSE_SLOT_DW];
+
+	if (xpsb_usse_composite(slot, op, fl)) return -1;
+	if (frame_write_frag(f, slot)) return -1;
+
+	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) return -1;
+	xpsb_heap_set_blend(f->bo[XPSB_BUF_HEAP].cpu, 1);
+	xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+
+	f->blend = 1;
+	f->blend_op = op;
+	f->blend_flags = *fl;
+	return 0;
+}
+
+/* The constant reaches sa0 as PDS data, so it is the program itself that
+ * changes when it does; the binding then declares one secondary attribute so
+ * the bank the DOUTA writes into is allocated. */
+int xpsb_frame_set_scalar(struct xpsb_frame *f, int on, uint32_t argb)
+{
+	int prev = f->scalar_on, ret;
+
+	if (on && f->video_on) { errno = EINVAL; return -1; }
+	/* the constant is copied as four bytes, never read as a float */
+	f->scalar_on = on ? 1 : 0;
+	f->scalar = argb;
+
+	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) return -1;
+	ret = frame_write_sec_pds(f, f->bo[XPSB_BUF_HEAP].cpu);
+	xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+	if (ret) {
+		f->scalar_on = prev;
+		return -1;
+	}
+	return write_relocs(f);
+}
+
+/* Everything the packed YUV path adds, in the order the stream carries it: the
+ * FOURCC's program into the video USSE slot with its texel source moved to pa1,
+ * the temporary-register count and the eleven floats in the heap, the secondary
+ * PDS program that DMAs them into sa0..sa10, and the user draw's USE task
+ * pointed at the video slot instead of the fragment one.
+ *
+ * Unchanged, deliberately: the DOUTI iterator word at heap 0xd9, the USE task's
+ * 0x180000 dependency background, the eleven-float vertex record and the one
+ * sampled unit. Route B keeps every plumbing dword that has already submitted
+ * and moves the shader instead (disasm/video-integration.md sections 1 and 2).
+ *
+ * The temporary-register count is the one word here that no capture of this
+ * plumbing carries; see XPSB_VID_TEMPS. */
+int xpsb_frame_set_video(struct xpsb_frame *f, uint32_t fourcc,
+			 const float *conv)
+{
+	int prev = f->video_on, ret;
+	uint32_t *h;
+
+	if (!fourcc && !f->video_on)
+		return 0;
+	if (fourcc) {
+		if (xpsb_vidshader_offset(fourcc) != XPSB_USSE_OFF_PACKED ||
+		    !conv || f->scalar_on) {
+			errno = f->scalar_on ? EINVAL : ENOSYS;
+			return -1;
+		}
+	}
+	f->video_on = fourcc ? 1 : 0;
+	f->video_fourcc = fourcc;
+	if (f->video_on)
+		memcpy(f->video_conv, conv, sizeof f->video_conv);
+
+	if (f->video_on) {
+		if (xpsb_frame_map(f, XPSB_BUF_USSE)) goto fail;
+		ret = !xpsb_usse_video(f->bo[XPSB_BUF_USSE].cpu, fourcc) ||
+		      xpsb_usse_video_pa(f->bo[XPSB_BUF_USSE].cpu, fourcc,
+					 XPSB_VID_SRC_PA);
+		xpsb_frame_unmap(f, XPSB_BUF_USSE);
+		if (ret) { errno = EINVAL; goto fail; }
+	}
+
+	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) goto fail;
+	h = f->bo[XPSB_BUF_HEAP].cpu;
+	xpsb_heap_set_video(h, f->video_on ? f->video_conv : NULL);
+	xpsb_heap_set_frag_use(h, f->video_on ? XPSB_USSE_VID_OFF : 0);
+	ret = frame_write_sec_pds(f, h);
+	xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+	if (ret) goto fail;
+
+	f->rcfg.frag_use_off = f->video_on ? XPSB_USSE_VID_OFF : 0;
+	f->rcfg.frag_use_size = f->video_on ? XPSB_USSE_VID_SLOT * 4 : 0;
+	return write_relocs(f);
+fail:
+	ret = errno;
+	f->video_on = prev;
+	errno = ret;
+	return -1;
+}
+
+int xpsb_frame_set_blend(struct xpsb_frame *f, int on)
+{
+	uint32_t slot[XPSB_USSE_SLOT_DW];
+
+	if (on) {
+		if (f->blend_op < 0) { errno = EINVAL; return -1; }
+		return xpsb_frame_set_composite(f, f->blend_op, &f->blend_flags);
+	}
+
+	xpsb_usse_default_frag(slot);
+	if (frame_write_frag(f, slot)) return -1;
+
+	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) return -1;
+	xpsb_heap_set_blend(f->bo[XPSB_BUF_HEAP].cpu, 0);
+	xpsb_frame_unmap(f, XPSB_BUF_HEAP);
+
+	f->blend = 0;
+	return 0;
+}
+
+int xpsb_frame_submit(struct xpsb_frame *f)
+{
+	struct bo_op_arg vlist[XPSB_FRAME_NBUF + XPSB_NTEX_MAX - 1];
+	int talist[XPSB_FRAME_NBUF + XPSB_NTEX_MAX - 1];
+	uint64_t tavf[XPSB_FRAME_NBUF + XPSB_NTEX_MAX - 1];
+	uint64_t tavm[XPSB_FRAME_NBUF + XPSB_NTEX_MAX - 1];
+	unsigned nlist = XPSB_FRAME_NBUF + f->rcfg.ntex - 1, i;
+	struct psb_cmdbuf_arg ca;
+	struct fence_arg fa;
+
+	/* Sampled units past the first extend the TA list, so their relocations
+	 * can name validate position 8 upwards; they place like buffer 7. */
+	for (i = 0; i < nlist; i++) {
+		talist[i] = i < XPSB_FRAME_NBUF ? xpsb_ta_list[i] : (int)i;
+		tavf[i] = i < XPSB_FRAME_NBUF ? xpsb_frame_bufs[i].vflags : 0;
+		tavm[i] = i < XPSB_FRAME_NBUF ? xpsb_frame_bufs[i].vmask : 0;
+	}
+	build_list(f, vlist, talist, nlist, tavf, tavm);
+	memset(&fa, 0, sizeof fa); memset(&ca, 0, sizeof ca);
+	ca.engine = XPSB_TA_ENGINE; ca.ta_flags = XPSB_TA_TAFLAGS;
+	ca.cmdbuf_handle = f->bo[XPSB_BUF_CMD].handle;
+	ca.cmdbuf_offset = XPSB_TA_CMD_OFF; ca.cmdbuf_size = f->ncmd;
+	ca.ta_handle = f->bo[XPSB_BUF_CMD].handle;
+	ca.ta_offset = XPSB_TA_TA_OFF; ca.ta_size = f->nta;
+	ca.oom_handle = f->bo[XPSB_BUF_CMD].handle;
+	ca.oom_offset = XPSB_TA_OOM_OFF; ca.oom_size = f->noom;
+	ca.reloc_handle = f->relbo.handle; ca.reloc_offset = XPSB_TA_RELOC_OFF;
+	ca.num_relocs = f->nta_reloc;
+	ca.buffer_list = (uint64_t)(uintptr_t)&vlist[0];
+	ca.scene_arg = (uint64_t)(uintptr_t)&f->scene;
+	ca.fence_arg = (uint64_t)(uintptr_t)&fa;
+	if (drm_call(f->fd, IOC_PSB_CMDBUF, &ca)) return -1;
+	if (fa.handle && fa.handle != ~0u) {
+		drm_call(f->fd, IOC_FENCE_WAIT, &fa);
+		drm_call(f->fd, IOC_FENCE_UNREF, &fa);
+	}
+
+	build_list(f, vlist, xpsb_raster_list, XPSB_RAS_LIST_LEN,
+		   xpsb_raster_vflags, xpsb_raster_vmask);
+	memset(&fa, 0, sizeof fa); memset(&ca, 0, sizeof ca);
+	ca.engine = XPSB_RAS_ENGINE; ca.ta_flags = XPSB_RAS_TAFLAGS;
+	ca.cmdbuf_handle = f->bo[XPSB_BUF_CMD].handle;
+	ca.cmdbuf_offset = XPSB_RAS_CMD_OFF; ca.cmdbuf_size = f->nras;
+	ca.ta_handle = f->bo[XPSB_BUF_CMD].handle;
+	ca.ta_offset = XPSB_RAS_TA_OFF; ca.ta_size = XPSB_RAS_TA_SIZE;
+	ca.oom_handle = f->bo[XPSB_BUF_CMD].handle;
+	ca.oom_offset = XPSB_RAS_OOM_OFF; ca.oom_size = XPSB_RAS_OOM_SIZE;
+	ca.reloc_handle = f->relbo.handle; ca.reloc_offset = XPSB_RAS_RELOC_OFF;
+	ca.num_relocs = f->nras_reloc;
+	ca.buffer_list = (uint64_t)(uintptr_t)&vlist[0];
+	ca.fence_arg = (uint64_t)(uintptr_t)&fa;
+	if (drm_call(f->fd, IOC_PSB_CMDBUF, &ca)) return -1;
+	if (fa.handle && fa.handle != ~0u) {
+		drm_call(f->fd, IOC_FENCE_WAIT, &fa);
+		drm_call(f->fd, IOC_FENCE_UNREF, &fa);
+	}
+	return 0;
+}
+
+int xpsb_frame_readback(struct xpsb_frame *f, void *dst, uint32_t dst_stride)
+{
+	const char *src;
+	char *d = dst;
+	uint32_t row = (uint32_t)f->w * 4, src_stride = f->stride * 4;
+	int y;
+
+	if (!dst_stride) dst_stride = row;
+	if (f->vhandle[XPSB_BUF_RT] != f->bo[XPSB_BUF_RT].handle) {
+		errno = EINVAL;			/* a caller-owned destination */
+		return -1;
+	}
+	if (xpsb_frame_map(f, XPSB_BUF_RT)) return -1;
+	/* GPU memory is uncached, so pull whole rows rather than pixels: at
+	 * 512x512 that is 0.7 s of user time over 60 frames against 7.9 s. */
+	src = f->bo[XPSB_BUF_RT].cpu;
+	for (y = 0; y < f->h; y++)
+		memcpy(d + (size_t)y * dst_stride,
+		       src + (size_t)y * src_stride, row);
+	xpsb_frame_unmap(f, XPSB_BUF_RT);
+	return 0;
+}

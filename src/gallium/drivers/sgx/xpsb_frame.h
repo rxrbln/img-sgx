@@ -1,0 +1,513 @@
+/* Open replacement for Xpsb.so - the SGX frame renderer.
+ *
+ * Extracted from test/drmcube.c, which renders a textured cube on this
+ * hardware today. The buffer set, the parameter heap, the rastgeom records,
+ * the draw records, the four register/value streams, the relocation lists and
+ * the two-pass submission are all the same words that program produces.
+ * Parameterised beyond it: the render-target geometry, a caller-supplied
+ * destination and texture, a single quad, and dropping the two clearing draws.
+ *
+ * The DRM ABI below is the poulsbo TTM and psb ioctl interface, reproduced so
+ * this module builds without libdrm-poulsbo in the include path. Failing
+ * entry points return -1 with errno left from the ioctl that failed.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef _XPSB_FRAME_H_
+#define _XPSB_FRAME_H_
+
+#include <stdint.h>
+
+#include "xpsb_shader.h"
+#include "xpsb_vidshader.h"
+
+#define XPSB_FRAME_NBUF   8
+#define XPSB_FRAME_SUBST  XPSB_FRAME_NBUF	/* stands in for the X-owned dest */
+
+#define XPSB_BUF_HEAP     0
+#define XPSB_BUF_RT       1
+#define XPSB_BUF_USSE     2
+#define XPSB_BUF_RASTGEOM 3
+#define XPSB_BUF_CMD      4
+#define XPSB_BUF_VTX      5
+#define XPSB_BUF_DEPTH    6
+#define XPSB_BUF_TEX      7
+
+/* Buffer 7 is 16 KB in the capture; drmcube grows it to hold its 64x384
+ * texture atlas, and that is the largest texture a frame can carry. */
+#define XPSB_TEX_BYTES    ((uint32_t)64 * 384 * 4)
+
+/* Vertex block and draw command, decoded by differential capture: 11 floats
+ * per vertex at XPSB_VTX_OFF in buffer 5, index count in word 2 of the third
+ * draw record. Indices are retargeted out of the heap into buffer 5, which
+ * has room; heap+0x3e4 holds only 14. */
+#define XPSB_VTX_OFF      0x45800
+#define XPSB_VTX_STRIDE   11
+/* Each sampled unit adds a three-float coordinate set, so the record is
+ * 8 + 3n floats: 44 bytes at one unit, 56 at two. */
+#define XPSB_NTEX_MAX     2
+#define XPSB_VTX_STRIDE_MAX (8 + 3 * XPSB_NTEX_MAX)
+#define XPSB_DRAW_CMD_OFF 0x40
+#define XPSB_DRAW_CMD_TAG 0x81400000u
+#define XPSB_DRAW_STRIDE  7		/* dwords per draw record */
+#define XPSB_NUM_DRAW     3		/* real records, terminator excluded */
+#define XPSB_USER_DRAW    2		/* the one carrying caller geometry */
+
+/* Dword 6 of a draw record counts the vertex record in four-dword granules,
+ * in bits [15:8] and again in bits [31:25]. Derived, not captured: the three
+ * records available are 4 dwords -> 0x02000103 and 11 -> 0x06000303 in the
+ * working stream and 8 -> 0x04000203 in GL-IMPLEMENTATION.md:217. */
+#define XPSB_DRAW_KIND(g) (0x3u | ((uint32_t)(g) << 8) | ((uint32_t)(g) << 25))
+
+/* GPU address the captured heap sat at. Only ever a placeholder: every dword
+ * built from it is overwritten by a relocation. */
+#define XPSB_HEAP_ADDR    0x20010000u
+#define XPSB_IDX_OFF      0x300000
+#define XPSB_MAX_VTX      ((XPSB_IDX_OFF - XPSB_VTX_OFF) / (XPSB_VTX_STRIDE * 4))
+
+/* Texture state words in the heap: +0x348 filter and wrap, +0x34c format and
+ * size. Unit n sits 8 bytes further on, matching the 0x368/0x370/0x378 address
+ * slots the relocations target. */
+#define XPSB_TEXCTL_OFF   0x348
+#define XPSB_TEXSTATE_OFF 0x34c
+#define XPSB_TEX_UNIT_STEP 8
+#define XPSB_MAX_TEX      3
+
+/* Texture address list at heap+0x360: a constant, then (control, address)
+ * pairs at stride 8. Unit n's address is dword 0xda + 2n, which is where its
+ * relocation points. The vertex-fetch DMA descriptor is a separate block:
+ * dword 0xe9 is its control word and dword 0xf0 the vertex stride in bytes.
+ *
+ * The control word carries dwords - 1 twice, in bits [7:0] and bits [30:21];
+ * every DOUTD descriptor in tools/isa-pds/pds_corpus.txt obeys that, and it is
+ * the same word xpsb_vidshader_emit_sa_pds() already builds. */
+#define XPSB_TEXADDR_DW   0xda
+#define XPSB_VTXDMA_DW    0xe9
+#define XPSB_VTXSTRIDE_DW 0xf0
+#define XPSB_DMA_CTL(n)   (0x80000000u | ((uint32_t)((n) - 1) << 21) | \
+			   ((uint32_t)((n) - 1) & 0xffu))
+
+/* Per-draw ISP word. Bits 24:22 are the depth compare function and bit 20 the
+ * depth write-disable; bit 25 enables blending. */
+#define XPSB_HEAP_ISP     0x1148
+#define XPSB_ISP_BLEND    (1u << 25)
+
+/* USSE programs live in 32-byte slots in buffer 2. Slot 0x0100 is the
+ * fragment program - one instruction in the captured frame, four slots' worth
+ * of room for the composite shader's two. */
+#define XPSB_USSE_FRAG_OFF   0x0100
+#define XPSB_USSE_SLOT_DW    8
+#define XPSB_USSE_DW         (0x2060 / 4)
+#define XPSB_USSE_NSLOT      16
+#define XPSB_FRAG_DEFAULT_LO 0xa0000080u
+#define XPSB_FRAG_DEFAULT_HI 0x81840005u
+#define XPSB_CLEAR_DEFAULT   0x1a1a26u
+
+/* Slot for the precompiled YUV program of one FOURCC, past the sixteen the
+ * captured frame carries. 0x80 bytes holds the longest of them, packed YUV's
+ * fourteen instructions. */
+#define XPSB_USSE_VID_OFF    0x0200
+#define XPSB_USSE_VID_SLOT   (0x80 / 4)
+
+/* Source register field of a PCKUNPCK instruction, w0[13:7]. The packed YUV
+ * program reads its texel from pa0, which is the texture sample only under the
+ * closed module's iterator-free plumbing; this frame layer iterates a colour
+ * into pa0 and the sample lands at pa1. Route B of
+ * disasm/video-integration.md section 1. */
+#define XPSB_PCK_SRC1_MASK   0x00003f80u
+#define XPSB_PCK_SRC1_SHIFT  7
+#define XPSB_VID_SRC_PA      1
+
+/* The packed program's temporary-register count: DOUTU payload word 1 bits
+ * [31:27], which is heap dword 0xd1 - the user draw's primary PDS ds0[1].
+ * 6 << 27 is what psbBlitYUV writes there for UYVY and YUY2, transcribed. The
+ * field's width and name are NOT determined: pds-dis does not decode those
+ * bits and all 458 captured operands are zero (video-integration.md section 3),
+ * so only this one value is known to be right. */
+#define XPSB_HEAP_USE_TEMPS  0xd1
+#define XPSB_VID_TEMPS       0x30000000u
+
+/* The eleven conversion floats, in the free 64-byte block after the secondary
+ * PDS program: heap dwords 0x110..0x11a. heap_init[]'s first block stops at
+ * 0xfb, XPSB_SEC_PDS_OFF occupies 0x100..0x10d, and no relocation names any
+ * heap offset between 0x400 and 0x43e4. */
+#define XPSB_VID_CONST_OFF   0x440
+#define XPSB_VID_CONST_DW    (XPSB_VID_CONST_OFF / 4)
+#define XPSB_VID_CONST_N     XPSB_VIDSHADER_SA_PACKED
+
+/* Secondary attributes. The pixel PDS binding at heap dword 0x1149 names a
+ * secondary PDS program, whose job is to load the USE secondary attribute
+ * bank; the captured stream points it at heap+0x380 with a data size of 0,
+ * which is the bare HALT sitting there. A program that carries constants needs
+ * a data segment, and the code segment starts at data + 4 * size - which from
+ * 0x380 would land on the vertex-fetch descriptor at heap+0x3a0. So a loading
+ * program moves to XPSB_SEC_PDS_OFF, the first 64-byte block past the heap's
+ * index buffer and named by nothing else in the heap or the relocations.
+ *
+ * A second sampled unit grows the primary program's data segment to 16 dwords,
+ * so its code segment starts at heap+0x380 as well and the bare HALT moves to
+ * the same free block. The capture did the same thing, relocating the
+ * secondary program from 0x20010380 to 0x200103a0 between P_mt2 and P_mt3.
+ *
+ * Binding word 0 carries the program address in bits 23:0 and its data size in
+ * dwords in bits 31:24; word 1 carries the secondary attribute allocation in
+ * bits 24:18, in blocks of 128 - XpsbFlushParamblock's (n + 0x7f) >> 7 - and
+ * in bits 3:0 the number of iterated varyings besides position, which is the
+ * iterated colour plus one texture coordinate set per sampled unit. Word 2 is
+ * the primary program: address in bits 23:0, data size in dwords in 31:24. */
+#define XPSB_SEC_PDS_NULL    0x380
+#define XPSB_SEC_PDS_OFF     0x400
+#define XPSB_SEC_PDS_MAX     XPSB_VIDSHADER_SA_PDS_MAX
+#define XPSB_HEAP_PDS_SEC    0x1149
+#define XPSB_HEAP_PDS_CTL    0x114a
+#define XPSB_HEAP_PDS_PRI    0x114b
+#define XPSB_SA_BLOCK_MASK   0x01fc0000u
+#define XPSB_VARYING_MASK    0x0000000fu
+#define XPSB_PDS_HALT        0xaf000000u
+
+/* The primary (texture-sampling) PDS program: data segment at heap+0x340, code
+ * at data + 4 * size. The texture state words above are its ds0[2 + 2u] and
+ * ds0[3 + 2u], and the address slots the relocations target its ds1[2 + 2u]. */
+#define XPSB_PRI_PDS_OFF     0x340
+#define XPSB_PRI_PDS_DW      (XPSB_PRI_PDS_OFF / 4)
+
+/* The vertex USE program emits the record the vertex DMA fetched, and its
+ * dword count less one sits in bits [47:44] of the first instruction: all
+ * seven DMA-and-program pairs the captured heap carries agree. */
+#define XPSB_USSE_VTX_OFF    0x0140
+#define XPSB_USSE_VTX_MASK   0x0000f000u
+
+/* Where the present blit puts the frame on the panel, from the capture. */
+#define XPSB_PRESENT_X    60
+#define XPSB_PRESENT_Y    80
+
+/* Hardware surface formats, from disasm/emit-pixel-shader.md section 3.1. The
+ * same five-bit code selects the render target and the sampled texture. */
+#define XPSB_FMT_A8       0x00
+#define XPSB_FMT_1555     0x04
+#define XPSB_FMT_565      0x05
+#define XPSB_FMT_8888     0x0c
+#define XPSB_FMT_BGR8888  0x0d
+#define XPSB_FMT_YUY2     0x1c
+#define XPSB_FMT_UYVY     0x1d
+
+/* Top byte of the generic surface descriptors at heap 0x04b/0x10033/0x34c:
+ * bits 31:29 are 0b011, non-mipmapped and untwiddled. */
+#define XPSB_SURF_FMT(f)   (0x60000000u | ((uint32_t)(f) << 24))
+#define XPSB_SURF_FMT_8888 XPSB_SURF_FMT(XPSB_FMT_8888)
+
+/* Sampler modes, in XpsbAddrModes / XpsbFilterFormats order. */
+#define XPSB_WRAP_REPEAT    0
+#define XPSB_WRAP_CLAMP     1
+#define XPSB_WRAP_CLAMPGL   2
+#define XPSB_FILTER_NEAREST 0
+#define XPSB_FILTER_LINEAR  1
+
+/* Sampler word 0 base. The two drivers disagree on bits 25:21 and bit 1; see
+ * xpsb_tex_state_mode() for which one is the default and why. */
+#define XPSB_TEXCTL_CAPTURE 0
+#define XPSB_TEXCTL_XPSB    1
+
+/* Submission parameters, all from the captured frame. Sizes are dword counts,
+ * not bytes - psb_submit_copy_cmdbuf() computes cmd_offset + (cmd_size << 2). */
+#define XPSB_SCENE_NB      4
+#define XPSB_TA_ENGINE     3
+#define XPSB_TA_TAFLAGS    3
+#define XPSB_TA_CMD_OFF    56
+#define XPSB_TA_TA_OFF     0
+#define XPSB_TA_OOM_OFF    264
+#define XPSB_TA_RELOC_OFF  0
+#define XPSB_RAS_ENGINE    2
+#define XPSB_RAS_TAFLAGS   3
+#define XPSB_RAS_CMD_OFF   131072
+#define XPSB_RAS_TA_OFF    131072
+#define XPSB_RAS_TA_SIZE   0
+#define XPSB_RAS_OOM_OFF   131072
+#define XPSB_RAS_OOM_SIZE  0
+#define XPSB_RAS_RELOC_OFF 0x8000
+
+#define XPSB_RELOC_OP_OFFSET     0
+#define XPSB_RELOC_OP_USE_OFFSET 4
+#define XPSB_RELOC_OP_USE_REG    5
+
+#define XPSB_NUM_TA_RELOCS  77
+/* one more record per sampled unit past the first, and one for the secondary
+ * PDS program's constant block */
+#define XPSB_MAX_TA_RELOCS  (XPSB_NUM_TA_RELOCS + XPSB_NTEX_MAX)
+#define XPSB_NUM_RAS_RELOCS 16
+#define XPSB_RAS_LIST_LEN   6
+
+/* Mirrors XpsbSurface: stride is in BYTES, format is one of XPSB_FMT_*, and
+ * the sampler fields are only read for a texture. */
+struct xpsb_surface_desc {
+	uint32_t handle, offset, w, h, stride, format;
+	uint32_t umode, vmode, minfilter, magfilter;
+};
+
+struct xpsb_reloc {
+	uint32_t reloc_op, where, buffer, mask, shift;
+	uint32_t pre_add, background, dst_buffer, arg0, arg1;
+};
+
+struct xpsb_fb_desc {
+	uint64_t size, create, vflags, vmask;
+};
+
+struct xpsb_scene_arg {
+	int handle_valid;
+	uint32_t handle, w, h, num_buffers;
+};
+
+struct xpsb_bo {
+	uint32_t handle;
+	uint64_t size, create, gpu, token, start;
+	void *base, *cpu;
+};
+
+/* One draw block. The three heap byte offsets are both the placeholder words
+ * written into the draw record and the pre_add of its three relocations, so
+ * record and relocation cannot drift apart. */
+struct xpsb_draw_desc {
+	uint32_t hdr_bg, state, seq, idx, prim, kind, nidx;
+};
+
+/* What the relocation emitter has to vary. first_draw drops that many leading
+ * draw blocks - 0 is the captured frame, 2 is the quad without the clear. */
+struct xpsb_reloc_cfg {
+	unsigned first_draw, ntex;
+	uint32_t dest_offset;
+	uint32_t tex_offset[XPSB_MAX_TEX];
+	uint32_t sec_pds_off;		/* 0 keeps the captured bare HALT */
+	unsigned sec_pds_dwords;
+	/* Heap offset the secondary program's DOUTD reads its constants from,
+	 * 0 when it carries none. Like every other heap-internal address in the
+	 * heap it is a placeholder the kernel relocates. */
+	uint32_t sec_const_off;
+	/* Fragment USE program: 0 keeps the captured slot at 0x100. size is the
+	 * byte count psb_grab_use_base() reserves. */
+	uint32_t frag_use_off;
+	unsigned frag_use_size;
+};
+
+/* Screen-space rectangle with its texture rectangle, drmquad.c:748-758's four
+ * vertices reduced to the tuple the composite entry points hand over. */
+struct xpsb_quad {
+	float x0, y0, x1, y1;
+	float u0, v0, u1, v1;
+	float r, g, b, a;
+	float m0, n0, m1, n1;		/* mask coordinates, texture unit 1 */
+};
+
+struct xpsb_frame {
+	int fd;
+	int w, h;
+	uint32_t stride;		/* destination stride in pixels */
+	int depth_test;
+	int texctl_mode;
+	int blend, blend_op;
+	int scalar_on;
+	uint32_t scalar;
+	int video_on;
+	uint32_t video_fourcc;
+	float video_conv[XPSB_VID_CONST_N];
+	struct xpsb_shader_flags blend_flags;
+	unsigned nta, ncmd, noom, nras;	/* stream lengths in dwords */
+	unsigned nta_reloc, nras_reloc;
+	unsigned ndraw, draw_cmd_off, nidx;
+	struct xpsb_bo bo[XPSB_FRAME_NBUF + 1];
+	struct xpsb_bo relbo;
+	uint32_t vhandle[XPSB_FRAME_NBUF + XPSB_NTEX_MAX - 1];
+	struct xpsb_surface_desc dest, tex[XPSB_MAX_TEX];
+	struct xpsb_reloc_cfg rcfg;
+	struct xpsb_scene_arg scene;
+};
+
+int xpsb_frame_init(struct xpsb_frame *f, int drmfd, int w, int h);
+void xpsb_frame_fini(struct xpsb_frame *f);
+int xpsb_frame_submit(struct xpsb_frame *f);
+
+/* Caller-supplied surfaces. Both refuse, with EINVAL, a surface whose stride
+ * is not bpp * ALIGN(w,32) - that refusal is what makes the caller fall back
+ * to the CPU path, so it must never be ignored. Neither rebuilds the frame's
+ * geometry-dependent streams; call xpsb_frame_set_geometry() first if the
+ * destination changes size. */
+int xpsb_frame_set_dest(struct xpsb_frame *f, const struct xpsb_surface_desc *d);
+int xpsb_frame_set_texture(struct xpsb_frame *f, int unit,
+			   const struct xpsb_surface_desc *t);
+
+/* Which sampler word 0 the setters build. XPSB_TEXCTL_CAPTURE, the default,
+ * is the word the working stream carries; XPSB_TEXCTL_XPSB is the blob's. */
+int xpsb_frame_set_texctl_mode(struct xpsb_frame *f, int mode);
+
+/* Number of sampled texture units. Only 1 can be submitted - see the comment
+ * on xpsb_frame_set_ntex() in xpsb_frame.c - so 2 exists to build and check
+ * the tables, and xpsb_frame_submit() refuses while it is selected. */
+int xpsb_frame_set_ntex(struct xpsb_frame *f, unsigned n);
+
+/* One quad into the user draw record. */
+int xpsb_frame_set_quad(struct xpsb_frame *f, const struct xpsb_quad *q);
+
+/* Blending. Absent from the captured stream, which leaves the ISP word at
+ * 0x01d00000 with enable bit 25 clear and a one-instruction fragment program.
+ * set_composite sets the bit and writes xpsb_composite_shader()'s two SOP2
+ * words into the fragment slot; set_blend(f, 0) restores both. Unblended is
+ * the default. */
+int xpsb_frame_set_composite(struct xpsb_frame *f, int op,
+			     const struct xpsb_shader_flags *fl);
+int xpsb_frame_set_blend(struct xpsb_frame *f, int on);
+
+/* The constant operand of a scalar source or a scalar mask: the caller's
+ * ARGB8888 pixel, verbatim, in sa0. It is the composite shader's other operand
+ * whenever xpsb_composite_shader() emits one of the sa0 modulate words, so it
+ * has to be set for exactly those and cleared for the rest; off restores the
+ * captured no-constant binding. */
+int xpsb_frame_set_scalar(struct xpsb_frame *f, int on, uint32_t argb);
+
+/* The packed YUV path: the FOURCC's precompiled program in place of the
+ * fragment shader, its temporary-register count, and psbSetupConversionData's
+ * eleven floats in sa0..sa10. Only YUY2 and UYVY have a program this layer can
+ * submit; every other FOURCC fails with ENOSYS. fourcc 0 restores the captured
+ * fragment binding. Refuses while a scalar constant is bound, because both
+ * want the same secondary attribute bank. */
+int xpsb_frame_set_video(struct xpsb_frame *f, uint32_t fourcc,
+			 const float *conv);
+
+/* Clearing draws. On (the default) is the captured frame; off drops draw
+ * records 0 and 1, the two clearing rastgeom records and their relocations,
+ * so the destination's prior contents survive outside the quad. Never
+ * exercised on hardware - see the note in xpsb_frame.c. */
+int xpsb_frame_set_clear(struct xpsb_frame *f, int on);
+
+/* Regenerate the size-dependent buffers. stride is in pixels, 0 selects the
+ * round_up(w, 32) the vendor driver uses; depth_test enables the hardware
+ * depth compare in the per-draw ISP word. */
+int xpsb_frame_set_geometry(struct xpsb_frame *f, int w, int h,
+			    uint32_t stride, int depth_test);
+
+/* CPU access to a buffer object, bracketed by the BO_MAP/BO_UNMAP ioctls
+ * separately from the mmap. bo[idx].cpu is valid between the two. */
+int xpsb_frame_map(struct xpsb_frame *f, unsigned idx);
+void xpsb_frame_unmap(struct xpsb_frame *f, unsigned idx);
+
+/* Copy the rendered surface out row by row at the render-target stride.
+ * dst_stride is in bytes, 0 means w * 4. */
+int xpsb_frame_readback(struct xpsb_frame *f, void *dst, uint32_t dst_stride);
+
+/* Generators. Pure functions of the geometry, so they can be checked against
+ * drmcube's originals without a device. Counts are returned in dwords. */
+void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test);
+void xpsb_gen_rastgeom(uint32_t *b, int w, int h);
+void xpsb_gen_draw_records(uint32_t *b);
+unsigned xpsb_gen_ta_stream(uint32_t *p);
+unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
+unsigned xpsb_gen_oom_stream(uint32_t *p);
+unsigned xpsb_gen_raster_stream(uint32_t *p, int w, int h);
+
+/* The 3D raster register list with the planar video route's ten coefficient
+ * pairs appended; sgx_coeffs NULL leaves it as it was. */
+unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
+					  const uint32_t *sgx_coeffs);
+
+/* The sixteen USSE programs of the captured frame, clear being the 21-bit
+ * immediate of the clear-colour program. Returns the dword count written. */
+unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear);
+
+/* Fragment slot, eight dwords. The composite form writes the shader's two
+ * instructions and zeroes the rest of the slot; the default form restores the
+ * captured single-instruction program. */
+int xpsb_usse_composite(uint32_t *slot, int op,
+			const struct xpsb_shader_flags *fl);
+void xpsb_usse_default_frag(uint32_t *slot);
+
+/* The precompiled YUV program for a FOURCC into the video slot. Returns the
+ * dword count, 0 for a FOURCC xpsb_vidshader() has no program for. The words
+ * are the blob's, verbatim. */
+unsigned xpsb_usse_video(uint32_t *u, uint32_t fourcc);
+
+/* Move the packed program's three PCKUNPCK reads to primary attribute pa.
+ * Returns -1 for a FOURCC with no packed program, or a pa the field cannot
+ * hold. */
+int xpsb_usse_video_pa(uint32_t *u, uint32_t fourcc, unsigned pa);
+
+/* The two heap blocks the packed video path adds: the USE task's temporary
+ * register count and the eleven conversion floats. conv NULL clears both. */
+void xpsb_heap_set_video(uint32_t *h, const float *conv);
+
+/* Byte offset of the fragment USE program in the user draw's task control
+ * word, bits [18:8] as offset / 16. Three relocations overwrite the whole
+ * field, so this only keeps the placeholder and the relocation in step. */
+void xpsb_heap_set_frag_use(uint32_t *h, uint32_t off);
+
+/* The secondary PDS program that loads n constants into sa0 upwards, and the
+ * data-segment size the binding must declare for it. n == 1 puts the constant
+ * in the program itself; above that it is a DMA from const_addr. Returns the
+ * program length in dwords, 0 for an n the emitter cannot build. */
+unsigned xpsb_gen_sec_pds(uint32_t *out, const float *consts, unsigned n,
+			  uint32_t const_addr, unsigned *dsize);
+
+/* Point the pixel PDS binding at a secondary program of dsize dwords at heap
+ * byte offset off, allocating nattr secondary attributes. All zero restores
+ * the captured binding. */
+void xpsb_heap_set_sec_pds(uint32_t *h, uint32_t off, unsigned dsize,
+			   unsigned nattr);
+
+/* Blend enable, the only part of blending that lives in the heap. */
+void xpsb_heap_set_blend(uint32_t *h, int on);
+
+/* Vertex-record size in floats, and everything in the heap that has to agree
+ * with a sampled-unit count: the vertex DMA dword count and byte stride, the
+ * primary PDS program, and the two binding words that carry its data size and
+ * the iterated varying count. */
+unsigned xpsb_vtx_stride(unsigned ntex);
+void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex);
+
+/* The vertex USE program's emit count, which follows the same record. */
+void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords);
+
+/* first_draw > 0 drops that many leading draw blocks and, with it, the same
+ * number of clearing rastgeom records. Returns the record count, terminator
+ * included, or 0 if first_draw leaves no user draw. The _n form also sizes the
+ * user draw's vertex record; the plain one is its ntex == 1 case. */
+unsigned xpsb_gen_draw_records_from(uint32_t *b, unsigned first_draw);
+unsigned xpsb_gen_draw_records_n(uint32_t *b, unsigned first_draw,
+				 unsigned ntex);
+void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first_draw);
+unsigned xpsb_draw_cmd_off(unsigned first_draw);
+
+/* Four vertices of XPSB_VTX_STRIDE floats and six indices. Returns the index
+ * count; *nvtx, if given, receives the vertex count. */
+unsigned xpsb_gen_quad(float *vtx, uint16_t *idx, const struct xpsb_quad *q,
+		       unsigned *nvtx);
+unsigned xpsb_gen_quad_n(float *vtx, uint16_t *idx, const struct xpsb_quad *q,
+			 unsigned ntex, unsigned *nvtx);
+
+/* Relocation emitters. Return the record count, or 0 for a configuration that
+ * cannot be built. out must have room for XPSB_MAX_TA_RELOCS records. */
+unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
+			    const struct xpsb_reloc_cfg *c);
+unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
+				const struct xpsb_reloc_cfg *c);
+
+/* Surface helpers. bpp returns 0 for a format the hardware has no code for;
+ * check returns -1 unless stride == bpp * ALIGN(w,32). */
+unsigned xpsb_format_bpp(uint32_t format);
+int xpsb_surface_check(const struct xpsb_surface_desc *s);
+int xpsb_tex_state(uint32_t *w0, uint32_t *w1,
+		   const struct xpsb_surface_desc *s);
+int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
+			const struct xpsb_surface_desc *s, int mode);
+int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d);
+
+extern const struct xpsb_draw_desc xpsb_draw_descs[4];
+
+extern const struct xpsb_fb_desc xpsb_frame_bufs[XPSB_FRAME_NBUF];
+extern const int xpsb_ta_list[XPSB_FRAME_NBUF];
+extern const int xpsb_raster_list[XPSB_RAS_LIST_LEN];
+extern const uint64_t xpsb_raster_vflags[XPSB_RAS_LIST_LEN];
+extern const uint64_t xpsb_raster_vmask[XPSB_RAS_LIST_LEN];
+extern const struct xpsb_reloc xpsb_ta_relocs[XPSB_NUM_TA_RELOCS];
+extern const struct xpsb_reloc xpsb_raster_relocs[XPSB_NUM_RAS_RELOCS];
+
+#endif /* _XPSB_FRAME_H_ */
