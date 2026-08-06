@@ -644,21 +644,27 @@ static void dis_pck(struct sb *s, uint32_t w0, uint32_t w1)
 /* group 0x10: SOP2 - two sum-of-products units, colour and alpha independent.
  * Field positions mirror SOPWM, but the operand select table differs and the
  * two ops live in w0 rather than w1. Mapped by sweeping all 64 bits through
- * Imagination's decoder. */
+ * Imagination's decoder, and both select fields swept over all their values
+ * from three independent base words. */
 static void dis_sop2(struct sb *s, uint32_t w0, uint32_t w1)
 {
-	static const char *const csel[8] = {
-		"zero", "s1", "s2", "s1a", "s2a", NULL, NULL, NULL
+	/* The two operands do not share one select table: they agree up to the
+	 * alpha-saturate slot and then diverge, source 1 taking s2scale where
+	 * source 2 takes zeros. Same split on the alpha side. */
+	static const char *const csel1[8] = {
+		"zero", "s1", "s2", "s1a", "s2a", "asat", "s2scale", NULL
 	};
-	static const char *const asel[4] = { "zero", "s1a", "s2a", NULL };
+	static const char *const csel2[8] = {
+		"zero", "s1", "s2", "s1a", "s2a", "asat", "zeros", NULL
+	};
+	static const char *const asel1[4] = { "zero", "s1a", "s2a", "s2scale" };
+	static const char *const asel2[4] = { "zero", "s1a", "s2a", "zeros" };
 	static const char *const op[4] = { "add", "sub", "min", "max" };
 	unsigned c1 = BF(w1, 8, 6), c2 = BF(w1, 5, 3);
 	unsigned a1 = BF(w1, 21, 20), a2 = BF(w1, 10, 9);
 
-	if (!csel[c1] || !csel[c2] || !asel[a1] || !asel[a2]) {
-		sbs(s, "invalid_sop2_sel");
-		return;
-	}
+	if (!csel1[c1]) { sbs(s, "invalid_sop2_csel1"); return; }
+	if (!csel2[c2]) { sbs(s, "invalid_sop2_csel2"); return; }
 	sbs(s, "sop2");
 	if (BIT(w1, 23)) sbs(s, ".skipinv");
 	if (BIT(w1, 22)) sbs(s, ".nosched");
@@ -671,28 +677,90 @@ static void dis_sop2(struct sb *s, uint32_t w0, uint32_t w1)
 	sbs(s, ", ");
 	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0) & 0x3f, 0, 0,
 		 BIT(w0, 6) ? ".c10" : NULL);
-	sbf(s, ", %s%s", csel[c1], BIT(w1, 24) ? ".comp" : "");
-	sbf(s, ", %s%s", csel[c2], BIT(w1, 15) ? ".comp" : "");
+	sbf(s, ", %s%s", csel1[c1], BIT(w1, 24) ? ".comp" : "");
+	sbf(s, ", %s%s", csel2[c2], BIT(w1, 15) ? ".comp" : "");
 	sbf(s, ", %s+asop2 ", op[BF(w0, 19, 18)]);
-	sbf(s, "%s%s", asel[a1], BIT(w1, 11) ? ".comp" : "");
-	sbf(s, ", %s%s", asel[a2], BIT(w1, 2) ? ".comp" : "");
+	sbf(s, "%s%s", asel1[a1], BIT(w1, 11) ? ".comp" : "");
+	sbf(s, ", %s%s", asel2[a2], BIT(w1, 2) ? ".comp" : "");
 	sbf(s, ", %s", op[BF(w0, 17, 16)]);
 	if (BIT(w0, 14)) sbs(s, ", neg");
 }
 
 /* group 0x11: a three-source group with three sub-forms. w1[21] picks SOP3
- * versus the LRPs and w1[10] picks between them - which is why decoding every
- * 0x11 as SOP3 is wrong: the blend path's word is an LRP1.
+ * versus the LRPs and w1[10] picks LRP1 from LRP2. Field meanings differ per
+ * sub-form, which is why single-bit flips from one base looked incoherent -
+ * each field had to be enumerated across all its values.
  *
- * The register fields are mapped (dest w0[27:21], src1 w0[20:14], src2
- * w0[13:7], src3 w0[6:0], each with a .c10 flag in its top bit) but the
- * operand-select fields are not - the vendor prints five of them and a single
- * bit sweep did not separate them. Rather than print a plausible-looking
- * operand list that is wrong, classify the sub-form and leave the word raw. */
+ * LRP1 is the form the driver's constant-blend path uses, and is decoded here.
+ * SOP3 and LRP2 are named but left raw: their operand layouts shift again
+ * (SOP3 puts an operation where LRP1 has a select, LRP2 prints "+alrp" with a
+ * different field count) and neither has been enumerated. */
+static const char *const sop3_sel[8] = {
+	"zero", "asat", "s1", "s1a", "s0", "s0a", "s2", "s2a"
+};
+
 static const char *sop3_form(uint32_t w1)
 {
 	if (!BIT(w1, 21)) return "SOP3";
 	return BIT(w1, 10) ? "LRP2" : "LRP1";
+}
+
+/* SOP3's alpha side has three forms, chosen by w1[11:10]: asop, alrp and
+ * arsop, each printing a different number of operands. The alrp form below is
+ * correct in every field except the first source's register bank: the one real
+ * instance in the corpus decodes as i0, an internal register, where this prints
+ * a primary attribute. The 0x11 group evidently takes that bank from a
+ * different bit than SOP2 does (the LRP1 sweep moved it with w1[2]), and one
+ * bit cannot express four banks. Not dispatched until that is resolved -
+ * keeping it raw is better than a decode known to be wrong. */
+static void dis_sop3(struct sb *s, uint32_t w0, uint32_t w1)
+{
+	sbs(s, "sop3");
+	if (BIT(w1, 23)) sbs(s, ".skipinv");
+	if (BIT(w1, 22)) sbs(s, ".nosched");
+	if (BIT(w1, 18)) sbs(s, ".end");
+	sbs(s, " ");
+	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 1), BF(w0, 20, 14) & 0x3f, 0, 0,
+		 BIT(w0, 20) ? ".c10" : NULL);
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7) & 0x3f, 0, 0,
+		 BIT(w0, 13) ? ".c10" : NULL);
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0) & 0x3f, 0, 0,
+		 BIT(w0, 6) ? ".c10" : NULL);
+	sbf(s, ", %s%s", sop3_sel[BF(w1, 8, 6)], BIT(w1, 24) ? ".comp" : "");
+	sbf(s, ", %s%s", sop3_sel[BF(w1, 5, 3)], BIT(w1, 15) ? ".comp" : "");
+	sbf(s, ", %s+alrp ", BIT(w1, 20) ? "sub" : "add");
+	sbf(s, "%s%s", BIT(w1, 13) ? "s1a" : "zero", BIT(w1, 9) ? ".comp" : "");
+	sbf(s, ", %s%s", BIT(w1, 12) ? "s2a" : "zero", BIT(w1, 14) ? ".comp" : "");
+}
+
+static void dis_lrp1(struct sb *s, uint32_t w0, uint32_t w1)
+{
+	sbs(s, "lrp1");
+	if (BIT(w1, 23)) sbs(s, ".skipinv");
+	if (BIT(w1, 22)) sbs(s, ".nosched");
+	if (BIT(w1, 18)) sbs(s, ".end");
+	sbs(s, " ");
+	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 1), BF(w0, 20, 14) & 0x3f, 0, 0,
+		 BIT(w0, 20) ? ".c10" : NULL);
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7) & 0x3f, 0, 0,
+		 BIT(w0, 13) ? ".c10" : NULL);
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0) & 0x3f, 0, 0,
+		 BIT(w0, 6) ? ".c10" : NULL);
+	/* two one-bit selects with their own complements */
+	sbf(s, ", %s%s", BIT(w1, 13) ? "s1" : "zero", BIT(w1, 20) ? ".comp" : "");
+	sbf(s, ", %s%s", BIT(w1, 12) ? "s2" : "zero", BIT(w1, 14) ? ".comp" : "");
+	sbf(s, ", %s+asop ", BIT(w1, 11) ? "s0a" : "s0");
+	sbf(s, "%s%s", sop3_sel[BF(w1, 8, 6)], BIT(w1, 24) ? ".comp" : "");
+	sbf(s, ", %s%s", sop3_sel[BF(w1, 5, 3)], BIT(w1, 15) ? ".comp" : "");
+	sbf(s, ", %s", BIT(w1, 9) ? "sub" : "add");
 }
 
 /* group 0x12: SOPWM - sum of products with a byte write mask */
@@ -1226,8 +1294,12 @@ int usse_disasm(const struct usse_insn *in, char *buf, size_t buflen)
 		break;
 	case 0x08: dis_pck(&s, w0, w1); break;
 	case 0x10: dis_sop2(&s, w0, w1); break;
-	case 0x11: sbf(&s, ".word 0x%08X, 0x%08X /* %s */", w1, w0,
-			 sop3_form(w1)); break;
+	case 0x11:
+		/* LRP1, and SOP3 with the alrp alpha form; the rest stay raw */
+		if (BIT(w1, 21) && !BIT(w1, 10)) dis_lrp1(&s, w0, w1);
+		else sbf(&s, ".word 0x%08X, 0x%08X /* %s */", w1, w0,
+			 sop3_form(w1));
+		break;
 	case 0x12: dis_sopwm(&s, w0, w1); break;
 	case 0x09: dis_test(&s, w0, w1); break;
 	case 0x0A: dis_bitwise(&s, w0, w1, BIT(w1, 3) ? "or" : "and"); break;

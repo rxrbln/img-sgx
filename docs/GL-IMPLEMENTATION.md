@@ -837,6 +837,32 @@ SOP2 uses a **different CSEL enum** from the other two forms: `0 ZERO, 1 SRC1.rg
 2 SRC2.rgb, 3 SRC1.a, 4 SRC2.a, 5 min(SRC1.a, 1-SRC2.a)`. Under the register swap
 the SRC1/SRC2 roles exchange and the driver rewrites the codes to match.
 
+**The select fields reach past the six codes GL exercises, and the two slots are
+not one table.** All four fields swept over every value through Imagination's own
+Series5 decoder (`tools/usse-disasm.so`, SGX535 rev 121) from three independent
+base words:
+
+```
+CSEL1 hi[8:6]    0 zero  1 s1  2 s2  3 s1a  4 s2a  5 asat  6 s2scale  7 invalid
+CSEL2 hi[5:3]    0 zero  1 s1  2 s2  3 s1a  4 s2a  5 asat  6 zeros    7 invalid
+ASEL1 hi[21:20]  0 zero  1 s1a  2 s2a  3 s2scale
+ASEL2 hi[10:9]   0 zero  1 s1a  2 s2a  3 zeros
+```
+
+Code 5 is the decoder's own `asat`, which confirms the alpha-saturate reading
+above by name; its formula is still only the capture-derived inference. The two
+slots agree up to code 5 and diverge at the top code, and ASEL's code 3 splits
+the same way — so ASEL is a full 2-bit select, not the three-value field the
+paragraph above describes. Codes 6 and ASEL code 3 have never appeared in any
+captured driver output, GL or X Render, so only their names are established, not
+their arithmetic.
+
+X Render exercises code 5 exactly once: `PictOpSaturate`'s blend word in
+`Xpsb.so` is `lo 0xd0000000, hi 0x80868945`, which is `CSEL1 = asat` against
+`CSEL2 = zero` complemented, i.e. `Fs = asat, Fd = 1` — the Render definition
+`Fs = min(1, (1-Ad)/As), Fd = 1`. With the tables above, `tools/isa-usse/usse-dis`
+decodes all fourteen of Xpsb.so's blend words identically to the vendor decoder.
+
 SOP3 has yet another alpha layout: `ASEL1 = hi[13:12]` (`0 ZERO, 1 CONSTANT,
 2 SRC1.a, 3 SRC2.a`), `AMOD1 = hi[14]`, and **no alpha factor-2 field** — the alpha
 destination factor implicitly reuses CSEL2/CMOD2's alpha channel.
@@ -1191,10 +1217,29 @@ operands are now fully described. **SOP2 is implemented in `isa-usse`** and
 reproduces the vendor decoder's text exactly on every corpus instance, taking the
 SGX535 compiler corpus from 311/313 to 312/313.
 
-The 0x11 group is named but not decoded. Its register fields are mapped, but the
-vendor prints five operand-select fields that a single-bit sweep did not
-separate, so `usse-dis` classifies the sub-form and leaves the word raw rather
-than emit an operand list that looks right and is not.
+**The 0x11 group needed a multi-bit sweep**, because its field *meanings* change
+between sub-forms — single-bit flips from one base read as noise. Enumerating each
+candidate field across all its values gives a shared 8-entry select table,
+`{zero, asat, s1, s1a, s0, s0a, s2, s2a}`, and these layouts:
+
+```
+LRP1   w1[13] A select {zero,s1}   w1[20] its complement
+       w1[12] B select {zero,s2}   w1[14] its complement
+       w1[11] C select {s0,s0a}    w1[9]  op add/sub
+       w1[8:6] D via the table     w1[24] its complement
+       w1[5:3] E via the table     w1[15] its complement
+
+SOP3   w1[8:6]/w1[24]  A           w1[5:3]/w1[15]  B
+       w1[20] colour op add/sub
+       w1[11:10] alpha form: 0 asop, 1 alrp, 2 arsop, 3 alrp+neg
+       alrp form: w1[13] {zero,s1a} comp w1[9]; w1[12] {zero,s2a} comp w1[14]
+```
+
+**LRP1 is implemented and matches the vendor decoder on all 34 enumerated
+variants.** SOP3 is left raw despite being enumerated, because it is one field
+short: its first source decodes as an *internal* register where the SOP2 bank
+field would say primary attribute, so the group takes that bank from a different
+bit. Shipping a decode wrong on the only real instance would be worse than none.
 
 ### The vertex data master — **the mechanism is visible**
 
@@ -1619,8 +1664,9 @@ Remaining work — all residual, none blocking:
   table, but no GL path on this stack selects them.
 - **The 3-instruction constant-as-alpha-destination blend fallback**, and SOPWM
   select codes 4/5 (unreachable — constants always force the 0x11 group).
-- **The 0x11 group's operand selects** (SOP3 / LRP1 / LRP2). Registers and
-  sub-form are decoded; the five select fields need a multi-bit sweep.
+- **The 0x11 group's first-source bank field.** LRP1 is decoded and verified;
+  SOP3's operand selects are enumerated but its source-1 bank is not, and LRP2
+  is unenumerated.
 - **Whether the viewport group is consumed by any path at all** — it is inert for
   the emit path (tested), so its purpose is unaccounted for.
 - **Multiple colour attachments and texture arrays.**
