@@ -361,9 +361,12 @@ via `GL_TEXTURE_MAX_LEVEL` and chain lengths from 8x8 to 256x256;
 **Word 1 — format and size. Two layouts, selected by the filter:**
 
 ```
-non-mipmapped   bits[30:29] = 0b11   fmt<<26   (W-1) << 12 | (H-1)
-mipmapped       bits[30:29] = 0b00   fmt<<26   log2(W) << 16 | log2(H)
+non-mipmapped   bits[31:29] = 0b110   fmt<<24   (W-1) << 12 | (H-1)
+mipmapped       bits[31:29] = 0b000   fmt<<24   log2(W) << 16 | log2(H)
 ```
+
+The target class is three bits and the format field five, not two and three — see
+"Texture targets" below, which supersedes the field widths given here.
 
 **Correction:** the non-mip form is `(W-1) << 12 | (H-1)` — **width first**, not
 height first as recorded earlier. Every previous sample was square so the two were
@@ -375,7 +378,7 @@ same `(w-1)<<12 | (h-1)` order.
 **Mipmapped surfaces are twiddled; non-mipmapped are linear.** Reconstructing the
 mipmapped level 0 with a Morton/Z-order interleave of x and y gives **0/4096 texel
 mismatches**, against 2048/4096 for a linear read. This co-varies exactly with the
-`bits[30:29]` and size-encoding switch, so the stock driver couples twiddling to
+target-class and size-encoding switch, so the stock driver couples twiddling to
 mipmapping and the two could not be separated.
 
 **Mip levels need no extra relocations.** There is exactly one address, at
@@ -411,7 +414,7 @@ despite two units being enabled — use `GL_MODULATE`. And the render-state bloc
 carries derived counts: `marker+0x3C` high byte is floats-per-vertex,
 `marker+0x18` low byte is 1 + sampled units.
 
-### Texture targets — `bits[30:29]` is a target/mode field
+### Texture targets — `bits[31:29]` is a target/mode field
 
 Swept to eight units and across every target this GL exposes:
 
@@ -531,10 +534,14 @@ reproduced — a 128 KB scan across four buffers found no byte tracking that val
 The unit-count-dependent state that *was* located is the vertex stride word and
 `bo5+0x50` holding `ceil(vertex_dwords/4)`.
 
-Not determined: the log2 field widths (only 3..8 observed), whether `bits[30:29]` is
-one field or two, any pitch field for linear textures, LOD bias/min-LOD, the
+Since resolved by the format and target sweeps above: `bits[31:29]` is a 3-bit
+target class over a 5-bit format field at `[28:24]`, and there is **no pitch
+field** — stride is implicit at `ALIGN(next_pow2(W), 32)` texels.
+
+Not determined: the log2 field widths (only 3..8 observed), LOD bias/min-LOD, the
 address-list control word bits that make unit 0 differ positionally, the `0x00000020`
-header dword, and the rectangle path's control words.
+header dword, the mipmapped form's bit-12 subfield (0 in every capture), and the
+rectangle path's control words.
 
 ### Render-state block — depth, stencil, cull **decoded**
 
