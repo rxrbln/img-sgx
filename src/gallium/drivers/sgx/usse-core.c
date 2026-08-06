@@ -641,6 +641,60 @@ static void dis_pck(struct sb *s, uint32_t w0, uint32_t w1)
 	sbs(s, ", nearest");
 }
 
+/* group 0x10: SOP2 - two sum-of-products units, colour and alpha independent.
+ * Field positions mirror SOPWM, but the operand select table differs and the
+ * two ops live in w0 rather than w1. Mapped by sweeping all 64 bits through
+ * Imagination's decoder. */
+static void dis_sop2(struct sb *s, uint32_t w0, uint32_t w1)
+{
+	static const char *const csel[8] = {
+		"zero", "s1", "s2", "s1a", "s2a", NULL, NULL, NULL
+	};
+	static const char *const asel[4] = { "zero", "s1a", "s2a", NULL };
+	static const char *const op[4] = { "add", "sub", "min", "max" };
+	unsigned c1 = BF(w1, 8, 6), c2 = BF(w1, 5, 3);
+	unsigned a1 = BF(w1, 21, 20), a2 = BF(w1, 10, 9);
+
+	if (!csel[c1] || !csel[c2] || !asel[a1] || !asel[a2]) {
+		sbs(s, "invalid_sop2_sel");
+		return;
+	}
+	sbs(s, "sop2");
+	if (BIT(w1, 23)) sbs(s, ".skipinv");
+	if (BIT(w1, 22)) sbs(s, ".nosched");
+	if (BIT(w1, 18)) sbs(s, ".end");
+	sbs(s, " ");
+	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7) & 0x3f, 0, 0,
+		 BIT(w0, 13) ? ".c10" : NULL);
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0) & 0x3f, 0, 0,
+		 BIT(w0, 6) ? ".c10" : NULL);
+	sbf(s, ", %s%s", csel[c1], BIT(w1, 24) ? ".comp" : "");
+	sbf(s, ", %s%s", csel[c2], BIT(w1, 15) ? ".comp" : "");
+	sbf(s, ", %s+asop2 ", op[BF(w0, 19, 18)]);
+	sbf(s, "%s%s", asel[a1], BIT(w1, 11) ? ".comp" : "");
+	sbf(s, ", %s%s", asel[a2], BIT(w1, 2) ? ".comp" : "");
+	sbf(s, ", %s", op[BF(w0, 17, 16)]);
+	if (BIT(w0, 14)) sbs(s, ", neg");
+}
+
+/* group 0x11: a three-source group with three sub-forms. w1[21] picks SOP3
+ * versus the LRPs and w1[10] picks between them - which is why decoding every
+ * 0x11 as SOP3 is wrong: the blend path's word is an LRP1.
+ *
+ * The register fields are mapped (dest w0[27:21], src1 w0[20:14], src2
+ * w0[13:7], src3 w0[6:0], each with a .c10 flag in its top bit) but the
+ * operand-select fields are not - the vendor prints five of them and a single
+ * bit sweep did not separate them. Rather than print a plausible-looking
+ * operand list that is wrong, classify the sub-form and leave the word raw. */
+static const char *sop3_form(uint32_t w1)
+{
+	if (!BIT(w1, 21)) return "SOP3";
+	return BIT(w1, 10) ? "LRP2" : "LRP1";
+}
+
 /* group 0x12: SOPWM - sum of products with a byte write mask */
 static void dis_sopwm(struct sb *s, uint32_t w0, uint32_t w1)
 {
@@ -1171,6 +1225,9 @@ int usse_disasm(const struct usse_insn *in, char *buf, size_t buflen)
 		else dis_fmad16(&s, w0, w1);
 		break;
 	case 0x08: dis_pck(&s, w0, w1); break;
+	case 0x10: dis_sop2(&s, w0, w1); break;
+	case 0x11: sbf(&s, ".word 0x%08X, 0x%08X /* %s */", w1, w0,
+			 sop3_form(w1)); break;
 	case 0x12: dis_sopwm(&s, w0, w1); break;
 	case 0x09: dis_test(&s, w0, w1); break;
 	case 0x0A: dis_bitwise(&s, w0, w1, BIT(w1, 3) ? "or" : "and"); break;

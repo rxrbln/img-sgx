@@ -19,7 +19,7 @@ Companion documents: `BINARY-STACK-INVENTORY.md` (what is proprietary),
 | Draw blocks, index buffers, primitive assembly | **complete** |
 | Vertex format | **complete** |
 | Texture size, format, filter, wrap | **complete** |
-| Depth test, depth write, stencil (all funcs and ops) | **complete** |
+| Depth test, depth write, stencil (all funcs and ops) | **complete**, and enabled in our own renderers |
 | Face culling | enable + face-select known |
 | Blending: enable, factors, equations | **complete** (equation is in the shader) |
 | Scissor | **complete** |
@@ -48,6 +48,16 @@ DRI driver — libc and the kernel only:
 - **`test/drmgears.c`** — the glxgears scene: three gears at glxgears' own
   parameters, positions, rotation rates and colours, **720 triangles per frame**,
   Gouraud shaded, animating on screen.
+- **`test/drmcube.c`** — a spinning cube with a different texture on each of six
+  faces, from a single sampler via a 64x384 atlas.
+
+Both generate every buffer — parameter heap, rastgeom, command streams, draw
+records — with **nothing replayed**, take a render size with `-s`, and present
+natively to the panel with `-fb`. Verified at 128, 256, 512 and 640.
+
+`test/probe/` holds four small diagnostics: `drmmaps` (DRM map table),
+`sarea` (scanout buffer ID), `boref` (reference a BO by ID) and `fbscan`
+(locate a colour in the scanout, bypassing X).
 
 And a compiler, `tools/usse-cc/`, that turns GLSL ES 1.00 into SGX535 machine
 code — every emitted word decoding under Imagination's own disassembler.
@@ -1131,42 +1141,215 @@ capable of vertex work, and a GLES 2.0 implementation must do it there. But it
 means captures provide **no oracle for generated vertex shaders** — only the
 fragment path can be validated against the binary driver.
 
-### The captured frame has no depth attachment
+### SOP2 and SOP3 operand encoding — **decoded**
 
-Worth stating plainly, because it changes what a replayed frame can render.
-Checked two independent ways:
+Both were previously opcode-only in `isa-usse`. A single bit-flip sweep of all 64
+bits through Imagination's decoder maps each field; the blend-level decode in
+section 3 is the same instruction seen from the GL side.
 
-- **No relocation writes the depth register block.** Registers `0x484`-`0x490`
-  correspond to relocation `where` 0x121-0x124; the table has none. That is exactly
-  the documented signature of "no depth attachment" — the five registers are written
-  as literal 0 and their relocations vanish.
-- **The per-draw ISP word says so.** The main draw's state stream sits at heap
-  `0x451c` (14 dwords, presence mask `0x00004f41`), and its bit-0 group is
-  `0x01d00000`: depth compare func `[24:22]` = 7 = `GL_ALWAYS`, depth
-  write-disable `[20]` = 1.
+**SOP2** (`word1[31:27]` = 0x10):
 
-So the hardware cannot resolve visibility for a replayed frame: the last triangle
-drawn wins. Confirmed against a software reference that replicates the geometry,
-transform and lighting exactly — `test/gears-reference.py`:
+```
+[5:0]    src2 register     [6]      src2 .c10 format
+[12:7]   src1 register     [13]     src1 .c10
+[14]     negate result     [15]     asop2 operand-1 complement
+[17:16]  AOP   0 add 1 sub 2 min    [19:18]  COP, same encoding
+[20]     colour operand complement
+[26:21]  destination reg   [27]     dest .c10
+[29:28]  src2 bank (pa/sa/r)        [31:30]  src1 bank
+[32]     dest indexed (r[il + #n])  [33]     dest bank
+[37:34]  alpha src2 select: zero, s1, s2, s2a
+[40:38]  colour src1 select: s1, s2, s2a
+[42:41]  asop2 src2 select: s1a, s2a   [43] its complement
+[46:44]  repeat count      [47]     colour src2 complement
+[49:48]  immediate operands
+[50]     .end              [51]     dest is an internal register
+[53:52]  asop2 src1 select [54]     .nosched
+[55]     skipinv           [56]     colour src1 complement
+[58:57]  predicate
+```
 
-| hardware frame | model | exact pixels |
+**Opcode 0x11 is a group, not one instruction.** Bits 53 and 42 select between
+`SOP3`, `LRP1` and `LRP2` — the golden word `0x89A41005A0020001`, which section 3
+calls the constant-blend form, actually disassembles as `lrp1`. Its layout is the
+three-source variant:
+
+```
+[5:0] src3   [6] .c10      [12:7] src2  [13] .c10    [19:14] src1  [20] .c10
+[26:21] dest [27] .c10     [29:28] src3 bank  [31:30] src2 bank  [34] src1 bank
+[32] dest bank  [33] dest indexed
+[37:35] select: zero, asat, s1, s0     [40:38] second select, with complement
+[41] add/sub    [42] LRP1 <-> LRP2     [53] LRP1 <-> SOP3
+[43] s0 -> s0a  [45:44] further selects  [46][47][52][56] complements
+[49:48] immediates  [50] .end  [51] dest in the constant bank
+[54] .nosched   [55] skipinv  [58:57] predicate
+```
+
+That closes the gap that stopped the compiler emitting the fixed-function fragment
+path: `SOP2`/`SOPWM` are the texture-combine and blend instructions, and their
+operands are now fully described. **SOP2 is implemented in `isa-usse`** and
+reproduces the vendor decoder's text exactly on every corpus instance, taking the
+SGX535 compiler corpus from 311/313 to 312/313.
+
+The 0x11 group is named but not decoded. Its register fields are mapped, but the
+vendor prints five operand-select fields that a single-bit sweep did not
+separate, so `usse-dis` classifies the sub-form and leaves the word raw rather
+than emit an operand list that looks right and is not.
+
+### The vertex data master — **the mechanism is visible**
+
+Relocations declare which data master each USE task belongs to (`arg1`, validated
+by the kernel as `_PSB_CUC_DM_VERTEX 0` / `_PSB_CUC_DM_PIXEL 1`). Splitting the
+tables by it partitions the sixteen programs exactly:
+
+| data master | USE offsets | what they are |
 | --- | --- | --- |
-| unsorted | no-depth-test render | **99.3%** |
-| unsorted | correct depth-tested render | 89.5% |
-| painter-sorted | correct depth-tested render | **99.2%** |
+| VERTEX (0) | 0x80, 0xa0, 0xe0, 0x140, 0x160, 0x180, 0x1a0 | the `emitst` / `emitvtx` family |
+| PIXEL (1) | 0x0, 0x20, 0x40, 0x60, 0xc0, 0x100 | pixel emit, ptoff, clear, fragment |
 
-The first row is the diagnosis and the last is the fix. `drmgears` now sorts
-triangles back to front on the CPU each frame.
+So the vertex path is not missing — it is the same USSE, launched by a different
+data master, and the driver's vertex programs are `mov.skipinv.repeatN o0, pa0`
+followed by `emitvtx` or `emitst #N`. The PDS DMAs raw attributes into primary
+attributes (the burst/repeat descriptor in section 2), the program moves them to
+output registers, and the emit hands them to the tile accelerator.
 
-**Back-face culling is worse than sorting here** — 96.5% against 99.8% in the model,
-because the gear quads are not consistently wound, so culling discards real front
-faces. Sorting does not care about winding. This is a good example of a plausible
-fix that measurement rejects: the speckled artefact looks like a culling problem,
-and culling makes it worse.
+A real vertex shader replaces the `mov` with arbitrary code writing `o0..oN`
+before the same emit. What is **not** established is the contract for those output
+dwords:
 
-A driver targeting real GL must of course attach a depth buffer and enable the
-test; the registers and the ISP field are decoded above. The point here is narrower
-— a frame *replayed* from this capture has no depth buffer to test against.
+- The driver writes **screen-space** positions into the vertex buffer and its
+  programs copy them through unchanged, so the TA is receiving post-viewport
+  coordinates in the 11-dword layout of section 2.
+- Yet the per-draw state also carries a **real viewport transform** (bit 8:
+  `x + w/2, w/2, h/2 - y, -h/2, (n+f)/2, (f-n)/2`), which at 128x128 reads
+  `64, 64, 64, -64, 0.5, 0.5` rather than identity.
+
+**Settled on hardware: the viewport group is inert on this path.** Perturbing it in
+the live state stream and re-rendering gives byte-identical output every time:
+
+| viewport change | result |
+| --- | --- |
+| scale x0.5, x2.0, x0.05 | identical |
+| bias +40, +400 | identical |
+| scale negated | identical |
+
+With a control to prove the stream is actually consumed: changing the **depth**
+word in that same state stream at `0x451c` does change the image. So the stream is
+live and the viewport group within it simply does not affect rendering — not as a
+transform and not, at these magnitudes, as a clip rectangle.
+
+The vertex data reaching the tile accelerator is therefore taken **in screen
+space**, exactly as the driver writes it. For a GLES 2.0 implementation that means
+a vertex shader must emit screen-space coordinates, folding the viewport into the
+projection matrix — which is what a driver would do anyway, and it explains why the
+binary driver's own vertex programs are pure `mov` + `emit` with the transform
+already done.
+
+What this test does not cover: whether the viewport group is consumed by a path
+these captures never take — a computing vertex program, or clipping with geometry
+pushed well outside the frustum. It is inert for the emit path, which is the path
+that matters for the contract.
+
+### Depth is attached but the test is disabled
+
+**Correction to an earlier claim in this document.** It previously said the
+captured frame has *no depth attachment*, on the grounds that no relocation
+writes the depth register block. That was wrong: I searched the **TA**
+relocation table for a `where` that lives in the **raster** stream. The raster
+stream does write them, and with real values:
+
+```
+0x0480 = 0x004507d0   bits[23:16] = 0x45 = D24S8, bits[15:0] = (w-3) << 4
+0x0484 = 0x0488 = 0x048c = 0x0490 = 0x004da000   buffer 6, 128*128*4
+```
+
+So a depth buffer **is** bound. What actually disables depth testing is the
+per-draw ISP word at heap `0x4520`, `0x01d00000`: compare func `[24:22]` = 7 =
+`GL_ALWAYS` with depth write-disable `[20]` = 1. GL's own default is depth
+testing off, and the capture was made from a program that never enabled it.
+
+**Enabling it is one field.** Setting `[24:22]` to 3 (`GL_LEQUAL`, the GL enum
+minus `GL_NEVER`) and clearing the write-disable turns hardware depth testing
+on, and the clear draw — which keeps `ALWAYS` with writes enabled — initialises
+the buffer each frame. Measured against the software reference:
+
+| | exact pixels |
+| --- | --- |
+| hardware depth test | **99.3%** |
+| CPU painter sort | 99.2% |
+| neither | 90.0% |
+
+Confirmed across frames: hardware and sort agree to 99.8-99.9% at frames 30 and
+90, so the buffer really is being cleared per frame rather than accumulating.
+The remaining 0.7% is the fill-rule difference between a naive software
+rasteriser and real hardware, the same floor seen elsewhere.
+
+`drmgears` now uses the hardware test and only sorts under `-nd`. For
+`drmcube` the result is bit-identical either way, since back-face culling is
+already exact for a convex solid.
+
+### Presenting to the panel — **working**
+
+The raster pass writes its result into a buffer the X server owns. A replayed
+frame cannot name it, so a private BO stands in and nothing reaches the screen.
+The real one is reachable without any X protocol:
+
+**`struct drm_psb_sarea` (psb_drm.h, GPL) publishes it.** `scanouts[n].buffer_id`
+is a DRM buffer object ID, with stride, width and height beside it, and the
+SAREA is an ordinary DRM SHM map. Referencing that object and putting it in the
+raster validate list in place of the substitute is the whole mechanism:
+
+```
+scanout 0: buffer_id 0xbb741404  1600x768  stride 6400  depth 24
+referenced: 4915200 bytes at gpu 0x80000000
+```
+
+**Neither DRI1 nor DRI2 can serve here**, which is worth recording because both
+look like the obvious route:
+
+- DRI1's `XF86DRIGetDeviceInfo` returns `frameBufferSize = 4096` and
+  `frameBufferStride = 4096` — the DDX source sets them literally, with the
+  comment "pass fake values". `drmmaps` confirms it live: the only
+  `_DRM_FRAME_BUFFER` map is 4096 bytes.
+- DRI2 is advertised only because X loads its generic module. Neither
+  `psb_drv.so` nor `Xpsb.so` registers a DRI2 screen or exports a single DRI2
+  symbol.
+
+**The blit's extent is a tile rectangle in the raster stream, not a heap field.**
+Registers `0x40c` and `0x410` carry the first and last destination tile, in
+16-pixel screen tiles:
+
+```
+0x40c = (x0 / 16) << 16 | (y0 / 16)
+0x410 = ((x0 + w - 1) / 16) << 16 | ((y0 + h - 1) / 16)
+```
+
+Confirmed by capturing the binary stack at two window sizes and diffing — only
+26 heap dwords and 8 command-stream dwords change, and the tile pair is among
+the latter. At 128x128 placed at (60,80) they read `0x00030005` / `0x000b000c`;
+at 256x256 placed at (14,98), `0x00000006` / `0x00100016`. Both are exactly the
+origin and opposite corner divided by 16. The window moved between runs, which
+is what let position and size be separated.
+
+The heap also carries the destination origin at dword `0x10002`
+(`(y << 12) | x`), the extent at `0x10003` (`(y+h-1) << 12 | (x+w-1)`) and the
+surface size at `0x10033` (the same `0x6C000000 | (w-1)<<12 | (h-1)` form as the
+texture and render-target descriptors) — but none of those bound the blit on
+their own.
+
+Verified by reading framebuffer memory directly with `test/probe/fbscan.c`:
+
+```
+drmcube  -fb -s 512   ->  x 60..571  y 80..591   (512x512)
+drmgears -fb -s 640   ->  x 60..699  y 80..719   (640x640)
+```
+
+**A measurement caveat worth repeating.** An earlier round of this appeared to
+show the blit landing 3/4 as wide as it should. That was an artifact of reading
+`xwd` output at 4 bytes per pixel when its header says `bits_per_pixel = 24` —
+real pixel *p* then appears at 3p/4. The value being printed was `bitmap_unit`
+(field 8), not `bits_per_pixel` (field 11). Reading the scanout directly avoids
+the class of error entirely, which is why `fbscan` exists.
 
 ### Shaders that emit no USSE code at all
 
@@ -1395,7 +1578,7 @@ Ordered by how much is missing, not by GL spec order.
 | Vertex data | **done** | arbitrary counts need the primitive encoding |
 | Textures | **done** | sampler + size/format words, mipmaps (twiddled, packed), up to 3 units verified |
 | Clear | **done** | via the LIMM clear shader |
-| Viewport / render size | partial | `0x410` known; other size-dependent state is constant-carried |
+| Viewport / render size | **complete** | 16 heap dwords + `0x410`; verified 128 to 640. The per-draw viewport group is inert on the emit path |
 | Depth / stencil | **done** | full register map, all funcs and ops swept, predictively validated |
 | Blending | **done** | enable in heap bit 25; factors/equation fully decoded in the pixel shader |
 | Primitive types, index buffers | **done** | 28-byte draw-block array + terminator; driver does all primitive assembly |
@@ -1435,7 +1618,11 @@ Remaining work — all residual, none blocking:
 - **Texture format codes 0x0d, 0x14-0x16, 0x1c-0x1d** — read from the driver's jump
   table, but no GL path on this stack selects them.
 - **The 3-instruction constant-as-alpha-destination blend fallback**, and SOPWM
-  select codes 4/5 (unreachable — constants always force SOP3).
+  select codes 4/5 (unreachable — constants always force the 0x11 group).
+- **The 0x11 group's operand selects** (SOP3 / LRP1 / LRP2). Registers and
+  sub-form are decoded; the five select fields need a multi-bit sweep.
+- **Whether the viewport group is consumed by any path at all** — it is inert for
+  the emit path (tested), so its purpose is unaccounted for.
 - **Multiple colour attachments and texture arrays.**
 
 None of these prevents writing a driver: every path a GL/GLES implementation
