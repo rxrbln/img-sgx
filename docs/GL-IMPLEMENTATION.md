@@ -1131,6 +1131,43 @@ capable of vertex work, and a GLES 2.0 implementation must do it there. But it
 means captures provide **no oracle for generated vertex shaders** — only the
 fragment path can be validated against the binary driver.
 
+### The captured frame has no depth attachment
+
+Worth stating plainly, because it changes what a replayed frame can render.
+Checked two independent ways:
+
+- **No relocation writes the depth register block.** Registers `0x484`-`0x490`
+  correspond to relocation `where` 0x121-0x124; the table has none. That is exactly
+  the documented signature of "no depth attachment" — the five registers are written
+  as literal 0 and their relocations vanish.
+- **The per-draw ISP word says so.** The main draw's state stream sits at heap
+  `0x451c` (14 dwords, presence mask `0x00004f41`), and its bit-0 group is
+  `0x01d00000`: depth compare func `[24:22]` = 7 = `GL_ALWAYS`, depth
+  write-disable `[20]` = 1.
+
+So the hardware cannot resolve visibility for a replayed frame: the last triangle
+drawn wins. Confirmed against a software reference that replicates the geometry,
+transform and lighting exactly — `test/gears-reference.py`:
+
+| hardware frame | model | exact pixels |
+| --- | --- | --- |
+| unsorted | no-depth-test render | **99.3%** |
+| unsorted | correct depth-tested render | 89.5% |
+| painter-sorted | correct depth-tested render | **99.2%** |
+
+The first row is the diagnosis and the last is the fix. `drmgears` now sorts
+triangles back to front on the CPU each frame.
+
+**Back-face culling is worse than sorting here** — 96.5% against 99.8% in the model,
+because the gear quads are not consistently wound, so culling discards real front
+faces. Sorting does not care about winding. This is a good example of a plausible
+fix that measurement rejects: the speckled artefact looks like a culling problem,
+and culling makes it worse.
+
+A driver targeting real GL must of course attach a depth buffer and enable the
+test; the registers and the ISP field are decoded above. The point here is narrower
+— a frame *replayed* from this capture has no depth buffer to test against.
+
 ### Shaders that emit no USSE code at all
 
 A fragment shader whose entire body is one texture fetch compiles to **zero USSE
