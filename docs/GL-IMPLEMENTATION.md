@@ -473,7 +473,8 @@ and both `COMPRESSED_*` to ARGB8888, RGB4 to RGB565, ALPHA16 to 8-bit). The clie
 
 **There is no pitch field.** Full 7.5 MB heap diffs across 96x64, 100x64, 101x64,
 128x64 and 100x32 differ in **only bytes 0x34c-0x34e** — inside `word1`. The width
-field holds the true `W-1`; stride is implicit, `ALIGN(next_pow2(W), 32)` texels.
+field holds the true `W-1`; stride is implicit, **`ALIGN(W, 32)` texels**
+(corrected — see `gl-re/textures.md` §6.1, settled on hardware).
 Mip levels are packed contiguously with no per-level padding: a 7-level 64x64 chain
 is exactly `5461 * bpp` rounded up to 4 KiB, and the descriptor carries no level
 offsets. The mipmapped form has a third subfield ORed in at bit 12 which was 0 in
@@ -546,7 +547,8 @@ The unit-count-dependent state that *was* located is the vertex stride word and
 
 Since resolved by the format and target sweeps above: `bits[31:29]` is a 3-bit
 target class over a 5-bit format field at `[28:24]`, and there is **no pitch
-field** — stride is implicit at `ALIGN(next_pow2(W), 32)` texels.
+field** — stride is implicit at **`ALIGN(W, 32)` texels** (corrected; the
+`next_pow2` form was wrong, see `gl-re/textures.md` §6.1).
 
 Not determined: the log2 field widths (only 3..8 observed), LOD bias/min-LOD, the
 address-list control word bits that make unit 0 differ positionally, the `0x00000020`
@@ -1645,7 +1647,7 @@ Ordered by how much is missing, not by GL spec order.
 | Multiple draw calls per frame | **done** | one 28-byte block per state break, +7 relocs each |
 | FBO / render-to-texture | **done** | RT descriptor at heap 0x000-0x003; FBO frame is a single submission |
 | PDS programs | **done** | full ISA decoded; disassembler written |
-| Multi-context, preemption | unknown | scheduler exists in `psb_schedule.c` |
+| Multi-context, preemption | **documented** | two hardware scene contexts (fixed in silicon), a free list with reuse and `SETUP_ONLY` fast path, and a high-priority raster queue. **There is no preemption of a running task** — see `gl-re/scene-management.md` §3 |
 
 ---
 
@@ -1671,17 +1673,30 @@ Remaining work — all residual, none blocking:
 - **Unexercised PDS instructions.** ~20 of the 29-word ISA are documented in the DDK
   header but never emitted by this driver, so they are decoded-but-unverified.
   The BRA target base and the `ds0`/`ds1` register-file size are likewise open.
-- **Texture pixel formats** beyond RGBA8888 / LUMINANCE8, and any linear-surface
-  pitch field.
+- **Texture pixel formats** — ten codes are now exercised on hardware
+  (`gl-re/textures.md` §10.1). The **linear-surface pitch field question is
+  closed: there is no pitch field**, the hardware derives the row stride as
+  `ALIGN(w,32)` from the width alone, demonstrated on hardware in
+  `gl-re/textures.md` §6.1. Still open: separating DXT3 from DXT5, which needs
+  an alpha-consuming fragment program.
 - **Presence-mask bits 13, 15 and 16-31** — unreachable through this driver at all
   (297 records, every advertised feature driven).
-- **Texture format codes 0x0d, 0x14-0x16, 0x1c-0x1d** — read from the driver's jump
-  table, but no GL path on this stack selects them.
+- ~~**Texture format codes 0x0d, 0x14-0x16, 0x1c-0x1d**~~ **driven on hardware.**
+  The format code is bits [28:24] of the texture state word; `drmquad -G <code>`
+  writes it raw. `0x0d` is confirmed byte-reversed 8888 (free `GL_BGRA` uploads),
+  and `0x1c`/`0x1d` are confirmed to do **YUV→RGB conversion in the texture
+  unit**. The DXT block decoder is confirmed real: `0x14` consumes 8-byte
+  blocks, `0x15`/`0x16` consume 16-byte blocks with the colour half second.
+  Separating DXT3 from DXT5 needs an alpha-consuming shader. See
+  `gl-re/textures.md` §10.1.
 - **The 3-instruction constant-as-alpha-destination blend fallback**, and SOPWM
   select codes 4/5 (unreachable — constants always force the 0x11 group).
-- **The 0x11 group's first-source bank field.** LRP1 is decoded and verified;
-  SOP3's operand selects are enumerated but its source-1 bank is not, and LRP2
-  is unenumerated.
+- ~~**The 0x11 group's first-source bank field.**~~ **CLOSED.** It is
+  `w0[31:30]`, encoding `r` / `o` / `pa` / `sa`, and it is the *same* field for
+  SOP2 (0x10), SOP3, LRP1, LRP2 and SOPWM (0x12) — one field closes five of the
+  fourteen "operands not modelled" opcodes. The three sub-forms of 0x11 are
+  picked by `w1[21]` and `w1[10]`. Full field map, bank tables and the probe
+  files in [`work/sop3probe/`](work/sop3probe/README.md).
 - **Whether the viewport group is consumed by any path at all** — it is inert for
   the emit path (tested), so its purpose is unaccounted for.
 - **Multiple colour attachments and texture arrays.**

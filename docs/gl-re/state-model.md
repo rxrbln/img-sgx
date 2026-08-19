@@ -305,7 +305,7 @@ function contains no assert are marked by job alone.
 | 6 | `0x2C852` | TEXTURE STENCIL COLOR | 0x200 | `psb_state_fragprog.c` `build_ckey()` (assert-proven) — 60-byte shader key |
 | 7 | `0x2C610` | COLOR | 0x02000200 | 16-byte **blend / logic-op / colour-mask / alpha-test** shader key |
 | 8 | `0x2DAAD` | 0 | 0x242 | `psb_state_vertex.c` `psb_calculate_vertex_format()` (assert-proven) |
-| 9 | `0x2D940` | PROGRAM LIGHT | 0x00100002 | PDS vertex-attribute program |
+| 9 | `0x2D940` | PROGRAM LIGHT | 0x00100002 | `psb_state_vertex.c` — the **primitive-pipeline** vertex format; ends in `clip_set_prim_vertex_format()`. *Not* a PDS program — see note below |
 | 10 | `0x2BFDF` | BUFFERS STENCIL POLYGON DEPTH COLOR | 0x08000204 | `psb_state_mteusse.c` (assert-proven) — **ISP: depth, stencil, polygon offset, object type** |
 | 11 | `0x2BC07` | BUFFERS POLYGON LIGHT | 0 | **cull / front face / shade model** |
 | 12 | `0x2BE59` | BUFFERS VIEWPORT | 0 | **hardware viewport transform (6 floats)** |
@@ -313,6 +313,17 @@ function contains no assert are marked by job alone.
 | 14 | `0x2CC10` | 0 | 0x200 | `_mesa_load_state_parameters` — fragment constants |
 | 15 | `0x2CCA3` | COLOR | 0x05460200 | **0x150-byte MTE state block** → `psb_scene_state.c` |
 | 16 | `0x2D1A8` | BUFFERS SCISSOR | 0 | **scissor rectangle** |
+
+> **Correction.** Row 9 previously read "PDS vertex-attribute program". That is
+> wrong: `0x2D940` builds the `VF_ATTRIB_*` map for the *CPU* primitive pipeline
+> (`clip_pipe_*`: clipping, two-sided lighting, unfilled polygons), appends the
+> cached hardware map with a `memcpy` at `0x2D9E2`, and hands the result to the
+> shipped `clip_set_prim_vertex_format()` at `0x2DA9D`. Assert strings in the
+> function are `psb_state_vertex.c` / `psb_calculate_vertex_format`, not
+> `psb_vs.c`. The real PDS vertex programs are built by `upload_vs_pds_primary`
+> (`0x40355`) and `upload_vs_pds_primary_hw` (`0x4252D`), both assert-proven to
+> `psb_vs.c`. Full account in
+> [`hw-tcl-vertex-format.md`](hw-tcl-vertex-format.md) §5.5.
 
 Every atom starts with `if (ctx[0x13bd8] != 0) return;` — the software-fallback
 mask, maintained by `psbFallback(ctx, bit, enable)` at `0x4814A`. Observed

@@ -514,7 +514,19 @@ hardware :  POS  EMIT_4F          @ 0    16
 So the hardware path *fetches* more per vertex (48 vs 44) and hands the MTE the
 same 44-byte post-shader vertex. **CONFIRMED** by construction; the 44-byte
 software figure is corroborated by the captures cited in `vertex-pipeline.md`
-§3.2, the 48-byte hardware figure is not corroborated by anything.
+§3.2.
+
+> **The 48-byte hardware figure is now corroborated on hardware too.** A textured
+> quad (`tri_unit -m quad`) captured both ways — see
+> [`../work/tcl-capture/`](../work/tcl-capture/README.md) — differs in the
+> parameter heap at `+0x003C0`:
+>
+> ```
+>   +0x003c0   software 0x0000002c (44)    hardware 0x00000030 (48)
+> ```
+>
+> exactly the `TEX0` `EMIT_3F` → `EMIT_4F` change predicted above, and nothing
+> else in the stride path moves. Both renders pass.
 
 ---
 

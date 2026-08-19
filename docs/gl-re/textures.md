@@ -854,8 +854,27 @@ appears **only in the linear region's per-level allocation stride** (0x3c4c7:
 `-0x24 = ALIGN(next_pow2(w), 32)`), which over-allocates but is never used as a
 row pitch. The capture note almost certainly inferred the rule from a BO size.
 The `ALIGN(w,32)` rule wins on three counts of direct evidence, including one
-assert string that spells it out in C. Settling test: upload a 96-wide texture
-with a distinguishable per-row pattern and check for horizontal shear.
+assert string that spells it out in C.
+
+> **Settled on hardware.** The proposed test was run, at width **72** rather
+> than 96 (72 discriminates identically — `ALIGN(72,32) = 96` against
+> `ALIGN(next_pow2(72),32) = 128` — and fits the 16384-byte texture BO at
+> 72x32). The same image was uploaded three times, laid out at three candidate
+> row strides, and rendered with `drmquad -D 72 -J 32 -I <file>`; each texel's
+> colour depends only on its row, so a wrong stride shears the bands. Counting
+> non-uniform rows over the quad's interior:
+>
+> | row stride uploaded | non-uniform interior rows |
+> | --- | --- |
+> | 72 texels (contiguous) | 42 / 64 |
+> | **96 texels = `ALIGN(72,32)`** | **0 / 64** |
+> | 128 texels = `ALIGN(next_pow2(72),32)` | 32 / 64 |
+>
+> The hardware reads **`ALIGN(w,32)`**. `GL-IMPLEMENTATION.md`'s
+> `ALIGN(next_pow2(W),32)` is wrong and has been corrected there. Since no pitch
+> was written anywhere in this test, it also confirms directly that **there is no
+> pitch field** — the hardware derives the stride from the width field alone.
+> Test data in `work/texfmt/lay{72,96,128}.bin`.
 
 ### 6.2 What is padded, and to what
 
@@ -1059,6 +1078,78 @@ second source; **med** = read out of the disassembly once; **low** = inference.
 | 0x1c | 2 | `Y U Y V` (YUY2 byte order) | `ycbcr_rev` | `GL_YCBCR_MESA` + `GL_UNSIGNED_SHORT_8_8_REV_MESA` | **high** (`Xpsb.so` `YUY2`) |
 | 0x1d | 2 | `U Y V Y` (UYVY byte order) | `ycbcr` | `GL_YCBCR_MESA` + `GL_UNSIGNED_SHORT_8_8_MESA` / `UNSIGNED_BYTE` | **high** (`Xpsb.so` `UYVY`) |
 | 0x01, 0x03, 0x06, 0x08, 0x0a, 0x0b, 0x0e-0x13, 0x17-0x1b, 0x1e, 0x1f | — | — | — | never emitted by either driver | **unknown** |
+
+### 10.1 Verified on hardware
+
+Every code in the table above was read out of the driver or `Xpsb.so`; none had
+been *executed*. They have now been driven directly on the reference machine.
+
+The format code lives in **bits [28:24]** of the texture state word at heap
+`+0x34C`: the word is `0x60000000 | (code << 24) | (W-1) << 12 | (H-1)`.
+`test/drmquad.c` gained a `-G <code>` option to write it raw
+(`work/drmquad-texfmt-override.patch`); `-G 0x0c` reproduces the default render
+byte for byte, which validates the field placement.
+
+Sampling the centre texel — the source texel is the dword `0xFF1414C8`, i.e.
+A=255 R=20 G=20 B=200 — gives:
+
+| code | centre RGB | reading |
+| --- | --- | --- |
+| `0x0c` | `20 20 200` | `0xAARRGGBB` — **argb8888 confirmed** |
+| `0x0d` | `200 20 20` | R and B exchanged — **`0xAABBGGRR` confirmed on hardware**, the code the table marked "not reachable from GL" |
+| `0x00` | `0 0 200` | one 8-bit channel; 200 = `0xC8`, the low byte of the little-endian dword — **single channel confirmed** |
+| `0x07` | `0 20 200` | two channels, `0xC8` and `0x14` — **al88 confirmed** |
+| `0x02` | `68 204 136` | 32-bit texel reinterpreted as two 16-bit texels, consistent with argb4444 |
+| `0x04` | `41 49 66` | consistent with argb1555 |
+| `0x05` | `16 154 66` | consistent with rgb565 |
+| `0x14` `0x15` `0x16` | `16 154 66` | all three identical, and identical to `0x05` |
+| `0x1c` | `200 20 255` | **YUV→RGB converted in the texture unit** — no RGB reading of the source dword produces this |
+| `0x1d` | `20 200 20` | likewise, and distinct from `0x1c`, matching the YUY2/UYVY byte-order difference |
+
+Three results are new:
+
+1. **`0x0d` works** and is exactly the byte-reversed 8888 the disassembly said
+   it was. An open driver can use it to accept `GL_BGRA` uploads without the
+   CPU swizzle `_mesa_texstore_argb8888` currently does.
+2. **`0x1c`/`0x1d` do YUV colour conversion in hardware.** Both produce values
+   unreachable by any RGB interpretation of the source bytes, and they differ
+   from each other. That is a free YUV sampler for a video path.
+3. **The DXT block decoder is real, and the block sizes are confirmed.** Feeding
+   uncompressed data made `0x14`-`0x16` look identical to `0x05`, but that was a
+   coincidence of the data. Two constructed blocks settle it — `-I` tiles raw
+   bytes over the texture buffer, and because every block is identical the
+   block-twiddle order does not matter.
+
+   *Is it decoding indices at all?* A DXT1 block with `color0` = red
+   (`0xF800`), `color1` = blue (`0x001F`) and **all indices = 1**
+   (`0x55555555`) must decode to `color1` everywhere, while the same bytes read
+   as rgb565 give red:
+
+   | code | result |
+   | --- | --- |
+   | `0x05` rgb565 | `255 0 0` — red, the first halfword |
+   | `0x14` `0x15` `0x16` | `0 0 255` — **blue: the indices were decoded** |
+
+   *8-byte or 16-byte blocks?* A 16-byte pattern whose first half decodes to
+   blue and whose second half is a green block (`color0` = `0x07E0`, indices 0):
+
+   | code | centre | image |
+   | --- | --- | --- |
+   | `0x14` | `0 0 255` blue — colour from bytes 0-7 | **8-byte blocks** |
+   | `0x15` | `0 255 0` green — colour from bytes 8-15 | **16-byte blocks** |
+   | `0x16` | `0 255 0` green | 16-byte blocks, image byte-identical to `0x15` |
+
+   So `0x14` is DXT1 (8-byte) and `0x15`/`0x16` are the 16-byte formats whose
+   colour half is the *second* eight bytes — exactly the DXT3/DXT5 layout.
+
+   `0x15` and `0x16` render byte-identically, which is expected: they differ
+   only in how the *alpha* half (bytes 0-7) is encoded, and this test's fragment
+   program does not sample alpha. **Separating DXT3 from DXT5 needs an alpha-
+   consuming shader** and is not determined here.
+
+   Test blocks: `work/texfmt/`.
+
+No format wedged the GPU; every run completed and the machine stayed healthy.
 
 Channel *semantics* are not in the descriptor: `GL_ALPHA`, `GL_LUMINANCE` and
 `GL_INTENSITY` all use code 0x00 and are told apart by the fragment program's

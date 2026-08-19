@@ -28,14 +28,14 @@ strings carry original source file names, line numbers and expression text.
 | Document | Covers | Status |
 | --- | --- | --- |
 | [`binary-map.md`](binary-map.md) | what is open Mesa 7.4 and what is the closed backend; entry chain; `dd_function_table`; `.rodata` inventory; relationship to `Xpsb.so` | the map to read first |
-| [`vertex-pipeline.md`](vertex-pipeline.md) | where a `glDrawArrays` goes; the software/hardware fork; vertex formats; primitives; index buffers; the draw record dword by dword | software path complete; **hardware path open** |
+| [`vertex-pipeline.md`](vertex-pipeline.md) | where a `glDrawArrays` goes; the software/hardware fork; vertex formats; primitives; index buffers; the draw record dword by dword | software path complete; hardware path now covered by the `hw-tcl-*` documents |
 | [`state-model.md`](state-model.md) | the atom list (there are no per-state callbacks); ISP/depth/stencil; blending; alpha test; rasterisation; the per-draw staging block | largely settled |
 | [`textures.md`](textures.md) | `psb_set_texctrl`; the format table; mipmap packing; cube/3D; twiddling; NPOT and stride; upload path; sampler limits | settled |
-| [`shader-compiler.md`](shader-compiler.md) | the two compilers in the binary; the pipeline; fixed-function generators; Mesa IR → UniFlex; the vertex program path; register allocation | fragment path settled; **vertex path open** |
+| [`shader-compiler.md`](shader-compiler.md) | the two compilers in the binary; the pipeline; fixed-function generators; Mesa IR → UniFlex; the vertex program path; register allocation | fragment path settled; vertex path settled by `hw-tcl-vertex-program.md` |
 | [`scene-management.md`](scene-management.md) | parameter buffer sizing and growth; scenes and hardware contexts; out-of-memory / partial render; the lockup path; fences; submission | settled |
 | [`hw-tcl-entry.md`](hw-tcl-entry.md) | the hardware TCL entry point `0x4626C` reversed: it is a private re-implementation of `clip_vb` that force-installs the `clip_noop` renderer over the `pbr_*` hardware renderer; callee inventory; where the hardware programming really happens | entry point settled; **atom 9 / `psb_vs.c` still open** |
 | [`hw-tcl-selection.md`](hw-tcl-selection.md) | when the hardware path is chosen: all eight stage-0 predicates decoded against a recompiled `mtypes.h`; the `g_A` latch; the absorbing software state | settled |
-| [`hw-tcl-enabling.md`](hw-tcl-enabling.md) | how to *turn the path on* — `MESA_TNL_PROG`, the `_Current`/`_TnlProgram` offsets proved by struct arithmetic, and what a capture should show | settled, capture pending |
+| [`hw-tcl-enabling.md`](hw-tcl-enabling.md) | how to *turn the path on* — `MESA_TNL_PROG`, the `_Current`/`_TnlProgram` offsets proved by struct arithmetic, and what a capture should show | settled, **capture done** |
 | [`hw-tcl-vertex-format.md`](hw-tcl-vertex-format.md) | `psb_calculate_vertex_format` `0x2DAAD`, both branches; the hardware `EMIT_4F` layout and stride; viewport on the GPU; how the format reaches hardware | settled |
 | [`hw-tcl-vertex-program.md`](hw-tcl-vertex-program.md) | **yes, real USSE vertex arithmetic is generated** — Mesa's `ffvertex_prog.c` is linked in and reachable only from this path; the full call chain; `position_invariant` codegen; the VP code buffer layout | settled |
 
@@ -62,11 +62,11 @@ strings carry original source file names, line numbers and expression text.
   and every number in `GL-IMPLEMENTATION.md` therefore comes from the software
   path. This reframes a lot of the earlier work. (`vertex-pipeline.md` §1.1)
 
-- **No generated vertex arithmetic has ever reached the hardware** in anything
-  captured: across all 79 captured USE code buffers — 1677 instructions — every
-  non-pixel program is `mov`, `emit`, `ptoff` or `nop`. (`shader-compiler.md` §7)
-  **The reason is now known and is not what it looked like:** on the software
-  path the vertex compiler is *never entered at all*. The whole chain from the
+- **Real generated vertex arithmetic has now been captured on hardware** —
+  see [`../work/tcl-capture/`](../work/tcl-capture/README.md). Before that, all
+  79 captured USE code buffers (1677 instructions) held only `mov`, `emit`,
+  `ptoff` or `nop`, because on the software path the vertex compiler is *never
+  entered at all*. The whole chain from the
   VP state atom down to `PVRUniFlexCompileToHw` hangs off `0x52EF4`, inside the
   hardware branch, and every link in it has exactly one call site. The captures
   contain movers because nothing ran, not because the compiler emitted movers.
@@ -75,14 +75,14 @@ strings carry original source file names, line numbers and expression text.
 - **Real vertex arithmetic does exist.** Mesa's own `main/ffvertex_prog.c` is
   statically linked and complete, reached through the driver's fork of
   `_tnl_UpdateFixedFunctionProgram` at `0x461F8`, then translated to UniFlex and
-  compiled by the USC. It has simply never been exercised here.
+  compiled by the USC. First captured running on 2026-08-19.
 
-## The open question these notes converge on
+## The question these notes converged on, and how it came out
 
-The hardware TCL path has never been **captured**. Its entry point `0x4626C` is
-now reversed statically in [`hw-tcl-entry.md`](hw-tcl-entry.md); what remains
-open is everything the state atoms it invokes then build — chiefly atom 9
-(`0x2D940`, the PDS vertex-attribute program) and `psb_vs.c`.
+The hardware TCL path is now both reversed statically and **captured on
+hardware**. What remains open is the detail of what its state atoms build —
+chiefly the vertex PDS program in `psb_vs.c` (`upload_vs_pds_primary`
+`0x40355`, `upload_vs_pds_primary_hw` `0x4252D`).
 Stage 0 of Mesa's TNL pipeline, at `0x52DA0`, forks:
 
 ```
@@ -112,16 +112,26 @@ MESA_TNL_PROG=1 <existing capture harness>
 
 drives the hardware path from the first draw, at any vertex count, with no
 harness changes. Binding any GLSL or ARB vertex shader does the same. See
-[`hw-tcl-enabling.md`](hw-tcl-enabling.md), which also lists what the capture
-should show. Not yet run — the reference machine was unreachable.
+[`hw-tcl-enabling.md`](hw-tcl-enabling.md).
+
+**This has now been done** — [`../work/tcl-capture/`](../work/tcl-capture/README.md)
+records the first captures of the path, proof that it was taken (`*g_hwtnl`
+never reaches 0), and the generated vertex programs. A single triangle gives
+`fddp` plus four `efo` MAC chains doing the 4x4 transform; **glxgears gives a
+complete 33-instruction fixed-function T&L program** — normalise the normal,
+transform, diffuse term, clamp, emit — against a passthrough `mov`+`emitvtx` on
+the software path. Both render correctly.
 
 Whether real USSE vertex arithmetic is generated is **no longer open** — it is,
 and the generator is reachable from nowhere but this path
-([`hw-tcl-vertex-program.md`](hw-tcl-vertex-program.md)). What still needs the
-capture is what the state atoms actually emit: chiefly atom 9 (`0x2D940`, the
-PDS vertex-attribute program) and `psb_vs.c`, plus confirmation that the path
-works at all on this silicon — it is visibly less travelled than the software
-path and two latent bugs have already been spotted in it statically.
+([`hw-tcl-vertex-program.md`](hw-tcl-vertex-program.md)). The path has since
+been captured on hardware and the vertex side is now accounted for end to end:
+the 48-byte stride, the 4x4 constant block, and the vertex PDS program (which
+differs from the software one by a single extra `DOUTD`). See
+[`../work/tcl-capture/`](../work/tcl-capture/README.md).
+
+What remains: how `upload_vs_pds_primary` / `_hw` are reached, and the two
+latent bugs spotted statically in the hardware layout code.
 
 Two corrections this track produced, which the older documents still carry:
 

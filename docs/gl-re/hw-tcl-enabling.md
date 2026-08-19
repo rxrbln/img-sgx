@@ -132,7 +132,7 @@ on every draw, including a single triangle.
 
 ## 5. Suggested capture
 
-Not yet run — the reference machine was unreachable when this was written.
+**Run on 2026-08-19; results in [`../work/tcl-capture/`](../work/tcl-capture/README.md).** Items 1 and 2 below are confirmed; 3, 4 and 5 are not yet visible in the captured command stream and remain open.
 
 ```sh
 MESA_TNL_PROG=1 <existing capture harness>

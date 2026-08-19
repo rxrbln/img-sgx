@@ -533,7 +533,7 @@ masks, **CONFIRMED**; the *interpretation* is **LIKELY**):
 | 1 | `0x2B652` | `_NEW_BUFFERS` | `clip_set_state()` — and it sets `clip->revalidate = 1` |
 | 4 | `0x2ED5C` | `_NEW_BUFFERS` | `clip_set_viewport()` — CPU-side `vf` scale/translate |
 | 8 | `0x2DAAD` | psb `0x242 & 2` | `psb_calculate_vertex_format` — **rebuilds the vertex layout every hardware-TCL draw** |
-| 9 | `0x2D940` | psb `0x00100002 & 2` | **the PDS vertex-attribute program** |
+| 9 | `0x2D940` | psb `0x00100002 & 2` | the **primitive-pipeline** vertex format → `clip_set_prim_vertex_format()` (not a PDS program) |
 | 10 | `0x2BFDF` | `_NEW_BUFFERS` | ISP: depth, stencil, polygon offset, object type |
 | 11 | `0x2BC07` | `_NEW_BUFFERS` | cull / front face / shade model |
 | 12 | `0x2BE59` | `_NEW_BUFFERS` | **the hardware viewport transform (6 floats)** |
@@ -555,14 +555,21 @@ on this path, and therefore takes the **hardware** branch of
 `psb_calculate_vertex_format` (`vertex-pipeline.md` §3.1) — position
 `EMIT_4F`, *untransformed*. Because the CPU no longer applies
 `EMIT_4F_VIEWPORT`, the hardware viewport transform (atom 12) must be
-programmed, and `_NEW_BUFFERS` is what forces it. Atom 9 rebuilds the PDS
-program that feeds those raw attributes to the vertex USSE. **The two dirty
+programmed, and `_NEW_BUFFERS` is what forces it. Atom 9 rebuilds the vertex
+map the CPU primitive pipeline uses. **The two dirty
 bits the caller sets are exactly the set needed to switch the hardware from
 "consume pre-transformed screen-space vertices" to "run a vertex program".**
 
-**Not determined:** the contents of atom 9's PDS program, and how
-`upload_vs_pds_primary` / `upload_vs_pds_primary_hw` (`psb_vs.c`,
-`0x4252D`–`0x43052`) are reached from it. That is the next piece of work and it
+**Determined since, by capture:** the vertex PDS program is four dwords in the
+parameter heap at `+0x4610`, and the hardware path differs by exactly **one
+extra `DOUTD`** that DMAs the vertex-program constants (the 4x4 matrix) into the
+secondary-attribute bank. Full decode in
+[`../work/tcl-capture/`](../work/tcl-capture/README.md). What is still not
+determined is how `upload_vs_pds_primary` (`0x40355`) /
+`upload_vs_pds_primary_hw` (`0x4252D`) — both assert-proven to `psb_vs.c` — are
+reached. (Atom 9 is *not*
+the link — it builds the CPU primitive-pipeline format; see
+`hw-tcl-vertex-format.md` §5.5.) That is the next piece of work and it
 is a `psb_vs.c` / `psb_state_mteusse.c` question, not a `0x4626C` question.
 
 ---
@@ -665,10 +672,12 @@ For completeness, the code between the last predicate and the call. All
   `0x48EB8`) does set `ctx[0x13af0] |= 0x4`, which *is* in `0x74`, so the
   common case is covered. A construction that changes the fallback mask without
   touching bits `0x74` would break it. **Not determined.**
-* **Atom 9 (`0x2D940`), the PDS vertex-attribute program.** Unreversed. It is
-  the direct link from `psb_calculate_vertex_format`'s hardware layout (§3.1 of
+* **The vertex PDS program.** Built by `upload_vs_pds_primary` (`0x40355`) and
+  `upload_vs_pds_primary_hw` (`0x4252D`), assert-proven to `psb_vs.c`. This is
+  the link from `psb_calculate_vertex_format`'s hardware layout (§3.1 of
   `vertex-pipeline.md`) to the vertex USSE's primary attributes, and it is the
-  next thing worth reversing.
+  next thing worth reversing. (Atom 9 at `0x2D940` was previously recorded here
+  as that link; it is not — it builds the CPU primitive-pipeline vertex format.)
 * **`ctx+0x14118`** — the 0x88-byte object built by `0x2E7F2` and read by
   `psb_vs.c` at `0x42556`. Its layout is unknown.
 * **`ctx+0x14104/8/c`** — three re-emit flags; which three blocks they force is

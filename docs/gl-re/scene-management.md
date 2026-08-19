@@ -287,6 +287,29 @@ refuses while `ta_state` is set. In practice TA and raster do not overlap in
 this build. A larger pool buys the *software* the ability to build frame N+1
 while frame N is in flight; it does not buy hardware overlap.
 
+**There is a priority channel, and it is the only preemption the kernel has.**
+The scheduler keeps *three* task lists, not two: `ta_queue`, `raster_queue` and
+`hp_raster_queue` (`psb_schedule.c:1095`). `psb_schedule_raster` drains the
+high-priority list first and unconditionally —
+
+```
+psb_schedule.c:357   if (!list_empty(&scheduler->hp_raster_queue))
+psb_schedule.c:358           list = scheduler->hp_raster_queue.next;
+```
+
+— and the idle wait at `psb_schedule.c:589` will not report the engine idle
+while anything is on it. That is the whole of it: **there is no preemption of a
+task already running.** A tiler or raster job runs to completion, or to a
+lockup that the reset path handles (§5). What the priority queue buys is
+queue-jumping ahead of pending normal-priority raster work, which is what the
+2D/blit and partial-render paths need in order to make progress while a long
+frame is queued behind them.
+
+For an open driver the consequence is that scheduling fairness has to be
+managed by *not submitting* oversized jobs, not by expecting the kernel to
+interrupt one. A single client can monopolise the tiler for as long as its
+scene takes.
+
 **The GL driver uses four, and mirrors the kernel's round robin in userspace.**
 `psb_scene_create` (`psb_dri.so:0x27060`) calls the scene-argument cache at
 `0x276a5` with `(mgr, w = dst->0xc, h = dst->0x10, num_buffers = 4)`; the
