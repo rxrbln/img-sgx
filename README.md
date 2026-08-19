@@ -78,8 +78,10 @@ acceptance harness.
   lines against the reference corpora once known reference-build formatting
   differences are excluded.
 - **`isa-pds/`** — assembler, disassembler and *generator* for the Programmable
-  Data Sequencer. 100% of the corpus decoded and round-tripped; every opcode is
-  labelled verified-on-hardware or header-only in the code itself.
+  Data Sequencer. 100% of the corpus decoded and round-tripped, and **26 of the
+  28 opcodes executed on real SGX535 with their results read back** — the
+  arithmetic itself, not just the encodings. Each opcode carries two independent
+  labels in the code: seen in a capture, and executed on hardware.
 - **`usse-cc/`** — GLSL ES 1.00 to SGX535 machine code, plus a fixed-function
   shader generator. 38/38 on the conformance corpus.
 - **`usse-*.so`** — `LD_PRELOAD` shims that reach the assembler, disassembler and

@@ -173,6 +173,12 @@
 #define XPSB_PRI_PDS_OFF     0x340
 #define XPSB_PRI_PDS_DW      (XPSB_PRI_PDS_OFF / 4)
 
+/* The vertex-fetch descriptor, the first thing in use past the primary PDS
+ * program's own 64-byte block (see the secondary-attribute note above). It is
+ * what bounds how far the primary program may grow once the bare HALT at
+ * XPSB_SEC_PDS_NULL has been moved out of the way. */
+#define XPSB_PDS_VTXDESC_OFF 0x3a0
+
 /* The vertex USE program emits the record the vertex DMA fetched, and its
  * dword count less one sits in bits [47:44] of the first instruction: all
  * seven DMA-and-program pairs the captured heap carries agree. */

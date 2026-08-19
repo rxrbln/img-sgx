@@ -1493,7 +1493,22 @@ int xpsb_frame_set_texctl_mode(struct xpsb_frame *f, int mode)
  * written: the two iterator control words' coordinate-set nibble, the vertex
  * USE program's emit count, and the draw record's granule count.
  * xpsb_3d.c holds XPSB_3D_CAP_MASK_TEX closed until they are confirmed on
- * hardware; the frame layer itself no longer refuses the configuration. */
+ * hardware; the frame layer itself no longer refuses the configuration.
+ *
+ * All three have since been confirmed, and a two-unit frame has rendered on
+ * hardware - tools/baremetal/sgxtri with SGXTRI_NTEX=2, written up in
+ * work/attrib-binding/. Primary attributes come out allocated strictly in
+ * sequence: pa0 the iterated colour, then pa[1 + u] the sampled texel of unit
+ * u, shown by giving unit 1 a flat texel unlike unit 0's checkerboard.
+ *
+ * That frame also found the trap in this path. At ntex == 2 the primary PDS
+ * program grows to a sixteen-dword data segment, so its code segment starts at
+ * heap+0x380 - exactly where the secondary program's bare HALT sits.
+ * xpsb_heap_set_ntex() rebuilds the program but does not move that HALT, which
+ * is why xpsb_frame_set_ntex() calls frame_write_sec_pds() right after it.
+ * Anyone driving the heap setter directly must displace the secondary program
+ * too, or the frame does not fault - it times out with the watchdog still
+ * seeing motion. */
 int xpsb_frame_set_ntex(struct xpsb_frame *f, unsigned n)
 {
 	if (n < 1 || n > XPSB_NTEX_MAX) { errno = EINVAL; return -1; }

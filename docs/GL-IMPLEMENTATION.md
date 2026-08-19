@@ -29,6 +29,7 @@ Companion documents: `BINARY-STACK-INVENTORY.md` (what is proprietary),
 | Mipmaps, texture targets, 8 texture units | **complete** |
 | FBO / render-to-texture | **complete** |
 | PDS: descriptors, program layout, instruction encoding | **complete** + toolchain |
+| PDS instruction *semantics* | **executed on hardware** — 26 of 28 opcodes, values read back |
 | USSE assembler / disassembler | **complete** — 21504/21504 vs reference |
 | GLSL ES to USSE compiler | **working** — 38/38 corpus, 0 failures |
 | Fixed-function shader generation | fragment verified against the driver; vertex has no oracle |
@@ -947,8 +948,74 @@ factor forces SOP3, so they were never observed), SOP2 code 5's exact formula,
 - Replacing the `sop2` fragment program with `mov o0, pa0` switches from textured
   to interpolated-vertex-colour output — demonstrated.
 
-Still missing: the register/attribute binding convention (which `pa#` carries
-which interpolated varying), and how the shader is told about samplers.
+**The register map is now read off the screen, not inferred.** Replacing the
+default fragment program with `mov o0, paN` and looking at the result gives the
+binding directly: `pa0` renders uniform white — the iterated vertex colour —
+and `pa1` renders the texture, bit-identical to the default frame, while `pa2`
+and `pa3` are unbound noise. That confirms what `xpsb_frame.h` claimed.
+
+The binding is **programmed, not conventional**: the PDS primary program issues
+a `DOUTI` per iterated quantity, and its payload — one control word, `ds1[1]` at
+`heap+0x364` — carries `texissue`, `useissue`, `dim` and two last-issue flags.
+Sweeping `useissue` with a shader that displays `pa0` shows what each value
+delivers: `10` the vertex colour, `11` and `14` a source that is zero here, `15`
+the texture sample, and `0..9`, `12`, `13` nothing at all. So `useissue` selects
+the *source*, not the destination register — a value of 10 cannot be reconciled
+with the colour arriving in `pa0`.
+
+**What supplies a varying is the vertex record, not the `DOUTI`.** A second
+`DOUTI` spliced into the pixel program is inert however it is placed — the
+decisive case being `useissue=0`, which kills the frame when the program's own
+`DOUTI` carries it and does nothing when an injected one does. Poking the vertex
+program's emitted-dword count instead moves the fragment side immediately:
+`pa1`'s texture breaks below 11 dwords and `pa0`'s colour below 7. Those
+boundaries match `xpsb_vtx_stride(ntex) = 8 + 3 * ntex` exactly — position
+`0..3`, colour `4..7`, texture coordinate `8..10` — with the colour surviving to
+7 only because the missing dword is its alpha, which an RGB output cannot show.
+
+So the vertex program's record defines which varyings exist, and the fragment
+`DOUTI` selects one with `useissue` and has it delivered.
+
+**On samplers: the shader is never told.** The whole fragment program is one
+`sop2` with no sampler operand, no unit index and no sampling instruction — the
+texel arrives already sampled in a primary attribute, and `mov o0, pa1`
+reproducing the frame bit-for-bit says so in one line. A GLSL `sampler2D`
+therefore binds to texture-unit state in the heap and to the `DOUTT` that
+delivers it, never to anything in the compiled shader; the compiler's only job
+for a sampler is to read the right primary attribute.
+
+**The allocation rule is settled on hardware.** A two-unit frame — the
+configuration `xpsb_frame_submit()` has always refused, now built by
+`sgxtri`'s `SGXTRI_NTEX=2` — with unit 1 given a flat texel deliberately unlike
+unit 0's checkerboard, reads back as `pa0` the iterated colour, `pa1` unit 0's
+texel, `pa2` unit 1's texel, `pa3` unbound. So
+
+```
+pa0        iterated colour
+pa[1 + u]  sampled texel of unit u
+```
+
+allocated strictly in sequence. A `sampler2D` on unit *u* reads `pa[1+u]`, and
+there is nothing to encode in the shader beyond that register number.
+
+**`pa` means two different things, and this is the trap.** The rule above is
+the *fragment* bank, filled by `DOUTI` iterators and `DOUTT` texture state. The
+*vertex* program's primary attributes are a different bank, filled by a `DOUTD`
+DMA straight from the vertex buffer — `DOUTD` loads into attributes, it does not
+store to memory, and its control word carries `bsize` in dwords and `ao`, the
+destination attribute offset. The vertex-fetch descriptor at `heap+0x3a0` is
+one: `0x8140000a` is `bsize = 11, ao = 0` at one texture unit and `0x81a0000d`
+is `bsize = 14` at two, tracking `8 + 3 * ntex`, with the one-unit word
+appearing verbatim in the vendor corpus. So the vertex program's `pa0` is the
+vertex record's first dword — position x — while the fragment program's `pa0`
+is the iterated colour.
+
+One thing that frame taught: **a second sampled unit needs the secondary null
+program displaced out of `heap+0x380`.** At `ntex = 2` the primary PDS program
+grows to a sixteen-dword data segment, so its code starts exactly where that
+`HALT` sits. `xpsb_heap_set_ntex()` rebuilds the program but does not move it;
+without the displacement the frame does not fault, it *times out*. See
+[`work/attrib-binding/`](work/attrib-binding/README.md).
 
 ---
 
@@ -1430,7 +1497,7 @@ texture, `GL_REPLACE` — needs no shader code, so a driver that assumes every d
 carries a USSE program will be wrong on the common path. See
 `tools/usse-cc/tests/README.md` for the corpus and the evidence.
 
-## 5. PDS — **substantially decoded**
+## 5. PDS — **decoded, and the instruction set executed on hardware**
 
 **Correction to a premise used earlier in this document.** The three-block buffer I
 called "PDS memory" is not. Identify buffers by `create=`, not by list index:
@@ -1547,15 +1614,65 @@ Data segment to register file: SGX535 lacks `PDS_DATA_INTERLEAVE_2DWORDS`, so
 `NUM_DWORDS_PER_ROW = 8` — memory dwords 0-7 map to `ds0[0-7]`, 8-15 to `ds1[0-7]`,
 16-23 to `ds0[8-15]`, and an operand's dword index is `2*SRCn + (swiz & 1)`.
 
-Opcode groups (✓ = actually observed in the corpus; the rest are from the DDK
-header and were **not** exercised by this driver):
+Opcode groups. `✓` = observed in the corpus; `HW` = **executed on the SGX535 and
+its computed value read back**, which is a stronger claim and an independent one
+— an opcode can be captured but never executed, or executed but absent from
+every capture:
 
 ```
-MOV    MOVS ✓  MOV16  MOV32 ✓  MOV64  MOV128  MOVSA ✓
-ARITH  ADD SUB ADC SBC  MUL ✓  ABS
-FLOW   TSTZ ✓  TSTN  BRA ✓  CALL  RTN  HALT ✓  NOP  ALUM
-LOGIC  OR ✓  AND ✓  XOR  NOT  NOR  NAND  SHL ✓  SHR
+MOV    MOVS ✓HW  MOV16 HW  MOV32 ✓HW  MOV64 HW  MOV128 ✓!  MOVSA ✓!
+ARITH  ADD HW  SUB HW  ADC HW  SBC HW  MUL ✓HW  ABS HW
+FLOW   TSTZ ✓HW  TSTN HW  BRA ✓HW  CALL HW  RTN HW  HALT ✓HW  NOP HW  ALUM HW
+LOGIC  OR ✓HW  AND ✓HW  XOR HW  NOT HW  NOR HW  NAND HW  SHL ✓HW  SHR HW
 ```
+
+`!` marks the two that execute but do **not** do what the mnemonic says — see
+below. Everything else in the ARITH, FLOW and LOGIC groups is confirmed.
+
+### PDS semantics, confirmed on hardware
+
+Established with the PDS data-store reader — writes to data-store slots 0..47
+are invisible to `DOUT*` because the sequencer re-reads them from memory, but
+slots 48..63 are the register file and are observable, so a result can be fed to
+a `DOUTU` and judged by the frame. `TSTZ`/`TSTN` plus a branch past the `DOUTU`
+turns that into a one-bit comparator, and shifting a chosen bit into the sign
+turns the comparator into a full 32-bit readout. See
+[`work/pds-datastore-reader/`](work/pds-datastore-reader/README.md).
+
+What a driver needs to know:
+
+- **`BRA` and `CALL` targets are absolute dword indices from the start of the
+  code segment.** Not `EUR_CR_PDS_EXEC_BASE`, not PC-relative, not the data
+  segment. `pds-as` already assumed this; it is now measured. `RTN` returns to
+  the instruction after its `CALL`.
+- **`ADC` and `SBC` carry the flag from the preceding arithmetic instruction**,
+  confirmed in both directions, so multi-word arithmetic composes normally.
+  Arithmetic **wraps two's-complement and does not saturate**.
+- **`ALUM` selects how a result is interpreted, not how it is computed.** The
+  same `sub` reads identically in both modes; what changes is `alun` and `ABS`.
+  `ABS` is an absolute value only under `alum signed` — under the default
+  unsigned mode it correctly leaves its operand alone.
+- **The ALU flags are set by the arithmetic group, not the logic group.** `aluz`
+  after `and`/`or`/`shl` producing zero never fires; after `sub`/`add` it always
+  does. A conditional that reads a flag set by a logic op will be wrong.
+- **There are three independent predicate registers**, `p0`, `p1` and `p2`, each
+  set by `tstz`/`tstn` naming it. Predication works on `MOVS` as well as on
+  branches, so a `DOUTU` itself can be made conditional.
+- **`SHL`/`SHR` counts are not masked mod 32** — `shl 32` gives zero. The
+  magnitude is exact, not approximate.
+- **`MOV128` moves 64 bits, not 128**, as `pds-as` encodes it:
+  `ds0[48+2n], ds0[49+2n] <- ds0[2m], ds0[2m+1]`, with only the low three bits
+  of the destination index used and the base at the start of the temporaries.
+  Do not emit it expecting four dwords to move.
+- **`MOVSA` is not a `MOVS`.** With identical operands a `movs doutu` launches
+  the USE task and a `movsa doutu` does not. The corpus only ever pairs it with
+  the DMA port, which is consistent with it computing an address, but that is
+  not established.
+
+Of the eight condition codes, six are confirmed — `p0`, `p1`, `p2`, `aluz`,
+`alun`, `always`. `if0` and `if1` never fire in a freestanding frame regardless
+of `p0`, yet the corpus uses `if0` 116 times, so something in the vendor's
+context selects them and a driver should avoid both until that is known.
 
 ### PDS toolchain — `tools/isa-pds/`
 
@@ -1639,7 +1756,7 @@ Ordered by how much is missing, not by GL spec order.
 | Buffer/memory management | **done** | — |
 | Submission, fencing, sync | **done** | — |
 | Scene setup | **done** | — |
-| Shader compilation | **feasible now** | wire GLSL→USSE via the toolchain; recover attribute binding |
+| Shader compilation | **feasible now** | wire GLSL→USSE via the toolchain. Binding mechanism resolved: the vertex record defines the varyings, the fragment `DOUTI` selects one with `useissue`, and the register map is measured (`pa0` colour, `pa1` texture). Samplers resolved: the shader is never told, a `sampler2D` on unit *u* reads `pa[1+u]`, measured on a two-unit frame — see `work/attrib-binding/` |
 | Vertex data | **done** | arbitrary counts need the primitive encoding |
 | Textures | **done** | sampler + size/format words, mipmaps (twiddled, packed), up to 3 units verified |
 | Clear | **done** | via the LIMM clear shader |
@@ -1649,7 +1766,7 @@ Ordered by how much is missing, not by GL spec order.
 | Primitive types, index buffers | **done** | 28-byte draw-block array + terminator; driver does all primitive assembly |
 | Multiple draw calls per frame | **done** | one 28-byte block per state break, +7 relocs each |
 | FBO / render-to-texture | **done** | RT descriptor at heap 0x000-0x003; FBO frame is a single submission |
-| PDS programs | **done** | full ISA decoded; disassembler written |
+| PDS programs | **done** | full ISA decoded, assembler/disassembler/generator, and 26 of 28 opcodes executed on hardware with their results read back |
 | Multi-context, preemption | **documented** | two hardware scene contexts (fixed in silicon), a free list with reuse and `SETUP_ONLY` fast path, and a high-priority raster queue. **There is no preemption of a running task** — see `gl-re/scene-management.md` §3 |
 
 ---
@@ -1673,36 +1790,38 @@ The method that produced everything above, and it keeps working:
 
 Remaining work — all residual, none blocking:
 
-- **Unexercised PDS instructions.** ~20 of the 29-word ISA are documented in the DDK
-  header but never emitted by this driver. **Ten of them — `add`, `sub`, `adc`,
-  `sbc`, `abs`, `xor`, `not`, `nor`, `nand`, `shr` — have now been executed on
-  SGX535 rev 1.2.1** by splicing them into a live PDS program in
-  `tools/baremetal/sgxtri` (`work/pds-hardware-probe.patch`); all ten are
-  accepted and the render stays correct, with the harness validated by a `HALT`
-  control that does break it. Their *arithmetic* is still unverified, and the
-  attempt to verify it produced a useful negative: **a write performed from
+- **PDS instructions — closed.** What this entry used to describe as the
+  blocking problem is solved. The obstacle was real: a write performed from
   inside a PDS program is not visible to the `DOUT*` operands of that same
-  program** — `mov32`, a *verified* opcode, behaves exactly like the header-only
-  ones. So the obvious readout cannot validate PDS ALU semantics at all, and a
-  real reader (a `DOUTD` source address, or a USE program storing to memory) is
-  needed. See `tools/isa-pds/README.md` §1.
-  Executing them needs a PDS-driving submission path: `test/drmquad.c` does not
-  use PDS at all, and `tools/xpsb-open/test_pds.c` only checks the *generator*
-  against the corpus offline. The vehicle is `tools/baremetal/sgxtri`.
-  **Stages 0 and 1 have now both run on real hardware and passed** — stage 1
-  validates BAR writes, the cold soft reset, the page-directory and PTE
-  encodings, `BIF_DIR_LIST_BASE0`, the invalidate pulse, requestor polarity and
-  `clflush` handling, with `BIF_INT_STAT` and `BIF_FAULT` clear. Getting there
-  needed a bug fix: `check_hole()`'s `sscanf` gate counted any
-  `xxx-yyy : anything` line as System RAM, so it died on every machine and
-  nothing in that directory had ever executed
-  (`work/sgxtri-iomem-hole-check.patch`). **Stage 2 is the remaining step**; it
-  kicks the 3D core, is gated behind `--yes-i-can-power-cycle`, and a bad
-  submission there needs a physical power cycle rather than a reboot.
-  The **BRA target base is narrowed**: `EUR_CR_PDS_EXEC_BASE` reads `0x20000000`
-  on hardware, which rules out a `PDS_EXEC_BASE`-relative field for the two
-  captured `BRA`s — see `tools/isa-pds/README.md` §1. The `ds0`/`ds1`
-  register-file size remains header-sourced only.
+  program, and `mov32` — a *verified* opcode — behaved exactly like the
+  header-only ones, so the obvious readout could not validate PDS ALU semantics
+  either way.
+
+  The reason is that data-store slots 0..47 are backed by the data segment and
+  the sequencer re-reads them from memory. **Slots 48..63 are the register file
+  and are observable.** Writing a result there and pointing the program's own
+  `DOUTU` at it makes the frame the readout; `TSTZ`/`TSTN` plus a branch past the
+  `DOUTU` turns that into a one-bit comparator, and shifting a chosen bit into
+  the sign turns the comparator into a full 32-bit readout.
+
+  **26 of the 28 opcodes now execute with their results read back**, including
+  every one of the ten this entry previously listed as merely accepted. The
+  arithmetic is verified, not just the encodings: exact 32-bit values for the
+  whole logic group and a 16x16 `MUL`, carry and borrow propagation through
+  `ADC`/`SBC` in both directions, and shift magnitudes pinned rather than
+  bracketed. `BRA`'s target base is settled — an absolute dword index from the
+  start of the code segment, which is what `pds-as` already assumed — and the
+  `ds0`/`ds1` register file is confirmed to reach at least slot 61, supporting
+  the header's `PERBANKSIZE = 64`. Stages 0, 1 and 2 of
+  `tools/baremetal/sgxtri` have all run on hardware.
+
+  Two opcodes are **not** claimed, and both are traps for anyone emitting PDS
+  code: `MOV128` moves 64 bits rather than 128 as `pds-as` encodes it, and
+  `MOVSA` is not a `MOVS` with the same operands. `if0` and `if1` never fire in
+  a freestanding frame although the corpus uses `if0` 116 times. See
+  [`work/pds-datastore-reader/`](work/pds-datastore-reader/README.md) and
+  `tools/isa-pds/README.md`.
+
 - **Texture pixel formats** — ten codes are now exercised on hardware
   (`gl-re/textures.md` §10.1). The **linear-surface pitch field question is
   closed: there is no pitch field**, the hardware derives the row stride as
