@@ -519,26 +519,21 @@ int xpsb_surface_check(const struct xpsb_surface_desc *s)
 	return 0;
 }
 
-/* Word 1 agrees with both decodes bit for bit. Word 0 does not: the captured
- * GL stream has bits 25:21 set and bit 1 clear, Xpsb the reverse, so a
- * clamp/nearest 8888 texture is 0x03fe0090 there and 0x001e0092 here.
+/* Word 1 agrees with both decodes bit for bit. Word 0 differs: a clamp/nearest
+ * 8888 texture is 0x03fe0090 in the captured GL stream and 0x001e0092 in
+ * Xpsb.so.
  *
- * The capture wins by default, for three reasons. The dword this writes is
- * heap+0x348, and 0x03fe0090 is what drmcube's tex_ctl() puts there in the
- * stream that renders on this silicon - emitting anything else would be an
- * unforced divergence from the one working reference, in the exact slot it
- * proves. GL-IMPLEMENTATION.md:445 has bits 25:21 set in all 44 non-mip
- * captures regardless of format, so the capture side is a wide sample and not
- * one frame. And the disassembly's own note (disasm/emit-pixel-shader.md
- * section 9 item 1) records the difference as unsettled rather than as an
- * error in the capture.
+ * That is no longer a mystery. Reversing psb_dri.so identified word 0 bits
+ * 26:21 as the LOD bias field, value (code - 31) / 8, named by its own assert
+ * string "lodbiasi <= 0x3f" - so 31 is exactly bias 0. The two words decode as
+ * bias +0.000 for the capture and bias -3.875, the minimum, for Xpsb. Xpsb
+ * gets away with it because its textures are never mipmapped and the LOD
+ * clamps to 0 regardless.
  *
- * Both words do occur in the working frame, which is the reason this is a mode
- * and not a constant: heap+0x348 - the user draw's texture - is 0x03fe0090,
- * while heap+0x4a and heap+0x10032 - the render target sampled by the clear
- * and present programs - are 0x001e0092, Xpsb's word exactly. So neither form
- * is untried on this hardware, and these are still the first bits to move if a
- * sampled quad misbehaves. */
+ * So the capture's value is the neutral one and stays the default, and the
+ * only genuinely unexplained bit between the two is bit 1. Both forms occur in
+ * the working frame - heap+0x348 is the capture's, heap+0x4a and heap+0x10032
+ * are Xpsb's - so neither is untried on this silicon. */
 int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 			const struct xpsb_surface_desc *s, int mode)
 {

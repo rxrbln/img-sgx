@@ -17,6 +17,7 @@ kernel 2.6.31, SGX core id `0x01130000` — SGX535 revision 1.2.1.
 | [`BINARY-STACK-INVENTORY.md`](BINARY-STACK-INVENTORY.md) | what the stock stack is made of, which parts are proprietary, and where a new driver must cut |
 | [`upstream/SOURCES.md`](upstream/SOURCES.md) | the licence-clean open source base and where it came from |
 | [`upstream/USSE-ISA.md`](upstream/USSE-ISA.md) | the shader ISA: what is known and how each claim is sourced |
+| [`gl-re/README.md`](gl-re/README.md) | what the stock `psb_dri.so` actually does — 350 KB of reversing notes across six documents |
 
 `GL-IMPLEMENTATION.md` is the one to read first. It is written against a working
 freestanding renderer, so "known" there means *demonstrated on hardware*, not
@@ -28,8 +29,27 @@ inferred.
 test/     freestanding renderers and the capture/trace shims
 tools/    USSE and PDS toolchains — assemblers, disassemblers, compiler
 work/     the differential capture sweeps that produced the findings
+gl-re/    reversing notes on the stock closed GL driver (the specification track)
 upstream/ open source base and research notes (mirrored trees are not tracked)
 ```
+
+### `gl-re/` — what the vendor driver does
+
+Six documents, ~7,100 lines, covering the binary map, vertex pipeline, state
+model, textures, shader compiler and scene management of `psb_dri.so`. Where
+`GL-IMPLEMENTATION.md` means "demonstrated on hardware", these mean "read off
+the binary". Start at [`gl-re/README.md`](gl-re/README.md).
+
+Two findings from that track reframe earlier work: **draws of ≤ 4999 vertices
+run Mesa's software TNL**, so every capture in `test/` is from the software
+path; and **no generated vertex arithmetic has ever reached the hardware** in
+any capture — because on that path the vertex compiler is never entered at all.
+
+The hardware TCL path at `0x4626C` is now reversed statically across five
+`hw-tcl-*.md` documents. It does generate real vertex arithmetic, via Mesa's
+`ffvertex_prog.c` linked in and reachable from nowhere else. It can be turned on
+with **`MESA_TNL_PROG=1`** — or by binding any vertex shader — on any draw, so
+capturing it no longer needs a 5000-vertex draw. That capture is the next step.
 
 ### `test/` — what actually runs on the hardware
 
