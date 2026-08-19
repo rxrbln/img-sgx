@@ -209,6 +209,21 @@ Two corrections this produced to the naive `__FILE__`-only map:
   "file" spanning `0x1c0566`–`0x1c7321`. With per-function attribution it
   collapses to a single 8 877-byte function at `0x237b63`. `psb_use.h` is the
   same kind of artefact (one function at `0x40355`).
+
+> **Correction.** `0x40355` was listed above as `use_set_rcnt`. It is not:
+> `0x40355` is the entry point of **`upload_vs_pds_primary`** (`psb_vs.c`), and
+> `use_set_rcnt` is a `psb_use.h` static inline that the compiler *inlined into
+> it*. The function body `0x40355`–`0x4079a` contains two `__assert_fail` sites
+> with different function names — `use_set_rcnt` / `psb_use.h:169` /
+> `"rcnt != 0"` at `0x40412`, and `upload_vs_pds_primary` / `psb_vs.c` at
+> `0x40570` — which is the signature of inlining, since each assert carries the
+> name of the function it was *written* in. The only reference anywhere to the
+> `upload_vs_pds_primary` string lies inside this function, and `use_set_rcnt`'s
+> own out-of-line assert reference is at `0x28ce2`, in a different function at
+> `0x287ff`. This matters because per-function attribution by first-assert-seen
+> mislabels any function with an inlined helper near its top. The paragraph
+> above already says the code at `0x40355` belongs to `psb_vs.c`; the emitter
+> list contradicted it.
 * `psb_scene_bufs.c`, `psb_state_vertex.c` and `psb_scene_terminate.c` come out
   of a raw `strings` dump with a junk leading byte (`Gpsb_scene_bufs.c`,
   `@psb_state_vertex.c`, `?psb_scene_terminate.c`) because the preceding
@@ -1513,7 +1528,8 @@ Two doors, and they are very different sizes:
   0x2fabd, `src12_bank` 0x30466, `dst_bank` 0x304d9, `src0_bank` 0x30549,
   `spred` 0x305a1, `src0_bank_ext` 0x30624, `use_pcoeff` 0x30a09,
   `dst_bank_ext` 0x30cb1, `use_end_phase` 0x30e22, plus `use_set_rcnt`
-  0x40355 (from `psb_use.h`). These nine functions *are* the USSE instruction
+  (`psb_use.h:169`), which has **no out-of-line copy** — see the correction
+  below. These functions *are* the USSE instruction
   word encoder as the driver sees it — far smaller than USC's own encoder and
   the right place to start on the ISA.
 * the fixed-function fragment path: `psb_use_blend.c` — `setDstReg` 0x36002,

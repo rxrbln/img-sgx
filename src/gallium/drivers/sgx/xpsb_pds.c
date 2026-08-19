@@ -51,6 +51,7 @@
 #include "xpsb_pds.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* MOVS: [31:30] group 0, [29:27] type 0, [26:24] cc 7 (always), [23] SRC1SEL,
@@ -102,6 +103,24 @@ int xpsb_pds_gen_primary(unsigned ntex, const struct xpsb_pds_tex *tex,
 	put(data, &n, 0, 0, use[0]);
 	put(data, &n, 0, 1, use[1]);
 	put(data, &n, 1, 0, use[2]);
+
+	/* Test hook, pre-DOUTU half: XPSB_PDS_INJECT_PRE runs *before* the
+	 * DOUT* instructions consume the data store, so an injected ALU op can
+	 * be observed in the rendered image. */
+	{
+		const char *inj = getenv("XPSB_PDS_INJECT_PRE");
+		while (inj && *inj && c < XPSB_PDS_MAX_CODE - 1) {
+			char *end;
+			unsigned long v = strtoul(inj, &end, 16);
+
+			if (end == inj)
+				break;
+			code[c++] = (uint32_t)v;
+			inj = end;
+			while (*inj == ' ' || *inj == ',')
+				inj++;
+		}
+	}
 	code[c++] = MOVS(0, 0, S1L, S1H, S2L, S2L, DOUTU);
 
 	for (t = 0; t < ntex; t++) {
@@ -114,6 +133,23 @@ int xpsb_pds_gen_primary(unsigned ntex, const struct xpsb_pds_tex *tex,
 		 * every unit, and SRC1 stays 1 here to reproduce that. */
 		code[c++] = MOVS(1, t, S2H, S1L, S1H, S1H, DOUTI);
 		code[c++] = MOVS(1 + t, 1 + t, S1L, S1H, S2L, S2H, DOUTT);
+	}
+	/* Test hook. XPSB_PDS_INJECT is a space-separated list of hex dwords
+	 * spliced in ahead of the HALT, so PDS opcodes this driver never emits
+	 * can be executed on real hardware. Off unless the variable is set. */
+	{
+		const char *inj = getenv("XPSB_PDS_INJECT");
+		while (inj && *inj && c < XPSB_PDS_MAX_CODE - 1) {
+			char *end;
+			unsigned long v = strtoul(inj, &end, 16);
+
+			if (end == inj)
+				break;
+			code[c++] = (uint32_t)v;
+			inj = end;
+			while (*inj == ' ' || *inj == ',')
+				inj++;
+		}
 	}
 	code[c++] = HALT;
 

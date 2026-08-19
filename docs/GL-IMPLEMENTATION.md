@@ -911,8 +911,11 @@ SOP2, 35 SOPWM and 18 single-instruction SOP3, cross-checked against the ~30 ear
 captures, with pixel readback matching predicted arithmetic to +-1 LSB.
 
 The one genuine limitation: with a constant factor, SOP3 cannot express an alpha
-destination factor different from the RGB one, and the driver emits a 3-instruction
-fallback (12 captures) that is **not decoded**.
+destination factor different from the RGB one, and the driver emits a fallback
+(12 captures). **That fallback is now decoded** — it is four instructions, two
+`mov`s staging the fragment colour and the blend constant from `sa1`, then one
+`SOP3` for RGB and a second for alpha, with `o0` read back as the destination.
+See [`work/blendfb/`](work/blendfb/README.md).
 
 Still not determined: the invariant bits (31, 23, 18, 0) of the factor word, the
 encoding of the constant-load instruction, SOPWM select codes 4/5 (any constant
@@ -1671,34 +1674,94 @@ The method that produced everything above, and it keeps working:
 Remaining work — all residual, none blocking:
 
 - **Unexercised PDS instructions.** ~20 of the 29-word ISA are documented in the DDK
-  header but never emitted by this driver, so they are decoded-but-unverified.
-  The BRA target base and the `ds0`/`ds1` register-file size are likewise open.
+  header but never emitted by this driver. **Ten of them — `add`, `sub`, `adc`,
+  `sbc`, `abs`, `xor`, `not`, `nor`, `nand`, `shr` — have now been executed on
+  SGX535 rev 1.2.1** by splicing them into a live PDS program in
+  `tools/baremetal/sgxtri` (`work/pds-hardware-probe.patch`); all ten are
+  accepted and the render stays correct, with the harness validated by a `HALT`
+  control that does break it. Their *arithmetic* is still unverified, and the
+  attempt to verify it produced a useful negative: **a write performed from
+  inside a PDS program is not visible to the `DOUT*` operands of that same
+  program** — `mov32`, a *verified* opcode, behaves exactly like the header-only
+  ones. So the obvious readout cannot validate PDS ALU semantics at all, and a
+  real reader (a `DOUTD` source address, or a USE program storing to memory) is
+  needed. See `tools/isa-pds/README.md` §1.
+  Executing them needs a PDS-driving submission path: `test/drmquad.c` does not
+  use PDS at all, and `tools/xpsb-open/test_pds.c` only checks the *generator*
+  against the corpus offline. The vehicle is `tools/baremetal/sgxtri`.
+  **Stages 0 and 1 have now both run on real hardware and passed** — stage 1
+  validates BAR writes, the cold soft reset, the page-directory and PTE
+  encodings, `BIF_DIR_LIST_BASE0`, the invalidate pulse, requestor polarity and
+  `clflush` handling, with `BIF_INT_STAT` and `BIF_FAULT` clear. Getting there
+  needed a bug fix: `check_hole()`'s `sscanf` gate counted any
+  `xxx-yyy : anything` line as System RAM, so it died on every machine and
+  nothing in that directory had ever executed
+  (`work/sgxtri-iomem-hole-check.patch`). **Stage 2 is the remaining step**; it
+  kicks the 3D core, is gated behind `--yes-i-can-power-cycle`, and a bad
+  submission there needs a physical power cycle rather than a reboot.
+  The **BRA target base is narrowed**: `EUR_CR_PDS_EXEC_BASE` reads `0x20000000`
+  on hardware, which rules out a `PDS_EXEC_BASE`-relative field for the two
+  captured `BRA`s — see `tools/isa-pds/README.md` §1. The `ds0`/`ds1`
+  register-file size remains header-sourced only.
 - **Texture pixel formats** — ten codes are now exercised on hardware
   (`gl-re/textures.md` §10.1). The **linear-surface pitch field question is
   closed: there is no pitch field**, the hardware derives the row stride as
   `ALIGN(w,32)` from the width alone, demonstrated on hardware in
-  `gl-re/textures.md` §6.1. Still open: separating DXT3 from DXT5, which needs
-  an alpha-consuming fragment program.
-- **Presence-mask bits 13, 15 and 16-31** — unreachable through this driver at all
-  (297 records, every advertised feature driven).
+  `gl-re/textures.md` §6.1. **All texture items in this list are now closed.**
+- **Presence-mask bits 13, 15 and 16-31** — resolved structurally rather than by
+  probing. `gl-re/state-model.md` §7 maps the whole staging block: the presence
+  stream runs `ctx+0x14128 … 0x141a4` and **ends at bit 14**; `0x141ac` onward is
+  scissor, explicitly *outside* the stream. So **the presence stream is 15 bits
+  wide, not 32** — bits 16-31 have no staging words behind them at all in this
+  driver, and the addresses that would hold them are occupied by unrelated state.
+  Bit 13 has a slot (`0x141a0`, one word) that no atom ever writes; bit 15 would
+  fall on `0x141a8`, which the map does not account for.
+
+  Probing these from our side is not informative by construction: a presence bit
+  declares *"this group is present in the block"*, so setting one without
+  appending the matching words does not reveal the bit's meaning — it makes the
+  hardware read the following group's data as if it were this one. Learning what
+  bit 13 gates would need the group's size and contents, which is what the bit
+  itself is supposed to tell you. Recorded as **not determinable this way**
+  rather than merely untested.
 - ~~**Texture format codes 0x0d, 0x14-0x16, 0x1c-0x1d**~~ **driven on hardware.**
   The format code is bits [28:24] of the texture state word; `drmquad -G <code>`
   writes it raw. `0x0d` is confirmed byte-reversed 8888 (free `GL_BGRA` uploads),
   and `0x1c`/`0x1d` are confirmed to do **YUV→RGB conversion in the texture
   unit**. The DXT block decoder is confirmed real: `0x14` consumes 8-byte
-  blocks, `0x15`/`0x16` consume 16-byte blocks with the colour half second.
-  Separating DXT3 from DXT5 needs an alpha-consuming shader. See
-  `gl-re/textures.md` §10.1.
-- **The 3-instruction constant-as-alpha-destination blend fallback**, and SOPWM
-  select codes 4/5 (unreachable — constants always force the 0x11 group).
-- ~~**The 0x11 group's first-source bank field.**~~ **CLOSED.** It is
-  `w0[31:30]`, encoding `r` / `o` / `pa` / `sa`, and it is the *same* field for
-  SOP2 (0x10), SOP3, LRP1, LRP2 and SOPWM (0x12) — one field closes five of the
-  fourteen "operands not modelled" opcodes. The three sub-forms of 0x11 are
-  picked by `w1[21]` and `w1[10]`. Full field map, bank tables and the probe
-  files in [`work/sop3probe/`](work/sop3probe/README.md).
-- **Whether the viewport group is consumed by any path at all** — it is inert for
-  the emit path (tested), so its purpose is unaccounted for.
+  blocks, `0x15`/`0x16` consume 16-byte blocks with the colour half second, and
+  an alpha-consuming shader separates them: **`0x15` is DXT3, `0x16` is DXT5**.
+  See `gl-re/textures.md` §10.1.
+- ~~**The 3-instruction constant-as-alpha-destination blend fallback.**~~
+  **CLOSED.** The programs were already in the `AL_*` captures; what was missing
+  was an operand model for `SOP3`, which the probe work supplied. It is four
+  instructions — `mov r0, pa0` / `mov r2, sa1` / `SOP3` for RGB / `SOP3` for
+  alpha — with the blend constant in `sa1` and the framebuffer read back through
+  `o0`. Decode and the factor→select correspondence in
+  [`work/blendfb/`](work/blendfb/README.md). ~~SOPWM select codes 4/5~~ **CLOSED**: they
+  are not unreachable encodings, they are **invalid** ones — Imagination's
+  decoder returns `invalid_sopwm_sel1`/`sel2` for both. The select field is
+  3 bits with six legal values (`zero`, `asat`, `s1`, `s1a`, `s2`, `s2a`) and the
+  combine fields are fully enumerated (`add`/`sub`/`min`/`max`). See
+  [`work/sop3probe/`](work/sop3probe/README.md).
+- ~~**The 0x11 group's first-source bank field**, and the "operands not
+  modelled" list generally.~~ **CLOSED — all fourteen.** The 0x11 source-1 bank
+  is `w0[31:30]` (`r`/`o`/`pa`/`sa`), shared with SOP2 and SOPWM. Beyond that,
+  bit-flip probing mapped IMA8, ADIF, BILIN, FIRV, FIRH, DOT3, DOT4, FPMA and
+  the sampler family. Structurally: **the four `SMP*` opcodes are one
+  instruction** with a 2-bit LOD mode orthogonal to a 2-bit dimension;
+  ADIF/BILIN/FIRV share group 0x16; DOT3/DOT4 share group 0x18. Full field
+  tables and probe files in [`work/sop3probe/`](work/sop3probe/README.md).
+- ~~**Whether the viewport group is consumed by any path at all**~~ **CLOSED.**
+  It is consumed by the **hardware TCL path**, which had never been exercised
+  when that note was written. Captured proof: for the same textured quad, the
+  vertex buffer at buffer 5 `+0x45800` holds `12.8 … 115.2` on the software path
+  — screen space, because the CPU applied the viewport as `EMIT_4F_VIEWPORT` —
+  and `-0.8 … +0.8` on the hardware path, i.e. NDC, with the GPU left to
+  transform. `(1±0.8)/2 × 128` is exactly `12.8`/`115.2`. Atom 12 (`0x2BE59`),
+  the only writer of the hardware viewport floats, early-outs at `0x2BE79` when
+  `*g_hwtnl == 0`, which is why the group looked inert. See
+  `work/tcl-capture/README.md`.
 - **Multiple colour attachments and texture arrays.**
 
 None of these prevents writing a driver: every path a GL/GLES implementation

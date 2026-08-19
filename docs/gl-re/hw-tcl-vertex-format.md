@@ -880,3 +880,21 @@ prologue) and it is torn down again afterwards.
   `owner->[0xa8]`/`variant->[0x78]` (8 bytes per entry — presumably the same
   `DOUTD` word pair `upload_vs_pds_primary` synthesises, but unverified). This
   overlaps the shader-compiler track.
+
+
+## Viewport — confirmed on hardware
+
+The static claim (atom 12 at `0x2BE59` early-outs when `*g_hwtnl == 0`, so the
+GPU-side viewport registers are programmed only on the hardware path) is now
+confirmed by the vertex data itself. Same textured quad, same viewport, vertex
+buffer at buffer 5 `+0x45800`:
+
+| path | first vertices | space |
+| --- | --- | --- |
+| software | `12.8`, `115.2`, `0.5`, `1.0` | **screen** — the CPU already applied the viewport |
+| hardware | `-0.8`, `0.8`, `0.0`, `1.0` | **NDC** — untransformed |
+
+`(1 ± 0.8) / 2 × 128 = 12.8 / 115.2` exactly, so the two are the same geometry
+either side of the viewport transform. This also closes the long-standing
+`GL-IMPLEMENTATION.md` question of whether the hardware viewport group is
+consumed by anything: it is, by this path and only this path.

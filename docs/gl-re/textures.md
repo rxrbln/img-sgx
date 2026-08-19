@@ -1142,10 +1142,27 @@ Three results are new:
    So `0x14` is DXT1 (8-byte) and `0x15`/`0x16` are the 16-byte formats whose
    colour half is the *second* eight bytes — exactly the DXT3/DXT5 layout.
 
-   `0x15` and `0x16` render byte-identically, which is expected: they differ
-   only in how the *alpha* half (bytes 0-7) is encoded, and this test's fragment
-   program does not sample alpha. **Separating DXT3 from DXT5 needs an alpha-
-   consuming shader** and is not determined here.
+   *DXT3 or DXT5?* Settled with an alpha-consuming fragment program. SOP2's
+   colour select 1 (`w1[8:6]`) takes the value **3 = `s1a`**, the alpha of
+   source 1, so `sop2.skipinv.end o0, pa1, pa0, s1a.comp, zero, …`
+   (`0x818400C5A0000080`) multiplies the texture colour by the *complement* of
+   its own alpha — alpha 0 leaves the colour, alpha 1 blacks it out. Feeding a
+   uniform-green colour half and an alpha half of `00 FF 00 00 00 00 00 00`:
+
+   | code | interior histogram | reading |
+   | --- | --- | --- |
+   | `0x15` | green 3520 px **+ black 576 px** | some texels opaque — **4 bits of alpha per texel** |
+   | `0x16` | green 4096 px, uniform | every texel took `alpha0 = 0x00` — **endpoints + indices** |
+
+   Under DXT3 those bytes make texels 2 and 3 opaque and the rest transparent —
+   2 of 16, and the measured 576/4096 is 14%, against 12.5% expected before
+   filtering. Under DXT5 the same bytes are `alpha0 = 0x00`, `alpha1 = 0xFF`
+   and all-zero indices, so every texel selects `alpha0` and the image is
+   uniform. That is exactly the two encodings, so **`0x15` is DXT3 and `0x16`
+   is DXT5, confirmed on hardware** — matching the driver's own format table.
+
+   (Uniform alpha halves of `0x00` or `0xFF` render identically under both
+   encodings, which is why the first attempt could not separate them.)
 
    Test blocks: `work/texfmt/`.
 

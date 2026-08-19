@@ -11,7 +11,7 @@
 
 #define XPSB_PDS_NTEX_MAX  2
 #define XPSB_PDS_MAX_DATA  16
-#define XPSB_PDS_MAX_CODE  6
+#define XPSB_PDS_MAX_CODE  8   /* 6 emitted + room for the XPSB_PDS_INJECT test hook */
 
 /* One sampled unit. All four words are payloads of the TAG/USE interface, not
  * of the PDS ISA: ctl/fmt/addr are the three dwords EURASIA_TAG_TEXTURE_STATE
