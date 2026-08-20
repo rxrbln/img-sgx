@@ -858,13 +858,14 @@ instructions the shader needs rather than a blend-mode selector. The correlation
 with the blend path above is real and usable as a discriminator; the *name* is not —
 a decoder must not treat this dword as blend state.
 
-**Confirmed on hardware.** The field is the temp-register count, demonstrated
-directly rather than inferred: with `ds0[1] = 0` a fragment program's
-`mov r0, sa0 ; mov o0, r0` returns the baseline colour because `r0` is never
-written, and with `1`, `2`, `4` or `8` in bits[31:27] the same program returns the
-constant. **Any fragment program that uses a temporary needs this dword set**, and
-a driver that leaves it at zero will get silently wrong pixels rather than a
-fault. See [`work/usse-hwexec/`](work/usse-hwexec/README.md).
+**Probed on hardware, and it does *not* gate temporary registers.** An attempt to
+confirm the temp-register reading failed: with `ds0[1] = 0` a fragment program can
+write and read back `r0` through `r31` exactly as it can with `4` in bits[31:27].
+An earlier run appearing to show otherwise was an artefact of test ordering — the
+"garbage" values were leftovers from the preceding measurement, and they vanish
+once a known-good frame is run before each test. Whatever this dword does, a
+fragment program's access to `r0..r31` in this frame is not it. See
+[`work/usse-hwexec/`](work/usse-hwexec/README.md).
 
 **SOP2 field layout** (the separate-factor form):
 
