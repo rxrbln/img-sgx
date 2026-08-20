@@ -560,17 +560,32 @@ map the CPU primitive pipeline uses. **The two dirty
 bits the caller sets are exactly the set needed to switch the hardware from
 "consume pre-transformed screen-space vertices" to "run a vertex program".**
 
-**Determined since, by capture:** the vertex PDS program is four dwords in the
-parameter heap at `+0x4610`, and the hardware path differs by exactly **one
-extra `DOUTD`** that DMAs the vertex-program constants (the 4x4 matrix) into the
-secondary-attribute bank. Full decode in
-[`../work/tcl-capture/`](../work/tcl-capture/README.md). What is still not
-determined is how `upload_vs_pds_primary` (`0x40355`) /
-`upload_vs_pds_primary_hw` (`0x4252D`) — both assert-proven to `psb_vs.c` — are
-reached. (Atom 9 is *not*
-the link — it builds the CPU primitive-pipeline format; see
-`hw-tcl-vertex-format.md` §5.5.) That is the next piece of work and it
-is a `psb_vs.c` / `psb_state_mteusse.c` question, not a `0x4626C` question.
+**Determined since, and then corrected.** An earlier reading of the capture said
+the vertex PDS program is four dwords at heap `+0x4610` and that the hardware
+path differs by "exactly one extra `DOUTD`". Both are wrong. `+0x4610` is
+**entirely zero on the software path**, and none of the instruction words there
+is emitted by either uploader — they come from `emit_mte_state`,
+`emit_input_const_state` and one unnamed emitter. The program at `+0x4610`
+exists only on the hardware path, and its two `DOUTD`s are the two halves of a
+single 17-dword transfer split at the sixteen-dword burst limit, not one DMA
+plus a constants DMA.
+
+**How the uploaders are reached is now answered.** The only call site of
+`upload_vs_pds_primary_hw` is inside `0x29DD9` — a **per-vertex-buffer PDS
+program cache** with a build-on-miss tail. It walks an MRU list at
+`state+0x3f8`, matching on `vb->[0x14]` and, when `*g_hwtnl` is set, also
+`vb->[0x18]`; on the software path it matches `vb->[0x10]` instead. A miss
+builds a new program. The vertex stride in bytes is stashed at `state+0x4b0`
+on the way in.
+
+Both uploaders emit **byte-identical PDS code** — the same five literal words in
+the same order. They differ only in where the USE program comes from and in four
+data-segment dwords, and those four are exactly the four the hardware capture
+saw change. Full derivation, with the field-by-field capture cross-check, in
+[`../work/vertex-pds/`](../work/vertex-pds/README.md). (Atom 9 is *not* the
+link — it builds the CPU primitive-pipeline format; see
+`hw-tcl-vertex-format.md` §5.5.) That question is now closed; what remains
+around it is a `psb_state_mteusse.c` matter, not a `0x4626C` one.
 
 ---
 

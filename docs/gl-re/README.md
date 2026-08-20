@@ -29,7 +29,7 @@ strings carry original source file names, line numbers and expression text.
 | --- | --- | --- |
 | [`binary-map.md`](binary-map.md) | what is open Mesa 7.4 and what is the closed backend; entry chain; `dd_function_table`; `.rodata` inventory; relationship to `Xpsb.so` | the map to read first |
 | [`vertex-pipeline.md`](vertex-pipeline.md) | where a `glDrawArrays` goes; the software/hardware fork; vertex formats; primitives; index buffers; the draw record dword by dword | software path complete; hardware path now covered by the `hw-tcl-*` documents |
-| [`state-model.md`](state-model.md) | the atom list (there are no per-state callbacks); ISP/depth/stencil; blending; alpha test; rasterisation; the per-draw staging block | largely settled |
+| [`state-model.md`](state-model.md) | the atom list (there are no per-state callbacks); ISP/depth/stencil; blending; alpha test; rasterisation; the per-draw staging block | settled; the per-draw stream, face culling and the y-flip predicates closed by [`../work/gl-re-followup/`](../work/gl-re-followup/README.md) |
 | [`textures.md`](textures.md) | `psb_set_texctrl`; the format table; mipmap packing; cube/3D; twiddling; NPOT and stride; upload path; sampler limits | settled |
 | [`shader-compiler.md`](shader-compiler.md) | the two compilers in the binary; the pipeline; fixed-function generators; Mesa IR → UniFlex; the vertex program path; register allocation | fragment path settled; vertex path settled by `hw-tcl-vertex-program.md` |
 | [`scene-management.md`](scene-management.md) | parameter buffer sizing and growth; scenes and hardware contexts; out-of-memory / partial render; the lockup path; fences; submission | settled |
@@ -57,6 +57,19 @@ strings carry original source file names, line numbers and expression text.
   choice is driver policy. Twiddled is Morton order, y in even bit positions.
   Mip levels are packed contiguously with no per-level padding.
   (`textures.md` §0, §5)
+
+- **The per-draw state stream is a *delta*, not a presence list.** Word 0 says
+  what changed since the last block of the same scene state, so the hardware
+  retains MTE state between blocks and an open driver may emit the full set
+  every time. The stream is 16 bits wide; bits 13 and 15 have staging slots
+  that nothing in the driver can ever set — one of them is guarded by the
+  vendor's own `assert(0)`. (`state-model.md` §7, `work/gl-re-followup/` §1-2)
+
+- **Face culling is `glFrontFace` XOR `glCullFace` XOR the render target's
+  y-flip**, resolved into which device-space winding the rasteriser discards —
+  and the neighbouring bit 16 of the same word is not part of the shade model,
+  it says whether the vertices were transformed on the CPU. Confirmed against
+  the software/hardware TCL capture pair. (`state-model.md` §6.1)
 
 - **Draws of ≤ 4999 vertices run Mesa's software TNL.** Every capture in `test/`
   and every number in `GL-IMPLEMENTATION.md` therefore comes from the software

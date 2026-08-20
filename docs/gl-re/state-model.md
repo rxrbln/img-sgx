@@ -30,6 +30,12 @@ Nothing here is in Imagination's USC compiler (`0x1bdaca`–`0x254fd8`).
 
 Anything not established is marked **not determined**.
 
+A second pass in [`../work/gl-re-followup/`](../work/gl-re-followup/README.md)
+closed several of them and is folded into §5, §6.1, §6.4, §7 and §11 here: the
+per-draw stream turned out to be a *delta* mask 16 bits wide, face culling is
+fully decoded, `glLineWidth` does reach the hardware, and the alpha test lands
+in the fragment program's constant block. Corrections are marked in place.
+
 ---
 
 ## 0. Calibration
@@ -773,11 +779,44 @@ through to the default):
 The same GL ordering as depth and stencil. The reference is
 `round(AlphaRef * 255)` through the same magic-number path.
 
-**Where those two bytes end up in the parameter heap is not determined** — the
-MTE state block is consumed by `psb_upload_state_program()` /
-`emit_mte_state()` in `psb_scene_state.c`, which is the vertex-pipeline
-track's territory. But the values are hardware state, not shader constants and
-not a recompile: the alpha function does **not** appear in either shader key.
+**Where those two bytes end up: the fragment program's constant block, not a
+hardware register.** (Corrected — this section previously said "not determined
+… the values are hardware state, not shader constants".) The MTE block is
+handed to `0x39EA0`, which reserves the fragment program's constant array
+
+```
+3a16d: size = (nconst + 1 + fp->[0x70] + fp->[0x72]) * 4
+3a1b0: dst  = heap_reserve(heap, ..., size, nconst+1, align 4, &desc)
+3a1e2: for each of fp->[0x1d4] constants: dst[i] = <uniform value>
+```
+
+and then packs pipeline state into extra slots at index `fp->[0x6f]`
+(`0x3A343`-`0x3A47A`):
+
+```
+dst[fp[0x6f]+0]  [2:0] depth func   [3] depth write disable
+                 [6:4] zpass  [9:7] zfail  [12:10] sfail  [15:13] stencil func
+                 [23:16] stencil reference        [31:24] stencil compare mask
+dst[fp[0x6f]+1]  [11:0]  the same four stencil fields for the second face
+                 [15:13] ALPHA TEST FUNCTION      (block+0x144)
+                 [23:16] stencil write mask
+                 [31:24] ALPHA TEST REFERENCE     (block+0x148)
+dst[fp[0x6f]+2]  1, or (ISP word B [2:0] != 0) when ISP word B [3] is clear
+dst[fp[0x71]]    blend constant (block+0x14c), when fp->[0x72]  — §4.4
+```
+
+The field extraction is **disassembled**; that `dst` is the `sa` constant block
+is **inferred**, from the same array being filled from the shader's own
+constant descriptor list (`fp->[0x20]` / `fp->[0x1d4]`) at the indices below
+`fp->[0x6f]`, and from the already-settled blend constant landing in it.
+
+So alpha test is delivered to the shader as a uniform, in the same block as the
+blend constant — consistent with "there is no blend unit". The encoding above is
+unchanged; only its destination moves. The alpha function still does **not**
+appear in either shader key, so it is not a recompile. That depth and stencil
+state is handed to the shader too is unexplained; it is presumably for the
+punch-through / `discard` object types of §3.2. See
+[`../work/gl-re-followup/`](../work/gl-re-followup/README.md) §5.
 
 ---
 
@@ -802,31 +841,74 @@ The whole atom, transcribed:
 2bcd2:     dirty |= 0x80000; }
 ```
 
-* **`[1:0]` = 0 no cull, 1 / 2 = discard one screen-space winding.** The value
+Path to the hardware: `ctx+0x1419c` is staging offset `+0x78`, presence bit 12,
+mirrored at `state+0x48c`, emitted as the bit-12 dword of the state stream — in
+a block that carries every group, `block+0x38`, which is where
+`GL-IMPLEMENTATION.md` §3 records `0x00010001`. Same word.
+
+* **`[1:0]` = 0 no cull, 1 / 2 = discard one device-space winding.** The value
   is *not* a copy of `glCullFace`; it is `glFrontFace` XOR `glCullFace` XOR the
   render-target y-flip, resolved into "which winding does the rasteriser throw
   away". An open driver must do the same XOR or culling inverts on FBOs.
+
+  The polarity, **derived** from the arithmetic above plus GL semantics: with
+  `w = (FrontFace == GL_CW)`, `f = (CullFaceMode == GL_FRONT)` and `F` the
+  atom's flip predicate, the code is `v = 1 + (w XOR f XOR F)`. The viewport
+  transform flips y exactly when `F == 0` (see §7.1), so device-space winding
+  is the inverse of GL window-space winding exactly when `F == 0`; writing `C`
+  for the device-space winding of the faces GL asks to discard, both cases
+  collapse to **`v = 1 + C`**, `C = 1` meaning clockwise. Hence
+
+  | `[1:0]` | discards |
+  | --- | --- |
+  | 0 | nothing |
+  | 1 | triangles with **positive** device-space signed area — counter-clockwise with y increasing downward |
+  | 2 | triangles with negative device-space signed area — clockwise with y down |
+  | 3 | not reachable from this driver |
+
+  Anchor: default GL state in a window is `w = f = F = 0` → `v = 1`, and the
+  only capture of an enabled cull in the tree is `0x00010001`.
 * `psb_target_is_yflipped` (`0x4981F`) reads the colour renderbuffer
   (`fb->_ColorDrawBuffers[0]`, else `fb->_DepthBuffer->[0x4c]`) and returns its
-  private flag at `rb+0x84`.
+  private flag at `rb+0x84`. **The name inverts the sense** — see §7.1: the
+  flag means "this renderbuffer wraps a texture", which is the case that is
+  *not* y-flipped.
 * `glCullFace(GL_FRONT_AND_BACK)` (`0x408`) is *not* expressible here — the
   comparison is only against `GL_FRONT`, so it takes the `GL_BACK` arm. It is
   handled instead on the CPU: §6.4 shows atom 1 setting
   `clip_state.cull_mode = WINDING_BOTH` **and** `force_prim_pipe`, which routes
   the draw through `clip/clip_pipe_cull.c`.
-* **`[18:16]` shading: bit 16 set unconditionally (`ctx+0x14108` is normally
-  0), bits 17 and 18 additionally when `GL_FLAT`.**
+* **`[18:17]` is the shade model and `[16]` is a separate flag** — they are not
+  one three-bit field. `GL_FLAT` ORs `0x60000` and nothing clears it, so
+  `[18:17]` = 0 for `GL_SMOOTH`, 3 for `GL_FLAT`.
 
   `GL_FLAT` is `0x1D00` and `GL_SMOOTH` is `0x1D01` (verified in the shipped
-  `include/GL/gl.h`), so **flat = 7, smooth = 1** — which **agrees** with
-  `GL-IMPLEMENTATION.md`'s per-draw table. (An earlier draft of this document
-  claimed the opposite from mis-remembered enum values; the enums are the
-  reverse of the intuitive ordering and are worth double-checking anywhere
-  else they appear.)
+  `include/GL/gl.h`). Corroboration from a code path never parameterised: the
+  driver's meta-op helper at `0x51C28` writes `GL_FLAT` into
+  `ctx->Light.ShadeModel` before a clear, which is what a clear wants.
 
-  Corroboration from a code path never parameterised: the driver's meta-op
-  helper at `0x51C28` writes `GL_FLAT` (`0x1D00`) into `ctx->Light.ShadeModel`
-  before a clear, which is what a clear wants.
+  Bit 16 is set when `ctx[0x14108] == 0`, and clears the flag when it was set.
+  `ctx+0x14108` is one of the three per-draw driver flags `0x14104`/`8`/`c`:
+  zeroed at context creation (`0x37260`) and set to 1 at `0x52F1F`, immediately
+  before the hardware-TCL call at `0x52F57`. So **bit 16 means "the vertices
+  were transformed on the CPU"** — set on the software TNL path, clear on the
+  hardware TCL path. Every capture in this tree except `work/tcl-capture/` is
+  software, which is why the field always read as 1 (smooth) or 7 (flat);
+  `GL-IMPLEMENTATION.md`'s `[18:16] shading: 1 = smooth, 7 = flat` is that
+  reading, and is correct only for the software path.
+
+  **Confirmed on hardware.** `work/tcl-capture/heap-{sw,hw}-4400.bin`, same
+  scene and frame, culling disabled and smooth shading in both:
+
+  ```
+  software  0x451c: 00004f41   bits 0,6,8,9,10,11,14      14 words, trailer 81c0000e
+  hardware  0x451c: 00005f41   bits 0,6,8,9,10,11,12,14   15 words, trailer 81e0000f
+                    ^ bit 12 appears, and its word is 00000000
+  ```
+
+  On the software path the cull word is `0x00010000` and unchanged, so the
+  delta mask (§7) drops it; on the hardware path it becomes `0x00000000`,
+  changes, and appears. That is bit 16 flipping and nothing else.
 
 ### 6.2 Polygon offset
 
@@ -923,13 +1005,37 @@ and the atom fills it as:
 Atom 3 feeds `ctx->Transform.EyeUserPlane[i]` (`Transform+0x64+16*i`, mask at
 `Transform+0xc4`, six planes) to `clip_set_userclip()`.
 
-**None of `glPointSize`, `glLineWidth`, `glLineStipple`, `glPolygonMode`,
-point sprites, two-sided lighting or `glClipPlane` produces any hardware
-state.** They select CPU stages in `clip/clip_pipe_wide.c`,
+**None of `glPointSize`, `glLineStipple`, `glPolygonMode`, point sprites,
+two-sided lighting or `glClipPlane` produces any hardware state.** They select
+CPU stages in `clip/clip_pipe_wide.c`,
 `clip_pipe_stipple.c`, `clip_pipe_unfilled.c`, `clip_pipe_twoside.c`,
 `clip_pipe_cull.c`, `clip_pipe_offset.c`, `clip_pipe_flatshade.c` and
 `clip_pipe_clip.c` — all shipped as readable source. This names the mechanism
 behind `GL-IMPLEMENTATION.md`'s "30 features produce no mask change at all".
+
+**`glLineWidth` is the exception** (corrected — this section previously listed
+it with the others). The scene-state flush at `0x29251`, before the differ
+runs:
+
+```
+2926e: if (*g_hwtnl == 0) goto out                     ; GOT slot -0x2c4(%ebx)
+2927f: W = ctx->Line.Width                             ; ctx+0xab28
+29285: if (W <= 1.0f) goto out
+29294: n0 = (long long)(W * 10.0f)   [round toward zero]
+292b7: n  = (long long)W + (n0 % 10 > 4 ? 1 : 0)       ; i.e. n = round(W)
+292ee: if ((double)n > ctx->Const.MaxLineWidth)        ; ctx+0x428
+292f9:     n = (long long)ctx->Const.MaxLineWidth
+2931b: state->[0x418] |= (n - 1) << 28                 ; ISP word A, presence bit 0
+```
+
+so **ISP word A `[31:28]` = `min(round(Line.Width), trunc(MaxLineWidth)) - 1`**,
+a 4-bit field covering widths 1..16, left at 0 for width ≤ 1. Two riders: the
+guard is `*g_hwtnl`, which starts non-zero and is only ever *cleared* (at the
+`0x52EB9` absorbing exit), so this is live on the ordinary software path too;
+and it is `|=` into `state+0x418` and never cleared there, so lowering the line
+width without also changing depth/stencil state — which is what rewrites
+`0x418` through `psb_scene_state_set_isp` — leaves the old value OR'd in. That
+is a bug. **disassembled**, not observed.
 
 `ctx->PolygonStipple` (`ctx+0xad44`) is cached at `ctx+0x13ab0` and then
 **never read anywhere in the binary**. `glPolygonStipple` only flips the
@@ -938,9 +1044,10 @@ software pipeline" mask (`0x3f0` covers the triangle classes, `0xE` the line
 classes; atom 2 tests it against the draw's class mask `ctx+0x13bd4` and picks
 `ctx[0x13b80]` or `ctx[0x13b84]` as the `clip_render`).
 
-Caveat from §0.5: all of this is the software path. Whether the hardware TCL
-path at `0x4626C` has real point-size or line-width state is **not
-determined**.
+Caveat from §0.5: all of this is the software path. Line width does have real
+hardware state, and its `*g_hwtnl` guard is satisfied on both paths, so it is
+not a hardware-TCL-only field. Whether the hardware TCL path at `0x4626C` has
+real *point-size* state is still **not determined**.
 
 ---
 
@@ -956,33 +1063,177 @@ determined**.
 ```
 
 `0x358637bd` is precisely the constant `GL-IMPLEMENTATION.md` records for
-**presence bit 11**, and `0x14190` is its "bit 9, always 0". Anchoring on those
-and on the writers found in the atoms:
+**presence bit 11**, and `0x14190` is its "bit 9, always 0".
 
-| presence bit | staging address | words | written by |
-| --- | --- | --- | --- |
-| 0 | `0x14128` | 1 | atom 10 — ISP control, face 1 |
-| 1 | `0x1412c` | 1 | atom 10 — depth bias, face 1 |
-| 2 | `0x14130` | 1 | atom 10 — stencil, face 1 |
-| 3 | `0x14134` | 1 | atom 10 — ISP control, face 2 |
-| 4 | `0x14138` | 1 | atom 10 — depth bias, face 2 |
-| 5 | `0x1413c` | 1 | atom 10 — stencil, face 2 |
-| 6 | `0x14140..` | 3 | shader / PDS pointers — exact slots **not determined** |
-| 7 | (within `0x14140..0x14174`) | 2 | clear path — **not determined** |
-| 8 | `0x14178..0x1418c` | 6 | atom 12 — viewport floats |
-| 9 | `0x14190` | 1 | constant 0 |
-| 10 | `0x14194` | 1 | atom 8 — output select |
-| 11 | `0x14198` | 1 | constant `0x358637bd` |
-| 12 | `0x1419c` | 1 | atom 11 — cull / shade |
-| 13 | `0x141a0` | 1 | never written |
-| 14 | `0x141a4` | 1 | atom 8 — texcoord-set widths |
+**The struct is exactly 34 dwords** — mask plus 33 words, `0x14124 … 0x141a8`
+inclusive — proven three ways: the `0x22`-dword zeroing above; the `0x22`-dword
+shadow copy in `psb_diff_mte_states` (§7.0); and `emit_mte_state`'s arms, which
+include one for bit 15. So **the stream is 16 bits wide**, not 15 as this
+document previously concluded and not 32.
 
-Outside the presence stream: `0x141ac..0x141bc` scissor (atom 16),
-`0x1411c`/`0x14120` vertex stride/size, `0x141c0` vertex dwords.
+### 7.0 The mask is a *delta*, not a presence mask
+
+Two functions in `psb_scene_state.c`, both named by their asserts:
+
+| address | name | evidence |
+| --- | --- | --- |
+| `0x28FFF` | `psb_diff_mte_states` | `assert(0)`, `psb_scene_state.c:976`, at `0x29181` |
+| `0x287FF` | `psb_upload_state_program`, `emit_mte_state` inlined at its head | `assert(present)` `:77` at `0x28895`; `assert(dwords <= 24)` `:799` at `0x28C3D` |
+
+`psb_scene_state_create` (`0x27060`) copies **40 dwords** from `ctx+0x14124` to
+`state+0x414` (`0x270DE`), so staging offset *n* is `state+0x414+n` throughout;
+the copy also covers the scissor block and `0x141c0`, which are outside the
+mask stream. The flush at `0x29251` then runs:
+
+```
+29330: if (state->[0x554] & 2) psb_emit_scissor(state, &state->[0x49c])    ; 0x2A2F6
+2934b: if (state->[0x554] & 1) psb_diff_mte_states(state, &state->[0x414]) ; 0x28FFF
+2936e: if (nothing failed) state->[0x554] = 0
+```
+
+and `psb_diff_mte_states` compares the block against a **shadow of the last
+successfully emitted block at `state+0x4b4`**:
+
+```
+29013: changed  = P[0]                      ; the staging mask
+2901b: common   = P[0] & state->[0x4b4]     ; bits set in old and new
+29026: new_bits = P[0] & ~common
+       per group: keep it if newly present; else if present in both and the
+                  words are unchanged, changed &= ~(1 << bit)
+291f0: if (changed == 0) return              ; no state block is emitted at all
+29211: emit_mte_state(state, P, changed, &out)
+29236: on success: memcpy(state+0x4b4, P, 0x22 dwords)
+```
+
+`emit_mte_state` writes `changed` as word 0 and appends only those groups. **So
+the mask a capture shows is "what changed since the last block of this scene
+state", not "what state exists".** Three consequences:
+
+* A block is emitted only when something changed — the mechanism behind
+  `GL-IMPLEMENTATION.md`'s "one 28-byte block per state break".
+* The first block against a freshly created scene state carries the full
+  staging mask, because the shadow is still zero (`_mesa_calloc` at `0x27077`)
+  so `common` is zero and no arm can clear anything. Scene states are pooled,
+  so "first" means first since that pool entry was created.
+* **The hardware retains MTE state between blocks.** An open driver may emit
+  the full set every time; a superset is always legal.
+
+### 7.0.1 Layout, with slot sizes
+
+Boundaries proven by `psb_diff_mte_states`' per-group `memcmp` lengths and by
+`emit_mte_state`'s reads; the two agree word for word.
+
+| bit | staging | shadow | emits | slot | filled by |
+| --- | --- | --- | --- | --- | --- |
+| — | `0x14124` | `+0x4b4` | mask | 1 | `psbInitAtoms` (`0x5fc0`) + atom 10, **bits 0-5 only** |
+| 0 | `0x14128` | `+0x4b8` | 1 | 1 | atom 10 — ISP word A, face 1 |
+| 1 | `0x1412c` | `+0x4bc` | 1 | 1 | atom 10 — depth bias, face 1 |
+| 2 | `0x14130` | `+0x4c0` | 1 | 1 | atom 10 — stencil, face 1 |
+| 3 | `0x14134` | `+0x4c4` | 1 | 1 | atom 10 — ISP word A, face 2 |
+| 4 | `0x14138` | `+0x4c8` | 1 | 1 | atom 10 — depth bias, face 2 |
+| 5 | `0x1413c` | `+0x4cc` | 1 | 1 | atom 10 — stencil, face 2 |
+| 6 | `0x14140..0x1416c` | `+0x4d0`, `0x30` bytes | **3** | **12** | §7.0.2 |
+| 7 | `0x14170..0x14174` | `+0x500` | 2 | 2 | nothing — always zero |
+| 8 | `0x14178..0x1418c` | `+0x508`, `0x18` bytes | 6 | 6 | atom 12 — viewport floats |
+| 9 | `0x14190` | `+0x520` | 1 | 1 | constant 0 |
+| 10 | `0x14194` | `+0x524` | 1 | 1 | atom 8 — output select |
+| 11 | `0x14198` | `+0x528` | 1 | 1 | constant `0x358637bd` |
+| 12 | `0x1419c` | `+0x52c` | 1 | 1 | atom 11 — cull / shade / TCL flag |
+| 13 | `0x141a0` | `+0x530` | 1 | 1 | nothing; `assert(0)` in the differ |
+| 14 | `0x141a4` | `+0x534` | 1 | 1 | atom 8 — texcoord-set widths |
+| 15 | `0x141a8` | `+0x538` | 1 | 1 | nothing; broken differ arm |
+
+Outside the stream: `0x141ac..0x141bc` scissor (atom 16), `0x1411c`/`0x14120`
+vertex stride/size, `0x141c0` vertex dwords. The whole MTE block is separately
+mirrored at `state+0x38` (§5).
+
+**Bits 13 and 15 can never be set.** The mask is written in exactly two places
+— `psbInitAtoms` `0x2B4CD` (`0x5fc0` = bits 6,7,8,9,10,11,12,14) and atom 10
+`0x2C584` (`mask = (mask & ~0x3f) | isp_bits`), mirrored the same way by
+`psb_scene_state_set_isp` `0x28712` — so only bits 0-5 ever change after
+initialisation, and `0x141a0`/`0x141a8` are never written by anything. The
+vendor agreed: bit 13's differ arm is `assert(0)`, and `assert(dwords <= 24)`
+in `psb_upload_state_program` is one dword short of what a full 16-bit mask
+would need (`1+6+3+2+6+7 = 25`). **What the hardware would do with them is not
+determinable from `psb_dri.so`** — it would need the DDK's MTE header or an
+`Xpsb.so`-side capture that sets one.
+
+Bit 15's de-duplication arm is a **copy-paste bug**: it compares bit 14's word
+and clears bit 14's flag.
+
+```
+291ab: test $0x40,%dh          ; bit 14 in common
+291b3:   if (state->[0x534] == P[0x80]) changed &= ~0x4000
+291cb: test %dx,%dx ; jns      ; bit 15 in common
+291d3:   if (state->[0x534] == P[0x80]) changed &= ~0x4000   ; should be 0x538 / P[0x84] / ~0x8000
+```
+
+Latent, because bit 15 is unreachable.
+
+**Bit 7 is not "the clear descriptor".** Its two words are written in exactly
+one place — `psbInitAtoms` `0x2B4A5`/`0x2B4AF`, to zero — and nothing else ever
+touches them. Bit 7 is in the initial mask and never cleared, so the group is
+emitted exactly once per scene-state object, as two zero words, purely because
+the shadow is zero on the first comparison. The clear happens to be the first
+draw. The group carries no information in this driver.
+
+### 7.0.2 The bit-6 group
+
+Twelve staging dwords, three emitted (`emit_mte_state` `0x288F5`-`0x28B3E`):
+
+```
+288ff: if (P[0x1c] == 0) emit three zero dwords
+       else {
+28a84:   reloc(dest+0, bo=P[0x34], off=P[0x38], shift=4, mask=0xffffff,
+                extra=(P[0x40] << 24) & 0xfc000000)          ; 0x37854
+28ac9:   dest+4 = P[0x2c] | (((4*P[0x44] + 127) << 11) & 0x01fc0000)
+                          | ((tmp_count - 1) << 16)
+                          | ((part_count << 25) & 0x3e000000)
+                          | (P[0x44] >= 1 ? 0x8000 : 0)
+28b39:   reloc(dest+8, bo=P[0x1c], off=P[0x20], shift=4, mask=0xffffff,
+                extra=(P[0x28] << 24) & 0xfc000000)
+       }
+```
+
+`tmp_count` / `part_count` are the USE temporary and partition split, derived at
+`0x28927`-`0x28A1C` from `P[0x2c]`, `P[0x30]` and `P[0x44]` and clamped to 4 and
+`0x20`. Six of the twelve dwords — `+0x1c … +0x30` — are written by the
+scene-state setter at `0x284F3`, which copies `node+0x128 … node+0x13c` of the
+fragment-program / state-program cache node (a linked list keyed on `0x128`
+bytes, `0x28471`, built by `0x25970`) into `state+0x430 … state+0x444`.
+
+`+0x34 … +0x48` — the buffer object, offset and extra word for the *first*
+emitted dword — has **no immediate-displacement writer anywhere in the binary**,
+and no scene-state setter touches `state+0x448 … state+0x464`. It is filled
+through a computed pointer. **Not determined.** What would settle it: one
+capture of two consecutive textured draws with the relocation list dumped,
+identifying the buffer object behind that dword.
+
+### 7.0.3 Where the block lands in the parameter heap
+
+No fixed position — `psb_upload_state_program` bump-allocates it:
+
+```
+2884d: p = heap_reserve(psb->[4]->[0x6c], name, size=0xa0, kind=2, align=4, &desc)
+       ... write mask + groups, edi walks forward ...
+28c06: heap_commit(psb->[4]->[0x6c], edi)         ; 0x384AB
+28c0b: dwords = desc.len >> 2 ; assert(dwords <= 24)
+28c45: prog = state->[0x18c + 4*dwords]           ; cache of 25 PDS state programs,
+28c5e: if (!prog) build one                       ;   one per stream length
+```
+
+The allocator is `0x38762`, a bump allocator over the parameter buffer. It
+reserves `0xa0` bytes — the staging struct's full size, generous for a 24-dword
+maximum — and commits the real length, which is why `GL-IMPLEMENTATION.md`
+observed the descriptor at `previous_descriptor + 0x3c`. The state stream
+reaches the MTE through the cached PDS program, emitted in 16-dword `DOUTD`
+chunks (`0x28CCF` loop, `0x30E22`) with a `0x30A09` tail.
 
 The same words are mirrored into `psb_scene_state`: presence mask at
 `state+0x414`, ISP words at `state+0x418..0x42c`, cull word at `state+0x48c`,
 scissor at `state+0x49c..0x4ac`, and the whole MTE block at `state+0x38`.
+`state+0x554` is the scene-state dirty mask: `0xFFFFFFFF` at creation, `|= 1`
+from the ISP/cull/MTE setters, `|= 2` from the scissor setter.
 
 ### 7.1 Viewport — atom 12, `0x2BE59`
 
@@ -1016,9 +1267,53 @@ scaled by `fb->_DepthMax`; dividing by `_DepthMaxF` undoes that, giving
 
 Atom 4 (`0x2ED5C`) computes the same six values as a
 `clip_set_viewport(clip, scale[4], trans[4])` pair for the CPU transform, but
-chooses the flip from `psb_target_is_yflipped(fb)` rather than from
-`fb->Name`. That the two atoms use different flip predicates is worth checking
-before trusting either for FBOs.
+chooses the flip from `psb_target_is_yflipped(fb)` rather than from `fb->Name`.
+
+**That is not a discrepancy** (this paragraph previously flagged it as one).
+`psb_target_is_yflipped` (`0x4981F`) is misnamed:
+
+```
+49829: rb = psb_renderbuffer(fb->_ColorDrawBuffers[0])          ; fb+0x360
+4983b: if (!rb && fb->_DepthBuffer) rb = psb_renderbuffer(fb->_DepthBuffer->Wrapped)
+4985e: return rb ? (rb->[0x84] != 0) : 0
+```
+
+`psb_renderbuffer` (`0x497B0`) is a downcast check on the magic `0x12345678` at
+`rb+0x1c`. Exactly three constructors write that magic — `0x49B95` (window
+system), `0x49C4E` (texture wrapper, the `glFramebufferTexture2D` path) and
+`0x4A3B6` (`glRenderbufferStorage`) — and **only the texture wrapper sets
+`rb+0x84 = 1`**, at `0x49D15`, the single byte store to `+0x84` in the whole
+binary. So the function returns "**the colour target is a texture**", which is
+precisely the case that is *not* y-flipped:
+
+| target | atom 12 (`fb->Name`, then `rb+0x84`) | atom 4 (`0x4981F`) | atom 11's `F` |
+| --- | --- | --- | --- |
+| window (`Name == 0`) | flip | flip | 0 |
+| FBO + renderbuffer object | flip | flip | 0 |
+| FBO + texture | no flip | no flip | 1 |
+
+Atoms 4, 11 and 12 agree in every case a GL program can produce; atom 12 merely
+short-circuits `Name == 0` to avoid the downcast. They diverge only for a
+framebuffer whose colour attachment is not a `psb_renderbuffer` at all, which
+this driver cannot render to.
+
+**Atom 1 does not agree, and that is a bug.** `clip_state.front_winding` uses a
+third predicate:
+
+```
+2b682: front_winding = WINDING_CW
+2b69c: if (fb && fb->Name != 0) front_winding = WINDING_CCW
+2b6c0: if (ctx->Polygon.FrontFace != GL_CCW) front_winding ^= 3
+```
+
+`fb->Name != 0` is true for *both* FBO cases, but only the texture case is
+un-flipped. For an FBO whose colour attachment is a renderbuffer object, the
+CPU primitive pipeline therefore believes the front face is CCW in device space
+while the viewport transform and the hardware cull word say CW. Everything
+routed through `clip_pipe_cull.c`, `clip_pipe_twoside.c`,
+`clip_pipe_unfilled.c` and `clip_pipe_offset.c` — `glCullFace(GL_FRONT_AND_BACK)`,
+`glPolygonMode`, two-sided lighting, polygon offset on non-fill modes — gets
+the winding backwards on such a framebuffer. **disassembled**, not observed.
 
 ### 7.2 Output-select and texcoord words — `psb_calculate_vertex_format`, `0x2DAAD`
 
@@ -1101,10 +1396,13 @@ treated as unavailable**, not as something still to be found.
    seventeen emitters — **not** `intelInvalidateState`, which does nothing but
    OR two integers, and not 26 `dd_function_table` callbacks, which do not
    exist.
-2. **Depth, stencil, polygon offset, cull, shade model, viewport, scissor and
-   the alpha-test function/reference are the only classical pipeline state
-   that reaches the hardware** — nine dwords of presence-stream, one cull
-   word, a five-dword scissor block and two bytes in the MTE block.
+2. **Depth, stencil, polygon offset, cull, shade model, line width, viewport
+   and scissor are the only classical pipeline state that reaches the
+   hardware** — nine dwords of the state stream, one cull word and a
+   five-dword scissor block. The alpha-test function and reference travel with
+   them but end up as a *fragment-program constant*, not a register (§5).
+   And the state stream is a **delta**: word 0 says what changed since the
+   last block, not what is present (§7.0).
 3. **Blending is a shader-compilation problem**, and so are colour mask, logic
    op, alpha-test enable, texture border clamp, fog and all texture env
    combining. The blend/mask/logic-op variant key is 16 bytes and the
@@ -1154,9 +1452,9 @@ shipped Mesa/`clip` source; **inferred**; **unknown**.
 | fragment program writes depth | ISP word A `[27:25]` = 5 | disassembled |
 | all four colour channels masked | ISP word A bit 21 | disassembled |
 | primitive class | ISP word A `[19:15]`, `psb_translate_isp_prim` | disassembled |
-| `glAlphaFunc` function | MTE state block `+0x144`, GL order NEVER=0 … ALWAYS=7 | disassembled |
-| `glAlphaFunc` reference | MTE state block `+0x148`, `round(ref*255)` | disassembled |
-| MTE block position in the parameter heap | consumed by `emit_mte_state()` / `psb_upload_state_program()` | unknown |
+| `glAlphaFunc` function | MTE state block `+0x144` → fragment-program constant `dst[fp[0x6f]+1] [15:13]`, GL order NEVER=0 … ALWAYS=7 | disassembled (destination inferred, §5) |
+| `glAlphaFunc` reference | MTE state block `+0x148` → same constant `[31:24]`, `round(ref*255)` | disassembled (destination inferred, §5) |
+| MTE block position in the parameter heap | none — bump-allocated per block by `psb_upload_state_program` (`0xa0` reserved, 4-byte aligned, committed at the real end); reaches the MTE through a PDS state program cached by dword count at `state+0x18c` | disassembled, §7.0.3 |
 | `glBlendFunc` / `glBlendFuncSeparate` | USSE SOP: CSEL1 `hi[8:6]`, CMOD1 `hi[24]`, CSEL2 `hi[5:3]`, CMOD2 `hi[15]`, ASEL1 `hi[21:20]`, AMOD1 `hi[11]`, ASEL2 `hi[10:9]`, AMOD2 `hi[2]` | both |
 | `glBlendEquation*` | SOPWM `hi[21:20]`/`hi[10:9]`; SOP2 `lo[19:18]`/`lo[17:16]`; ADD=0 SUB=1 MIN=2 MAX=3, RSUB = SUB + operand swap | both |
 | `GL_MIN`/`GL_MAX` with a constant factor | SOP3 cannot express them (`translateblendeqsop3` asserts) | disassembled |
@@ -1164,14 +1462,16 @@ shipped Mesa/`clip` source; **inferred**; **unknown**.
 | default blend state | recognised and eliminated (no instruction emitted) | both |
 | `glColorMask` | SOPWM write mask `hi[14:11]`; also ISP object type | disassembled — extends "constant 0xF" |
 | `glColorMask` channel order inside `hi[14:11]` | — | unknown |
+| `glLineWidth` | ISP word A `[31:28]` = `min(round(width), trunc(MaxLineWidth)) - 1`, only for width > 1 | disassembled, §6.4 — contradicts "no hardware state" |
 | `glLogicOp` | fragment-shader key +14; compiled into the program | disassembled |
-| `glCullFace` + `glFrontFace` | cull word `[1:0]` = winding XOR cull face XOR target y-flip | disassembled |
+| `glCullFace` + `glFrontFace` | cull word `[1:0]` = winding XOR cull face XOR target y-flip; `v = 1 + C`, so 1 discards positive and 2 negative device-space signed area (y down) | disassembled + derived, §6.1 |
 | `glCullFace(GL_FRONT_AND_BACK)` | `clip_state.cull_mode = WINDING_BOTH` + `force_prim_pipe`; CPU `clip_pipe_cull.c` | source |
-| `glShadeModel` | cull word bit 16 always, bits 18:17 additionally when `GL_FLAT` → 7 flat / 1 smooth | both |
+| `glShadeModel` | cull word `[18:17]` — 0 smooth, 3 flat. Bit 16 is a *separate* field | disassembled |
+| software-TNL flag | cull word bit 16, from `ctx+0x14108`; set on the software path, clear on hardware TCL | disassembled + captured (`work/tcl-capture/`) |
 | `glViewport` | six floats at staging `0x14178`; third = `fbHeight - y - h/2` | disassembled — contradicts "H/2 - y" |
 | `glScissor` | five dwords at staging `0x141ac` / `state+0x49c`, from Mesa's *intersected* `fb->_Xmin/_Xmax/_Ymin/_Ymax`, y-flipped | both |
 | `glDrawBuffer` / `glReadBuffer` | `psbUpdateDrawBuffer` `0x473BD`; >1 colour buffer → software | disassembled |
-| front/back selection | via the framebuffer's renderbuffer and its y-flip flag `rb+0x84` | disassembled |
+| front/back selection | via the framebuffer's colour renderbuffer and `rb+0x84`, which means "wraps a texture" (i.e. *not* y-flipped) — set only at `0x49D15` | disassembled, §7.1 |
 | `glLineWidth`, `glLineStipple`, `glPointSize`, point sprites, `glPolygonMode`, two-sided lighting, `glClipPlane` | `struct clip_state`; CPU stages in `mesa/src/mesa/clip/`; no hardware state | source |
 | `glPolygonStipple` | never read; only forces the software pipeline for triangle classes | disassembled |
 | `glFog*` | folded into Mesa's generated fragment program; no driver state | disassembled |
@@ -1179,5 +1479,9 @@ shipped Mesa/`clip` source; **inferred**; **unknown**.
 | multisample, alpha-to-coverage, sample coverage | not implemented | both |
 | texture border clamp | fragment-shader key; emulated in the program | disassembled |
 | texture compare mode / shadow | fragment-shader key (`CompareMode`, `CompareFunc`) | disassembled |
-| presence-bit-6 and bit-7 staging slots | region `0x14140..0x14174` | unknown |
+| presence-bit-6 staging slot | 12 dwords `0x14140..0x1416c`, emitting 3; `+0x1c…+0x30` from the state-program cache node | disassembled, §7.0.2 |
+| presence-bit-6 slots `+0x34…+0x48` | no immediate-displacement writer exists | unknown |
+| presence-bit-7 staging slot | 2 dwords `0x14170..0x14174`, permanently zero; emitted once per scene-state object as a delta-encoding artefact | disassembled, §7.0.1 |
+| presence-mask width | 16 bits; bits 13 and 15 have slots but cannot be set — the mask's only writers touch bits 0-5 | disassembled, §7.0.1 |
+| what presence bits 13 / 15 mean to the hardware | — | not determinable from `psb_dri.so` |
 | any of the above on the hardware TCL path (`0x4626C`) | — | unknown |

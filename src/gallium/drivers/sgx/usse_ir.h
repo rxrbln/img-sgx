@@ -172,14 +172,38 @@ struct uir_codegen_opts {
 	int allow_dual_issue;
 };
 
+/* Literal pool. A compiled shader does not carry its constants inline: it
+ * reads them out of the secondary attribute bank, and the driver has to have
+ * put them there before the program runs (a secondary PDS program does it,
+ * see work/uniform-abi/). One entry is one vec4 occupying sa_count
+ * consecutive sa registers starting at sa_base; bits[] is the value in the
+ * exact dword order the driver uploads. */
+#define UIR_MAX_POOL	64
+
+struct uir_literal {
+	float	 v[4];		/* the constant, as the compiler saw it   */
+	uint32_t bits[4];	/* v[] as raw IEEE-754 dwords, low first  */
+	uint32_t sa_base;	/* first secondary attribute register     */
+	uint32_t sa_count;	/* registers occupied; 4 in this backend  */
+};
+
 /* Emits 64-bit USSE instructions into out[], returns the count written,
  * or negative on failure. The backend also fills the PDS-relevant register
- * counts the driver needs to build its data segment. */
+ * counts the driver needs to build its data segment, and the literal pool
+ * the driver must upload into the secondary attributes. */
 struct uir_codegen_result {
 	uint32_t ntemps;	/* r registers used                       */
 	uint32_t nprimattr;	/* pa registers read                      */
-	uint32_t nsecattr;	/* sa registers read                      */
+	uint32_t nsecattr;	/* sa registers the driver must provide   */
 	uint32_t ninsns;
+
+	/* The constant pool. Deduplicated, allocated above the uniforms and
+	 * the per-sampler state blocks, so pool_base is where the driver's
+	 * upload starts and pool_dwords is how much of it there is. */
+	struct uir_literal pool[UIR_MAX_POOL];
+	uint32_t npool;		/* entries in pool[]                      */
+	uint32_t pool_base;	/* sa register of pool[0]                 */
+	uint32_t pool_dwords;	/* dwords to upload, 4 * npool            */
 };
 
 int uir_codegen(const struct uir_shader *s,

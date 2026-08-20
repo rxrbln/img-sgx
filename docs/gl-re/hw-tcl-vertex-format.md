@@ -697,46 +697,63 @@ sw:     upload_vs_pds_primary(…);              ; 0x40355
 `ctx+0x1410c` is one of the three latches stage 0 sets at `0x52F1F`.
 **CONFIRMED.**
 
-**`upload_vs_pds_primary`** synthesises the descriptors from the vertex size
-alone:
+> **Corrected, 2026-08-20.** The two paragraphs that stood here read the
+> `0x403DA` loop as building `DOUTD` descriptors and the `0x425AE`/`0x425DF`
+> `memcpy`s as copying precompiled ones. Both readings are wrong. Full account
+> in [`../work/vertex-pds/`](../work/vertex-pds/README.md) §8; the corrected
+> version follows.
+
+**Neither uploader synthesises `DOUTD` descriptors in its own body.** Both call
+the same helper, `0x381A0`, once — at `0x40567` (software) and `0x426D8`
+(hardware) — with `{vb->[0], vb->[4], vb->[0x10] * 4}`, i.e. *one vertex*. That
+helper is the only producer of `DOUTD` control words in the binary, and it
+splits the range into one or two descriptors:
 
 ```
-4037e:  n = vtxfmt->[0x10]                     ; fetched vertex, in dwords
-403da:  for (off = 0; off < n; off += 16) {
-403e7:      assert(remaining != 0)             ; psb_vs.c:169
-4041a:      burst = min(remaining, 16)
-            flags = (flags & ~0x3c) | 0x2 | (((burst-1) & 0xf) << 2)
-            ao    = (off & 0x7f) << 4
-            w0 = (w0 & ~0x7f0) | ao; w0 = (w0 & ~0xf) | 1
-            w1 = (w1 & ~0x7f0) | ao; w1 = (w1 & ~0xf) | 2
-            emit_doutd(&pds, w0, w1)           ; 0x30e22
-            remaining -= 16
-        }
-40485:  flags = (flags & ~0x3e) | 0x4          ; terminate
+381ab:  d = size / 4                                   ; dwords
+381bc:  if (d > 16) find largest bs in 15..2 with d % bs == 0 and d/bs <= 16
+38291:  ctl = ((bs-1) << 21) | ((d/bs - 1) << 4) | (bs-1) | 0x80000000   ; ndesc = 1
+        ; no divisor: split 16 + remainder
+38202:  ctl0 = ((d & ~0xf) - 0x10) | 0x01e0000f                          ; BSIZE 16, not last
+38246:  ctl1 = ((rem-1) << 21) | ((d - rem) << 8) | (rem-1) | 0x80000000 ; ndesc = 2
 ```
 
-This is precisely the ≤16-dword burst rule `vertex-pipeline.md` §3.5 derived
-from `isa-pds`: `BSIZE = min(dwords, 16)`, one descriptor per 16-dword chunk,
-`AO` stepping by the chunk offset. **CONFIRMED.**
+which is the ≤16-dword burst rule of `vertex-pipeline.md` §3.5 in its exact
+form: `BSIZE-1` in `[3:0]`, `BLINES-1` in `[7:4]`, `AO` in `[18:8]`, `STRIDE` in
+`[29:21]` (always `BSIZE-1`, i.e. contiguous), last in `[31]`. It reproduces
+`0x8140000a` (11 dwords), `0x8160000b` (12), `0x80600003` (4), `0x81c0000e` (15)
+and the split pair `0x01e0000f` + `0x80001000` (17) from the corpus and from
+`work/tcl-capture/heap-hw-4400.bin`. **CONFIRMED.**
 
-**`upload_vs_pds_primary_hw`** does *not* synthesise anything. It takes the
-0x88-byte variant object at `ctx+0x14118`, follows `variant->[0x20]` to the
-compiled-shader owner, and `memcpy`s two **precompiled** 8-byte-per-entry
-descriptor arrays into the PDS program:
+What the `0x403DA` loop actually builds is the **vertex USE program**. `0x30E22`
+writes one 8-byte USSE instruction through `use_next_inst` (`0x2FABD`) into the
+`count * 8` buffer `0x30FFD` allocated; `w0` and `w1` are USE register operands
+of the form `(regnum << 4) | bank`, bank 1 = `o` and bank 2 = `pa`; the burst
+count goes into `word1[15:12]`, the repeat count. The `assert` at `0x403ED` is
+`psb_use.h:169`, `"rcnt != 0"` — a USE **repeat count**, which is what the
+inlined `use_set_rcnt` is for. Reassembling the bits and disassembling with
+`tools/isa-usse/usse-dis` gives, for an 11-dword vertex,
+
+```
+mov.skipinv.repeat11 o0, pa0
+emitvtx.freep #0, #0                       ; + .end, set by 0x30FB7
+```
+
+which is bit-identical to the software-path vertex program
+`work/attrib-binding` §10 and `work/tcl-capture` both captured. **CONFIRMED.**
+
+**`upload_vs_pds_primary_hw`** likewise copies **USSE instructions**, not
+descriptors — as `hw-tcl-vertex-program.md` §5.1/§5.3 already had it:
 
 ```
 42556:  variant = ctx->[0x14118]; owner = variant->[0x20]
-425ae:  memcpy(dst, owner->[0xa8], owner->[0xac] * 8)      ; shader-supplied
-425df:  memcpy(dst2, variant->[0x78], variant->[0x6c] * 8) ; variant-supplied
+425ae:  memcpy(use, owner->[0xa8], owner->[0xac] * 8)              ; compiled vertex program
+425df:  memcpy(use + owner->[0xac]*8, variant->[0x78], variant->[0x6c] * 8)  ; MTE epilogue
 ```
 
-**CONFIRMED** as code; the *interpretation* — that these are the USSE
-compiler's attribute-binding DMA descriptors, i.e. that on the hardware path
-the fetch program comes out of `PVRUniFlexCompileToHw` rather than out of the
-`vf_attr_map` — is **LIKELY**. It is consistent with `vertex-pipeline.md` §2's
-observation that the map is built from `vp->InputsRead` in `VERT_ATTRIB_*`
-numbering, so map entry with `attrib == n` is program input register `n`, and
-the compiler already knows which register each attribute landed in.
+`owner->[0xa8]` is the compiled USSE instruction pointer and `owner->[0xac]` the
+instruction count; `variant->[0x78]` is the `emitvtx` epilogue built by `0x2E72C`
+at `0x2E7E1`. The vertex fetch itself is identical on both paths. **CONFIRMED.**
 
 ### 5.5 The primitive-pipeline format — atom 9, `0x2D940`
 
@@ -876,10 +893,21 @@ prologue) and it is torn down again afterwards.
   (both **LIKELY**, neither proven).
 * The identity of `ctx+0x13b7c`, which appears in stage 0, in both branches of
   the point-size test, and in atoms 0 and 2.
-* The exact layout of the precompiled DMA descriptor arrays at
-  `owner->[0xa8]`/`variant->[0x78]` (8 bytes per entry — presumably the same
-  `DOUTD` word pair `upload_vs_pds_primary` synthesises, but unverified). This
-  overlaps the shader-compiler track.
+* ~~The exact layout of the precompiled DMA descriptor arrays at
+  `owner->[0xa8]`/`variant->[0x78]`.~~ **Void.** They are not DMA descriptors;
+  they are 64-bit USSE instructions — the compiled vertex program and its MTE
+  epilogue. See §5.4 as corrected and
+  [`../work/vertex-pds/`](../work/vertex-pds/README.md) §8.
+* **Settled:** the vertex PDS program's data segment is 12 dwords and its code
+  segment is four or five instructions, identical on both paths; the two
+  uploaders differ in exactly four data-segment dwords, all four of which are
+  confirmed against the textured-quad hardware capture.
+  [`../work/vertex-pds/`](../work/vertex-pds/README.md) §3–§4.
+* Whether `prog->[0x38]` — which the software uploader fills with the vertex
+  size in *dwords* and the hardware uploader with `ctx->[0x14120]`, the MTE
+  output size in *bytes* — is a deliberate reuse or a unit bug. `0x3FA61`
+  divides 64 by it on both paths. **Not determined**; needs the consumer of
+  `prog->[0x3c]`/`[0x40]`.
 
 
 ## Viewport — confirmed on hardware

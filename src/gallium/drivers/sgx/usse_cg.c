@@ -47,6 +47,9 @@ struct cg {
 	uint32_t nin, ntc, nuni, nout, nsamp;
 	uint32_t tc_base;		/* pa base of the first texcoord set */
 	uint32_t ntemps, npa, nsa;
+
+	struct uir_literal pool[UIR_MAX_POOL];
+	uint32_t npool, pool_base;	/* literal pool, sa bank            */
 	uint32_t scratch;		/* two scratch quads               */
 	uint32_t fragout;		/* stand-in for the fragment output */
 
@@ -339,25 +342,27 @@ static void note_map(struct cg *c, enum uir_regclass cls, uint32_t idx, uint32_t
 	m->count = QUAD;
 }
 
+/* Interns one vec4 literal and returns the sa register it starts at. Entries
+ * are deduplicated on the exact bit pattern, so -0.0 and 0.0 stay distinct. */
 static uint32_t pool_add(struct cg *c, const float v[4])
 {
-	size_t i;
+	struct uir_literal *e;
+	uint32_t i, k;
 
-	if (!c->lay) {
-		fail(c, "immediate operands need the extended code generator");
+	for (i = 0; i < c->npool; i++)
+		if (!memcmp(c->pool[i].v, v, 4 * sizeof(float)))
+			return c->pool[i].sa_base;
+	if (c->npool == UIR_MAX_POOL) {
+		fail(c, "constant pool full (%d vec4 entries)", UIR_MAX_POOL);
 		return 0;
 	}
-	for (i = 0; i < c->lay->npool; i++)
-		if (!memcmp(c->lay->pool[i].v, v, 4 * sizeof(float)))
-			return c->lay->pool[i].sa_base;
-	if (c->lay->npool == USSE_MAX_POOL) {
-		fail(c, "constant pool full (%d vec4 entries)", USSE_MAX_POOL);
-		return 0;
-	}
-	memcpy(c->lay->pool[c->lay->npool].v, v, 4 * sizeof(float));
-	c->lay->pool[c->lay->npool].sa_base = c->lay->pool_base +
-					      (uint32_t)(QUAD * c->lay->npool);
-	return c->lay->pool[c->lay->npool++].sa_base;
+	e = &c->pool[c->npool];
+	memcpy(e->v, v, 4 * sizeof(float));
+	for (k = 0; k < 4; k++)
+		memcpy(&e->bits[k], &e->v[k], sizeof e->bits[k]);
+	e->sa_base = c->pool_base + QUAD * c->npool;
+	e->sa_count = QUAD;
+	return c->pool[c->npool++].sa_base;
 }
 
 static struct opnd resolve(struct cg *c, const struct uir_ref *r)
@@ -601,9 +606,10 @@ static int alloc_regs(struct cg *c)
 	 * descriptor width is not established, see README. */
 	for (i = 0; i < c->nsamp; i++)
 		note_map(c, UIR_REG_SAMPLER, i, QUAD * (c->nuni + i));
+	c->pool_base = QUAD * (c->nuni + c->nsamp);
 	if (c->lay)
-		c->lay->pool_base = QUAD * (c->nuni + c->nsamp);
-	c->nsa = QUAD * (c->nuni + c->nsamp);
+		c->lay->pool_base = c->pool_base;
+	c->nsa = c->pool_base;
 	return 0;
 }
 
@@ -1138,10 +1144,25 @@ int usse_codegen_ex(const struct uir_shader *s,
 	}
 
 	if (res) {
+		memset(res, 0, sizeof *res);
 		res->ntemps = c.ntemps;
 		res->nprimattr = c.npa;
-		res->nsecattr = QUAD * c.nuni + (lay ? (uint32_t)(QUAD * lay->npool) : 0);
+		/* Everything the driver must place in the sa bank: uniforms,
+		 * the per-sampler state blocks, then the literal pool. */
+		res->nsecattr = c.pool_base + QUAD * c.npool;
 		res->ninsns = (uint32_t)c.n;
+		memcpy(res->pool, c.pool, c.npool * sizeof c.pool[0]);
+		res->npool = c.npool;
+		res->pool_base = c.pool_base;
+		res->pool_dwords = QUAD * c.npool;
+	}
+	if (lay) {
+		for (i = 0; i < c.npool; i++) {
+			memcpy(lay->pool[i].v, c.pool[i].v, sizeof lay->pool[i].v);
+			lay->pool[i].sa_base = c.pool[i].sa_base;
+		}
+		lay->npool = c.npool;
+		lay->pool_base = c.pool_base;
 	}
 	rc = c.failed ? -1 : (int)c.n;
 

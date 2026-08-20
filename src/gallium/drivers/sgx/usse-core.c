@@ -111,7 +111,7 @@ static void emit_indexed(struct sb *s, unsigned num, int f16)
  * bit 6 of the number marks the operand as a 16-bit half-register.
  * 2 = as 1 but the vendor omits the component index (DP group). */
 static const char *src_tail;	/* format suffix printed after .neg/.abs */
-static int src0_alias;		/* source 0 aliases i0..i3 at the bank top */
+static int dst_noalias;		/* SMP names r124..r127, it does not alias them */
 
 static void emit_src_f(struct sb *s, int bank, unsigned num, int neg, int ab,
 		       const char *suf, int f16)
@@ -120,7 +120,7 @@ static void emit_src_f(struct sb *s, int bank, unsigned num, int neg, int ab,
 	unsigned n = half && bank != 4 ? BF(num, 5, 1) : num;
 	int alias = 0;
 
-	if (src0_alias && bank == 0) {		/* temp bank only */
+	if (bank == 0) {		/* temps at the bank top alias i0..i3 */
 		if (half) {
 			if (num >= 124) { alias = 1; n = (num - 124) >> 1; }
 		} else if (f16) {
@@ -164,6 +164,8 @@ static void emit_dst(struct sb *s, int bank, unsigned num)
 		sbf(s, "i.%s%s", BIT(num, 0) ? "l" : "", BIT(num, 1) ? "h" : "");
 	else if (bank == 5)
 		sbf(s, num < 64 ? "c%u" : "g%u", num < 64 ? num : num - 64);
+	else if (!bank && num >= 124 && !dst_noalias)
+		sbf(s, "i%u", num - 124);
 	else
 		sbf(s, "%s%u", dbank[bank], num);
 }
@@ -229,22 +231,83 @@ static unsigned src2_imm(uint32_t w0)
 static void emit_src0_f(struct sb *s, uint32_t w0, uint32_t w1, int neg, int ab,
 			const char *suf, int f16)
 {
-	src0_alias = 1;
 	emit_src_f(s, BIT(w1, 2) ? 2 : 0, BF(w0, 20, 14), neg, ab, suf, f16);
-	src0_alias = 0;
+}
+
+/* The MOE offsets are 7-bit signed, but the vendor lets the wider field
+ * through unmasked when the sign bit is clear. */
+static int moe_s7(unsigned v)
+{
+	return BIT(v, 6) ? (int)BF(v, 5, 0) - 64 : (int)v;
+}
+
+static int s10(unsigned v)
+{
+	return BIT(v, 9) ? (int)v - 1024 : (int)v;
+}
+
+static const char swz[4] = { 'x', 'y', 'z', 'w' };
+
+/* The extended bank order {r, pa, o, sa}, shared by the source-0 slot, the
+ * destinations ATST8/DEPTHF/PCOEFF put there and the load/store base. */
+static void emit_ext(struct sb *s, int bank, unsigned num)
+{
+	static const int bb[4] = { 0, 2, 1, 4 };
+	emit_dst(s, bb[bank], num);
 }
 
 /* The opcodes flagged CanUseExtSrc0Banks order the source-0 bank differently */
 static void emit_src0_ext(struct sb *s, uint32_t w0, uint32_t w1)
 {
-	static const char *const bb[4] = { "r", "pa", "o", "sa" };
-	sbf(s, "%s%u", bb[(BIT(w1, 19) << 1) | BIT(w1, 2)], BF(w0, 20, 14));
+	emit_ext(s, (BIT(w1, 19) << 1) | BIT(w1, 2), BF(w0, 20, 14));
 }
 
 static void emit_src0(struct sb *s, uint32_t w0, uint32_t w1, int neg, int ab,
 		      const char *suf)
 {
 	emit_src0_f(s, w0, w1, neg, ab, suf, 0);
+}
+
+/* The integer/C10 groups - SOP2, the 0x11 group and SOPWM - share one operand
+ * form: a 7-bit field whose top bit is a .c10 format flag for the register
+ * banks, but the number's high bit for the constant and immediate banks.
+ * Registers 60..63 name the four internal registers and the indexed banks use
+ * the narrow layout, the same way the F16 operands do. */
+static void emit_src_c10(struct sb *s, int bank, unsigned field)
+{
+	unsigned num = field & 0x3f;
+
+	if (bank == 6) { sbf(s, "#%u", field); return; }
+	if (bank == 5) { sbf(s, field < 64 ? "c%u" : "g%u", num); return; }
+	if (bank == 4) emit_indexed(s, num, 1);
+	else if (!bank && num >= 60) sbf(s, "i%u", num - 60);
+	else sbf(s, "%s%u", sbank[bank], num);
+	if (BIT(field, 6)) sbs(s, ".c10");
+}
+
+static void emit_dst_c10(struct sb *s, int bank, unsigned field)
+{
+	unsigned num = field & 0x3f;
+
+	if (bank == 6) {
+		sbf(s, "i.%s%s", BIT(num, 0) ? "l" : "", BIT(num, 1) ? "h" : "");
+		return;
+	}
+	if (bank == 5) { sbf(s, field < 64 ? "c%u" : "g%u", num); return; }
+	if (bank == 3) emit_indexed(s, num, 1);
+	else if (!bank && num >= 60) sbf(s, "i%u", num - 60);
+	else sbf(s, "%s%u", dbank[bank], num);
+	if (BIT(field, 6)) sbs(s, ".c10");
+}
+
+/* SOP2 carries a repeat count in w1[14:12]; SOPWM spends those bits on its byte
+ * mask and the 0x11 group has no repeat at all. */
+static void emit_sop_mods(struct sb *s, uint32_t w1, int rep)
+{
+	if (BIT(w1, 23)) sbs(s, ".skipinv");
+	if (BIT(w1, 22)) sbs(s, ".nosched");
+	if (BIT(w1, 18)) sbs(s, ".end");
+	if (rep && BF(w1, 14, 12)) sbf(s, ".repeat%u", BF(w1, 14, 12) + 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -327,7 +390,7 @@ enum usp_opcode usse_classify(const struct usse_insn *in)
 			case 2: return USP_SETM;
 			case 3: return USP_EMIT;
 			case 4: return USP_LIMM;
-			case 5: return BIT(w0, 1) ? USP_RELEASE : USP_LOCK;
+			case 5: return BIT(w0, 0) ? USP_RELEASE : USP_LOCK;
 			case 6: return BIT(w1, 19) ? USP_STR : USP_LDR;
 			case 7: return USP_WOP;
 			}
@@ -426,13 +489,18 @@ static void dis_2src(struct sb *s, uint32_t w0, uint32_t w1, const char *name,
 
 /* group 0x07: EFO - the "extended floating point operation" unit. Sources with
  * bit 6 of their number set render as an F16 register pair. */
-static void efo_src(struct sb *s, int bank, unsigned num, int neg, int ab, int a0)
+static void efo_src(struct sb *s, int bank, unsigned num, int neg, int ab)
 {
-	src0_alias = a0;
 	emit_src_f(s, bank, num, neg, ab, NULL, 0);
+	if (bank == 0 && num >= 60 && num < 64) {	/* pairs with i0..i3 */
+		sbf(s, "/i%u", num - 60);
+		if (neg) sbs(s, ".neg");
+		if (ab) sbs(s, ".abs");
+		return;
+	}
 	if (BIT(num, 6)) {
 		sbs(s, "/");
-		if (a0 && bank == 0 && num >= 124) {
+		if (bank == 0 && num >= 124) {
 			sbf(s, "i%u", (num - 124) >> 1);
 			if (neg) sbs(s, ".neg");
 			if (ab) sbs(s, ".abs");
@@ -441,7 +509,6 @@ static void efo_src(struct sb *s, int bank, unsigned num, int neg, int ab, int a
 			emit_src_f(s, bank, BF(num, 5, 1), neg, ab, NULL, 0);
 		sbf(s, ".flt16.%u", BIT(num, 0) * 2);
 	}
-	src0_alias = 0;
 }
 
 static void dis_efo(struct sb *s, uint32_t w0, uint32_t w1)
@@ -477,11 +544,11 @@ static void dis_efo(struct sb *s, uint32_t w0, uint32_t w1)
 	default: sbf(s, "a0=src0+src1 a1=%ssrc2+src0, ", ng); break;
 	}
 	sbf(s, "%s, ", msel[BF(w1, 15, 14)]);
-	efo_src(s, BIT(w1, 2) ? 2 : 0, BF(w0, 20, 14), BIT(w1, 7), BIT(w1, 8), 1);
+	efo_src(s, BIT(w1, 2) ? 2 : 0, BF(w0, 20, 14), BIT(w1, 7), BIT(w1, 8));
 	sbs(s, ", ");
-	efo_src(s, BF(w0, 31, 30), BF(w0, 13, 7), BIT(w1, 5), BIT(w1, 6), 1);
+	efo_src(s, BF(w0, 31, 30), BF(w0, 13, 7), BIT(w1, 5), BIT(w1, 6));
 	sbs(s, ", ");
-	efo_src(s, BF(w0, 29, 28), BF(w0, 6, 0), BIT(w1, 3), BIT(w1, 4), 1);
+	efo_src(s, BF(w0, 29, 28), BF(w0, 6, 0), BIT(w1, 3), BIT(w1, 4));
 }
 
 /* group 0x06: FMAD16 - the sources are already 16-bit, so no F16 remap */
@@ -509,7 +576,7 @@ static void dis_dp(struct sb *s, uint32_t w0, uint32_t w1)
 	unsigned sub = BF(w1, 10, 9);
 	int clip = BIT(w0, 14), f16;
 	if (sub == 3) { sbs(s, "invalid_float_op2"); return; }
-	f16 = BIT(w1, 22) ? (sub == 0 && clip ? 2 : 1) : 0;
+	f16 = BIT(w1, 22) ? (sub == 0 && !clip ? 1 : 2) : 0;
 	sbs(s, pred3[BF(w1, 26, 24)]);
 	sbs(s, sub == 0 ? (clip ? "fdpc" : "fdp") : sub == 1 ? "fddp" : "fddpc");
 	emit_stdmods(s, w1, 1);
@@ -531,7 +598,7 @@ static void dis_dp(struct sb *s, uint32_t w0, uint32_t w1)
 				   0, 0, NULL, f16);
 			sbs(s, ", ");
 			emit_src_f(s, src_bank(w0, w1, 2), BF(w0, 6, 0),
-				   0, 0, NULL, f16 ? 2 : 0);
+				   0, 0, NULL, f16);
 			return;
 		}
 		emit_src0_f(s, w0, w1, BIT(w1, 7), BIT(w1, 8), NULL, f16);
@@ -540,7 +607,7 @@ static void dis_dp(struct sb *s, uint32_t w0, uint32_t w1)
 			   BIT(w1, 5), BIT(w1, 6), NULL, f16);
 		sbs(s, ", ");
 		emit_src_f(s, src_bank(w0, w1, 2), BF(w0, 6, 0),
-			   BIT(w1, 3), BIT(w1, 4), NULL, f16 ? 2 : 0);
+			   BIT(w1, 3), BIT(w1, 4), NULL, f16);
 		return;
 	}
 	if (clip) sbf(s, "cp%u, ", BF(w0, 17, 15));
@@ -584,7 +651,10 @@ static void dis_movc(struct sb *s, uint32_t w0, uint32_t w1)
 		emit_src0(s, w0, w1, 0, 0, NULL);
 		sbs(s, ", ");
 	}
-	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
+	if (!t && src_bank(w0, w1, 1) == 6)	/* a plain mov prints it in hex */
+		sbf(s, "#0x%08X", BF(w0, 13, 7));
+	else
+		emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
 	if (t) {
 		int b = src_bank(w0, w1, 2);
 		sbs(s, ", ");
@@ -626,6 +696,7 @@ static void dis_pck(struct sb *s, uint32_t w0, uint32_t w1)
 	if (BIT(w1, 22)) sbs(s, ".nosched");
 	if (BIT(w1, 18)) sbs(s, ".end");
 	if (BIT(w0, 18)) sbs(s, ".scale");
+	emit_repeat(s, w1);
 	sbs(s, " ");
 	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
 	if (bm != 15)
@@ -634,10 +705,10 @@ static void dis_pck(struct sb *s, uint32_t w0, uint32_t w1)
 	if (!BIT(w1, 21)) emit_mask(s, BF(w1, 15, 12));
 	sbs(s, ", ");
 	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
-	if (!atomic) sbf(s, ".%u", BF(w0, 17, 16));
+	if (!atomic || BF(w0, 17, 16)) sbf(s, ".%u", BF(w0, 17, 16));
 	sbs(s, ", ");
 	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0), 0, 0, NULL);
-	if (!atomic) sbf(s, ".%u", BF(w0, 15, 14));
+	if (!atomic || BF(w0, 15, 14)) sbf(s, ".%u", BF(w0, 15, 14));
 	sbs(s, ", nearest");
 }
 
@@ -665,21 +736,21 @@ static void dis_sop2(struct sb *s, uint32_t w0, uint32_t w1)
 
 	if (!csel1[c1]) { sbs(s, "invalid_sop2_csel1"); return; }
 	if (!csel2[c2]) { sbs(s, "invalid_sop2_csel2"); return; }
+	sbs(s, pred2[BF(w1, 26, 25)]);
 	sbs(s, "sop2");
-	if (BIT(w1, 23)) sbs(s, ".skipinv");
-	if (BIT(w1, 22)) sbs(s, ".nosched");
-	if (BIT(w1, 18)) sbs(s, ".end");
+	emit_sop_mods(s, w1, 1);
 	sbs(s, " ");
-	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	emit_dst_c10(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
 	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7) & 0x3f, 0, 0,
-		 BIT(w0, 13) ? ".c10" : NULL);
+	emit_src_c10(s, src_bank(w0, w1, 1), BF(w0, 13, 7));
 	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0) & 0x3f, 0, 0,
-		 BIT(w0, 6) ? ".c10" : NULL);
+	emit_src_c10(s, src_bank(w0, w1, 2), BF(w0, 6, 0));
+	/* each side may carry a bare "comp" operand ahead of its selects */
+	if (BIT(w0, 20)) sbs(s, ", comp");
 	sbf(s, ", %s%s", csel1[c1], BIT(w1, 24) ? ".comp" : "");
 	sbf(s, ", %s%s", csel2[c2], BIT(w1, 15) ? ".comp" : "");
 	sbf(s, ", %s+asop2 ", op[BF(w0, 19, 18)]);
+	if (BIT(w0, 15)) sbs(s, "comp, ");
 	sbf(s, "%s%s", asel1[a1], BIT(w1, 11) ? ".comp" : "");
 	sbf(s, ", %s%s", asel2[a2], BIT(w1, 2) ? ".comp" : "");
 	sbf(s, ", %s", op[BF(w0, 17, 16)]);
@@ -691,69 +762,64 @@ static void dis_sop2(struct sb *s, uint32_t w0, uint32_t w1)
  * sub-form, which is why single-bit flips from one base looked incoherent -
  * each field had to be enumerated across all its values.
  *
- * LRP1 is the form the driver's constant-blend path uses, and is decoded here.
- * SOP3 and LRP2 are named but left raw: their operand layouts shift again
- * (SOP3 puts an operation where LRP1 has a select, LRP2 prints "+alrp" with a
- * different field count) and neither has been enumerated. */
+ * All three share the register layout. Source 0 is the odd one: it has a single
+ * bank bit, w1[2], choosing r or pa, and reaches the internal registers through
+ * the 60..63 aliases rather than through a bank code. */
 static const char *const sop3_sel[8] = {
 	"zero", "asat", "s1", "s1a", "s0", "s0a", "s2", "s2a"
 };
+static const char *const sop3_asel[4] = { "zero", "s0a", "s1a", "s2a" };
 
-static const char *sop3_form(uint32_t w1)
+static void emit_sop3_regs(struct sb *s, uint32_t w0, uint32_t w1)
 {
-	if (!BIT(w1, 21)) return "SOP3";
-	return BIT(w1, 10) ? "LRP2" : "LRP1";
+	emit_dst_c10(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	sbs(s, ", ");
+	emit_src_c10(s, BIT(w1, 2) ? 2 : 0, BF(w0, 20, 14));
+	sbs(s, ", ");
+	emit_src_c10(s, src_bank(w0, w1, 1), BF(w0, 13, 7));
+	sbs(s, ", ");
+	emit_src_c10(s, src_bank(w0, w1, 2), BF(w0, 6, 0));
 }
 
-/* SOP3's alpha side has three forms, chosen by w1[11:10]: asop, alrp and
- * arsop, each printing a different number of operands. The alrp form below is
- * correct in every field except the first source's register bank: the one real
- * instance in the corpus decodes as i0, an internal register, where this prints
- * a primary attribute. The 0x11 group evidently takes that bank from a
- * different bit than SOP2 does (the LRP1 sweep moved it with w1[2]), and one
- * bit cannot express four banks. Not dispatched until that is resolved -
- * keeping it raw is better than a decode known to be wrong. */
+/* SOP3's alpha side has four forms in w1[11:10]: asop, alrp, arsop, and alrp
+ * again with a negate on the colour operation. Each prints a different operand
+ * count, and asop's second factor is the colour select 2 reprinted - the same
+ * field, complement and all. */
 static void dis_sop3(struct sb *s, uint32_t w0, uint32_t w1)
 {
+	unsigned form = BF(w1, 11, 10);
+
+	sbs(s, pred2[BF(w1, 26, 25)]);
 	sbs(s, "sop3");
-	if (BIT(w1, 23)) sbs(s, ".skipinv");
-	if (BIT(w1, 22)) sbs(s, ".nosched");
-	if (BIT(w1, 18)) sbs(s, ".end");
+	emit_sop_mods(s, w1, 0);
 	sbs(s, " ");
-	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
-	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 1), BF(w0, 20, 14) & 0x3f, 0, 0,
-		 BIT(w0, 20) ? ".c10" : NULL);
-	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7) & 0x3f, 0, 0,
-		 BIT(w0, 13) ? ".c10" : NULL);
-	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0) & 0x3f, 0, 0,
-		 BIT(w0, 6) ? ".c10" : NULL);
+	emit_sop3_regs(s, w0, w1);
 	sbf(s, ", %s%s", sop3_sel[BF(w1, 8, 6)], BIT(w1, 24) ? ".comp" : "");
 	sbf(s, ", %s%s", sop3_sel[BF(w1, 5, 3)], BIT(w1, 15) ? ".comp" : "");
-	sbf(s, ", %s+alrp ", BIT(w1, 20) ? "sub" : "add");
-	sbf(s, "%s%s", BIT(w1, 13) ? "s1a" : "zero", BIT(w1, 9) ? ".comp" : "");
-	sbf(s, ", %s%s", BIT(w1, 12) ? "s2a" : "zero", BIT(w1, 14) ? ".comp" : "");
+	sbf(s, ", %s", BIT(w1, 20) ? "sub" : "add");
+	if (form == 3) sbs(s, ", neg");
+	if (form == 1 || form == 3) {
+		sbf(s, "+alrp %s%s", BIT(w1, 13) ? "s1a" : "zero",
+		    BIT(w1, 9) ? ".comp" : "");
+		sbf(s, ", %s%s", BIT(w1, 12) ? "s2a" : "zero",
+		    BIT(w1, 14) ? ".comp" : "");
+		return;
+	}
+	sbf(s, "+%s %s%s", form ? "arsop" : "asop", sop3_asel[BF(w1, 13, 12)],
+	    BIT(w1, 14) ? ".comp" : "");
+	if (!form)
+		sbf(s, ", %s%s", sop3_sel[BF(w1, 5, 3)],
+		    BIT(w1, 15) ? ".comp" : "");
+	sbf(s, ", %s", BIT(w1, 9) ? "sub" : "add");
 }
 
 static void dis_lrp1(struct sb *s, uint32_t w0, uint32_t w1)
 {
+	sbs(s, pred2[BF(w1, 26, 25)]);
 	sbs(s, "lrp1");
-	if (BIT(w1, 23)) sbs(s, ".skipinv");
-	if (BIT(w1, 22)) sbs(s, ".nosched");
-	if (BIT(w1, 18)) sbs(s, ".end");
+	emit_sop_mods(s, w1, 0);
 	sbs(s, " ");
-	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
-	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 1), BF(w0, 20, 14) & 0x3f, 0, 0,
-		 BIT(w0, 20) ? ".c10" : NULL);
-	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7) & 0x3f, 0, 0,
-		 BIT(w0, 13) ? ".c10" : NULL);
-	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0) & 0x3f, 0, 0,
-		 BIT(w0, 6) ? ".c10" : NULL);
+	emit_sop3_regs(s, w0, w1);
 	/* two one-bit selects with their own complements */
 	sbf(s, ", %s%s", BIT(w1, 13) ? "s1" : "zero", BIT(w1, 20) ? ".comp" : "");
 	sbf(s, ", %s%s", BIT(w1, 12) ? "s2" : "zero", BIT(w1, 14) ? ".comp" : "");
@@ -761,6 +827,29 @@ static void dis_lrp1(struct sb *s, uint32_t w0, uint32_t w1)
 	sbf(s, "%s%s", sop3_sel[BF(w1, 8, 6)], BIT(w1, 24) ? ".comp" : "");
 	sbf(s, ", %s%s", sop3_sel[BF(w1, 5, 3)], BIT(w1, 15) ? ".comp" : "");
 	sbf(s, ", %s", BIT(w1, 9) ? "sub" : "add");
+}
+
+/* LRP2 spends the colour side on four selects and keeps SOP3's alpha lerp. Its
+ * third and fourth operands are one 2-bit field, not two independent bits: the
+ * code either substitutes "one" for the third or complements one of the pair. */
+static const char *const lrp2_cd[4][2] = {
+	{ "s1", "s2" }, { "s1", "s2.comp" }, { "one", "s2" }, { "s1.comp", "s2" }
+};
+
+static void dis_lrp2(struct sb *s, uint32_t w0, uint32_t w1)
+{
+	unsigned cd = (BIT(w1, 20) << 1) | BIT(w1, 11);
+
+	sbs(s, pred2[BF(w1, 26, 25)]);
+	sbs(s, "lrp2");
+	emit_sop_mods(s, w1, 0);
+	sbs(s, " ");
+	emit_sop3_regs(s, w0, w1);
+	sbf(s, ", %s%s", sop3_sel[BF(w1, 8, 6)], BIT(w1, 24) ? ".comp" : "");
+	sbf(s, ", %s%s", sop3_sel[BF(w1, 5, 3)], BIT(w1, 15) ? ".comp" : "");
+	sbf(s, ", %s, %s+alrp ", lrp2_cd[cd][0], lrp2_cd[cd][1]);
+	sbf(s, "%s%s", BIT(w1, 13) ? "s1a" : "zero", BIT(w1, 9) ? ".comp" : "");
+	sbf(s, ", %s%s", BIT(w1, 12) ? "s2a" : "zero", BIT(w1, 14) ? ".comp" : "");
 }
 
 /* group 0x12: SOPWM - sum of products with a byte write mask */
@@ -773,20 +862,17 @@ static void dis_sopwm(struct sb *s, uint32_t w0, uint32_t w1)
 	unsigned s1 = BF(w1, 8, 6), s2 = BF(w1, 5, 3);
 	if (!sel[s1]) { sbs(s, "invalid_sopwm_sel1"); return; }
 	if (!sel[s2]) { sbs(s, "invalid_sopwm_sel2"); return; }
+	sbs(s, pred2[BF(w1, 26, 25)]);
 	sbs(s, "sop2wm");
-	if (BIT(w1, 23)) sbs(s, ".skipinv");
-	if (BIT(w1, 22)) sbs(s, ".nosched");
-	if (BIT(w1, 18)) sbs(s, ".end");
+	emit_sop_mods(s, w1, 0);
 	sbs(s, " ");
-	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	emit_dst_c10(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
 	sbf(s, ".bytemask%u%u%u%u", BIT(w1, 11), BIT(w1, 14), BIT(w1, 13),
 	    BIT(w1, 12));
 	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7) & 0x3f, 0, 0,
-		 BIT(w0, 13) ? ".c10" : NULL);
+	emit_src_c10(s, src_bank(w0, w1, 1), BF(w0, 13, 7));
 	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0) & 0x3f, 0, 0,
-		 BIT(w0, 6) ? ".c10" : NULL);
+	emit_src_c10(s, src_bank(w0, w1, 2), BF(w0, 6, 0));
 	sbf(s, ", %s%s", sel[s1], BIT(w1, 24) ? ".comp" : "");
 	sbf(s, ", %s%s", sel[s2], BIT(w1, 15) ? ".comp" : "");
 	sbf(s, ", %s, %s", cop[BF(w1, 21, 20)], cop[BF(w1, 10, 9)]);
@@ -827,35 +913,69 @@ static const char *const test_chan[8] = {
 	"chan0", "chan1", "chan2", "chan3", "andall", "orall", "and02", "or02"
 };
 
+/* w1[18] is overloaded by ALU class: F16 operands on the float ops, C10 on the
+ * three fp8 ones, and the .partial flag on the bitwise ops. */
+static int test_fmt(unsigned a)
+{
+	if (a <= 14) return 1;
+	if (a == 37 || a == 39 || a == 40) return 2;
+	return 0;
+}
+
+/* fadd, fsubflr, fmul and fsub drop a zero F16 component index */
+static int test_drops_comp(unsigned a)
+{
+	return a == 0 || a == 3 || a == 13 || a == 14;
+}
+
+/* only the integer 8-bit ALU ops carry the w1[22] saturate flag */
+static int test_has_sat(unsigned a)
+{
+	return (a >= 32 && a <= 36) || a == 38;
+}
+
 /* group 0x09: TEST */
 static void dis_test(struct sb *s, uint32_t w0, uint32_t w1)
 {
 	unsigned a = BF(w0, 19, 14);
+	int fmt, f16, ext = BIT(w1, 18);
 	char suf[16];
 	int r;
 	if (!test_alu[a]) { sbs(s, "invalid_test_aluop"); return; }
 	r = test_suffix(suf, BF(w1, 11, 7));
 	if (r == -1) { sbs(s, "invalid_test_zero_test"); return; }
 	if (r == -2) { sbs(s, "invalid_test_sign_test"); return; }
+	fmt = ext ? test_fmt(a) : 0;
+	f16 = fmt != 1 ? 0 : test_drops_comp(a) ? 2 : 1;
 	sbs(s, pred3[BF(w1, 26, 24)]);
 	sbs(s, test_alu[a]);
 	if (BIT(w1, 23)) sbs(s, ".skipinv");
 	if (BIT(w1, 20)) sbs(s, ".syncs");
+	if (ext && a >= 48) sbs(s, ".partial");
 	if (BIT(w1, 21)) sbs(s, ".onceonly");
+	if (BIT(w1, 22) && test_has_sat(a)) sbs(s, ".sat");
 	sbs(s, suf);
 	sbf(s, ".%s ", test_chan[BF(w1, 6, 4)]);
 	if (!BIT(w0, 20)) sbs(s, "!");
-	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	if (fmt == 2)
+		emit_dst_c10(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	else
+		emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
 	emit_mask(s, BF(w1, 15, 12));
 	sbf(s, ", p%u, ", BF(w1, 3, 2));
 	if (a >= 48 && src_bank(w0, w1, 1) == 6)
 		sbf(s, "#0x%08X", BF(w0, 13, 7));
+	else if (fmt == 2)
+		emit_src_c10(s, src_bank(w0, w1, 1), BF(w0, 13, 7));
 	else
-		emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
+		emit_src_f(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL, f16);
 	if (test_alu_nsrc(a) == 2) {
 		int b = src_bank(w0, w1, 2);
 		sbs(s, ", ");
-		emit_src(s, b, BF(w0, 6, 0), 0, 0, NULL);
+		if (fmt == 2)
+			emit_src_c10(s, b, BF(w0, 6, 0));
+		else
+			emit_src_f(s, b, BF(w0, 6, 0), 0, 0, NULL, f16);
 	}
 }
 
@@ -863,37 +983,280 @@ static void dis_test(struct sb *s, uint32_t w0, uint32_t w1)
 static void dis_testmask(struct sb *s, uint32_t w0, uint32_t w1)
 {
 	static const char *const mk[4] = { "bmsk", "wmsk", "dmsk", NULL };
-	unsigned a = BF(w0, 19, 14);
+	unsigned a = BF(w0, 19, 14), mt = BF(w1, 5, 4);
+	int fmt, f16, ext = BIT(w1, 18);
 	char suf[16];
 	int r;
 	if (!test_alu[a]) { sbs(s, "invalid_test_aluop"); return; }
 	r = test_suffix(suf, BF(w1, 11, 7));
 	if (r == -1) { sbs(s, "invalid_test_zero_test"); return; }
 	if (r == -2) { sbs(s, "invalid_test_sign_test"); return; }
+	if (!mk[mt]) { sbs(s, "invalid_test_mask_type"); return; }
+	fmt = ext ? test_fmt(a) : 0;
+	f16 = fmt != 1 ? 0 : test_drops_comp(a) ? 2 : 1;
 	sbs(s, pred3[BF(w1, 26, 24)]);
 	sbs(s, test_alu[a]);
 	if (BIT(w1, 23)) sbs(s, ".skipinv");
 	if (BIT(w1, 20)) sbs(s, ".syncs");
-	if (BIT(w1, 2)) sbs(s, ".partial");
+	if (ext && a >= 48) sbs(s, ".partial");
 	if (BIT(w1, 21)) sbs(s, ".onceonly");
+	if (BIT(w1, 22) && test_has_sat(a)) sbs(s, ".sat");
 	sbs(s, suf);
-	if (!mk[BF(w1, 5, 4)]) { sbs(s, "invalid_test_mask_type"); return; }
-	sbf(s, ".%s ", mk[BF(w1, 5, 4)]);
+	sbf(s, ".%s ", mk[mt]);
 	if (!BIT(w0, 20)) sbs(s, "!");
-	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	if (fmt == 2)
+		emit_dst_c10(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	else
+		emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
 	emit_mask(s, BF(w1, 15, 12));
 	sbs(s, ", ");
-	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
+	if (fmt == 2)
+		emit_src_c10(s, src_bank(w0, w1, 1), BF(w0, 13, 7));
+	else
+		emit_src_f(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL, f16);
 	if (test_alu_nsrc(a) == 2) {
 		int b = src_bank(w0, w1, 2);
 		sbs(s, ", ");
-		emit_src(s, b, BF(w0, 6, 0), 0, 0, NULL);
+		if (a >= 48 && b == 6)		/* bitwise: a bare 32-bit constant */
+			sbf(s, "#0x%08X", BF(w0, 6, 0));
+		else if (fmt == 2)
+			emit_src_c10(s, b, BF(w0, 6, 0));
+		else
+			emit_src_f(s, b, BF(w0, 6, 0), 0, 0, NULL, f16);
 	}
 }
 
 /* groups 0x0A..0x0D: bitwise ops. An immediate source 2 is a 16-bit field
  * scaled by the built-in shifter; the vendor decoder folds the shift into
  * the printed constant, which is why the shift never appears in the text. */
+/* SMP and its three variants share one encoding: w1[9:8] picks the variant and
+ * w1[11:10] the coordinate dimensionality, so smp1d..smp3d and the bias,
+ * replace and grad forms all come out of one case. The operands are
+ * destination, coordinate, texture state, then the dependent-read counter.
+ *
+ * It does not use the operand frame the rest of this group does: there is no
+ * source 2, w0[31:30] carries the texture-state bank where the others put
+ * source 1's, and w1[18] is a bank bit rather than .end. Field positions were
+ * recovered by bit-flip probing Imagination's decoder, see
+ * work/usse-unmodelled/. */
+static void dis_smp(struct sb *s, uint32_t w0, uint32_t w1)
+{
+	static const char *const var[4] = { "", "bias", "replace", "grad" };
+	static const int s0bank[4] = { 0, 2, 1, 3 };	/* r, pa, o, sa */
+	static const char *const s0fmt[4] = { NULL, ".flt16", ".c10", NULL };
+	unsigned dim = BF(w1, 11, 10), fmt = BF(w1, 4, 3), v = BF(w1, 9, 8);
+
+	if (dim == 3) { sbs(s, "invalid_smp_lod_mode"); return; }
+	if (fmt == 3) { sbs(s, "invalid_smp_data_type"); return; }
+	sbs(s, pred3[BF(w1, 26, 24)]);
+	sbf(s, "smp%ud%s", dim + 1, var[v]);
+	if (BIT(w1, 23)) sbs(s, ".skipinv");
+	if (BIT(w1, 20)) sbs(s, ".syncs");
+	emit_repeat(s, w1);
+	sbs(s, " ");
+	dst_noalias = 1;		/* SMP names its destination temp */
+	emit_dst(s, BIT(w1, 7) ? 2 : 0, BF(w0, 27, 21));
+	dst_noalias = 0;
+	emit_dstmask(s, w1);
+	sbs(s, ", ");
+	emit_src(s, s0bank[(BIT(w1, 18) << 1) | BIT(w1, 2)], BF(w0, 20, 14),
+		 0, 0, s0fmt[fmt]);
+	sbs(s, ", ");
+	emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
+	if (v) {
+		sbs(s, ", ");
+		emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0), 0, 0, NULL);
+	}
+	sbf(s, ", drc%u", BF(w1, 1, 0));
+}
+
+/* group 0x18: unsigned 8- and 16-bit dot products. Register fields are six
+ * bits wide here, the seventh bit being a .c10 flag -- except in the constant
+ * and immediate banks, which use all seven -- so the indexed form takes the
+ * compact layout. w1[21:20] == 3 selects the u16 variant and w1[24] the
+ * four-component form; the alpha co-issue is only present for a dot3 with
+ * w1[10:9] != 3, and the alpha scale is printed separately when it is not. */
+/* Shared operand frame: destination w0[27:21], sources w0[20:14], w0[13:7]
+ * and w0[6:0], banks in w0[31:28] plus the extension bits w1[19], w1[17] and
+ * w1[16], and the modifier block w1[23:12]. IMA8, FPMA and the dot products
+ * spend the top bit of every register field on a .c10 flag instead -- except
+ * in the constant and immediate banks, which keep all seven -- which also
+ * makes their indexed form take the compact layout. */
+static void emit_frame_src(struct sb *s, int bank, unsigned num, int c10,
+			   int neg, const char *suf)
+{
+	if (c10 && bank != 5 && bank != 6) {
+		src_tail = BIT(num, 6) ? ".c10" : NULL;
+		num = BF(num, 5, 0);
+	}
+	emit_src_f(s, bank, num, neg, 0, suf, c10);
+	src_tail = NULL;
+}
+
+/* source 0 of the frame; FIRH and FIRV share source 1's bank for it */
+static void emit_frame_src0(struct sb *s, uint32_t w0, uint32_t w1, int bank,
+			    int c10, int neg, const char *suf)
+{
+	emit_frame_src(s, bank, BF(w0, 20, 14), c10, neg, suf);
+}
+
+static void emit_frame_dst(struct sb *s, uint32_t w0, uint32_t w1, int c10)
+{
+	int bank = (BIT(w1, 19) << 2) | BF(w1, 1, 0), lo = 0;
+	unsigned n = BF(w0, 27, 21), alias = c10 ? 60 : 124;
+
+	if (c10 && bank != 5 && bank != 6) { lo = BIT(n, 6); n = BF(n, 5, 0); }
+	if (!bank && n >= alias) sbf(s, "i%u", n - alias);
+	else if (bank == 3) emit_indexed(s, n, c10);
+	else emit_dst(s, bank, n);
+	if (lo) sbs(s, ".c10");
+}
+
+/* skipinv / nosched / end / repeat, in the order this group prints them */
+static void emit_frame_mods(struct sb *s, uint32_t w1, unsigned rep)
+{
+	if (BIT(w1, 23)) sbs(s, ".skipinv");
+	if (BIT(w1, 22)) sbs(s, ".nosched");
+	if (BIT(w1, 18)) sbs(s, ".end");
+	if (rep) sbf(s, ".repeat%u", rep + 1);
+}
+
+/* group 0x18: unsigned 8- and 16-bit dot products. w1[21:20] == 3 selects the
+ * u16 variant and w1[24] the four-component form; the alpha co-issue is only
+ * present for a dot3 with w1[10:9] != 3, and the alpha scale is then printed
+ * as part of it rather than as an operand of its own. */
+static void dis_dot(struct sb *s, uint32_t w0, uint32_t w1)
+{
+	static const char *const scale[4] = { "x1", "x2", "x4", "x8" };
+	static const char *const sel[4] = { "zero", "s1a", "s2a", "" };
+	static const char *const aop[4] = { "aadd", "asub", "aintrp1", "aintrp2" };
+	unsigned o1 = BF(w1, 21, 20), o3 = BF(w1, 10, 9), a = BF(w1, 5, 4);
+	int u16 = o1 == 3, dot4 = BIT(w1, 24);
+	int co = !dot4 && !u16 && o3 != 3;
+
+	sbs(s, pred2[BF(w1, 26, 25)]);
+	sbf(s, "u%ddot%d%s", u16 ? 16 : 8, dot4 ? 4 : 3, BIT(w1, 6) ? "off" : "");
+	emit_frame_mods(s, w1, BF(w1, 14, 12));
+	sbs(s, " ");
+	emit_frame_dst(s, w0, w1, 1);
+	sbf(s, ", C%s", scale[BF(w1, 8, 7)]);
+	if (dot4 || o3 == 3) sbf(s, ", A%s", scale[BF(w0, 17, 16)]);
+	sbs(s, ", ");
+	emit_frame_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 1, 0,
+		       BIT(w1, 11) ? ".comp" : NULL);
+	sbs(s, ", ");
+	emit_frame_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0), 1, 0,
+		       BIT(w1, 15) ? ".comp" : NULL);
+	if (!co) return;
+	sbf(s, "+%s ", aop[a]);
+	if (a >= 2) {
+		emit_frame_src0(s, w0, w1, BIT(w1, 2) ? 2 : 0, 1, 0, NULL);
+		sbf(s, ", %s, %s%s", sel[o1], sel[o3], BIT(w1, 3) ? ".comp" : "");
+	} else {
+		sbf(s, "A%s, %s%s, s1a%s, %s%s, s2a", scale[BF(w0, 17, 16)],
+		    sel[o1], BIT(w1, 2) ? ".comp" : "",
+		    BIT(w0, 15) ? ".comp" : "",
+		    sel[o3], BIT(w1, 3) ? ".comp" : "");
+	}
+}
+
+/* groups 0x13 and 0x19: IMA8 and FPMA share one encoding -- three sources in
+ * the c10 frame followed by six operand selectors, each with its own .comp. */
+static void dis_ima8(struct sb *s, uint32_t w0, uint32_t w1, const char *name)
+{
+	static const char *const sel5[4] = { "s0", "s1", "s0a", "s1a" };
+
+	sbs(s, pred2[BF(w1, 26, 25)]);
+	sbs(s, name);
+	emit_frame_mods(s, w1, BF(w1, 14, 12));
+	if (BIT(w1, 11)) sbs(s, ".sat");
+	sbs(s, " ");
+	emit_frame_dst(s, w0, w1, 1);
+	sbs(s, ", ");
+	emit_frame_src0(s, w0, w1, BIT(w1, 2) ? 2 : 0, 1, BIT(w1, 3), NULL);
+	sbs(s, ", ");
+	emit_frame_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 1, 0, NULL);
+	sbs(s, ", ");
+	emit_frame_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0), 1, 0, NULL);
+	sbf(s, ", %s%s", sel5[BF(w1, 21, 20)], BIT(w1, 10) ? ".comp" : "");
+	sbf(s, ", %s%s", BIT(w1, 5) ? "s1a" : "s1", BIT(w1, 24) ? ".comp" : "");
+	sbf(s, ", %s%s", BIT(w1, 4) ? "s2a" : "s2", BIT(w1, 15) ? ".comp" : "");
+	sbf(s, ", %s%s", BIT(w1, 9) ? "s1a" : "s0a", BIT(w1, 6) ? ".comp" : "");
+	sbf(s, ", s1a%s", BIT(w1, 7) ? ".comp" : "");
+	sbf(s, ", s2a%s", BIT(w1, 8) ? ".comp" : "");
+}
+
+/* group 0x16: ADIF, BILIN and FIRV, picked by w1[21:20]; and group 0x17,
+ * FIRH. All four use the plain seven-bit frame. FIRH and FIRV have no bank
+ * of their own for source 0 and borrow source 1's. */
+static void dis_adif(struct sb *s, uint32_t w0, uint32_t w1)
+{
+	static const char *const fmt[4] = { "u8", "s8", "o8", NULL };
+	unsigned sel = BF(w1, 21, 20), f = BF(w1, 9, 8);
+	int s1bank = src_bank(w0, w1, 1);
+
+	if (sel == 1) { sbs(s, "invalid_adiffirvbilin_opsel"); return; }
+	if (sel >= 2 && f == 3) {
+		sbs(s, sel == 2 ? "invalid_bilin_source_format"
+				: "invalid_firv_flag");
+		return;
+	}
+	sbs(s, pred2[BF(w1, 26, 25)]);
+	sbs(s, sel == 2 ? "bilin" : sel == 3 ? "firv" :
+	       BIT(w1, 6) ? "adifsum" : "adif");
+	emit_frame_mods(s, w1, BF(w1, 14, 12));
+	sbs(s, " ");
+	if (sel == 3 && !BIT(w1, 15)) sbs(s, "!");
+	emit_frame_dst(s, w0, w1, 0);
+	if (sel || BIT(w1, 6)) {
+		sbs(s, ", ");
+		emit_frame_src0(s, w0, w1,
+				sel == 3 ? s1bank : BIT(w1, 2) ? 2 : 0, 0, 0,
+				sel ? NULL : BIT(w1, 15) ? ".high" : ".low");
+	}
+	sbs(s, ", ");
+	emit_frame_src(s, s1bank, BF(w0, 13, 7), 0, 0, NULL);
+	sbs(s, ", ");
+	emit_frame_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0), 0, 0, NULL);
+	if (sel < 2) return;
+	sbf(s, ", %s", fmt[f]);
+	if (sel == 2) {
+		sbf(s, ", %s", BIT(w1, 24) ? "interleaved" : "planar");
+		sbf(s, ", %s", BIT(w1, 11) ? "src23" : "src01");
+		sbf(s, ", %s", BIT(w1, 10) ? "dst23" : "dst01");
+		if (BIT(w1, 15)) sbs(s, ", rnd");
+	} else {
+		if (BIT(w1, 24)) sbs(s, ", +src2.2");
+		if (BIT(w1, 7)) sbs(s, ", iadd");
+		if (BIT(w1, 10)) sbs(s, ", scale");
+	}
+}
+
+static void dis_firh(struct sb *s, uint32_t w0, uint32_t w1)
+{
+	static const char *const fmt[4] = { "u8", "s8", "o8", NULL };
+	static const char *const mode[4] = { "rep", "msc", "mdc", "reserved" };
+	unsigned f = BF(w1, 9, 8);
+	int s1bank = src_bank(w0, w1, 1);
+	int imm = BIT(w1, 10) | (BIT(w1, 11) << 1) | (BIT(w1, 14) << 2) |
+		  (BIT(w1, 15) << 3) | (BIT(w1, 24) << 4);
+
+	if (f == 3) { sbs(s, "invalid_firh_source_format"); return; }
+	sbs(s, pred2[BF(w1, 26, 25)]);
+	sbs(s, "firh");
+	emit_frame_mods(s, w1, BF(w1, 13, 12));
+	sbs(s, " ");
+	emit_frame_dst(s, w0, w1, 0);
+	sbs(s, ", ");
+	emit_frame_src0(s, w0, w1, s1bank, 0, 0, NULL);
+	sbs(s, ", ");
+	emit_frame_src(s, s1bank, BF(w0, 13, 7), 0, 0, NULL);
+	sbs(s, ", ");
+	emit_frame_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0), 0, 0, NULL);
+	sbf(s, ", %s, %s, fcs%u, #%d, #%u", fmt[f], mode[BF(w1, 7, 6)],
+	    BF(w1, 5, 3), imm >= 16 ? imm - 32 : imm, BF(w1, 21, 20));
+}
+
 static void dis_bitwise(struct sb *s, uint32_t w0, uint32_t w1, const char *name)
 {
 	int b2 = src_bank(w0, w1, 2);
@@ -994,7 +1357,6 @@ static void dis_ldst(struct sb *s, uint32_t w0, uint32_t w1, int is_store)
 	static const char *const size[4] = { "d", "w", "b", "?" };
 	unsigned md = BF(w1, 11, 10), sz = BF(w1, 5, 4);
 	int base_bank = (BIT(w1, 18) << 1) | BIT(w1, 2);
-	static const char *const bb[4] = { "r", "pa", "o", "sa" };
 	int ofs_bank = src_bank(w0, w1, 1);
 
 	if (md == 3 || sz == 3) { sbs(s, "invalid_ldst_data_size"); return; }
@@ -1015,7 +1377,9 @@ static void dis_ldst(struct sb *s, uint32_t w0, uint32_t w1, int is_store)
 	if (!is_store) {
 		sbf(s, "%s%u, ", BIT(w1, 7) ? "pa" : "r", BF(w0, 27, 21));
 	}
-	sbf(s, "[%s%u,", bb[base_bank], BF(w0, 20, 14));
+	sbs(s, "[");
+	emit_ext(s, base_bank, BF(w0, 20, 14));
+	sbs(s, ",");
 	if (BF(w1, 9, 8) != 1 && BF(w1, 9, 8) != 2)
 		sbs(s, BIT(w1, 3) ? "-" : "+");
 	else if (BF(w1, 9, 8) == 1)
@@ -1046,8 +1410,14 @@ static void dis_flow(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 	if (BIT(w1, 22)) { sbs(s, "invalid_other_op2"); return; }
 	if (op == USP_NOP) {
 		sbs(s, "nop");
-		if (BIT(w1, 18)) sbs(s, ".end");
 		if (BIT(w1, 23)) sbs(s, ".syncs");
+		if (BIT(w1, 11)) sbs(s, ".nosched");
+		if (BIT(w1, 18)) sbs(s, ".end");
+		if (BIT(w0, 0)) sbs(s, ".tog");
+		return;
+	}
+	if (op < USP_BA || op > USP_NOP) {
+		sbs(s, "invalid_flow_control_op2");
 		return;
 	}
 	sbs(s, pred3[BF(w1, 26, 24)]);
@@ -1055,9 +1425,12 @@ static void dis_flow(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 	case USP_BA:
 	case USP_BR:
 		sbs(s, op == USP_BA ? "ba" : "br");
-		if (BIT(w1, 9)) sbs(s, ".savelink");
 		if (BIT(w1, 23)) sbs(s, ".synce");
-		sbf(s, " #0x%08X", BF(w0, 11, 0));
+		if (BIT(w1, 9)) sbs(s, ".savelink");
+		if (op == USP_BR && BIT(w0, 11))	/* relative, signed */
+			sbf(s, " -#0x%08X", 0x1000 - BF(w0, 11, 0));
+		else
+			sbf(s, " #0x%08X", BF(w0, 11, 0));
 		break;
 	case USP_LAPC:
 		sbs(s, "lapc");
@@ -1065,7 +1438,10 @@ static void dis_flow(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 		break;
 	case USP_SETL:
 		sbs(s, "mov pclink, ");
-		emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
+		if (src_bank(w0, w1, 1) == 6)
+			sbf(s, "#0x%08X", BF(w0, 13, 7));
+		else
+			emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
 		break;
 	case USP_SAVL:
 		sbs(s, "mov ");
@@ -1084,12 +1460,19 @@ static void dis_moe(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 {
 	unsigned i;
 	switch (op) {
-	case USP_SMOA:
+	case USP_SMOA: {
+		static const char *const wm[4] = { "none", "repeat", "clamp",
+						   "mirror" };
 		sbs(s, "smoa ");
+		sbf(s, "#%d, ", s10(BF(w0, 31, 30) | (BF(w1, 7, 0) << 2)));
+		sbf(s, "#%d, ", s10(BF(w0, 29, 20)));
+		sbf(s, "#%d, ", s10(BF(w0, 19, 10)));
+		sbf(s, "#%d, ", s10(BF(w0, 9, 0)));
 		for (i = 0; i < 4; i++)
-			sbf(s, "#%u%s", BF(w0, 31 - i * 8, 24 - i * 8), ", ");
-		sbs(s, "none, none, none, none");
+			sbf(s, "%s%s", wm[BF(w1, 15 - i * 2, 14 - i * 2)],
+			    i < 3 ? ", " : "");
 		break;
+	}
 	case USP_SMR:
 		sbf(s, "smr #%u, #%u, #%u, #%u", BF(w1, 15, 4),
 		    BF(w0, 31, 24) | (BF(w1, 3, 0) << 8),
@@ -1098,14 +1481,18 @@ static void dis_moe(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 	case USP_SMLSI:
 		sbs(s, "smlsi ");
 		for (i = 0; i < 4; i++) {
-			int v = (int)(signed char)BF(w0, 31 - i * 8, 24 - i * 8);
-			if (BIT(w1, 3 - i)) sbf(s, "#%u, ", (unsigned)(v & 0xff));
-			else sbf(s, "#%d, ", v);
+			unsigned b = BF(w0, 31 - i * 8, 24 - i * 8);
+			if (BIT(w1, 3 - i))
+				sbf(s, "swizzle(%c%c%c%c), ", swz[BF(b, 1, 0)],
+				    swz[BF(b, 3, 2)], swz[BF(b, 5, 4)],
+				    swz[BF(b, 7, 6)]);
+			else sbf(s, "#%d, ", (int)(signed char)b);
 		}
 		for (i = 0; i < 4; i++)
 			sbf(s, "%s, ", BIT(w1, 3 - i) ? "swizzlemode"
 						     : "incrementmode");
-		sbf(s, "#%u, #%u, #%u", BIT(w1, 8), BIT(w1, 9), BIT(w1, 10));
+		sbf(s, "#%u, #%u, #%u", BF(w1, 15, 12) * 4,
+		    BF(w1, 11, 8) * 4, BF(w1, 7, 4) * 4);
 		break;
 	case USP_SMBO:
 		sbf(s, "smbo #%u, #%u, #%u, #%u",
@@ -1113,12 +1500,12 @@ static void dis_moe(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 		    BF(w0, 23, 12), BF(w0, 11, 0));
 		break;
 	case USP_IMO:
-		sbf(s, "imo #%u, #%u, #%u, #%u", BF(w1, 15, 4),
-		    BF(w0, 31, 24) | (BF(w1, 3, 0) << 8),
-		    BF(w0, 23, 12), BF(w0, 11, 0));
+		sbf(s, "imo #%d, #%d, #%d, #%d", moe_s7(BF(w1, 15, 4)),
+		    moe_s7(BF(w0, 31, 24) | (BF(w1, 3, 0) << 8)),
+		    moe_s7(BF(w0, 23, 12)), moe_s7(BF(w0, 11, 0)));
 		break;
 	case USP_SETFC:
-		sbf(s, "setfc #%u, #%u", BIT(w0, 8), BIT(w0, 0));
+		sbf(s, "setfc #%u, #%u", BIT(w0, 0), BIT(w0, 8));
 		break;
 	default:
 		sbs(s, "invalid_moe_op2");
@@ -1141,32 +1528,39 @@ static void dis_misc(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 		unsigned tgt = BF(w1, 15, 14);
 		unsigned sb = BF(w0, 27, 22) | (BF(w1, 8, 3) << 6) |
 			      (BF(w1, 23, 22) << 12);
-		int nsrc = 3, wimm = 1;
+		int s0 = 1, s1 = 1, s2 = 1, wimm = 1;
 		if (tgt == 3) { sbs(s, "invalid_emit_target"); break; }
 		if (tgt == 0) {
 			sbs(s, BIT(w0, 26) ? "emitpix1" : "emitpix2");
-			if (BIT(w0, 26)) { nsrc = 2; wimm = 0; }
+			if (BIT(w0, 26)) { s2 = 0; wimm = 0; }
 		} else if (tgt == 1) {
-			if (BIT(w1, 13)) { sbs(s, "emitprimitive"); nsrc = 2; }
-			else if (BIT(w1, 12)) { sbs(s, "emitvtx"); nsrc = 1; wimm = 0; }
-			else { sbs(s, "emitst"); nsrc = 1; wimm = 0; }
+			s0 = 0; wimm = 0;
+			switch (BF(w1, 13, 12)) {
+			case 0: sbs(s, "emitst"); s2 = 0; break;
+			case 1: sbs(s, "emitvtx"); s1 = 0; break;
+			case 2: sbs(s, "emitprimitive"); wimm = 1; break;
+			default: sbs(s, "invalid_emit_mte_control"); break;
+			}
+			if (BF(w1, 13, 12) == 3) break;
 		} else {
 			sbs(s, "emitpds");
+		}
+		if (BIT(w1, 18)) sbs(s, ".end");
+		if (tgt == 2) {
 			if (BIT(w1, 13)) sbs(s, ".tasks");
 			if (BIT(w1, 12)) sbs(s, ".taske");
 		}
-		if (BIT(w1, 18)) sbs(s, ".end");
 		if (BIT(w0, 21)) sbs(s, ".freep");
 		sbf(s, " #%u /* incp */", BF(w1, 1, 0));
-		if (nsrc == 3) {
+		if (s0) {
 			sbs(s, ", ");
 			emit_src0_ext(s, w0, w1);
 		}
-		if (nsrc >= 1) {
+		if (s1) {
 			sbs(s, ", ");
 			emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
 		}
-		if (nsrc >= 2) {
+		if (s2) {
 			sbs(s, ", ");
 			emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0), 0, 0, NULL);
 		}
@@ -1186,8 +1580,8 @@ static void dis_misc(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 		break;
 	case USP_LOCK:
 	case USP_RELEASE:
-		if (BF(w0, 5, 4)) sbs(s, "invalid_mutex_number");
-		else sbf(s, "lock #%u", BF(w0, 3, 2));
+		if (BF(w0, 7, 4)) sbs(s, "invalid_mutex_number");
+		else sbf(s, "%s #0", op == USP_LOCK ? "lock" : "release");
 		break;
 	case USP_LDR:
 	case USP_STR: {
@@ -1208,7 +1602,7 @@ static void dis_misc(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 		break;
 	}
 	case USP_WOP:
-		sbf(s, "wop #%u", BIT(w0, 0));
+		sbf(s, "wop #%u", BF(w0, 1, 0));
 		break;
 	default:
 		sbs(s, "invalid_opcode");
@@ -1218,7 +1612,7 @@ static void dis_misc(struct sb *s, uint32_t w0, uint32_t w1, enum usp_opcode op)
 /* group 0x1F, sub-group 21:20 == 3: visibility test / coefficient ops */
 static void dis_vistest(struct sb *s, uint32_t w0, uint32_t w1)
 {
-	static const char *const fb[4] = { "fb", "nfb", "optdwd", "?" };
+	static const char *const fb[4] = { "fb", "nfb", "optdwd", "optdwd" };
 	unsigned sub = BF(w1, 26, 24);
 	if (sub == 0) {
 		if (BIT(w1, 15)) {
@@ -1229,7 +1623,8 @@ static void dis_vistest(struct sb *s, uint32_t w0, uint32_t w1)
 		sbs(s, "pcoeff");
 		if (BIT(w1, 18)) sbs(s, ".end");
 		sbs(s, " ");
-		sbf(s, "r%u, ", BF(w0, 27, 21));
+		emit_src0_ext(s, w0, w1);
+		sbs(s, ", ");
 		emit_src(s, src_bank(w0, w1, 1), BF(w0, 13, 7), 0, 0, NULL);
 		sbs(s, ", ");
 		emit_src(s, src_bank(w0, w1, 2), BF(w0, 6, 0), 0, 0, NULL);
@@ -1238,12 +1633,15 @@ static void dis_vistest(struct sb *s, uint32_t w0, uint32_t w1)
 	if (sub != 1 && sub != 3) { sbs(s, "invalid_vistest_op2"); return; }
 	sbs(s, pred2[BF(w1, 10, 9)]);
 	sbs(s, sub == 1 ? "atst8" : "depthf");
-	if (sub == 1 && BIT(w1, 22)) sbs(s, ".c10");
 	if (BIT(w1, 23)) sbs(s, ".syncs");
 	if (BIT(w1, 11)) sbs(s, ".nosched");
 	if (BIT(w1, 18)) sbs(s, ".end");
+	if (sub == 1 && BIT(w1, 22)) sbs(s, ".c10");
 	sbs(s, " ");
-	emit_dst(s, (BIT(w1, 19) << 2) | BF(w1, 1, 0), BF(w0, 27, 21));
+	if (sub == 1)
+		emit_dst(s, BF(w1, 1, 0), BF(w0, 27, 21));
+	else
+		emit_src0_ext(s, w0, w1);
 	sbs(s, ", ");
 	if (sub == 1) {
 		sbf(s, "%sp%u, ", BIT(w1, 6) ? "" : "!", BF(w1, 8, 7));
@@ -1295,10 +1693,9 @@ int usse_disasm(const struct usse_insn *in, char *buf, size_t buflen)
 	case 0x08: dis_pck(&s, w0, w1); break;
 	case 0x10: dis_sop2(&s, w0, w1); break;
 	case 0x11:
-		/* LRP1, and SOP3 with the alrp alpha form; the rest stay raw */
-		if (BIT(w1, 21) && !BIT(w1, 10)) dis_lrp1(&s, w0, w1);
-		else sbf(&s, ".word 0x%08X, 0x%08X /* %s */", w1, w0,
-			 sop3_form(w1));
+		if (!BIT(w1, 21)) dis_sop3(&s, w0, w1);
+		else if (BIT(w1, 10)) dis_lrp2(&s, w0, w1);
+		else dis_lrp1(&s, w0, w1);
 		break;
 	case 0x12: dis_sopwm(&s, w0, w1); break;
 	case 0x09: dis_test(&s, w0, w1); break;
@@ -1313,6 +1710,12 @@ int usse_disasm(const struct usse_insn *in, char *buf, size_t buflen)
 	case 0x0F: dis_testmask(&s, w0, w1); break;
 	case 0x14: dis_imae(&s, w0, w1, 0); break;
 	case 0x15: dis_imae(&s, w0, w1, 1); break;
+	case 0x13: dis_ima8(&s, w0, w1, "ima8"); break;
+	case 0x16: dis_adif(&s, w0, w1); break;
+	case 0x17: dis_firh(&s, w0, w1); break;
+	case 0x18: dis_dot(&s, w0, w1); break;
+	case 0x19: dis_ima8(&s, w0, w1, "fpma"); break;
+	case 0x1C: dis_smp(&s, w0, w1); break;
 	case 0x1D: dis_ldst(&s, w0, w1, 0); break;
 	case 0x1E: dis_ldst(&s, w0, w1, 1); break;
 	case 0x1F:

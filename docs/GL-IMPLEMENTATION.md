@@ -20,20 +20,23 @@ Companion documents: `BINARY-STACK-INVENTORY.md` (what is proprietary),
 | Vertex format | **complete** |
 | Texture size, format, filter, wrap | **complete** |
 | Depth test, depth write, stencil (all funcs and ops) | **complete**, and enabled in our own renderers |
-| Face culling | enable + face-select known |
+| Face culling | **complete** — full path, the `v = 1 + (w XOR f XOR F)` rule, and the device-space polarity |
 | Blending: enable, factors, equations | **complete** (equation is in the shader) |
 | Scissor | **complete** |
-| Shader ISA | **complete** — 59 of 75 opcodes to full operand text |
+| USSE opcode execution evidence | **all 22 previously-unexecuted opcodes resolved** — 16 executed on hardware (ASR with its semantics confirmed against a prediction), 5 stall the raster pass for an identified reason, and SETM is not an instruction on any Series5 core. See `work/usse-hwexec/` |
+| Shader ISA | **complete** — **73 of 75** to full operand text, and every opcode group now matches Imagination's own decoder *exactly* on uniformly random encodings, not just on real code. The 75 are the USP library's enumeration, not the instruction set: `statomic` exists on every Series5 core with no `USP_OPCODE` entry |
 | Constant-colour blend factors | **complete** |
-| Per-draw state block internals | **complete** (14 of 32 mask bits observed) |
+| Per-draw state block internals | **complete** — a **delta** mask 16 bits wide, of which 14 are usable; bits 13 and 15 have staging slots but no writer can set them |
 | Mipmaps, texture targets, 8 texture units | **complete** |
 | FBO / render-to-texture | **complete** |
 | PDS: descriptors, program layout, instruction encoding | **complete** + toolchain |
 | PDS instruction *semantics* | **executed on hardware** — 26 of 28 opcodes, values read back |
-| USSE assembler / disassembler | **complete** — 21504/21504 vs reference |
+| USSE assembler / disassembler | **complete** — the disassembler matches Imagination's own decoder on random encodings for every valid group, and hides exactly the same bits it does; the assembler re-encodes 21503/21504 of the reference corpus, with zero rejects and zero silent mis-encodings across ~480,000 random words |
+| USSE bits nothing renders | **mapped** — 982 always-silent bits across 73 opcodes; none is ever set in 11,379 real instruction words. See `work/usse-unrendered-bits/` before emitting hand-written USSE |
 | GLSL ES to USSE compiler | **working** — 38/38 corpus, 0 failures |
-| Fixed-function shader generation | fragment verified against the driver; vertex has no oracle |
-| Shader input/uniform ABI (literal pool, varying bindings) | **open** — the gap between compiling and running |
+| Fixed-function shader generation | fragment verified against the driver; vertex **transform and colour verified against the hardware-TCL capture**, the rest against the driver's own `ffvertex_prog.c` only — see `work/ffgen-vertex/` |
+| Shader varying binding | **closed** — `pa0` colour, `pa[1+u]` unit *u*, measured on a two-unit frame |
+| Shader uniform ABI (literal pool) | **closed, both halves** — `uir_codegen()` returns the pool, and a secondary PDS program puts constants in the `sa` bank where the shader reads them, verified on hardware with four arbitrary values. See `work/literal-pool/` and `work/uniform-abi/` |
 
 Everything marked complete was swept across its value range and, where noted,
 validated by *predicting* an unseen encoding and confirming it bit-exactly.
@@ -63,8 +66,12 @@ natively to the panel with `-fb`. Verified at 128, 256, 512 and 640.
 And a compiler, `tools/usse-cc/`, that turns GLSL ES 1.00 into SGX535 machine
 code — every emitted word decoding under Imagination's own disassembler.
 
-The honest boundary between them: compiled shaders are not yet *wired into* the
-renderers, because the shader input ABI is undecided. See the ABI note in
+The shader input ABI is no longer the boundary it was. `work/uniform-abi/demo-hw.sh`
+runs the whole uniform path in one command — GLSL in, the compiler's literal pool
+uploaded to the secondary attribute bank through a secondary PDS program, and the
+constant read back off the screen by a shader on real hardware. Compiled shaders
+are still not *wired into* the renderers, but that is now plumbing rather than an
+unknown. See the ABI note in
 section 4.
 
 ---
@@ -637,8 +644,13 @@ and why a per-draw depth change appeared to land on the wrong draw.
 +0x30..+0x38  07030223 07042345 af000000             constant in all 253
 ```
 
-**State-word stream:** word 0 is a **presence bitmask**; each set bit contributes a
-group of words in ascending bit order. Group sizes were validated against the count
+**State-word stream:** word 0 is a bitmask; each set bit contributes a group of
+words in ascending bit order. It is a **delta** mask rather than a presence one —
+`psb_diff_mte_states` sets a bit only when that group *changed* since the last
+emitted block, and emits no block at all when nothing did. The mechanics below
+are unaffected; what changes is that a driver need not track deltas, because the
+hardware retains MTE state between blocks and re-sending everything is always
+legal. Group sizes were validated against the count
 field in `descriptor+0x04` over **253 descriptors from 73 captures with 0
 mismatches**:
 
@@ -651,7 +663,7 @@ mismatches**:
 | 4 | 1 | ISP depth-bias, second face |
 | 5 | 1 | stencil function and masks, second face |
 | 6 | 3 | shader uniform + pixel-shader descriptor (2 pointers, both relocated) |
-| 7 | 2 | unknown, only on the clear descriptor |
+| 7 | 2 | its two words are written once, to zero, by `psbInitAtoms` and never again — it appears once per scene-state object purely as a delta-encoding artefact |
 | 8 | 6 | viewport transform (floats) |
 | 9 | 1 | always 0 |
 | 10 | 1 | `08001800` untextured / `0b001800` textured / `04001000` clear |
@@ -674,8 +686,12 @@ bit 2    [27:25] stencil compare func (GL enum - 0x0200)
 bit 8    x + W/2, W/2, H/2 - y, -H/2, (n+f)/2, (f-n)/2      (y-flip)
 bit 10   [28:24] vertex output dwords (8 base, +3 per texture unit)
          [12:8]  0x18 base, 0x19 point size, 0x1a fog, 0x1c secondary colour
-bit 12   [1:0]   0 = no cull, 1 = cull CCW-front, 2 = cull CW-front
-         [18:16] shading: 1 = smooth, 7 = flat
+bit 12   [1:0]   0 = no cull; 1 discards positive device-space signed area
+                 (counter-clockwise with y down), 2 discards negative. The
+                 value is v = 1 + (w XOR f XOR F): winding, face select, and
+                 whether the colour target is y-flipped
+         [18:17] shade model: 0 = smooth, 3 = flat
+         [16]    set when vertices were transformed on the CPU, not a shading bit
 bit 14   3 bits per texture coordinate set, LSB = set 0
          0b101 = 2-component, 0b111 = 3-component (cube / rect / 3D / shadow)
 ```
@@ -692,18 +708,27 @@ libGL, `glActiveStencilFaceEXT` is not exported.
 
 **`descriptor+0x04`'s count field is not authoritative — it saturates.** Two-sided
 runs carry `01e0000f` (15) for streams of 16 and 18 words, and one capture carries
-`81000018` where the real length is 17. **The presence mask plus group sizes is the
+`81000018` where the real length is 17. **The mask plus group sizes is the
 only reliable length**; a decoder that trusts the count silently drops every
 two-sided draw.
 
-This stream is the same structure the render-state section describes; the presence
-mask is why offsets shift when a feature is enabled.
+This stream is the same structure the render-state section describes. **The mask
+is a delta, not a presence map**: `psb_diff_mte_states` compares the staging
+block against a shadow of the last emitted one and sends only what changed,
+emitting nothing at all when nothing did. That is why offsets shift — and it
+means the hardware *retains* MTE state between blocks, so an open driver may
+always emit the full set rather than track deltas.
 
-**30 features produce no mask change at all** — they are handled in the shader, on
+**29 features produce no mask change at all** — they are handled in the shader, on
 the CPU, or ignored: alpha-to-coverage, `GL_MULTISAMPLE`, anisotropic filtering, LOD
 bias, `glClipPlane`, `glDrawBuffer(GL_FRONT)`, lighting, line/point smoothing, line
-stipple, `glLineWidth`, `glPointSize`, point sprites, dither, `GL_POINTS`/`GL_LINES`,
-`glPolygonMode(GL_LINE)`, scissor test and texgen. A further 33 change word *values*
+stipple, `glPointSize`, point sprites, dither, `GL_POINTS`/`GL_LINES`,
+`glPolygonMode(GL_LINE)`, scissor test and texgen.
+
+`glLineWidth` was on that list and does not belong: it reaches hardware in ISP
+word A bits `[31:28]`, as `min(round(width), trunc(MaxLineWidth)) - 1`. It is
+`|=`-ed in and never cleared, which is a latent bug in the vendor driver — a
+narrower line after a wider one keeps the wider value. A further 33 change word *values*
 within the same mask (alpha test, fog, logic op, colour mask, env combine, secondary
 colour, FBO, cube/3D/rect/shadow textures) — riding in the ISP control word, the PDS
 shader pointer or the output-select word rather than adding a group.
@@ -832,6 +857,14 @@ YUV blit passes 4 and the composite path 0). The four values seen here are exact
 instructions the shader needs rather than a blend-mode selector. The correlation
 with the blend path above is real and usable as a discriminator; the *name* is not —
 a decoder must not treat this dword as blend state.
+
+**Confirmed on hardware.** The field is the temp-register count, demonstrated
+directly rather than inferred: with `ds0[1] = 0` a fragment program's
+`mov r0, sa0 ; mov o0, r0` returns the baseline colour because `r0` is never
+written, and with `1`, `2`, `4` or `8` in bits[31:27] the same program returns the
+constant. **Any fragment program that uses a temporary needs this dword set**, and
+a driver that leaves it at zero will get silently wrong pixels rather than a
+fault. See [`work/usse-hwexec/`](work/usse-hwexec/README.md).
 
 **SOP2 field layout** (the separate-factor form):
 
@@ -1074,9 +1107,17 @@ What *is* established, by reading the generated code rather than by experiment:
 a compiled shader expects its constants in a **literal pool in the
 secondary-attribute bank**, and `drmquad` uploads none. `gl_FragColor =
 vec4(0,1,0,1)` compiles to `mov.repeat4 r16, sa0` plus packing — so the shader
-reads whatever happens to be in `sa0..sa3`. `uir_codegen_result` has nowhere to
-return that pool, so any shader containing a constant cannot run until the driver
-uploads it; the backend exposes `usse_codegen_ex()` as a stopgap.
+reads whatever happens to be in `sa0..sa3`.
+
+**Corrected:** an earlier draft said `uir_codegen_result` has nowhere to return
+that pool. The compiler had been computing it all along — `pool_add()` interned
+and allocated the constants; the pool was merely unreachable outside the
+backend-private `usse_layout`, so the gap was visibility, not computation. The
+pool is now returned by plain `uir_codegen()` as `res.pool[]`, with `sa_base`
+and `sa_count` per entry — see [`work/literal-pool/`](work/literal-pool/README.md).
+What is still missing is the *upload*: nothing puts those dwords in the `sa`
+bank yet, which is the hardware side in
+[`work/uniform-abi/`](work/uniform-abi/README.md).
 
 The varying binding is a separate open question: whether `pa0` under `drmquad`
 holds what a compiled shader expects has not been determined. Establishing it
@@ -1828,20 +1869,25 @@ Remaining work — all residual, none blocking:
   `ALIGN(w,32)` from the width alone, demonstrated on hardware in
   `gl-re/textures.md` §6.1. **All texture items in this list are now closed.**
 - **Presence-mask bits 13, 15 and 16-31** — resolved structurally rather than by
-  probing. `gl-re/state-model.md` §7 maps the whole staging block: the presence
-  stream runs `ctx+0x14128 … 0x141a4` and **ends at bit 14**; `0x141ac` onward is
-  scissor, explicitly *outside* the stream. So **the presence stream is 15 bits
-  wide, not 32** — bits 16-31 have no staging words behind them at all in this
-  driver, and the addresses that would hold them are occupied by unrelated state.
-  Bit 13 has a slot (`0x141a0`, one word) that no atom ever writes; bit 15 would
-  fall on `0x141a8`, which the map does not account for.
+  probing, and **corrected since**: the stream is **16 bits wide, not 15 and not
+  32**. `emit_mte_state` has a bit-15 arm with its own staging word at
+  `ctx+0x141a8`, making the struct exactly 34 dwords, proven three independent
+  ways. Bits 16-31 have no staging words behind them at all.
 
-  Probing these from our side is not informative by construction: a presence bit
-  declares *"this group is present in the block"*, so setting one without
-  appending the matching words does not reveal the bit's meaning — it makes the
-  hardware read the following group's data as if it were this one. Learning what
-  bit 13 gates would need the group's size and contents, which is what the bit
-  itself is supposed to tell you. Recorded as **not determinable this way**
+  Bits 13 and 15 have slots but **can never be set**: the mask has exactly two
+  writers, and only bits 0-5 ever change. Bit 13's differ arm is an `assert(0)`,
+  and bit 15's de-duplication arm is a copy-paste bug that compares bit 14's word
+  and clears bit 14's flag — latent, since it is unreachable. What they would
+  mean to the silicon is not answerable from `psb_dri.so`; it needs the DDK MTE
+  header. See `work/gl-re-followup/`.
+
+  Probing these from our side is not informative by construction. The bit
+  declares *"this group's words follow in the block"* — it is a delta mask, so
+  what it really says is "this group changed and is being re-sent" — and setting
+  one without appending the matching words does not reveal its meaning. It makes
+  the hardware read the following group's data as if it were this one. Learning
+  what bit 13 gates would need the group's size and contents, which is exactly
+  what the bit is supposed to tell you. Recorded as **not determinable this way**
   rather than merely untested.
 - ~~**Texture format codes 0x0d, 0x14-0x16, 0x1c-0x1d**~~ **driven on hardware.**
   The format code is bits [28:24] of the texture state word; `drmquad -G <code>`
@@ -1950,6 +1996,12 @@ register allocation** are all handled by the GPL kernel driver. The driver emits
 5. Leave PDS replaying a known-good program until §5 is decoded.
 
 ## 9. Reference implementation
+
+`work/uniform-abi/demo-hw.sh` — the shortest complete path through the stack:
+a GLSL shader compiled to SGX535, its literal pool uploaded to the secondary
+attribute bank by a secondary PDS program, and the constant read back off the
+rendered frame. One command, and it exercises the compiler, the assembler, the
+PDS binding words and the hardware in sequence.
 
 `test/drmquad.c` — freestanding, libc + libdl only, no GL/X11/libdrm at link time,
 no capture files at runtime. Generates vertices, textures, all four command
