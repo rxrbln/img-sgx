@@ -1,0 +1,114 @@
+/* The driver-side screen - see sgx_screen.h.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "sgx_screen.h"
+
+/* The vertex primary-attribute bank is 32 dwords per instance, measured by
+ * walking a DOUTD past the end until the frame changed. Four dwords per
+ * attribute, and the transform uniforms have to fit in the same bank, which is
+ * why the uniform count is what is left rather than a separate limit. */
+#define SGX_PA_BANK_DWORDS	32
+#define SGX_UNIFORM_DWORDS	18	/* the lit vertex program's block */
+
+static const int sgx_caps[SGX_CAP_COUNT] = {
+	[SGX_CAP_MAX_RENDER_WIDTH]	= 4096,
+	[SGX_CAP_MAX_RENDER_HEIGHT]	= 4096,
+	[SGX_CAP_MAX_TEXTURE_SIZE]	= 2048,
+	[SGX_CAP_MAX_TEXTURE_UNITS]	= 8,
+	[SGX_CAP_MAX_VERTEX_ATTRIBS]	=
+		(SGX_PA_BANK_DWORDS - SGX_UNIFORM_DWORDS) / 4,
+	[SGX_CAP_MAX_VERTEX_UNIFORMS]	= SGX_UNIFORM_DWORDS,
+	[SGX_CAP_MAX_RENDER_TARGETS]	= 1,
+	[SGX_CAP_NPOT_TEXTURES]		= 1,
+	[SGX_CAP_OCCLUSION_QUERY]	= 1,	/* VISTEST_RESULT, eight dwords */
+	[SGX_CAP_TILE_SIZE]		= 16,
+	[SGX_CAP_CORE_CLOCK_MHZ]	= 200,
+};
+
+static const char *const sgx_cap_names[SGX_CAP_COUNT] = {
+	[SGX_CAP_MAX_RENDER_WIDTH]	= "max render width",
+	[SGX_CAP_MAX_RENDER_HEIGHT]	= "max render height",
+	[SGX_CAP_MAX_TEXTURE_SIZE]	= "max texture size",
+	[SGX_CAP_MAX_TEXTURE_UNITS]	= "max texture units",
+	[SGX_CAP_MAX_VERTEX_ATTRIBS]	= "max vertex attributes",
+	[SGX_CAP_MAX_VERTEX_UNIFORMS]	= "max vertex uniforms",
+	[SGX_CAP_MAX_RENDER_TARGETS]	= "max render targets",
+	[SGX_CAP_NPOT_TEXTURES]		= "npot textures",
+	[SGX_CAP_OCCLUSION_QUERY]	= "occlusion query",
+	[SGX_CAP_TILE_SIZE]		= "tile size",
+	[SGX_CAP_CORE_CLOCK_MHZ]	= "core clock MHz",
+};
+
+int sgx_screen_cap(enum sgx_cap cap)
+{
+	if (cap < 0 || cap >= SGX_CAP_COUNT)
+		return 0;
+	return sgx_caps[cap];
+}
+
+const char *sgx_screen_cap_name(enum sgx_cap cap)
+{
+	if (cap < 0 || cap >= SGX_CAP_COUNT)
+		return "?";
+	return sgx_cap_names[cap];
+}
+
+static const struct {
+	enum sgx_format fmt;
+	unsigned bind;
+	unsigned bytes;
+} sgx_formats[] = {
+	{ SGX_FMT_A8,       SGX_FMT_BIND_SAMPLER, 1 },
+	{ SGX_FMT_A1R5G5B5, SGX_FMT_BIND_SAMPLER | SGX_FMT_BIND_RENDER |
+			    SGX_FMT_BIND_DISPLAY, 2 },
+	{ SGX_FMT_R5G6B5,   SGX_FMT_BIND_SAMPLER | SGX_FMT_BIND_RENDER |
+			    SGX_FMT_BIND_DISPLAY, 2 },
+	{ SGX_FMT_A8R8G8B8, SGX_FMT_BIND_SAMPLER | SGX_FMT_BIND_RENDER |
+			    SGX_FMT_BIND_DISPLAY, 4 },
+	{ SGX_FMT_A8B8G8R8, SGX_FMT_BIND_SAMPLER | SGX_FMT_BIND_RENDER |
+			    SGX_FMT_BIND_DISPLAY, 4 },
+	/* Sampler only. The render target's pixel-format field has no encoding
+	 * for a subsampled format, so a driver that offers these as render
+	 * targets is offering something the descriptor cannot express. */
+	{ SGX_FMT_YUY2,     SGX_FMT_BIND_SAMPLER, 2 },
+	{ SGX_FMT_UYVY,     SGX_FMT_BIND_SAMPLER, 2 },
+};
+
+static const unsigned sgx_format_n =
+	sizeof sgx_formats / sizeof sgx_formats[0];
+
+int sgx_format_supported(enum sgx_format fmt, unsigned bind_mask)
+{
+	unsigned i;
+
+	if (!bind_mask)
+		return 0;
+	for (i = 0; i < sgx_format_n; i++)
+		if (sgx_formats[i].fmt == fmt)
+			return (sgx_formats[i].bind & bind_mask) == bind_mask;
+	return 0;
+}
+
+unsigned sgx_format_bytes(enum sgx_format fmt)
+{
+	unsigned i;
+
+	for (i = 0; i < sgx_format_n; i++)
+		if (sgx_formats[i].fmt == fmt)
+			return sgx_formats[i].bytes;
+	return 0;
+}
+
+/* XPSB_SURF_FMT() in xpsb_frame.h: the format sits at [31:24] under a fixed
+ * 0x60 tag, which is why an unsupported format cannot simply be passed
+ * through - it would produce a valid-looking word for a format the ISP does
+ * not decode. */
+uint32_t sgx_surface_format_word(enum sgx_format fmt)
+{
+	if (!sgx_format_supported(fmt, SGX_FMT_BIND_RENDER))
+		return 0;
+	return 0x60000000u | ((uint32_t)fmt << 24);
+}

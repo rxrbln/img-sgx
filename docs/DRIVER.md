@@ -178,6 +178,39 @@ field names, so attaching a real `pipe_context` is assignment rather than
 translation, and everything here is testable on the host today, which a real
 `pipe_context` would not be.
 
+## `gallium/sgx_screen.c` — the limits, and where each came from
+
+A `pipe_screen` answers two things: what are the limits, and is this format
+supported. Both are answers this project *measured*, which is what makes the
+file worth writing before any Mesa glue exists - the numbers are the reverse
+engineering, and a wrong one is a driver advertising a capability it does not
+have.
+
+```
+$ make screen-test
+ok: 24 checks, 0 failures - the screen agrees with the hardware
+```
+
+The test checks the answers against their sources rather than against
+themselves. The format enum is checked against `xpsb_frame.h`'s own numbering,
+because a private copy that drifted would build descriptors the ISP does not
+decode. The surface word is checked against the generator's macro. The render
+extent is checked against the cookie the hardware actually consumes: at 4096 the
+12-bit field still holds the size, and at 4097 it wraps to zero rather than
+clamping, which is *why* the cap sits there rather than wherever the silicon
+would stop.
+
+Two limits are less obvious than they look:
+
+- **YUY2 and UYVY are sampler-only.** The render target's pixel-format field has
+  no encoding for a subsampled format, so offering them as render targets offers
+  something the descriptor cannot express. `sgx_surface_format_word()` returns
+  zero for them rather than a valid-looking word.
+- **Vertex attributes and uniforms share one 32-dword bank**, measured by
+  walking a `DOUTD` past its end until the frame changed. Reporting them as
+  independent limits would let a shader ask for both and get neither; the test
+  asserts they still fit together.
+
 ## `winsys/` — the userspace side
 
 A Gallium driver does not talk to ioctls directly; it sits on a winsys. That
