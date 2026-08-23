@@ -1,0 +1,139 @@
+/* Resources and transfers - see sgx_resource.h.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "sgx_resource.h"
+#include "sgx_drm.h"
+#include "xpsb_frame.h"
+
+#include <string.h>
+
+const char *sgx_resource_status_name(enum sgx_resource_status st)
+{
+	switch (st) {
+	case SGX_RESOURCE_OK:		return "ok";
+	case SGX_RESOURCE_BAD_FORMAT:	return "format is not supported";
+	case SGX_RESOURCE_BAD_SIZE:	return "size out of range";
+	case SGX_RESOURCE_BAD_BIND:	return "format cannot serve that binding";
+	case SGX_RESOURCE_NOMEM:	return "out of memory";
+	case SGX_RESOURCE_NOT_MAPPED:	return "not mapped";
+	}
+	return "?";
+}
+
+uint32_t sgx_resource_stride(enum sgx_format fmt, uint32_t width)
+{
+	unsigned bpp = xpsb_format_bpp((uint32_t)fmt);
+
+	if (!bpp || !width)
+		return 0;
+	/* Not a choice: the descriptor has no pitch field, so this is what the
+	 * hardware will read whatever the driver allocates. */
+	return (uint32_t)bpp * ((width + 31u) & ~31u);
+}
+
+int sgx_resource_window(unsigned bind)
+{
+	/* Render targets and textures are both reached through the surface
+	 * window; vertex and index data are not, and putting them there would
+	 * bind them behind the wrong requestor. */
+	if (bind & (SGX_BIND_SAMPLER_VIEW | SGX_BIND_RENDER_TARGET))
+		return SGX_VM_SURFACE;
+	if (bind & (SGX_BIND_VERTEX_BUFFER | SGX_BIND_INDEX_BUFFER))
+		return SGX_VM_RASTGEOM;
+	return -1;
+}
+
+enum sgx_resource_status
+sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
+		    enum sgx_format fmt, uint32_t w, uint32_t h, unsigned bind)
+{
+	int window;
+	int ret;
+
+	if (!r || !ws || !w || !h)
+		return SGX_RESOURCE_BAD_SIZE;
+	window = sgx_resource_window(bind);
+	if (window < 0)
+		return SGX_RESOURCE_BAD_BIND;
+
+	memset(r, 0, sizeof(*r));
+	r->format = fmt;
+	r->width = w;
+	r->height = h;
+	r->bind = bind;
+
+	if (fmt == SGX_FMT_NONE) {
+		/* A plain buffer. Nothing reads it through a surface
+		 * descriptor, so the row padding does not apply. */
+		if (bind & (SGX_BIND_SAMPLER_VIEW | SGX_BIND_RENDER_TARGET))
+			return SGX_RESOURCE_BAD_BIND;
+		r->stride = w;
+		r->size = w * h;
+	} else {
+		unsigned need = 0;
+
+		if (bind & SGX_BIND_SAMPLER_VIEW)
+			need |= SGX_FMT_BIND_SAMPLER;
+		if (bind & SGX_BIND_RENDER_TARGET)
+			need |= SGX_FMT_BIND_RENDER;
+		if (!need)
+			return SGX_RESOURCE_BAD_BIND;
+		/* Checked against every binding at once: a format that can be
+		 * sampled but not rendered must fail for a resource that is
+		 * both, not succeed on the strength of the first. */
+		if (!sgx_format_supported(fmt, need))
+			return SGX_RESOURCE_BAD_BIND;
+
+		if (w > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE) ||
+		    h > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE))
+			return SGX_RESOURCE_BAD_SIZE;
+
+		r->stride = sgx_resource_stride(fmt, w);
+		if (!r->stride)
+			return SGX_RESOURCE_BAD_FORMAT;
+		r->size = r->stride * h;
+	}
+
+	ret = sgx_bo_new(ws, &r->bo, r->size, 0);
+	if (ret)
+		return SGX_RESOURCE_NOMEM;
+	ret = sgx_bo_bind(ws, &r->bo, (uint32_t)window);
+	if (ret)
+		return SGX_RESOURCE_NOMEM;
+	r->bound = 1;
+	return SGX_RESOURCE_OK;
+}
+
+void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
+{
+	(void)ws;
+	if (!r)
+		return;
+	memset(r, 0, sizeof(*r));
+}
+
+enum sgx_resource_status
+sgx_resource_map(struct sgx_resource *r, struct sgx_winsys *ws, void **out)
+{
+	if (!r || !ws || !out || !r->bound)
+		return SGX_RESOURCE_NOT_MAPPED;
+	if (!r->map) {
+		if (sgx_bo_map(ws, &r->bo))
+			return SGX_RESOURCE_NOMEM;
+		r->map = r->bo.map;
+	}
+	r->map_count++;
+	*out = r->map;
+	return SGX_RESOURCE_OK;
+}
+
+enum sgx_resource_status sgx_resource_unmap(struct sgx_resource *r)
+{
+	if (!r || !r->map_count)
+		return SGX_RESOURCE_NOT_MAPPED;
+	r->map_count--;
+	return SGX_RESOURCE_OK;
+}
