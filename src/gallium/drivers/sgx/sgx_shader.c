@@ -1,0 +1,119 @@
+/* Shader objects - see sgx_shader.h.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "sgx_shader.h"
+#include "usse.h"
+
+#include <string.h>
+#include <stdio.h>
+
+const char *sgx_shader_status_name(enum sgx_shader_status st)
+{
+	switch (st) {
+	case SGX_SHADER_OK:			return "ok";
+	case SGX_SHADER_TRANSLATE_FAILED:	return "TGSI did not translate";
+	case SGX_SHADER_CODEGEN_FAILED:		return "codegen failed";
+	case SGX_SHADER_TOO_BIG:		return "program too long";
+	case SGX_SHADER_NO_END:			return "program has no end";
+	}
+	return "?";
+}
+
+/* Does the last instruction carry .end?
+ *
+ * This is checked rather than assumed. A USSE program whose last instruction
+ * lacks .end runs on into whatever follows it in memory, and this project has
+ * lost a machine to that. The backend sets it, but a shader that reached here
+ * without it is one the driver must refuse rather than submit. */
+static int ends(const uint64_t *code, unsigned n)
+{
+	struct usse_insn in;
+	char text[256];
+
+	if (!n)
+		return 0;
+	in.w0 = (uint32_t)(code[n - 1] & 0xffffffffu);
+	in.w1 = (uint32_t)(code[n - 1] >> 32);
+	text[0] = 0;
+	if (usse_disasm(&in, text, sizeof text))
+		return 0;
+	return strstr(text, ".end") != NULL;
+}
+
+enum sgx_shader_status
+sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
+		     const struct tgsi_insn *insns, unsigned n,
+		     const struct uir_binding *bindings, unsigned nbindings,
+		     char *err, unsigned errn)
+{
+	struct uir_shader *s;
+	struct uir_codegen_opts opts;
+	struct uir_codegen_result res;
+	char cgerr[256] = "";
+	unsigned at = 0, i, d = 0;
+	enum tgsi_xlat_status xs;
+	int rc;
+
+	if (!sh || !insns || !n)
+		return SGX_SHADER_TRANSLATE_FAILED;
+	memset(sh, 0, sizeof(*sh));
+	sh->stage = stage;
+
+	s = uir_shader_new((enum uir_stage)stage);
+	if (!s)
+		return SGX_SHADER_TRANSLATE_FAILED;
+
+	xs = tgsi_to_uir(s, insns, n, &at);
+	if (xs != TGSI_XLAT_OK) {
+		if (err)
+			snprintf(err, errn, "instruction %u: %s", at,
+				 tgsi_xlat_status_name(xs));
+		uir_shader_free(s);
+		return SGX_SHADER_TRANSLATE_FAILED;
+	}
+
+	for (i = 0; i < nbindings; i++)
+		uir_add_binding(s, &bindings[i]);
+
+	memset(&opts, 0, sizeof(opts));
+	memset(&res, 0, sizeof(res));
+	/* uir_codegen() returns the instruction count; negative is failure. */
+	rc = uir_codegen(s, &opts, sh->code, SGX_SHADER_MAX_CODE, &res,
+			 cgerr, sizeof cgerr);
+	uir_shader_free(s);
+	if (rc < 0) {
+		if (err)
+			snprintf(err, errn, "%s", cgerr);
+		return SGX_SHADER_CODEGEN_FAILED;
+	}
+	if (res.ninsns > SGX_SHADER_MAX_CODE)
+		return SGX_SHADER_TOO_BIG;
+
+	sh->ninsns = res.ninsns;
+	sh->ntemps = res.ntemps;
+	sh->nprimattr = res.nprimattr;
+	sh->nsecattr = res.nsecattr;
+
+	/* Flatten the pool into the dword order the driver uploads. The
+	 * secondary PDS program DMAs this block into the sa bank; see
+	 * work/uniform-abi/. */
+	for (i = 0; i < res.npool && d + 4 <= UIR_MAX_POOL * 4; i++) {
+		memcpy(&sh->pool[d], res.pool[i].bits, 4 * sizeof(uint32_t));
+		d += 4;
+	}
+	sh->pool_dwords = d;
+	sh->pool_base = res.pool_base;
+
+	if (!ends(sh->code, sh->ninsns)) {
+		if (err)
+			snprintf(err, errn,
+				 "last instruction lacks .end; it would run on");
+		return SGX_SHADER_NO_END;
+	}
+
+	sh->compiled = 1;
+	return SGX_SHADER_OK;
+}

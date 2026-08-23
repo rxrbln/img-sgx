@@ -1,0 +1,59 @@
+/* Shader objects: what a pipe_context binds, and what the driver has to do
+ * with the result.
+ *
+ * Compiling is only half of it. A compiled USSE program does not carry its
+ * constants inline - it reads them out of the secondary attribute bank, and
+ * the driver has to have put them there before the program runs. So a shader
+ * object is the code *and* the upload the driver owes it, and this is where
+ * the compiler's output stops being a blob and becomes something a frame can
+ * be built around.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef _SGX_SHADER_H_
+#define _SGX_SHADER_H_
+
+#include <stdint.h>
+
+#include "tgsi_to_uir.h"
+
+#define SGX_SHADER_MAX_CODE	512
+
+struct sgx_shader {
+	int stage;			/* UIR_STAGE_VERTEX or _FRAGMENT */
+	uint64_t code[SGX_SHADER_MAX_CODE];
+	unsigned ninsns;
+
+	/* What the driver must provide before the program runs. */
+	unsigned ntemps;		/* r registers it uses            */
+	unsigned nprimattr;		/* pa registers it reads          */
+	unsigned nsecattr;		/* sa registers it expects filled */
+
+	/* The literal pool, in the dword order the driver uploads. */
+	uint32_t pool[UIR_MAX_POOL * 4];
+	unsigned pool_dwords;
+	unsigned pool_base;		/* first sa register of the pool  */
+
+	int compiled;
+};
+
+enum sgx_shader_status {
+	SGX_SHADER_OK = 0,
+	SGX_SHADER_TRANSLATE_FAILED,
+	SGX_SHADER_CODEGEN_FAILED,
+	SGX_SHADER_TOO_BIG,
+	SGX_SHADER_NO_END		/* would run on past its last instruction */
+};
+
+/* Compile a decoded TGSI program. err, when given, receives a message. */
+enum sgx_shader_status
+sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
+		     const struct tgsi_insn *insns, unsigned n,
+		     const struct uir_binding *bindings, unsigned nbindings,
+		     char *err, unsigned errn);
+
+const char *sgx_shader_status_name(enum sgx_shader_status st);
+
+#endif
