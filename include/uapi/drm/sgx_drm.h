@@ -1,0 +1,151 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * UAPI for a PowerVR SGX535 render node on Poulsbo, as a render side of the
+ * existing gma500 display driver.
+ *
+ * This is a proposal, not a shipped interface. It is written against what the
+ * hardware was measured to need - see MESA-DRI-GAPS.md and GL-IMPLEMENTATION.md
+ * - and deliberately against what the 2008 psb driver did, in three places:
+ *
+ *   - No xhw round trip. psb pushed scene management into userspace and had
+ *     the kernel ask it questions over a mailbox. The responder is open C now
+ *     (tools/xpsb-open/xpsb_hw.c, ~900 lines), so it belongs in the kernel and
+ *     userspace never sees a scene cookie.
+ *
+ *   - No relocations. A frame currently applies 77 TA and 16 raster
+ *     relocations; userspace assigns GPU addresses itself here and the kernel
+ *     only validates that a named object is mapped where the stream says.
+ *     Relocation-based submit is an argument upstream would not accept.
+ *
+ *   - Real fences. dma_fence out of SUBMIT rather than the sequence numbers
+ *     and psb_fence_wait of the old driver.
+ *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ */
+#ifndef _UAPI_SGX_DRM_H_
+#define _UAPI_SGX_DRM_H_
+
+#include "drm.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define DRM_SGX_GEM_NEW			0x00
+#define DRM_SGX_GEM_MAP			0x01
+#define DRM_SGX_GEM_WAIT		0x02
+#define DRM_SGX_VM_BIND			0x03
+#define DRM_SGX_SUBMIT			0x04
+#define DRM_SGX_GET_PARAM		0x05
+
+/*
+ * A buffer object. Nothing here is SGX specific except the flags: the display
+ * side of gma500 already has GEM, and a render node has to share it so a
+ * scanout buffer can be rendered into without a copy.
+ */
+struct drm_sgx_gem_new {
+	__u64 size;
+	__u32 flags;
+#define SGX_BO_SCANOUT		(1 << 0)	/* must satisfy the display stride */
+#define SGX_BO_CPU_CACHED	(1 << 1)	/* the parameter heap is uncached */
+	__u32 handle;				/* out */
+};
+
+struct drm_sgx_gem_map {
+	__u32 handle;
+	__u32 pad;
+	__u64 offset;				/* out: mmap cookie */
+};
+
+struct drm_sgx_gem_wait {
+	__u32 handle;
+	__u32 flags;
+	__s64 timeout_ns;
+};
+
+/*
+ * Explicit address binding. Userspace picks the GPU address, which is what
+ * lets the submit path be relocation free; the kernel programs the SGX MMU
+ * (gma500 already has mmu.c) and refuses overlaps.
+ *
+ * The address space is not flat: the SGX takes its parameter heap, its render
+ * targets and its PDS window through different requestors with different base
+ * registers, so a binding names which one it is for.
+ */
+struct drm_sgx_vm_bind {
+	__u32 handle;
+	__u32 flags;
+#define SGX_BIND_UNBIND		(1 << 0)
+	__u64 gpu_va;
+	__u64 offset;
+	__u64 size;
+	__u32 window;
+#define SGX_VM_PARAM		0	/* the DPM parameter heap */
+#define SGX_VM_PDS		1	/* heap, USSE and PDS programs */
+#define SGX_VM_SURFACE		2	/* render targets, depth, textures */
+#define SGX_VM_RASTGEOM		3
+	__u32 pad;
+};
+
+/*
+ * One frame.
+ *
+ * The two register streams are what the hardware actually consumes: a TA
+ * stream that binds the vertex source and starts the tiler, and a raster
+ * stream that runs the 3D core over what the tiler binned. They are arrays of
+ * {register offset, value} pairs, the same shape psb_reg_submit() took, and
+ * the kernel validates every offset against a whitelist rather than trusting
+ * them - that check does not exist in the old driver and is the reason its
+ * submit path could not be upstreamed.
+ *
+ * There is no oom_cmds member. The out-of-memory recovery is the kernel's
+ * business now: it owns the scene, and work/heap-probe plus the recovery in
+ * xpsb_hw.c showed that getting it wrong loses geometry silently. Userspace
+ * cannot be trusted with a path whose failure mode is a slightly wrong frame.
+ */
+struct drm_sgx_submit {
+	__u64 ta_stream;			/* __u32 pairs */
+	__u64 raster_stream;
+	__u32 ta_stream_count;			/* in dwords, so 2 per pair */
+	__u32 raster_stream_count;
+
+	__u64 bo_handles;			/* every object the frame touches */
+	__u32 bo_count;
+	__u32 flags;
+#define SGX_SUBMIT_NO_PRESENT	(1 << 0)
+
+	/* The render target's geometry, which the kernel needs to size the
+	 * scene and the parameter heap - xpsb_scene_info() and
+	 * dpm_param_pages(). Userspace does not get to pick the heap size:
+	 * that estimate is what the recovery path depends on. */
+	__u32 width, height;
+
+	__s32 in_sync_fd;			/* -1 for none */
+	__s32 out_sync_fd;			/* out */
+};
+
+/*
+ * Parameters. Kept small on purpose: anything userspace can derive, it should.
+ */
+struct drm_sgx_get_param {
+	__u32 param;
+#define SGX_PARAM_CORE_ID	0	/* 0x01130000 on this silicon */
+#define SGX_PARAM_CORE_CLOCK	1	/* 200 MHz, from the message bus */
+#define SGX_PARAM_VM_START	2	/* per-window, index in value */
+#define SGX_PARAM_VM_SIZE	3
+	__u32 index;
+	__u64 value;				/* in for index, out for value */
+};
+
+#define DRM_IOCTL_SGX_GEM_NEW	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_GEM_NEW,   struct drm_sgx_gem_new)
+#define DRM_IOCTL_SGX_GEM_MAP	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_GEM_MAP,   struct drm_sgx_gem_map)
+#define DRM_IOCTL_SGX_GEM_WAIT	 DRM_IOW (DRM_COMMAND_BASE + DRM_SGX_GEM_WAIT,  struct drm_sgx_gem_wait)
+#define DRM_IOCTL_SGX_VM_BIND	 DRM_IOW (DRM_COMMAND_BASE + DRM_SGX_VM_BIND,   struct drm_sgx_vm_bind)
+#define DRM_IOCTL_SGX_SUBMIT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_SUBMIT,    struct drm_sgx_submit)
+#define DRM_IOCTL_SGX_GET_PARAM	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_GET_PARAM, struct drm_sgx_get_param)
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* _UAPI_SGX_DRM_H_ */
