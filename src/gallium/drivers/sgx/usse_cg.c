@@ -1045,6 +1045,13 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 				proto.src[1].num = (uint8_t)(c->fragout + pk[k].s1);
 				proto.src[2].bank = USSE_TEMP;
 				proto.src[2].num = (uint8_t)(c->fragout + pk[k].s2);
+				/* The last one ends the program. Without .end the
+				 * USSE runs on into whatever follows it in
+				 * memory; the vertex path below has always set
+				 * it and the fragment path never did, leaving
+				 * every fragment program to depend on its
+				 * caller noticing. */
+				proto.end = (k == 1);
 				emit(c, &proto);
 			}
 		} else {

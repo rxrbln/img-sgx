@@ -26,6 +26,7 @@
 #define T_SGE	15
 #define T_MAD	16
 /* 17 is a gap: TGSI_OPCODE_SUB was removed upstream. */
+#define T_END	117	/* aka HALT - the program terminator */
 
 /* The mapping. A TGSI opcode with a direct UIR equivalent is one entry; the
  * ones that are not are handled in the switch below. */
@@ -57,6 +58,8 @@ int tgsi_opcode_supported(unsigned opcode)
 {
 	unsigned i;
 
+	if (opcode == T_END)
+		return 1;
 	for (i = 0; i < direct_n; i++)
 		if (direct[i].tgsi == opcode)
 			return 1;
@@ -93,12 +96,25 @@ static int map_file(enum tgsi_file f, enum uir_regclass *cls)
 	}
 }
 
-static int map_src(const struct tgsi_src *in, struct uir_ref *out)
+/* A TGSI temporary becomes a UIR virtual register with the same index, but the
+ * shader has to know the register exists: the backend tracks nvirt and refuses
+ * a virtual it was never told about ("virtual register v0 was never defined").
+ * Referencing one without allocating it was the first version of this file. */
+static void ensure_virt(struct uir_shader *s, uint32_t index)
+{
+	while (s->nvirt <= index)
+		uir_alloc_virt(s);
+}
+
+static int map_src(struct uir_shader *s, const struct tgsi_src *in,
+		   struct uir_ref *out)
 {
 	enum uir_regclass cls;
 
 	if (map_file(in->file, &cls))
 		return -1;
+	if (cls == UIR_REG_VIRT)
+		ensure_virt(s, in->index);
 	memset(out, 0, sizeof(*out));
 	out->cls = cls;
 	out->index = in->index;
@@ -114,12 +130,15 @@ static int map_src(const struct tgsi_src *in, struct uir_ref *out)
 	return 0;
 }
 
-static int map_dst(const struct tgsi_dst *in, struct uir_ref *out)
+static int map_dst(struct uir_shader *s, const struct tgsi_dst *in,
+		   struct uir_ref *out)
 {
 	enum uir_regclass cls;
 
 	if (map_file(in->file, &cls))
 		return -1;
+	if (cls == UIR_REG_VIRT)
+		ensure_virt(s, in->index);
 	/* Only these three can be written. A shader writing a constant or a
 	 * sampler is malformed, and letting it through would produce code that
 	 * writes a bank the PDS is loading. */
@@ -153,12 +172,26 @@ enum tgsi_xlat_status tgsi_insn_to_uir(struct uir_shader *s,
 		out->type = UIR_F32;
 		out->saturate = in->saturate;
 		out->writemask = in->dst.writemask ? in->dst.writemask : 0xf;
-		if (map_dst(&in->dst, &out->dst))
+		if (map_dst(s, &in->dst, &out->dst))
 			return TGSI_XLAT_UNSUPPORTED_FILE;
 		for (j = 0; j < in->nsrc; j++)
-			if (map_src(&in->src[j], &out->src[j]))
+			if (map_src(s, &in->src[j], &out->src[j]))
 				return TGSI_XLAT_UNSUPPORTED_FILE;
 		out->nsrc = in->nsrc;
+		return TGSI_XLAT_OK;
+	}
+
+	/* END terminates the program. It becomes UIR_EMIT, which is what the
+	 * backend turns into the output write and the .end flag on the last
+	 * instruction - and a USSE program whose last instruction lacks .end
+	 * runs on into whatever follows it in memory. */
+	if (in->opcode == T_END) {
+		struct uir_insn *out2 = uir_emit(s, UIR_EMIT);
+
+		if (!out2)
+			return TGSI_XLAT_BAD_OPERANDS;
+		out2->type = UIR_F32;
+		out2->writemask = 0xf;
 		return TGSI_XLAT_OK;
 	}
 
