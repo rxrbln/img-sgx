@@ -87,6 +87,26 @@ hardware logic looks like:
 - **`GET_PARAM`** returns the core ID and the 200 MHz clock this project
   measured off the message bus, so a userspace driver has something to key on.
 
+### The validation is tested now, not later
+
+`kernel/sgx_check.h` holds the two pieces that are pure logic - the register
+whitelist and the address-window arithmetic - so the module and a host test
+share them verbatim. `make test` runs thirty checks with no kernel involved:
+
+```
+$ make test
+ok: 30 checks, 0 failures
+```
+
+That matters for the whitelist in particular. It is a security boundary: if it
+is wrong, a submitted stream can write the MMU directory base or the soft reset.
+Leaving it untested until the hardware path exists would leave it untested for
+as long as that takes. The tests assert both directions - that the TA, ISP and
+DPM ranges a real frame needs are allowed, and that the BIF, the MMU base, the
+soft reset, the clock gate and the 2D slave port are refused, along with
+unaligned offsets, odd dword counts, zero-length binds, wrapping binds and
+overlapping ones.
+
 What is missing from `SUBMIT` is exactly the code that already exists and runs:
 bind the objects, size the scene, program the DPM, kick the TA, hand back a
 `dma_fence`. That is `tools/xpsb-open/xpsb_hw.c`, driving real hardware from
