@@ -51,6 +51,47 @@ kernel validates every offset against a whitelist. That check does not exist in
 the old driver and is one of the reasons its submit path could not be
 upstreamed.
 
+## `kernel/sgx_drv.c`
+
+The kernel half, and it builds:
+
+```
+$ make -C ../linux-7.1 M=$PWD/kernel KBUILD_MODPOST_WARN=1 modules
+$ ls kernel/sgx_drv.ko
+kernel/sgx_drv.ko
+```
+
+Zero compiler diagnostics under the kernel's own `-Werror`. `KBUILD_MODPOST_WARN=1`
+is needed only because a `defconfig` kernel has DRM disabled, so the DRM symbols
+are unresolved at modpost time; against a config with `CONFIG_DRM` it links
+normally.
+
+**It is not a working driver and does not pretend to be.** `SUBMIT` validates
+everything it can and then returns `-ENODEV`, because nothing here touches the
+SGX yet. What is implemented is the part that has to be right whatever the
+hardware logic looks like:
+
+- **GEM objects** on the shmem helpers, with write-combining by default. A
+  cached mapping of the parameter heap is a correctness bug rather than a
+  performance choice - the DPM reads it without snooping - so `SGX_BO_CPU_CACHED`
+  has to be asked for.
+- **The address space**, as four separate windows in red-black trees, because
+  the SGX reaches them through different requestors with different base
+  registers and they are not one flat space. Binds are range-checked against
+  their window and refused if they overlap.
+- **The register whitelist.** A submitted stream is `{offset, value}` pairs,
+  which is what the hardware consumes, but an unchecked one lets userspace write
+  the MMU base or the reset. Three ranges are allowed - TA, ISP/3D, DPM - taken
+  from what `tools/xpsb-open` actually programs. `psb` had no such check, and
+  that alone would have kept its submit path out of tree.
+- **`GET_PARAM`** returns the core ID and the 200 MHz clock this project
+  measured off the message bus, so a userspace driver has something to key on.
+
+What is missing from `SUBMIT` is exactly the code that already exists and runs:
+bind the objects, size the scene, program the DPM, kick the TA, hand back a
+`dma_fence`. That is `tools/xpsb-open/xpsb_hw.c`, driving real hardware from
+userspace today.
+
 ## What has to come next, in order
 
 1. **The kernel module.** GEM on top of what `gma500` already has, the SGX MMU
