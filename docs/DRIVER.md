@@ -143,6 +143,31 @@ module** rather than reimplementing its rules. A call sequence that passes the
 test is one the real kernel would accept, and the two cannot drift apart
 without a test noticing - which is the only way to get value out of a mock.
 
+## The whitelist was wrong, and a test caught it
+
+`make realframe-test` builds a frame with the **actual generators from
+`tools/xpsb-open`** - the code driving the hardware today - and pushes it
+through the winsys to a mock kernel applying the module's own rules. It refused
+the frame.
+
+The whitelist had been three round ranges, and it was wrong in both directions:
+
+- **Too narrow.** A real raster stream writes `0x0800`, `0x0a5c-0x0a64` and
+  `0x0cb0`, none of which were allowed. A driver built on it would have had
+  every frame rejected.
+- **Too wide, and this one matters more.** It allowed the whole DPM block
+  `0x0600-0x06ff`, which no stream writes at all. `0x062c` is `DPM_PAGE_TABLE` -
+  the register whose misprogramming was the out-of-memory fault that took days
+  to find. Userspace would have been able to point the DPM's page table
+  anywhere.
+
+The list is now enumerated from what the generators emit rather than guessed at,
+and the test keeps it honest: if a future frame needs a register the whitelist
+does not have, or the generators stop needing one it does, this fails.
+
+That is the argument for writing the userspace side before freezing the
+interface, in one example.
+
 ## What has to come next, in order
 
 1. **The kernel module.** GEM on top of what `gma500` already has, the SGX MMU

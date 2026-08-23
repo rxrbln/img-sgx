@@ -12,26 +12,40 @@
 #define _SGX_CHECK_H_
 
 /*
- * Register whitelist. A submitted stream is {offset, value} pairs, which is
- * what the hardware consumes, but an unchecked one lets userspace write any
- * register on the device - the MMU directory base and the soft reset included.
- * These three ranges are what a frame legitimately touches, taken from what
- * tools/xpsb-open actually programs:
+ * Register whitelist.
  *
- *   0x0200-0x02ff  TA: parameter base, vertex source, kick
- *   0x0400-0x04ff  ISP and the 3D core, including the ISP background object
- *   0x0600-0x06ff  DPM: page table, allocation mode, request, mode
+ * A submitted stream is {offset, value} pairs, which is what the hardware
+ * consumes, but an unchecked one lets userspace write any register on the
+ * device. These ranges are not guessed: they are every register the frame
+ * generators in tools/xpsb-open actually emit, enumerated and checked by
+ * test/sgx_realframe_test.c so the list cannot quietly stop matching what a
+ * working frame needs.
  *
- * Everything else is refused, including the BIF at 0x0c00 and the clock and
- * reset control below 0x0200.
+ * An earlier version of this was three round ranges and was wrong in both
+ * directions - it refused 0x0800, 0x0a5c-0x0a64 and 0x0cb0, which a real
+ * raster stream writes, and it allowed the whole DPM block. That second part
+ * mattered more: 0x062c is DPM_PAGE_TABLE, and pointing it somewhere wrong is
+ * exactly the fault the out-of-memory work spent days on. The DPM belongs to
+ * the kernel's scene logic and no submitted stream has any business there.
  */
+static const struct { unsigned int first, last; } sgx_reg_ok[] = {
+	{ 0x0204, 0x0250 },	/* TA: parameter base, vertex source, kick   */
+	{ 0x0400, 0x04dc },	/* ISP and 3D, including the background object */
+	{ 0x0800, 0x0800 },
+	{ 0x0a5c, 0x0a64 },
+	{ 0x0cb0, 0x0cb0 },	/* BIF 3D flush, which the raster stream emits */
+};
+
 static inline int sgx_reg_allowed(unsigned int off)
 {
+	unsigned int i;
+
 	if (off & 3)
 		return 0;
-	return (off >= 0x0200 && off <= 0x02ff) ||
-	       (off >= 0x0400 && off <= 0x04ff) ||
-	       (off >= 0x0600 && off <= 0x06ff);
+	for (i = 0; i < sizeof sgx_reg_ok / sizeof sgx_reg_ok[0]; i++)
+		if (off >= sgx_reg_ok[i].first && off <= sgx_reg_ok[i].last)
+			return 1;
+	return 0;
 }
 
 /* Returns 0, or the index of the first offset that is not allowed. */
