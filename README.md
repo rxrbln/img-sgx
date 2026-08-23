@@ -18,6 +18,7 @@ kernel 2.6.31, SGX core id `0x01130000` — SGX535 revision 1.2.1.
 | [`upstream/SOURCES.md`](upstream/SOURCES.md) | the licence-clean open source base and where it came from |
 | [`upstream/USSE-ISA.md`](upstream/USSE-ISA.md) | the shader ISA: what is known and how each claim is sourced |
 | [`gl-re/README.md`](gl-re/README.md) | what the stock `psb_dri.so` actually does — ~10,700 lines of reversing notes across eleven documents |
+| [`MESA-DRI-GAPS.md`](MESA-DRI-GAPS.md) | what is still missing before a DRM render node and a Mesa driver can exist, and which gaps are reverse engineering and which are just work |
 | [`work/README.md`](work/README.md) | how each finding was produced — the capture sweeps, hardware experiments and the patches behind them |
 
 `GL-IMPLEMENTATION.md` is the one to read first. It is written against a working
