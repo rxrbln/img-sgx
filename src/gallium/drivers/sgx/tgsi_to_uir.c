@@ -27,6 +27,26 @@
 #define T_MAD	16
 /* 17 is a gap: TGSI_OPCODE_SUB was removed upstream. */
 #define T_END	117	/* aka HALT - the program terminator */
+#define T_LRP	18
+#define T_SQRT	20
+#define T_FRC	24
+#define T_FLR	26
+#define T_EX2	28
+#define T_LG2	29
+#define T_SEQ	45
+#define T_SGT	47
+#define T_SLE	49
+#define T_SNE	50
+#define T_TEX	52
+#define T_TXP	54
+#define T_CMP	66
+#define T_TXB	68
+#define T_TXL	72
+#define T_KILL_IF 116
+/* control flow */
+#define T_IF	74
+#define T_ELSE	77
+#define T_ENDIF	78
 
 /* The mapping. A TGSI opcode with a direct UIR equivalent is one entry; the
  * ones that are not are handled in the switch below. */
@@ -43,6 +63,20 @@ static const struct tgsi_uir_map direct[] = {
 	{ "SLT", T_SLT, UIR_SLT, 2 },
 	{ "SGE", T_SGE, UIR_SGE, 2 },
 	{ "MAD", T_MAD, UIR_MAD, 3 },
+	{ "FRC", T_FRC, UIR_FRC, 1 },
+	{ "FLR", T_FLR, UIR_FLOOR, 1 },
+	{ "EX2", T_EX2, UIR_EXP2, 1 },
+	{ "LG2", T_LG2, UIR_LOG2, 1 },
+	{ "SQRT", T_SQRT, UIR_SQRT, 1 },
+	{ "SEQ", T_SEQ, UIR_SEQ, 2 },
+	{ "SNE", T_SNE, UIR_SNE, 2 },
+	{ "CMP", T_CMP, UIR_CMP, 3 },
+	/* Sampling. src0 is the coordinate and src1 the sampler, which is the
+	 * order UIR_TEX takes them in; TGSI puts the sampler last for TEX and
+	 * that is the same position with two sources. */
+	{ "TEX", T_TEX, UIR_TEX, 2 },
+	{ "TXP", T_TXP, UIR_TEXPROJ, 2 },
+	{ "TXL", T_TXL, UIR_TEXLOD, 3 },
 };
 
 static const unsigned direct_n = sizeof direct / sizeof direct[0];
@@ -73,6 +107,8 @@ const char *tgsi_xlat_status_name(enum tgsi_xlat_status st)
 	case TGSI_XLAT_UNSUPPORTED_OPCODE:	return "unsupported opcode";
 	case TGSI_XLAT_UNSUPPORTED_FILE:	return "unsupported register file";
 	case TGSI_XLAT_BAD_OPERANDS:		return "bad operands";
+	case TGSI_XLAT_CF_UNBALANCED:		return "unbalanced control flow";
+	case TGSI_XLAT_CF_NEEDS_CONTEXT:	return "control flow needs a context";
 	}
 	return "?";
 }
@@ -151,14 +187,111 @@ static int map_dst(struct uir_shader *s, const struct tgsi_dst *in,
 	return 0;
 }
 
+/* IF branches *past* its body when the condition is false, so the branch it
+ * emits is the negation of the test. UIR_BRC branches when src0 is non-zero
+ * and TGSI's IF is true when src0.x is non-zero, so the comparison feeding it
+ * has to be inverted by the caller or expressed as SEQ against zero. Emitting
+ * BRC directly on the condition would branch into the body rather than over
+ * it, which renders and is wrong, so IF is expressed as "branch to else when
+ * the condition is zero". */
+static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
+				     struct tgsi_xlat_ctx *ctx,
+				     const struct tgsi_insn *in)
+{
+	struct uir_insn *b;
+
+	if (!ctx)
+		return TGSI_XLAT_CF_NEEDS_CONTEXT;
+
+	switch (in->opcode) {
+	case T_IF:
+		if (in->nsrc != 1)
+			return TGSI_XLAT_BAD_OPERANDS;
+		if (ctx->depth >= TGSI_MAX_CF_DEPTH)
+			return TGSI_XLAT_CF_UNBALANCED;
+		ctx->cf[ctx->depth].else_label = uir_alloc_label(s);
+		ctx->cf[ctx->depth].endif_label = uir_alloc_label(s);
+		ctx->cf[ctx->depth].has_else = 0;
+
+		/* SEQ against the implicit zero gives "condition is false",
+		 * and BRC on that jumps over the body. */
+		b = uir_emit(s, UIR_BRC);
+		if (!b)
+			return TGSI_XLAT_BAD_OPERANDS;
+		b->type = UIR_F32;
+		b->writemask = 0xf;
+		if (map_src(s, &in->src[0], &b->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		b->src[0].negate = !b->src[0].negate;
+		b->nsrc = 1;
+		b->branch_target = ctx->cf[ctx->depth].else_label;
+		ctx->depth++;
+		return TGSI_XLAT_OK;
+
+	case T_ELSE: {
+		struct uir_insn *lbl;
+
+		if (!ctx->depth)
+			return TGSI_XLAT_CF_UNBALANCED;
+		if (ctx->cf[ctx->depth - 1].has_else)
+			return TGSI_XLAT_CF_UNBALANCED;
+		/* the true body falls out over the else body */
+		b = uir_emit(s, UIR_BR);
+		if (!b)
+			return TGSI_XLAT_BAD_OPERANDS;
+		b->branch_target = ctx->cf[ctx->depth - 1].endif_label;
+		lbl = uir_emit(s, UIR_LABEL);
+		if (!lbl)
+			return TGSI_XLAT_BAD_OPERANDS;
+		lbl->label_id = ctx->cf[ctx->depth - 1].else_label;
+		ctx->cf[ctx->depth - 1].has_else = 1;
+		return TGSI_XLAT_OK;
+	}
+
+	case T_ENDIF: {
+		struct uir_insn *lbl;
+
+		if (!ctx->depth)
+			return TGSI_XLAT_CF_UNBALANCED;
+		ctx->depth--;
+		/* Without an ELSE the false path jumps straight here, so the
+		 * else label has to land somewhere: both labels go at the end.
+		 */
+		if (!ctx->cf[ctx->depth].has_else) {
+			lbl = uir_emit(s, UIR_LABEL);
+			if (!lbl)
+				return TGSI_XLAT_BAD_OPERANDS;
+			lbl->label_id = ctx->cf[ctx->depth].else_label;
+		}
+		lbl = uir_emit(s, UIR_LABEL);
+		if (!lbl)
+			return TGSI_XLAT_BAD_OPERANDS;
+		lbl->label_id = ctx->cf[ctx->depth].endif_label;
+		return TGSI_XLAT_OK;
+	}
+	default:
+		return TGSI_XLAT_UNSUPPORTED_OPCODE;
+	}
+}
+
 enum tgsi_xlat_status tgsi_insn_to_uir(struct uir_shader *s,
 				       const struct tgsi_insn *in)
+{
+	return tgsi_insn_to_uir_ctx(s, NULL, in);
+}
+
+enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
+					   struct tgsi_xlat_ctx *ctx,
+					   const struct tgsi_insn *in)
 {
 	struct uir_insn *out;
 	unsigned i, j;
 
 	if (!s || !in)
 		return TGSI_XLAT_BAD_OPERANDS;
+
+	if (in->opcode == T_IF || in->opcode == T_ELSE || in->opcode == T_ENDIF)
+		return xlat_cf(s, ctx, in);
 
 	for (i = 0; i < direct_n; i++) {
 		if (direct[i].tgsi != in->opcode)
@@ -178,6 +311,41 @@ enum tgsi_xlat_status tgsi_insn_to_uir(struct uir_shader *s,
 			if (map_src(s, &in->src[j], &out->src[j]))
 				return TGSI_XLAT_UNSUPPORTED_FILE;
 		out->nsrc = in->nsrc;
+		return TGSI_XLAT_OK;
+	}
+
+	/* TGSI has both directions of every comparison; UIR has SLT and SGE.
+	 * SGT(a,b) is SLT(b,a) and SLE(a,b) is SGE(b,a), so they are the same
+	 * instruction with the sources exchanged rather than two more opcodes
+	 * for the backend to lower. */
+	if (in->opcode == T_SGT || in->opcode == T_SLE) {
+		struct tgsi_insn t = *in;
+
+		if (in->nsrc != 2)
+			return TGSI_XLAT_BAD_OPERANDS;
+		t.opcode = (in->opcode == T_SGT) ? T_SLT : T_SGE;
+		t.src[0] = in->src[1];
+		t.src[1] = in->src[0];
+		return tgsi_insn_to_uir_ctx(s, ctx, &t);
+	}
+
+	/* KILL_IF discards where src0 < 0, which is UIR_KILL exactly. The
+	 * shader has to say so: the backend keeps the depth write until after
+	 * the kill, and cannot know to do that from the instruction alone. */
+	if (in->opcode == T_KILL_IF) {
+		struct uir_insn *k;
+
+		if (in->nsrc != 1)
+			return TGSI_XLAT_BAD_OPERANDS;
+		k = uir_emit(s, UIR_KILL);
+		if (!k)
+			return TGSI_XLAT_BAD_OPERANDS;
+		k->type = UIR_F32;
+		k->writemask = 0xf;
+		if (map_src(s, &in->src[0], &k->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		k->nsrc = 1;
+		s->uses_kill = 1;
 		return TGSI_XLAT_OK;
 	}
 
@@ -207,16 +375,26 @@ enum tgsi_xlat_status tgsi_to_uir(struct uir_shader *s,
 				  const struct tgsi_insn *insns, unsigned n,
 				  unsigned *at)
 {
+	struct tgsi_xlat_ctx ctx;
 	unsigned i;
 
+	memset(&ctx, 0, sizeof(ctx));
 	for (i = 0; i < n; i++) {
-		enum tgsi_xlat_status st = tgsi_insn_to_uir(s, &insns[i]);
+		enum tgsi_xlat_status st =
+			tgsi_insn_to_uir_ctx(s, &ctx, &insns[i]);
 
 		if (st != TGSI_XLAT_OK) {
 			if (at)
 				*at = i;
 			return st;
 		}
+	}
+	/* An IF left open would produce a branch to a label that is never
+	 * emitted, which the backend resolves to whatever follows. */
+	if (ctx.depth) {
+		if (at)
+			*at = n;
+		return TGSI_XLAT_CF_UNBALANCED;
 	}
 	return TGSI_XLAT_OK;
 }

@@ -62,11 +62,34 @@ enum tgsi_xlat_status {
 	TGSI_XLAT_OK = 0,
 	TGSI_XLAT_UNSUPPORTED_OPCODE,
 	TGSI_XLAT_UNSUPPORTED_FILE,
-	TGSI_XLAT_BAD_OPERANDS
+	TGSI_XLAT_BAD_OPERANDS,
+	TGSI_XLAT_CF_UNBALANCED,	/* ELSE or ENDIF with no IF, or too deep */
+	TGSI_XLAT_CF_NEEDS_CONTEXT	/* control flow without a ctx */
+};
+
+/* Control flow is not per-instruction: IF needs to know where its ELSE and
+ * ENDIF will land, so the labels outlive the instruction that opened them.
+ * This is that state. Depth is bounded because a shader that nests deeper than
+ * this has other problems, and running off the end is reported rather than
+ * scribbling. */
+#define TGSI_MAX_CF_DEPTH	16
+
+struct tgsi_xlat_ctx {
+	struct {
+		uint32_t else_label, endif_label;
+		int has_else;
+	} cf[TGSI_MAX_CF_DEPTH];
+	unsigned depth;
 };
 
 /* Translate one instruction, appending to the shader. Some TGSI opcodes expand
- * to more than one UIR instruction, so this may emit several. */
+ * to more than one UIR instruction, so this may emit several. ctx may be NULL,
+ * in which case control-flow opcodes are refused rather than mistranslated -
+ * they cannot be handled without it. */
+enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
+					   struct tgsi_xlat_ctx *ctx,
+					   const struct tgsi_insn *in);
+
 enum tgsi_xlat_status tgsi_insn_to_uir(struct uir_shader *s,
 				       const struct tgsi_insn *in);
 
