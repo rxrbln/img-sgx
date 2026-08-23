@@ -13,6 +13,43 @@
 #define XPSB_PDS_MAX_DATA  16
 #define XPSB_PDS_MAX_CODE  8   /* 6 emitted + room for the XPSB_PDS_INJECT test hook */
 
+/* MOVS: [31:30] group 0, [29:27] type 0, [26:24] cc 7 (always), [23] SRC1SEL,
+ * [22:18] SRC1 (a ds0 pair), [17:13] SRC2 (a ds1 pair), [12:11] [10:9] [8:7]
+ * [6:5] the four swizzle slots, [4] unused on SGX535, [3:0] destination port.
+ * A slot reads dword 2*SRCn + (swiz & 1) of the bank its swizzle names.
+ * Shared with xpsb_heap.c, which emits the parameter heap's PDS programs from
+ * the same encoder rather than transcribing them. */
+/* The general form: [31:30] group, [29:27] type, [26:24] condition. Every
+ * MOVS-family word in the captured parameter heap re-encodes exactly through
+ * this - plain MOVS, MOVSA, and the conditional MOVS the vertex program uses. */
+#define XPSB_PDS_ENC(group, type, cc, src1, src2, s0, s1, s2, s3, dest)	\
+	(((uint32_t)(group) << 30) | ((uint32_t)(type) << 27) |		\
+	 ((uint32_t)(cc) << 24) | ((uint32_t)(src1) << 18) |		\
+	 ((uint32_t)(src2) << 13) | ((uint32_t)(s0) << 11) |		\
+	 ((uint32_t)(s1) << 9) | ((uint32_t)(s2) << 7) |		\
+	 ((uint32_t)(s3) << 5) | (uint32_t)(dest))
+
+#define XPSB_PDS_CC_ALWAYS 7
+#define XPSB_PDS_CC_IF0    3
+#define XPSB_PDS_TYPE_MOVS 0
+#define XPSB_PDS_TYPE_MOVSA 5
+
+#define XPSB_MOVS(src1, src2, s0, s1, s2, s3, dest)			\
+	XPSB_PDS_ENC(0, XPSB_PDS_TYPE_MOVS, XPSB_PDS_CC_ALWAYS,		\
+		     src1, src2, s0, s1, s2, s3, dest)
+
+#define XPSB_PDS_S1L 0
+#define XPSB_PDS_S1H 1
+#define XPSB_PDS_S2L 2
+#define XPSB_PDS_S2H 3
+
+#define XPSB_PDS_PORT_DOUTI 2
+#define XPSB_PDS_PORT_DOUTD 3
+#define XPSB_PDS_PORT_DOUTT 4
+#define XPSB_PDS_PORT_DOUTU 5
+
+#define XPSB_PDS_HALTW 0xaf000000u
+
 /* One sampled unit. All four words are payloads of the TAG/USE interface, not
  * of the PDS ISA: ctl/fmt/addr are the three dwords EURASIA_TAG_TEXTURE_STATE
  * defines, itr is the DOUTI control word. The generator only places them. */

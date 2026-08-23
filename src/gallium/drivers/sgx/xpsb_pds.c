@@ -54,25 +54,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* MOVS: [31:30] group 0, [29:27] type 0, [26:24] cc 7 (always), [23] SRC1SEL,
- * [22:18] SRC1 (a ds0 pair), [17:13] SRC2 (a ds1 pair), [12:11] [10:9] [8:7]
- * [6:5] the four swizzle slots, [4] unused on SGX535, [3:0] destination port.
- * A slot reads dword 2*SRCn + (swiz & 1) of the bank its swizzle names. */
-#define MOVS(src1, src2, s0, s1, s2, s3, dest)				\
-	(0x07000000u | ((uint32_t)(src1) << 18) | ((uint32_t)(src2) << 13) | \
-	 ((uint32_t)(s0) << 11) | ((uint32_t)(s1) << 9) |		\
-	 ((uint32_t)(s2) << 7) | ((uint32_t)(s3) << 5) | (uint32_t)(dest))
+/* The MOVS encoder and its operand names now live in xpsb_pds.h. */
+#define MOVS  XPSB_MOVS
 
-#define S1L 0
-#define S1H 1
-#define S2L 2
-#define S2H 3
+#define S1L XPSB_PDS_S1L
+#define S1H XPSB_PDS_S1H
+#define S2L XPSB_PDS_S2L
+#define S2H XPSB_PDS_S2H
 
-#define DOUTI 2
-#define DOUTT 4
-#define DOUTU 5
+#define DOUTI XPSB_PDS_PORT_DOUTI
+#define DOUTT XPSB_PDS_PORT_DOUTT
+#define DOUTU XPSB_PDS_PORT_DOUTU
 
-#define HALT 0xaf000000u
+#define HALT XPSB_PDS_HALTW
 
 static void put(uint32_t *data, unsigned *n, unsigned bank, unsigned idx,
 		uint32_t v)

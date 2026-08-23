@@ -1,0 +1,310 @@
+/* Synthesising the parameter heap - see xpsb_heap.h.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+#include "xpsb_heap.h"
+#include "xpsb_pds.h"
+#include "xpsb_frame.h"
+
+
+#include <string.h>
+
+#define S1L XPSB_PDS_S1L
+#define S1H XPSB_PDS_S1H
+#define S2L XPSB_PDS_S2L
+#define S2H XPSB_PDS_S2H
+#define MOVS XPSB_MOVS
+#define HALT XPSB_PDS_HALTW
+
+/* MOVSA and the conditional MOVS the vertex program issues. */
+#define MOVSA(src1, src2, s0, s1, s2, s3, dest)				\
+	XPSB_PDS_ENC(0, XPSB_PDS_TYPE_MOVSA, XPSB_PDS_CC_ALWAYS,	\
+		     src1, src2, s0, s1, s2, s3, dest)
+#define MOVS_IF0(src1, src2, s0, s1, s2, s3, dest)			\
+	XPSB_PDS_ENC(0, XPSB_PDS_TYPE_MOVS, XPSB_PDS_CC_IF0,		\
+		     src1, src2, s0, s1, s2, s3, dest)
+
+/* Instructions outside the MOVS family, still carried as encoded words: their
+ * operand layouts are decoded by tools/isa-pds but have no encoder here yet.
+ * The disassembly is the comment, so these are instructions rather than
+ * anonymous heap dwords. */
+#define PDS_MUL_IR0_DS1	   0x67800070u	/* mul ds1[48], ir0.l, ds1[0].l */
+#define PDS_AND_IR1_DS1_0  0xcf820030u	/* and ds0[48], ir1, ds1[0] */
+#define PDS_AND_IR1_DS1_2  0xcf820830u	/* and ds0[48], ir1, ds1[2] */
+#define PDS_TSTZ_P0        0x87600000u	/* tstz p0, ds0[48] */
+#define PDS_BRA_5          0x90000005u	/* (p0) bra 0x5 */
+#define PDS_BRA_14         0x90000014u	/* (p0) bra 0x14 */
+
+static const uint32_t pds_halt[]  = { HALT };
+static const uint32_t pds_use[]   = {
+	MOVS(0, 0, S1L, S1H, S2L, S2L, XPSB_PDS_PORT_DOUTU),
+	HALT
+};
+static const uint32_t pds_tex[]   = {
+	MOVS(0, 0, S1L, S1H, S2L, S2L, XPSB_PDS_PORT_DOUTU),
+	MOVS(1, 0, S2H, S1L, S1H, S1H, XPSB_PDS_PORT_DOUTI),
+	MOVS(1, 1, S1L, S1H, S2L, S2H, XPSB_PDS_PORT_DOUTT),
+	HALT
+};
+static const uint32_t pds_const[] = {
+	MOVS(0, 24, S1L, S1H, S1L, S1H, XPSB_PDS_PORT_DOUTD),
+	MOVS(1, 1, S1L, S1H, S2L, S2L, XPSB_PDS_PORT_DOUTU),
+	HALT
+};
+static const uint32_t pds_vtx[]   = {
+	PDS_MUL_IR0_DS1,
+	MOVSA(0, 24, S1L, S1H, S2L, S2L, XPSB_PDS_PORT_DOUTD),
+	MOVS_IF0(2, 0, S1L, S1H, S2H, S2H, XPSB_PDS_PORT_DOUTU),
+	HALT
+};
+/* The two programs that test a state word before issuing: the clear path picks
+ * between them, which is why they branch rather than run straight through. */
+static const uint32_t pds_cleara[] = {
+	PDS_AND_IR1_DS1_0, PDS_TSTZ_P0, PDS_BRA_5,
+	MOVS(0, 0, S1L, S1H, S2H, S2H, XPSB_PDS_PORT_DOUTU),
+	HALT
+};
+static const uint32_t pds_clearb[] = {
+	PDS_AND_IR1_DS1_2, PDS_TSTZ_P0, PDS_BRA_14,
+	MOVS(1, 1, S1L, S1H, S2L, S2H, XPSB_PDS_PORT_DOUTD),
+	0x170086e0u,	/* mov32 ds1[48], ds1[3]   */
+	0xf7800b31u,	/* shl   ds0[49], ir0, 11  */
+	0xcf621031u,	/* and   ds0[49], ds0[49], ds1[4] */
+	0xc762c070u,	/* or    ds1[48], ds0[49], ds1[48] */
+	0xf7800b32u,	/* shl   ds0[50], ir0, 11  */
+	0xcf641432u,	/* and   ds0[50], ds0[50], ds1[5] */
+	0xc764c070u,	/* or    ds1[48], ds0[50], ds1[48] */
+	0xf7811933u,	/* shl   ds0[51], ir1, 25  */
+	0xcf661833u,	/* and   ds0[51], ds0[51], ds1[6] */
+	0xc766c070u,	/* or    ds1[48], ds0[51], ds1[48] */
+	MOVS(2, 24, S1L, S1H, S2L, S2L, XPSB_PDS_PORT_DOUTU),
+	HALT
+};
+
+/* Still transcribed: everything synthesis has not reached yet. Categories
+ * leave this table as they are understood - render-target and texture surface
+ * descriptors, the PDS binding triplets, the state blocks, the viewport and
+ * size constants, the scene header. */
+const struct xpsb_heap_dw xpsb_heap_rest[] = {
+	{ 0x00000, 0x003f8000 }, { 0x00001, 0x804ca000 }, { 0x00003, 0x0007f07f },
+	{ 0x00008, 0x00000225 }, { 0x0000c, 0x00200025 }, { 0x00010, 0x00000008 },
+	{ 0x00012, 0x00000002 }, { 0x00013, 0x10000000 }, { 0x00014, 0x0007f800 },
+	{ 0x00015, 0x07f00000 }, { 0x00016, 0x08000000 }, { 0x00030, 0x00000425 },
+	{ 0x00038, 0x00000020 }, { 0x00048, 0x00100625 }, { 0x0004a, 0x001e0092 },
+	{ 0x0004b, 0x6c07f07f }, { 0x00050, 0x00000020 }, { 0x00051, 0x0000f800 },
+	{ 0x00052, 0x804ca000 }, { 0x00059, 0x00002000 }, { 0x0005a, 0x00080008 },
+	{ 0x00062, 0x00200824 }, { 0x00071, 0x3f800000 }, { 0x00072, 0x3f800000 },
+	{ 0x00073, 0x43000000 }, { 0x00075, 0x3f800000 }, { 0x00076, 0x3f800000 },
+	{ 0x00078, 0x43000000 }, { 0x00079, 0x3f800000 }, { 0x0007a, 0x3f800000 },
+	{ 0x0007b, 0x43000000 }, { 0x0007c, 0x43000000 }, { 0x0007d, 0x3f800000 },
+	{ 0x0007e, 0x3f800000 }, { 0x0007f, 0x00010000 }, { 0x00080, 0x00030002 },
+	{ 0x00081, 0x00010002 }, { 0x0008c, 0x00200a24 }, { 0x00090, 0x00000010 },
+	{ 0x000a0, 0x00000c25 }, { 0x000a8, 0x00000020 }, { 0x000b1, 0x000054c5 },
+	{ 0x000b2, 0x01e00100 }, { 0x000b3, 0x0e000000 }, { 0x000b4, 0x0000102c },
+	{ 0x000b5, 0x00030000 }, { 0x000b6, 0x0c001028 }, { 0x000b9, 0x04001000 },
+	{ 0x000ba, 0x00010000 }, { 0x000c2, 0x00200e24 }, { 0x000d0, 0x00181025 },
+	{ 0x000d2, 0x03fe0090 }, { 0x000d3, 0x6c03f03f }, { 0x000d8, 0x00000020 },
+	{ 0x000d9, 0x0fc0aa00 }, { 0x000da, 0x804ea000 }, { 0x000ec, 0x00201424 },
+	{ 0x000f0, 0x0000002c }, { 0x000f9, 0x00010000 }, { 0x000fa, 0x00010003 },
+	{ 0x000fb, 0x00030002 }, { 0x010fb, 0x3f800000 }, { 0x010fc, 0x3f800000 },
+	{ 0x010fd, 0x43000000 }, { 0x010ff, 0x3f800000 }, { 0x01100, 0x3f800000 },
+	{ 0x01102, 0x43000000 }, { 0x01103, 0x3f800000 }, { 0x01104, 0x3f800000 },
+	{ 0x01105, 0x43000000 }, { 0x01106, 0x43000000 }, { 0x01107, 0x3f800000 },
+	{ 0x01108, 0x3f800000 }, { 0x0110b, 0x3f800000 }, { 0x0110c, 0x3f800000 },
+	{ 0x0110d, 0x43000000 }, { 0x0110f, 0x3f800000 }, { 0x01110, 0x3f800000 },
+	{ 0x01112, 0x43000000 }, { 0x01113, 0x3f800000 }, { 0x01114, 0x3f800000 },
+	{ 0x01115, 0x43000000 }, { 0x01116, 0x43000000 }, { 0x01117, 0x3f800000 },
+	{ 0x01118, 0x3f800000 }, { 0x01119, 0x00010000 }, { 0x0111a, 0x00030002 },
+	{ 0x0111b, 0x00010002 }, { 0x01124, 0x00201624 }, { 0x01128, 0x00000010 },
+	{ 0x01131, 0x00000045 }, { 0x01132, 0x07f00100 }, { 0x01133, 0x02000000 },
+	{ 0x0113a, 0x00201824 }, { 0x01147, 0x00004f41 }, { 0x01148, 0x01d00000 },
+	{ 0x01149, 0x00001038 }, { 0x0114a, 0x30030002 }, { 0x0114b, 0x0c001034 },
+	{ 0x0114c, 0x42800000 }, { 0x0114d, 0x42800000 }, { 0x0114e, 0x42800000 },
+	{ 0x0114f, 0xc2800000 }, { 0x01150, 0x3f000000 }, { 0x01151, 0x3f000000 },
+	{ 0x01153, 0x0b001800 }, { 0x01154, 0x358637bd }, { 0x01155, 0x00000005 },
+	{ 0x0115a, 0x00201a24 }, { 0x10000, 0x031f8000 }, { 0x10001, 0x80000000 },
+	{ 0x10002, 0x0005003c }, { 0x10003, 0x000cf0bb }, { 0x10008, 0x67676767 },
+	{ 0x1000c, 0x67676767 }, { 0x10010, 0x00000008 }, { 0x10012, 0x00000002 },
+	{ 0x10013, 0x10000000 }, { 0x10014, 0x0007f800 }, { 0x10015, 0x07f00000 },
+	{ 0x10016, 0x08000000 }, { 0x10030, 0x67676767 }, { 0x10032, 0x001e0092 },
+	{ 0x10033, 0x6c07f07f }, { 0x10038, 0x00000020 }, { 0x10039, 0x0000f800 },
+	{ 0x1003a, 0x804ca000 },
+};
+const unsigned xpsb_heap_rest_n =
+	sizeof xpsb_heap_rest / sizeof xpsb_heap_rest[0];
+
+const struct xpsb_heap_dw xpsb_heap_captured[] = {
+	{ 0x00000, 0x003f8000 }, { 0x00001, 0x804ca000 }, { 0x00003, 0x0007f07f },
+	{ 0x00008, 0x00000225 }, { 0x0000a, 0x20010000 }, { 0x0000b, 0x80000003 },
+	{ 0x0000c, 0x00200025 }, { 0x00010, 0x00000008 }, { 0x00012, 0x00000002 },
+	{ 0x00013, 0x10000000 }, { 0x00014, 0x0007f800 }, { 0x00015, 0x07f00000 },
+	{ 0x00016, 0x08000000 }, { 0x00018, 0xcf820030 }, { 0x00019, 0x87600000 },
+	{ 0x0001a, 0x90000005 }, { 0x0001b, 0x070003e5 }, { 0x0001c, 0xaf000000 },
+	{ 0x0001d, 0xcf820830 }, { 0x0001e, 0x87600000 }, { 0x0001f, 0x90000014 },
+	{ 0x00020, 0x07042363 }, { 0x00021, 0x170086e0 }, { 0x00022, 0xf7800b31 },
+	{ 0x00023, 0xcf621031 }, { 0x00024, 0xc762c070 }, { 0x00025, 0xf7800b32 },
+	{ 0x00026, 0xcf641432 }, { 0x00027, 0xc764c070 }, { 0x00028, 0xf7811933 },
+	{ 0x00029, 0xcf661833 }, { 0x0002a, 0xc766c070 }, { 0x0002b, 0x070b0345 },
+	{ 0x0002c, 0xaf000000 }, { 0x00030, 0x00000425 }, { 0x00038, 0x00000020 },
+	{ 0x0003c, 0x07000345 }, { 0x0003d, 0xaf000000 }, { 0x00040, 0xaf000000 },
+	{ 0x00048, 0x00100625 }, { 0x0004a, 0x001e0092 }, { 0x0004b, 0x6c07f07f },
+	{ 0x00050, 0x00000020 }, { 0x00051, 0x0000f800 }, { 0x00052, 0x804ca000 },
+	{ 0x00054, 0x07000345 }, { 0x00055, 0x070418a2 }, { 0x00056, 0x07042364 },
+	{ 0x00057, 0xaf000000 }, { 0x00058, 0xaf000000 }, { 0x00059, 0x00002000 },
+	{ 0x0005a, 0x00080008 }, { 0x00060, 0x20010164 }, { 0x00061, 0x80200001 },
+	{ 0x00062, 0x00200824 }, { 0x0006c, 0x07030223 }, { 0x0006d, 0x07042345 },
+	{ 0x0006e, 0xaf000000 }, { 0x00071, 0x3f800000 }, { 0x00072, 0x3f800000 },
+	{ 0x00073, 0x43000000 }, { 0x00075, 0x3f800000 }, { 0x00076, 0x3f800000 },
+	{ 0x00078, 0x43000000 }, { 0x00079, 0x3f800000 }, { 0x0007a, 0x3f800000 },
+	{ 0x0007b, 0x43000000 }, { 0x0007c, 0x43000000 }, { 0x0007d, 0x3f800000 },
+	{ 0x0007e, 0x3f800000 }, { 0x0007f, 0x00010000 }, { 0x00080, 0x00030002 },
+	{ 0x00081, 0x00010002 }, { 0x00088, 0x200101bc }, { 0x00089, 0x80600003 },
+	{ 0x0008c, 0x00200a24 }, { 0x00090, 0x00000010 }, { 0x00094, 0x67800070 },
+	{ 0x00095, 0x2f030343 }, { 0x00096, 0x030803e5 }, { 0x00097, 0xaf000000 },
+	{ 0x00098, 0xaf000000 }, { 0x000a0, 0x00000c25 }, { 0x000a8, 0x00000020 },
+	{ 0x000ac, 0x07000345 }, { 0x000ad, 0xaf000000 }, { 0x000b0, 0xaf000000 },
+	{ 0x000b1, 0x000054c5 }, { 0x000b2, 0x01e00100 }, { 0x000b3, 0x0e000000 },
+	{ 0x000b4, 0x0000102c }, { 0x000b5, 0x00030000 }, { 0x000b6, 0x0c001028 },
+	{ 0x000b9, 0x04001000 }, { 0x000ba, 0x00010000 }, { 0x000c0, 0x200102c4 },
+	{ 0x000c1, 0x8140000a }, { 0x000c2, 0x00200e24 }, { 0x000cc, 0x07030223 },
+	{ 0x000cd, 0x07042345 }, { 0x000ce, 0xaf000000 }, { 0x000d0, 0x00181025 },
+	{ 0x000d2, 0x03fe0090 }, { 0x000d3, 0x6c03f03f }, { 0x000d8, 0x00000020 },
+	{ 0x000d9, 0x0fc0aa00 }, { 0x000da, 0x804ea000 }, { 0x000dc, 0x07000345 },
+	{ 0x000dd, 0x070418a2 }, { 0x000de, 0x07042364 }, { 0x000df, 0xaf000000 },
+	{ 0x000e0, 0xaf000000 }, { 0x000e8, 0x40047800 }, { 0x000e9, 0x8140000a },
+	{ 0x000ec, 0x00201424 }, { 0x000f0, 0x0000002c }, { 0x000f4, 0x67800070 },
+	{ 0x000f5, 0x2f030343 }, { 0x000f6, 0x030803e5 }, { 0x000f7, 0xaf000000 },
+	{ 0x000f8, 0xaf000000 }, { 0x000f9, 0x00010000 }, { 0x000fa, 0x00010003 },
+	{ 0x000fb, 0x00030002 }, { 0x010fb, 0x3f800000 }, { 0x010fc, 0x3f800000 },
+	{ 0x010fd, 0x43000000 }, { 0x010ff, 0x3f800000 }, { 0x01100, 0x3f800000 },
+	{ 0x01102, 0x43000000 }, { 0x01103, 0x3f800000 }, { 0x01104, 0x3f800000 },
+	{ 0x01105, 0x43000000 }, { 0x01106, 0x43000000 }, { 0x01107, 0x3f800000 },
+	{ 0x01108, 0x3f800000 }, { 0x0110b, 0x3f800000 }, { 0x0110c, 0x3f800000 },
+	{ 0x0110d, 0x43000000 }, { 0x0110f, 0x3f800000 }, { 0x01110, 0x3f800000 },
+	{ 0x01112, 0x43000000 }, { 0x01113, 0x3f800000 }, { 0x01114, 0x3f800000 },
+	{ 0x01115, 0x43000000 }, { 0x01116, 0x43000000 }, { 0x01117, 0x3f800000 },
+	{ 0x01118, 0x3f800000 }, { 0x01119, 0x00010000 }, { 0x0111a, 0x00030002 },
+	{ 0x0111b, 0x00010002 }, { 0x01120, 0x200143e4 }, { 0x01121, 0x80600003 },
+	{ 0x01124, 0x00201624 }, { 0x01128, 0x00000010 }, { 0x0112c, 0x67800070 },
+	{ 0x0112d, 0x2f030343 }, { 0x0112e, 0x030803e5 }, { 0x0112f, 0xaf000000 },
+	{ 0x01130, 0xaf000000 }, { 0x01131, 0x00000045 }, { 0x01132, 0x07f00100 },
+	{ 0x01133, 0x02000000 }, { 0x01138, 0x200144c4 }, { 0x01139, 0x80a00005 },
+	{ 0x0113a, 0x00201824 }, { 0x01144, 0x07030223 }, { 0x01145, 0x07042345 },
+	{ 0x01146, 0xaf000000 }, { 0x01147, 0x00004f41 }, { 0x01148, 0x01d00000 },
+	{ 0x01149, 0x00001038 }, { 0x0114a, 0x30030002 }, { 0x0114b, 0x0c001034 },
+	{ 0x0114c, 0x42800000 }, { 0x0114d, 0x42800000 }, { 0x0114e, 0x42800000 },
+	{ 0x0114f, 0xc2800000 }, { 0x01150, 0x3f000000 }, { 0x01151, 0x3f000000 },
+	{ 0x01153, 0x0b001800 }, { 0x01154, 0x358637bd }, { 0x01155, 0x00000005 },
+	{ 0x01158, 0x2001451c }, { 0x01159, 0x81c0000e }, { 0x0115a, 0x00201a24 },
+	{ 0x01164, 0x07030223 }, { 0x01165, 0x07042345 }, { 0x01166, 0xaf000000 },
+	{ 0x10000, 0x031f8000 }, { 0x10001, 0x80000000 }, { 0x10002, 0x0005003c },
+	{ 0x10003, 0x000cf0bb }, { 0x10008, 0x67676767 }, { 0x1000a, 0x20050000 },
+	{ 0x1000b, 0x80000003 }, { 0x1000c, 0x67676767 }, { 0x10010, 0x00000008 },
+	{ 0x10012, 0x00000002 }, { 0x10013, 0x10000000 }, { 0x10014, 0x0007f800 },
+	{ 0x10015, 0x07f00000 }, { 0x10016, 0x08000000 }, { 0x10018, 0xcf820030 },
+	{ 0x10019, 0x87600000 }, { 0x1001a, 0x90000005 }, { 0x1001b, 0x070003e5 },
+	{ 0x1001c, 0xaf000000 }, { 0x1001d, 0xcf820830 }, { 0x1001e, 0x87600000 },
+	{ 0x1001f, 0x90000014 }, { 0x10020, 0x07042363 }, { 0x10021, 0x170086e0 },
+	{ 0x10022, 0xf7800b31 }, { 0x10023, 0xcf621031 }, { 0x10024, 0xc762c070 },
+	{ 0x10025, 0xf7800b32 }, { 0x10026, 0xcf641432 }, { 0x10027, 0xc764c070 },
+	{ 0x10028, 0xf7811933 }, { 0x10029, 0xcf661833 }, { 0x1002a, 0xc766c070 },
+	{ 0x1002b, 0x070b0345 }, { 0x1002c, 0xaf000000 }, { 0x10030, 0x67676767 },
+	{ 0x10032, 0x001e0092 }, { 0x10033, 0x6c07f07f }, { 0x10038, 0x00000020 },
+	{ 0x10039, 0x0000f800 }, { 0x1003a, 0x804ca000 }, { 0x1003c, 0x07000345 },
+	{ 0x1003d, 0x070418a2 }, { 0x1003e, 0x07042364 }, { 0x1003f, 0xaf000000 },
+	{ 0x10040, 0xaf000000 },
+};
+const unsigned xpsb_heap_captured_n =
+	sizeof xpsb_heap_captured / sizeof xpsb_heap_captured[0];
+
+static const struct { const uint32_t *w; unsigned n; } pds_prog[] = {
+	{ pds_halt,   sizeof pds_halt   / 4 },
+	{ pds_use,    sizeof pds_use    / 4 },
+	{ pds_tex,    sizeof pds_tex    / 4 },
+	{ pds_const,  sizeof pds_const  / 4 },
+	{ pds_vtx,    sizeof pds_vtx    / 4 },
+	{ pds_cleara, sizeof pds_cleara / 4 },
+	{ pds_clearb, sizeof pds_clearb / 4 },
+};
+
+unsigned xpsb_heap_pds_emit(uint32_t *p, enum xpsb_heap_pds which)
+{
+	if ((unsigned)which >= XPSB_HEAP_PDS_COUNT)
+		return 0;
+	memcpy(p, pds_prog[which].w, pds_prog[which].n * 4);
+	return pds_prog[which].n;
+}
+
+/* Each PDS program's data segment is loaded by a DOUTD: a source address and
+ * a control word. Seven of the nine are the ordinary contiguous form
+ * XPSB_DMA_CTL() builds, where the stride field comes out as bsize - 1; two
+ * ask for four dwords with a zero stride instead, so those carry their control
+ * word explicitly rather than being forced into the same helper.
+ *
+ * The vertex fetch's source is a placeholder: a relocation rewrites it to the
+ * vertex buffer, so what matters here is only that synthesis reproduces the
+ * word the relocation expects to find. */
+#define HEAPA(off) (XPSB_HEAP_ADDR + (off))
+
+static const struct { uint32_t at, src; unsigned n; uint32_t ctl; } pds_desc[] = {
+	{ 0x0000a, HEAPA(0x00000),  4, 0x80000003 },
+	{ 0x00060, HEAPA(0x00164),  2, 0 },
+	{ 0x00088, HEAPA(0x001bc),  4, 0 },
+	{ 0x000c0, HEAPA(0x002c4), 11, 0 },
+	{ 0x000e8, 0x40047800,     11, 0 },	/* relocated to the vertex buffer */
+	{ 0x01120, HEAPA(0x043e4),  4, 0 },
+	{ 0x01138, HEAPA(0x044c4),  6, 0 },
+	{ 0x01158, HEAPA(0x0451c), 15, 0 },
+	{ 0x1000a, HEAPA(0x40000),  4, 0x80000003 },
+};
+
+/* Where each program sits. The heap carries several copies of most of them,
+ * one per state block. */
+static const struct { uint32_t at; enum xpsb_heap_pds prog; } pds_at[] = {
+	{ 0x00018, XPSB_HEAP_PDS_CLEARA }, { 0x0001d, XPSB_HEAP_PDS_CLEARB },
+	{ 0x0003c, XPSB_HEAP_PDS_USE    }, { 0x00040, XPSB_HEAP_PDS_HALT   },
+	{ 0x00054, XPSB_HEAP_PDS_TEX    }, { 0x00058, XPSB_HEAP_PDS_HALT   },
+	{ 0x0006c, XPSB_HEAP_PDS_CONST  },
+	{ 0x00094, XPSB_HEAP_PDS_VTX    }, { 0x00098, XPSB_HEAP_PDS_HALT   },
+	{ 0x000ac, XPSB_HEAP_PDS_USE    }, { 0x000b0, XPSB_HEAP_PDS_HALT   },
+	{ 0x000cc, XPSB_HEAP_PDS_CONST  },
+	{ 0x000dc, XPSB_HEAP_PDS_TEX    }, { 0x000e0, XPSB_HEAP_PDS_HALT   },
+	{ 0x000f4, XPSB_HEAP_PDS_VTX    }, { 0x000f8, XPSB_HEAP_PDS_HALT   },
+	{ 0x0112c, XPSB_HEAP_PDS_VTX    }, { 0x01130, XPSB_HEAP_PDS_HALT   },
+	{ 0x01144, XPSB_HEAP_PDS_CONST  },
+	{ 0x01164, XPSB_HEAP_PDS_CONST  },
+	{ 0x10018, XPSB_HEAP_PDS_CLEARA }, { 0x1001d, XPSB_HEAP_PDS_CLEARB },
+	{ 0x1003c, XPSB_HEAP_PDS_TEX    }, { 0x10040, XPSB_HEAP_PDS_HALT   },
+};
+
+void xpsb_heap_synth(uint32_t *heap)
+{
+	unsigned i;
+
+	for (i = 0; i < xpsb_heap_rest_n; i++)
+		heap[xpsb_heap_rest[i].at] = xpsb_heap_rest[i].v;
+	for (i = 0; i < sizeof pds_at / sizeof pds_at[0]; i++)
+		xpsb_heap_pds_emit(heap + pds_at[i].at, pds_at[i].prog);
+	for (i = 0; i < sizeof pds_desc / sizeof pds_desc[0]; i++) {
+		heap[pds_desc[i].at]     = pds_desc[i].src;
+		heap[pds_desc[i].at + 1] = pds_desc[i].ctl ? pds_desc[i].ctl
+					 : XPSB_DMA_CTL(pds_desc[i].n);
+	}
+}
+
+unsigned xpsb_heap_synthesised(void)
+{
+	unsigned i, n = 0;
+
+	for (i = 0; i < sizeof pds_at / sizeof pds_at[0]; i++)
+		n += pds_prog[pds_at[i].prog].n;
+	n += 2 * (unsigned)(sizeof pds_desc / sizeof pds_desc[0]);
+	return n;
+}
+
+unsigned xpsb_heap_literals(void)
+{
+	return xpsb_heap_rest_n;
+}
