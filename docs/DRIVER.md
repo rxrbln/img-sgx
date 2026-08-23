@@ -211,6 +211,35 @@ Two limits are less obvious than they look:
   independent limits would let a shader ask for both and get neither; the test
   asserts they still fit together.
 
+## `gallium/sgx_shader.c` — TGSI in, something a context can bind out
+
+A shader object is the code *and* the upload the driver owes it. A compiled
+USSE program does not carry its constants inline; it reads them from the
+secondary attribute bank, and the driver has to have put them there first.
+
+```
+$ make shader-test
+ok: 16 checks, 0 failures - a TGSI shader becomes something a driver can bind
+```
+
+It refuses a program whose last instruction lacks `.end` - such a program runs
+on into whatever follows it in memory, and that has cost this project a
+machine. The check disassembles the last word rather than trusting the
+compiler, so it is independent of what it is checking.
+
+`sgx_context` binds these. A draw with only one program bound is refused: this
+hardware has no fixed-function path, so there is nothing for it to run. The
+stages are not interchangeable and binding one as the other is refused, as is
+binding a shader that did not compile - at bind, where the caller still knows
+which shader it was, rather than at draw.
+
+The flush uploads each bound program's literal pool into the heap object at the
+offset `pool_base` names, which is where the secondary PDS program DMAs it from.
+Two draws with the same shaders cost one upload. A pool that would land past the
+end of the heap object is refused rather than written; without that guard the
+test does not fail, it faults, which is the correct outcome for a memcpy past
+the end of a mapping and is how it was found.
+
 ## `winsys/` — the userspace side
 
 A Gallium driver does not talk to ioctls directly; it sits on a winsys. That

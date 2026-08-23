@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "sgx_state.h"
+#include "sgx_shader.h"
 #include "sgx_winsys.h"
 
 /* The objects a frame needs, one per address window. The SGX reaches these
@@ -58,6 +59,15 @@ struct sgx_context {
 	uint32_t scene_size, clear_start, clear_pages;
 	int cookie_valid;
 
+	/* The bound programs. A draw without both is refused: the hardware has
+	 * no fixed-function fallback, so there is nothing to fall back to. */
+	const struct sgx_shader *vs, *fs;
+
+	/* The secondary attribute bank the bound programs need filled before
+	 * they run, recomputed on bind. A flush uploads it. */
+	unsigned sa_dwords;
+	unsigned uploads;	/* pools uploaded, for the test to count */
+
 	unsigned draws;		/* draws accumulated since the last flush */
 	unsigned flushes;
 	int last_fence;		/* out fence of the most recent flush, or -1 */
@@ -75,6 +85,12 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa);
 void sgx_bind_rasterizer(struct sgx_context *ctx,
 			 const struct sgx_rasterizer_state *r);
+
+/* pipe_context::bind_vs_state and ::bind_fs_state. A shader that did not
+ * compile is refused here rather than at draw time, because by draw time the
+ * caller has no way to know which of the two was bad. */
+int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs);
+int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);
 
 /* pipe_context::draw_vbo, reduced to what the hardware needs to know */
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count);

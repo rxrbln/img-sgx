@@ -125,14 +125,91 @@ static void ctx_update_state(struct sgx_context *ctx)
 	ctx->isp_dirty = 0;
 }
 
+/* What the bound programs need in the sa bank. Each program's nsecattr is its
+ * own requirement counted from sa0, so the bank has to satisfy the larger of
+ * the two rather than their sum - they are not concatenated, they overlap. */
+static void ctx_update_sa(struct sgx_context *ctx)
+{
+	unsigned v = ctx->vs ? ctx->vs->nsecattr : 0;
+	unsigned f = ctx->fs ? ctx->fs->nsecattr : 0;
+
+	ctx->sa_dwords = v > f ? v : f;
+}
+
+int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs)
+{
+	if (!ctx)
+		return -EINVAL;
+	if (vs && !vs->compiled)
+		return -EINVAL;
+	if (vs && vs->stage != UIR_STAGE_VERTEX)
+		return -EINVAL;
+	ctx->vs = vs;
+	ctx_update_sa(ctx);
+	return 0;
+}
+
+int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs)
+{
+	if (!ctx)
+		return -EINVAL;
+	if (fs && !fs->compiled)
+		return -EINVAL;
+	if (fs && fs->stage != UIR_STAGE_FRAGMENT)
+		return -EINVAL;
+	ctx->fs = fs;
+	ctx_update_sa(ctx);
+	return 0;
+}
+
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 {
 	if (!ctx || !vertex_count)
 		return -EINVAL;
 	if (!ctx->cookie_valid)
 		return -EINVAL;		/* no framebuffer bound */
+	/* No fixed-function path exists on this hardware, so a draw without
+	 * both programs has nothing to run. */
+	if (!ctx->vs || !ctx->fs)
+		return -EINVAL;
 	ctx_update_state(ctx);
 	ctx->draws++;
+	return 0;
+}
+
+/* Copy each bound program's literal pool into the heap object, at the offset
+ * its pool_base names. The secondary PDS program DMAs it from there into the
+ * sa bank; see work/uniform-abi/. */
+static int ctx_upload_pools(struct sgx_context *ctx)
+{
+	const struct sgx_shader *sh[2];
+	unsigned i;
+	uint32_t *dst;
+
+	if (!ctx->bound[SGX_CTX_BO_HEAP])
+		return -EINVAL;
+	if (!ctx->bo[SGX_CTX_BO_HEAP].map) {
+		int ret = sgx_bo_map(ctx->ws, &ctx->bo[SGX_CTX_BO_HEAP]);
+
+		if (ret)
+			return ret;
+	}
+	dst = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+	sh[0] = ctx->vs;
+	sh[1] = ctx->fs;
+	for (i = 0; i < 2; i++) {
+		uint64_t end;
+
+		if (!sh[i] || !sh[i]->pool_dwords)
+			continue;
+		end = (uint64_t)(sh[i]->pool_base + sh[i]->pool_dwords) * 4;
+		if (end > ctx->bo[SGX_CTX_BO_HEAP].size)
+			return -ENOSPC;
+		memcpy(dst + sh[i]->pool_base, sh[i]->pool,
+		       sh[i]->pool_dwords * sizeof(uint32_t));
+		ctx->uploads++;
+	}
 	return 0;
 }
 
@@ -153,6 +230,13 @@ int sgx_flush(struct sgx_context *ctx)
 		return -EINVAL;
 
 	ctx_update_state(ctx);
+
+	/* The programs' constants have to be in the sa bank before the code
+	 * runs. Uploading them at flush rather than at bind is what makes two
+	 * draws with the same shaders cost one upload. */
+	ret = ctx_upload_pools(ctx);
+	if (ret)
+		return ret;
 
 	nta     = xpsb_gen_ta_stream(ta);
 	nta_ras = xpsb_gen_ta_raster_stream(ta_ras, (int)ctx->fb.width,
