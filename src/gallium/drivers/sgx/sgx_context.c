@@ -1,0 +1,179 @@
+/* The driver-side context - see sgx_context.h.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "sgx_context.h"
+#include "sgx_cookie.h"
+#include "sgx_drm.h"
+#include "xpsb_frame.h"
+
+#include <string.h>
+#include <errno.h>
+
+/* SGX535 rev 1.2.1 enables neither workaround; see sgx_cookie.h. */
+static const struct sgx_cookie_caps sgx_caps = { 0, 0 };
+
+/* Which window each object belongs in. Not an allocator choice - the hardware
+ * reaches them through different requestors. */
+static const uint32_t sgx_ctx_window[SGX_CTX_BO_COUNT] = {
+	[SGX_CTX_BO_PARAM]    = SGX_VM_PARAM,
+	[SGX_CTX_BO_HEAP]     = SGX_VM_PDS,
+	[SGX_CTX_BO_TARGET]   = SGX_VM_SURFACE,
+	[SGX_CTX_BO_RASTGEOM] = SGX_VM_RASTGEOM,
+};
+
+int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
+{
+	if (!ctx || !ws)
+		return -EINVAL;
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->ws = ws;
+	ctx->isp_dirty = 1;
+	return 0;
+}
+
+void sgx_context_fini(struct sgx_context *ctx)
+{
+	if (ctx)
+		memset(ctx, 0, sizeof(*ctx));
+}
+
+static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
+		     uint64_t size)
+{
+	int ret;
+
+	if (ctx->bound[which])
+		return 0;
+	ret = sgx_bo_new(ctx->ws, &ctx->bo[which], size, 0);
+	if (ret)
+		return ret;
+	ret = sgx_bo_bind(ctx->ws, &ctx->bo[which], sgx_ctx_window[which]);
+	if (ret)
+		return ret;
+	ctx->bound[which] = 1;
+	return 0;
+}
+
+int sgx_set_framebuffer(struct sgx_context *ctx,
+			const struct sgx_framebuffer *fb)
+{
+	uint64_t target_size;
+	int ret;
+
+	if (!ctx || !fb || !fb->width || !fb->height)
+		return -EINVAL;
+	/* 12-bit extent fields; beyond this the cookie cannot describe it */
+	if (fb->width > 4096 || fb->height > 4096)
+		return -EINVAL;
+
+	ctx->fb = *fb;
+	sgx_scene_info(&sgx_caps, fb->width, fb->height, ctx->cookie,
+		       &ctx->scene_size, &ctx->clear_start, &ctx->clear_pages);
+	ctx->cookie_valid = 1;
+
+	/* The parameter heap has to hold the whole scene: cookie[7] through
+	 * cookie[11] are offsets into one contiguous allocation, so this is a
+	 * floor and not an estimate. */
+	ret = ctx_alloc(ctx, SGX_CTX_BO_PARAM, ctx->scene_size);
+	if (ret)
+		return ret;
+	ret = ctx_alloc(ctx, SGX_CTX_BO_HEAP, 0x20000);
+	if (ret)
+		return ret;
+	ret = ctx_alloc(ctx, SGX_CTX_BO_RASTGEOM, 0x10000);
+	if (ret)
+		return ret;
+
+	target_size = (uint64_t)fb->width * fb->height * 4;
+	return ctx_alloc(ctx, SGX_CTX_BO_TARGET, target_size);
+}
+
+static void ctx_update_state(struct sgx_context *ctx);
+
+void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa)
+{
+	if (!ctx || !dsa)
+		return;
+	ctx->dsa = *dsa;
+	ctx->isp_dirty = 1;
+	ctx_update_state(ctx);
+}
+
+void sgx_bind_rasterizer(struct sgx_context *ctx,
+			 const struct sgx_rasterizer_state *r)
+{
+	if (!ctx || !r)
+		return;
+	ctx->rast = *r;
+	ctx->isp_dirty = 1;
+	ctx_update_state(ctx);
+}
+
+/* Recompute the words the state objects produce. Gallium binds state far less
+ * often than it draws, so this is where the translation belongs rather than in
+ * the draw path. */
+static void ctx_update_state(struct sgx_context *ctx)
+{
+	if (!ctx->isp_dirty)
+		return;
+	ctx->isp_word0 = sgx_isp_word0(&ctx->dsa);
+	ctx->isp_word2 = sgx_isp_word2(&ctx->dsa.stencil[0]);
+	ctx->raster_word = sgx_raster_word(&ctx->rast);
+	ctx->isp_dirty = 0;
+}
+
+int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
+{
+	if (!ctx || !vertex_count)
+		return -EINVAL;
+	if (!ctx->cookie_valid)
+		return -EINVAL;		/* no framebuffer bound */
+	ctx_update_state(ctx);
+	ctx->draws++;
+	return 0;
+}
+
+int sgx_flush(struct sgx_context *ctx)
+{
+	uint32_t ta[512], ta_ras[512], ras[512];
+	unsigned nta, nta_ras, nras;
+	struct sgx_bo *bos[SGX_CTX_BO_COUNT];
+	unsigned nh = 0, i;
+	int fence = -1;
+	int ret;
+
+	if (!ctx)
+		return -EINVAL;
+	if (!ctx->draws)
+		return 0;		/* nothing to do, and not an error */
+	if (!ctx->cookie_valid)
+		return -EINVAL;
+
+	ctx_update_state(ctx);
+
+	nta     = xpsb_gen_ta_stream(ta);
+	nta_ras = xpsb_gen_ta_raster_stream(ta_ras, (int)ctx->fb.width,
+					    (int)ctx->fb.height);
+	nras    = xpsb_gen_raster_stream(ras, (int)ctx->fb.width,
+					 (int)ctx->fb.height);
+	if (!nta || !nras)
+		return -EINVAL;
+	(void)nta_ras;
+
+	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
+		if (ctx->bound[i])
+			bos[nh++] = &ctx->bo[i];
+
+	ret = sgx_submit(ctx->ws, ta, nta, ras, nras, bos, nh,
+			 ctx->fb.width, ctx->fb.height, &fence);
+	if (ret)
+		return ret;
+
+	ctx->last_fence = fence;
+	ctx->draws = 0;
+	ctx->flushes++;
+	return 0;
+}

@@ -147,6 +147,37 @@ than render anything, which is why `SUBMIT` still returns `-ENODEV` even though
 half the sequence now exists in the module - and why no device with MMIO is
 bound yet.
 
+## `gallium/sgx_context.c` — the layer that makes the rest compose
+
+`sgx_state.c` translates one piece of state at a time. What was missing was the
+thing that decides what a draw and a flush actually *do* with the results:
+which objects a frame needs, in which address window, and what reaches the
+kernel. That is `sgx_context.c`, shaped like a `pipe_context` without being one.
+
+```
+$ make context-test
+ok: 32 checks, 0 failures - state, cookie and winsys compose
+```
+
+It is driven the way Gallium drives a driver - `bind_depth_stencil_alpha_state`,
+`set_framebuffer_state`, `draw_vbo`, `flush` - and it is the first test here
+that fails if the layers disagree with *each other* rather than each with its
+own specification. Setting a framebuffer sizes the scene from the cookie and
+allocates the parameter heap to fit it, so the `-ENOSPC` path in `SUBMIT` is
+one a correct driver never reaches. Two draws and one flush produce one submit.
+
+Four mutations were tried against it and one initially slipped through: putting
+the render target in the PDS window instead of the surface window. The windows
+are not interchangeable - the SGX reaches them through different requestors
+with different base registers - so that is a fault on real hardware, and the
+test said nothing because it never checked *which* window each object landed
+in. It does now, and the mutation fails.
+
+Still no Mesa tree in the loop, deliberately. The structs mirror Gallium's
+field names, so attaching a real `pipe_context` is assignment rather than
+translation, and everything here is testable on the host today, which a real
+`pipe_context` would not be.
+
 ## `winsys/` — the userspace side
 
 A Gallium driver does not talk to ioctls directly; it sits on a winsys. That

@@ -48,7 +48,9 @@ static inline int sgx_reg_allowed(unsigned int off)
 	return 0;
 }
 
-/* Returns 0, or the index of the first offset that is not allowed. */
+/* Nonzero if the stream is not acceptable: -1 if it is not whole {offset,value}
+ * pairs, 1 if an offset is outside the whitelist, in which case *bad - when
+ * given - is the dword index of that offset. Zero means acceptable. */
 static inline int sgx_stream_bad_at(const unsigned int *s, unsigned int dwords,
 				    unsigned int *bad)
 {
