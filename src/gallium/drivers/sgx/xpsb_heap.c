@@ -93,6 +93,10 @@ const struct xpsb_heap_dw xpsb_heap_rest[] = {
 	{ 0x00038, 0x00000020 }, { 0x00050, 0x00000020 },
 	{ 0x00051, 0x0000f800 }, { 0x00052, 0x804ca000 }, { 0x00059, 0x00002000 },
 	{ 0x00090, 0x00000010 }, { 0x000a8, 0x00000020 }, { 0x000b1, 0x000054c5 },
+	/* Measured inert: no single bit of either changes a pixel, nor does
+	 * zeroing or filling both, on two different scenes. Kept because the
+	 * synthesis reproduces the capture bit for bit, not because they are
+	 * required - see work/heap-probe/README.md. */
 	{ 0x000b2, 0x01e00100 }, { 0x000b3, 0x0e000000 }, { 0x000b9, 0x04001000 },
 	{ 0x000ba, 0x00010000 }, { 0x000d8, 0x00000020 }, { 0x000d9, 0x0fc0aa00 },
 	{ 0x000da, 0x804ea000 }, { 0x01128, 0x00000010 }, { 0x01131, 0x00000045 },
