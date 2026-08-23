@@ -89,8 +89,8 @@ static const uint32_t pds_clearb[] = {
  * size constants, the scene header. */
 const struct xpsb_heap_dw xpsb_heap_rest[] = {
 	{ 0x00001, 0x804ca000 }, { 0x00010, 0x00000008 }, { 0x00012, 0x00000002 },
-	{ 0x00013, 0x10000000 }, { 0x00014, 0x0007f800 }, { 0x00015, 0x07f00000 },
-	{ 0x00016, 0x08000000 }, { 0x00038, 0x00000020 }, { 0x00050, 0x00000020 },
+	{ 0x00013, 0x10000000 }, { 0x00016, 0x08000000 },
+	{ 0x00038, 0x00000020 }, { 0x00050, 0x00000020 },
 	{ 0x00051, 0x0000f800 }, { 0x00052, 0x804ca000 }, { 0x00059, 0x00002000 },
 	{ 0x00090, 0x00000010 }, { 0x000a8, 0x00000020 }, { 0x000b1, 0x000054c5 },
 	{ 0x000b2, 0x01e00100 }, { 0x000b3, 0x0e000000 }, { 0x000b9, 0x04001000 },
@@ -107,8 +107,9 @@ const struct xpsb_heap_dw xpsb_heap_captured[] = {
 	{ 0x00000, 0x003f8000 }, { 0x00001, 0x804ca000 }, { 0x00003, 0x0007f07f },
 	{ 0x00008, 0x00000225 }, { 0x0000a, 0x20010000 }, { 0x0000b, 0x80000003 },
 	{ 0x0000c, 0x00200025 }, { 0x00010, 0x00000008 }, { 0x00012, 0x00000002 },
-	{ 0x00013, 0x10000000 }, { 0x00014, 0x0007f800 }, { 0x00015, 0x07f00000 },
-	{ 0x00016, 0x08000000 }, { 0x00018, 0xcf820030 }, { 0x00019, 0x87600000 },
+	{ 0x00013, 0x10000000 }, { 0x00014, 0x0007f800 },
+	{ 0x00015, 0x07f00000 }, { 0x00016, 0x08000000 },
+	{ 0x00018, 0xcf820030 }, { 0x00019, 0x87600000 },
 	{ 0x0001a, 0x90000005 }, { 0x0001b, 0x070003e5 }, { 0x0001c, 0xaf000000 },
 	{ 0x0001d, 0xcf820830 }, { 0x0001e, 0x87600000 }, { 0x0001f, 0x90000014 },
 	{ 0x00020, 0x07042363 }, { 0x00021, 0x170086e0 }, { 0x00022, 0xf7800b31 },
@@ -408,6 +409,18 @@ static const struct { uint32_t dst, src, n; } mirror[] = {
 
 static void heap_misc_fields(uint32_t *h)
 {
+	/* The two rasterised-extent controls: X at [17:12] of dword 0x14, Y at
+	 * [24:20] of dword 0x15. Each set bit doubles the extent covered, from
+	 * a base of 16 pixels - measured as cols = 16 * 2^popcount(field) and
+	 * rows likewise, at four heights and two widths. Anything past the
+	 * extent is left black rather than clipped or wrapped.
+	 *
+	 * All ones is what a driver wants and what the capture holds: it is the
+	 * maximum, so one value serves every render size. The bits outside each
+	 * field are set in the capture and inert, and are preserved. */
+	h[0x014] = XPSB_EXT_X_REST | XPSB_EXT_X(0x3fu);
+	h[0x015] = XPSB_EXT_Y_REST | XPSB_EXT_Y(0x1fu);
+
 	const float half = 0.5f;
 
 	h[0x10000] = (XPSB_PRESENT_STRIDE - 1u) << 15;

@@ -65,4 +65,24 @@ void xpsb_heap_synth(uint32_t *heap, const struct xpsb_heap_cfg *cfg);
 unsigned xpsb_heap_literals(void);
 unsigned xpsb_heap_synthesised(void);
 
+
+/* The rasterised-extent controls, heap dwords 0x14 and 0x15. Each set bit in
+ * the field doubles the extent covered, from a base of 16 pixels:
+ *
+ *	pixels = 16 * 2 ^ popcount(field)
+ *
+ * X is [17:12] of dword 0x14 and Y is [24:20] of dword 0x15, measured at four
+ * heights and two widths. Anything past the extent is left black rather than
+ * clipped or wrapped, so all ones - the maximum, and what the capture holds -
+ * is what a driver wants; one value then serves every render size.
+ *
+ * The remaining set bits in each dword are measured inert. They are kept so
+ * the synthesis still reproduces the capture bit for bit, not because they are
+ * known to do anything.
+ */
+#define XPSB_EXT_X(v)		(((v) & 0x3fu) << 12)
+#define XPSB_EXT_Y(v)		(((v) & 0x1fu) << 20)
+#define XPSB_EXT_X_REST		0x00040800u
+#define XPSB_EXT_Y_REST		0x06000000u
+
 #endif
