@@ -67,8 +67,9 @@ are unresolved at modpost time; against a config with `CONFIG_DRM` it links
 normally.
 
 **It is not a working driver and does not pretend to be.** `SUBMIT` validates
-everything it can and then returns `-ENODEV`, because nothing here touches the
-SGX yet. What is implemented is the part that has to be right whatever the
+everything it can and then returns `-ENODEV`: the kick sequences are in the
+module and tested, but the scene setup they have to follow is not, and no
+device with MMIO is bound. What is implemented is the part that has to be right whatever the
 hardware logic looks like:
 
 - **GEM objects** on the shmem helpers, with write-combining by default. A
@@ -107,10 +108,42 @@ soft reset, the clock gate and the 2D slave port are refused, along with
 unaligned offsets, odd dword counts, zero-length binds, wrapping binds and
 overlapping ones.
 
-What is missing from `SUBMIT` is exactly the code that already exists and runs:
-bind the objects, size the scene, program the DPM, kick the TA, hand back a
-`dma_fence`. That is `tools/xpsb-open/xpsb_hw.c`, driving real hardware from
-userspace today.
+### The kick sequences are ported, and the port is held to the original
+
+One piece of the hardware logic is here now: `kernel/sgx_kick.h` has the
+register order that starts the tiler and the renderer. It is kernel-safe -
+register access and the clock are injected rather than a volatile deref and
+`gettimeofday()` - and that rewrite is exactly where a transcription quietly
+goes wrong.
+
+So it is not trusted on inspection. `make kick-test` extracts the four kick
+functions *from `xpsb_hw.c` itself* at build time, rewrites only their register
+accessors to record instead of touching MMIO, and compares the two traces
+operation for operation:
+
+```
+$ make kick-test
+  kick_ta: 22 register ops identical
+  kick_render: 22 register ops identical
+  kick_ta, other use_ctrl: 22 register ops identical
+ok: 4 checks, 0 failures - the kernel kick matches bare metal
+```
+
+The reference side is the real file, not a copy of it, so a change to the
+bare-metal sequence is compiled into the comparison rather than drifting away
+from it unnoticed. Order is compared as strictly as content: dropping the
+read-back after `TA_KICK` fails the test, and so does swapping `3D_CTRL` with
+`PDS_CTRL`. Both were tried, and both fail as they should - on hardware the
+first is a posted write overtaken by its own kick, and neither would be visible
+as anything but an intermittently wrong frame.
+
+What is still missing from `SUBMIT` is the scene setup those kicks come after:
+bind the objects, size the scene, program the DPM, hand back a `dma_fence`. That
+is `xpsb_scene_switch_fire()` in `tools/xpsb-open/xpsb_hw.c`, driving real
+hardware from userspace today. Kicking without it would fault the GPU rather
+than render anything, which is why `SUBMIT` still returns `-ENODEV` even though
+half the sequence now exists in the module - and why no device with MMIO is
+bound yet.
 
 ## `winsys/` — the userspace side
 
