@@ -168,6 +168,36 @@ does not have, or the generators stop needing one it does, this fails.
 That is the argument for writing the userspace side before freezing the
 interface, in one example.
 
+## `gallium/` — state translation
+
+The boilerplate of a Gallium driver is boilerplate. The part this project's
+reverse engineering actually pays for is turning
+`pipe_depth_stencil_alpha_state` and `pipe_rasterizer_state` into the per-draw
+ISP words the hardware reads, and that can be written and tested now:
+
+```
+$ make state-test
+ok: 18 checks, 0 failures
+```
+
+It takes plain structs rather than Gallium's, so it needs no Mesa tree, but the
+field names match so wiring it up later is assignment rather than translation.
+The field layout is `GL-IMPLEMENTATION.md` section 3, verified there by enum
+sweeps on hardware.
+
+Three details it exists to get right, all of which fail silently:
+
+- **Depth off is not "no word".** It is compare `ALWAYS` with write-disable set,
+  which is exactly the `0x01d00000` the captured frame holds. The test asserts
+  that reproduction, so the driver's idea of "no depth test" is the one the
+  hardware was measured with.
+- **`[20]` is write *disable*.** Gallium's `depth_writemask` is the inverse. An
+  inverted boolean here renders almost correctly, which is the worst kind.
+- **The stencil ops are not in Gallium's order.** The hardware numbers `INVERT`
+  5 where Gallium numbers it 7, and the two wrap ops shift with it. A cast
+  instead of a table gives the wrong stencil op with no error anywhere - so it
+  is a table, and the three that differ are each asserted.
+
 ## What has to come next, in order
 
 1. **The kernel module.** GEM on top of what `gma500` already has, the SGX MMU

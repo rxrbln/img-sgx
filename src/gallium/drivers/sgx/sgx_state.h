@@ -1,0 +1,69 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Gallium state to SGX535 ISP words.
+ *
+ * This is the part of a Gallium driver that the reverse engineering actually
+ * pays for: turning pipe_depth_stencil_alpha_state and pipe_rasterizer_state
+ * into the per-draw words the hardware reads. The field layout is
+ * GL-IMPLEMENTATION.md section 3, "Per-draw state", verified there against
+ * enum sweeps on hardware.
+ *
+ * It takes plain structs rather than Gallium's, so it builds and is tested
+ * without a Mesa tree; the field names match Gallium's so wiring it up later is
+ * assignment rather than translation.
+ *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ */
+#ifndef _SGX_STATE_H_
+#define _SGX_STATE_H_
+
+#include <stdint.h>
+
+/* Gallium's PIPE_FUNC_* order, which is GL's minus GL_NEVER, and the same
+ * order the hardware's compare field uses - so this one needs no mapping. */
+enum sgx_func {
+	SGX_FUNC_NEVER = 0, SGX_FUNC_LESS, SGX_FUNC_EQUAL, SGX_FUNC_LEQUAL,
+	SGX_FUNC_GREATER, SGX_FUNC_NOTEQUAL, SGX_FUNC_GEQUAL, SGX_FUNC_ALWAYS,
+};
+
+/* Gallium's PIPE_STENCIL_OP_* order. The hardware's is different - INVERT is 5
+ * there and 7 here, and the two WRAP ops move with it - so this one does need
+ * a mapping, and getting it wrong is silent: the wrong op still renders. */
+enum sgx_stencil_op {
+	SGX_STENCIL_KEEP = 0, SGX_STENCIL_ZERO, SGX_STENCIL_REPLACE,
+	SGX_STENCIL_INCR, SGX_STENCIL_DECR, SGX_STENCIL_INCR_WRAP,
+	SGX_STENCIL_DECR_WRAP, SGX_STENCIL_INVERT,
+};
+
+struct sgx_stencil_face {
+	unsigned enabled;
+	unsigned func;			/* enum sgx_func */
+	unsigned fail_op, zfail_op, zpass_op;
+	unsigned valuemask, writemask;
+};
+
+struct sgx_dsa_state {
+	unsigned depth_enabled;
+	unsigned depth_writemask;
+	unsigned depth_func;		/* enum sgx_func */
+	unsigned stencil_ref;
+	struct sgx_stencil_face stencil[2];
+};
+
+struct sgx_rasterizer_state {
+	unsigned cull_face;		/* 0 none, 1 front, 2 back */
+	unsigned front_ccw;
+	unsigned flatshade;
+	unsigned target_y_flipped;
+};
+
+/* The two ISP words. Word 0 is always present; word 2 only when the stencil
+ * test is on, which is what bit 8 of word 0 announces. */
+uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa);
+uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);
+uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r);
+
+/* Does this state need the second ISP word emitted? */
+int sgx_isp_has_stencil(const struct sgx_dsa_state *dsa);
+
+#endif
