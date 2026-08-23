@@ -1,0 +1,105 @@
+/* One frame, from a validated stream to a rendered scene.
+ *
+ * The phase order here is transcribed from frame_submit() and
+ * frame_raster_fire() in tools/baremetal/sgxtri.c, which is what renders every
+ * frame this project has produced. Unlike sgx_kick.h and sgx_scene.h it is not
+ * compiled from that source at build time - the reference is entangled with
+ * sgxtri's frame struct, its out-of-memory loop and its event waits, so there
+ * is nothing to extract. This is a transcription checked by reading, and the
+ * test asserts the sequence it is supposed to produce rather than comparing
+ * against a second implementation. That is a weaker guarantee than the other
+ * two headers carry and is worth knowing when reading a pass.
+ *
+ * The out-of-memory recovery is deliberately absent. sgx_scene.h has the
+ * phases, but driving them needs the event loop that decides how many
+ * recoveries to allow, and a wrong answer there livelocks rather than fails.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+#ifndef _SGX_FIRE_H_
+#define _SGX_FIRE_H_
+
+#include "sgx_scene.h"
+
+#define SGX_F_SOFT_RESET	0x0080
+#define SGX_F_RESET_ISP		0x00000020u	/* _PSB_CS_RESET_ISP_RESET, bit 5 */
+
+/* Events the two passes end on, from psb_reg.h. */
+#define SGX_F_EV_TA_FINISHED	0x00002000u
+#define SGX_F_EV_END_RENDER	0x00040000u
+
+/* Apply a validated {offset,value} stream. Validation is the caller's job and
+ * has already happened by here - this writes what it is given. */
+static inline void sgx_apply_stream(const struct sgx_kick_env *e,
+				    const unsigned int *s, unsigned int dwords)
+{
+	unsigned int i;
+
+	for (i = 0; i + 1 < dwords; i += 2)
+		e->wr(e->priv, s[i], s[i + 1]);
+}
+
+/* The tiler pass: apply the TA stream, bind the scene and start the tiler.
+ *
+ * A fresh scene arrives CLEARED and the last pass clears that bit again, so
+ * SETUP is all that is left and sgx_scene_switch_fire() takes its clean-scene
+ * branch. */
+static inline int sgx_fire_ta(struct sgx_scene_env *sc, const unsigned int *ta,
+			      unsigned int ta_dwords, unsigned int *cookie,
+			      unsigned int offset, unsigned int *rca)
+{
+	sgx_apply_stream(&sc->k, ta, ta_dwords);
+	return sgx_scene_switch_fire(sc, 0, 0, cookie, offset,
+				     SGX_S_SCENE_ENGINE_TA,
+				     SGX_S_SCENE_FLAG_SETUP, NULL, 0, rca);
+}
+
+/* The raster pass.
+ *
+ * The ISP reset comes first: a ZLS format change needs one, and the reset is
+ * two writes rather than one because the bit does not self-clear.
+ *
+ * The flags are 0x0f. The tiler completing sets DIRTY and COMPLETE, and the
+ * fire adds SETUP and SETUP_ONLY because the same hardware scene is still
+ * bound. SETUP_ONLY is what skips the page-table rebind and its event
+ * handshake inside sgx_scene_fire_common() - without it the raster pass
+ * rebinds a scene that is already bound and waits for an event that will not
+ * come. */
+static inline int sgx_fire_raster(struct sgx_scene_env *sc,
+				  const unsigned int *ras,
+				  unsigned int ras_dwords, unsigned int *cookie,
+				  unsigned int offset, unsigned int *rca)
+{
+	const struct sgx_kick_env *e = &sc->k;
+
+	e->wr(e->priv, SGX_F_SOFT_RESET, SGX_F_RESET_ISP);
+	e->wr(e->priv, SGX_F_SOFT_RESET, 0);
+	sgx_apply_stream(e, ras, ras_dwords);
+
+	*rca = SGX_S_RETURN;
+	return sgx_scene_switch_fire(sc, 0, 0, cookie, offset,
+				     SGX_S_SCENE_ENGINE_RASTER,
+				     SGX_S_SCENE_FLAG_SETUP |
+				     SGX_S_SCENE_FLAG_SETUP_ONLY |
+				     SGX_S_SCENE_FLAG_DIRTY |
+				     SGX_S_SCENE_FLAG_COMPLETE,
+				     NULL, 0, rca);
+}
+
+/* Wait for one of the two completion events and acknowledge it. Returns
+ * -EBUSY if it never arrives, which on this hardware means the GPU is not
+ * coming back on its own. */
+static inline int sgx_wait_event(const struct sgx_kick_env *e,
+				 unsigned int ev, unsigned int timeout_us)
+{
+	int ret = sgx_poll_reg(e, SGX_K_EVENT_STATUS, ev, ev, timeout_us);
+
+	if (ret)
+		return ret;
+	e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR, ev);
+	return 0;
+}
+
+#endif
