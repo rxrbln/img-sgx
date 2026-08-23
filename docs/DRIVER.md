@@ -112,6 +112,37 @@ bind the objects, size the scene, program the DPM, kick the TA, hand back a
 `dma_fence`. That is `tools/xpsb-open/xpsb_hw.c`, driving real hardware from
 userspace today.
 
+## `winsys/` — the userspace side
+
+A Gallium driver does not talk to ioctls directly; it sits on a winsys. That
+layer exists now, and it is the reason the UAPI above is worth more than a
+sketch: something real exercises it.
+
+```
+$ make winsys-test
+ok: 19 checks, 0 failures
+```
+
+`sgx_winsys.c` owns buffer objects, **address assignment** and submission. The
+addresses are its job rather than the kernel's - that is what makes the submit
+path relocation free - so each window is an allocator and `sgx_bo_bind()` hands
+back the GPU address the frame builder then writes into its streams.
+
+Two things it checks that the kernel cannot:
+
+- **Every object a frame names must be bound before submission.** With no
+  relocations, an address in a stream that nothing backs is a fault rather than
+  something the kernel patches up. The winsys catches it and can say which
+  object; the kernel could only say the frame faulted.
+- **The kernel's address map must match the one compiled in.** `sgx_winsys_create()`
+  asks `GET_PARAM` for every window and refuses to open if a single bound
+  differs. A userspace driver that assumed instead would drift silently.
+
+The test runs against a **mock kernel that shares `kernel/sgx_check.h` with the
+module** rather than reimplementing its rules. A call sequence that passes the
+test is one the real kernel would accept, and the two cannot drift apart
+without a test noticing - which is the only way to get value out of a mock.
+
 ## What has to come next, in order
 
 1. **The kernel module.** GEM on top of what `gma500` already has, the SGX MMU

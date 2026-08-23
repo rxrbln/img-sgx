@@ -1,0 +1,171 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ */
+#include "sgx_winsys.h"
+#include "sgx_drm.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Mirrors the table the kernel enforces. Keeping a copy here rather than
+ * asking every time is only safe because GET_PARAM reports the same values and
+ * sgx_winsys_create() checks them - a driver that assumed would drift. */
+static struct { uint64_t start, size, next; } win[4] = {
+	{ 0x30100000ull, 0x0fe00000ull, 0 },
+	{ 0x20010000ull, 0x00ff0000ull, 0 },
+	{ 0x80000000ull, 0x08000000ull, 0 },
+	{ 0x30000000ull, 0x00100000ull, 0 },
+};
+
+struct sgx_winsys {
+	struct sgx_ioctl_ops ops;
+	uint64_t next[4];
+};
+
+uint64_t sgx_window_start(uint32_t w) { return w < 4 ? win[w].start : 0; }
+uint64_t sgx_window_size(uint32_t w)  { return w < 4 ? win[w].size  : 0; }
+
+struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
+{
+	struct sgx_winsys *ws;
+	unsigned i;
+
+	if (!ops || !ops->ioctl)
+		return NULL;
+	ws = calloc(1, sizeof *ws);
+	if (!ws)
+		return NULL;
+	ws->ops = *ops;
+
+	/* The kernel is the authority on the address map; check rather than
+	 * assume the compiled-in copy still matches it. */
+	for (i = 0; i < 4; i++) {
+		struct drm_sgx_get_param p;
+
+		memset(&p, 0, sizeof p);
+		p.param = SGX_PARAM_VM_START; p.index = i;
+		if (ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_GET_PARAM, &p) ||
+		    p.value != win[i].start)
+			goto bad;
+		memset(&p, 0, sizeof p);
+		p.param = SGX_PARAM_VM_SIZE; p.index = i;
+		if (ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_GET_PARAM, &p) ||
+		    p.value != win[i].size)
+			goto bad;
+		ws->next[i] = win[i].start;
+	}
+	return ws;
+bad:
+	free(ws);
+	return NULL;
+}
+
+void sgx_winsys_destroy(struct sgx_winsys *ws) { free(ws); }
+
+int sgx_bo_new(struct sgx_winsys *ws, struct sgx_bo *bo, uint64_t size,
+	       uint32_t flags)
+{
+	struct drm_sgx_gem_new a;
+	int ret;
+
+	if (!ws || !bo || !size)
+		return -EINVAL;
+	memset(&a, 0, sizeof a);
+	a.size = (size + 0xfff) & ~0xfffull;
+	a.flags = flags;
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_GEM_NEW, &a);
+	if (ret)
+		return ret;
+	memset(bo, 0, sizeof *bo);
+	bo->handle = a.handle;
+	bo->size = a.size;
+	return 0;
+}
+
+int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo)
+{
+	struct drm_sgx_gem_map a;
+	int ret;
+
+	if (!ws || !bo || !ws->ops.mmap)
+		return -EINVAL;
+	memset(&a, 0, sizeof a);
+	a.handle = bo->handle;
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_GEM_MAP, &a);
+	if (ret)
+		return ret;
+	bo->map = ws->ops.mmap(ws->ops.dev, a.offset, (size_t)bo->size);
+	return bo->map ? 0 : -ENOMEM;
+}
+
+int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
+{
+	struct drm_sgx_vm_bind a;
+	uint64_t va;
+	int ret;
+
+	if (!ws || !bo || window >= 4)
+		return -EINVAL;
+	va = ws->next[window];
+	if (va + bo->size > win[window].start + win[window].size)
+		return -ENOSPC;
+
+	memset(&a, 0, sizeof a);
+	a.handle = bo->handle;
+	a.gpu_va = va;
+	a.size = bo->size;
+	a.window = window;
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
+	if (ret)
+		return ret;
+	ws->next[window] = va + bo->size;
+	bo->gpu_va = va;
+	bo->window = window;
+	return 0;
+}
+
+int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
+	       const uint32_t *raster, uint32_t raster_dwords,
+	       struct sgx_bo *const *bos, uint32_t nbo,
+	       uint32_t width, uint32_t height, int *out_fence)
+{
+	struct drm_sgx_submit a;
+	uint32_t *handles;
+	uint32_t i;
+	int ret;
+
+	if (!ws || !ta || !ta_dwords || !bos || !nbo)
+		return -EINVAL;
+	/* Every object a frame names has to be bound before it is submitted:
+	 * the kernel has no relocations to fix up an unbound one, so an
+	 * address in the stream that nothing backs is a fault rather than a
+	 * patch. Catch it here, where the caller can still be told which. */
+	for (i = 0; i < nbo; i++)
+		if (!bos[i] || !bos[i]->gpu_va)
+			return -EINVAL;
+
+	handles = calloc(nbo, sizeof *handles);
+	if (!handles)
+		return -ENOMEM;
+	for (i = 0; i < nbo; i++)
+		handles[i] = bos[i]->handle;
+
+	memset(&a, 0, sizeof a);
+	a.ta_stream = (uint64_t)(uintptr_t)ta;
+	a.ta_stream_count = ta_dwords;
+	a.raster_stream = (uint64_t)(uintptr_t)raster;
+	a.raster_stream_count = raster_dwords;
+	a.bo_handles = (uint64_t)(uintptr_t)handles;
+	a.bo_count = nbo;
+	a.width = width;
+	a.height = height;
+	a.in_sync_fd = -1;
+	a.out_sync_fd = -1;
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_SUBMIT, &a);
+	if (!ret && out_fence)
+		*out_fence = a.out_sync_fd;
+	free(handles);
+	return ret;
+}

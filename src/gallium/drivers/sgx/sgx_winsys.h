@@ -1,0 +1,59 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * The userspace side of driver/uapi/sgx_drm.h: buffer objects, addresses and
+ * submission, with the ioctls behind a vtable so the whole layer can be tested
+ * on the host against a mock instead of only on hardware.
+ *
+ * This is the layer a Gallium driver sits on. It exists before the Gallium
+ * driver because the UAPI should be exercised by something real before it is
+ * frozen, and because the frame builder that would feed it
+ * (tools/xpsb-open/xpsb_frame.c) already works.
+ *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ */
+#ifndef _SGX_WINSYS_H_
+#define _SGX_WINSYS_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct sgx_winsys;
+
+struct sgx_bo {
+	uint32_t handle;
+	uint64_t size;
+	uint64_t gpu_va;	/* 0 until bound */
+	uint32_t window;
+	void *map;
+};
+
+/* Every ioctl the winsys makes, so a test can supply its own. */
+struct sgx_ioctl_ops {
+	int (*ioctl)(void *dev, unsigned long req, void *arg);
+	void *(*mmap)(void *dev, uint64_t offset, size_t len);
+	void *dev;
+};
+
+struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops);
+void sgx_winsys_destroy(struct sgx_winsys *ws);
+
+int sgx_bo_new(struct sgx_winsys *ws, struct sgx_bo *bo, uint64_t size,
+	       uint32_t flags);
+int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo);
+
+/*
+ * Address assignment is the winsys's job, not the kernel's - that is what
+ * makes the submit path relocation free. Each window is a bump allocator,
+ * which is enough for one frame at a time and is where a real allocator goes.
+ */
+int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window);
+
+int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
+	       const uint32_t *raster, uint32_t raster_dwords,
+	       struct sgx_bo *const *bos, uint32_t nbo,
+	       uint32_t width, uint32_t height, int *out_fence);
+
+uint64_t sgx_window_start(uint32_t window);
+uint64_t sgx_window_size(uint32_t window);
+
+#endif
