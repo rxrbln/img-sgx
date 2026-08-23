@@ -1,0 +1,100 @@
+/* Sampler views - see sgx_sampler.h.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "sgx_sampler.h"
+#include "xpsb_frame.h"
+
+#include <string.h>
+
+const char *sgx_sampler_status_name(enum sgx_sampler_status st)
+{
+	switch (st) {
+	case SGX_SAMPLER_OK:		return "ok";
+	case SGX_SAMPLER_BAD_UNIT:	return "no such texture unit";
+	case SGX_SAMPLER_BAD_FORMAT:	return "format is not samplable";
+	case SGX_SAMPLER_BAD_SIZE:	return "size out of range";
+	case SGX_SAMPLER_BAD_STRIDE:	return "stride is not the required one";
+	case SGX_SAMPLER_UNBOUND:	return "no view bound to that unit";
+	}
+	return "?";
+}
+
+/* Gallium's wrap and filter enumerations are not the hardware's, and the
+ * descriptor has no encoding for the modes left out - CLAMP_TO_BORDER has no
+ * border colour field, and MIRROR_CLAMP has no bit. Translating them to the
+ * nearest available mode would sample the wrong texels at the edges, quietly,
+ * so they are absent from the enum rather than mapped. */
+static uint32_t wrap_hw(enum sgx_wrap w)
+{
+	switch (w) {
+	case SGX_WRAP_CLAMP_TO_EDGE:	return 1;
+	case SGX_WRAP_MIRROR_REPEAT:	return 2;
+	case SGX_WRAP_REPEAT:
+	default:			return 0;
+	}
+}
+
+static uint32_t filter_hw(enum sgx_filter f)
+{
+	return f == SGX_FILTER_LINEAR ? 1u : 0u;
+}
+
+enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v)
+{
+	unsigned bpp;
+
+	if (!v)
+		return SGX_SAMPLER_BAD_SIZE;
+	if (!sgx_format_supported(v->format, SGX_FMT_BIND_SAMPLER))
+		return SGX_SAMPLER_BAD_FORMAT;
+	if (!v->width || !v->height ||
+	    v->width > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE) ||
+	    v->height > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE))
+		return SGX_SAMPLER_BAD_SIZE;
+
+	/* The stride is not free. The surface descriptor holds a width and a
+	 * format, not a pitch, so the hardware computes where a row starts;
+	 * a texture whose rows are packed differently is read as if they were
+	 * not. xpsb_surface_check() is the same rule, applied here so the
+	 * reason is reportable. */
+	bpp = xpsb_format_bpp((uint32_t)v->format);
+	if (!bpp)
+		return SGX_SAMPLER_BAD_FORMAT;
+	if (v->stride != bpp * ((v->width + 31u) & ~31u))
+		return SGX_SAMPLER_BAD_STRIDE;
+	return SGX_SAMPLER_OK;
+}
+
+enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
+					  const struct sgx_sampler_state *st,
+					  uint32_t *w0, uint32_t *w1)
+{
+	struct xpsb_surface_desc d;
+	enum sgx_sampler_status s;
+
+	if (!v || !st || !w0 || !w1)
+		return SGX_SAMPLER_BAD_SIZE;
+	s = sgx_sampler_view_check(v);
+	if (s != SGX_SAMPLER_OK)
+		return s;
+
+	memset(&d, 0, sizeof(d));
+	d.offset = v->gpu_va;
+	d.w = v->width;
+	d.h = v->height;
+	d.stride = v->stride;
+	d.format = (uint32_t)v->format;
+	d.umode = wrap_hw(st->wrap_s);
+	d.vmode = wrap_hw(st->wrap_t);
+	d.minfilter = filter_hw(st->min_filter);
+	d.magfilter = filter_hw(st->mag_filter);
+
+	/* The captured mode, not the blob's: it is the word the working stream
+	 * carries. */
+	if (xpsb_tex_state_mode(w0, w1, &d, XPSB_TEXCTL_CAPTURE))
+		return SGX_SAMPLER_BAD_FORMAT;
+	return SGX_SAMPLER_OK;
+}

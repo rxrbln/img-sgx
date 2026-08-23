@@ -1,0 +1,72 @@
+/* Sampler views and sampler state: binding a texture to a unit.
+ *
+ * The two hardware words a texture unit needs are built by
+ * xpsb_tex_state_mode() in tools/xpsb-open, which is reverse engineered and
+ * exercised on hardware. This file is not a second implementation of that -
+ * it is the driver-side question of which textures are bound where, what a
+ * Gallium sampler state means in the hardware's terms, and what has to be
+ * refused because the descriptor cannot express it.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef _SGX_SAMPLER_H_
+#define _SGX_SAMPLER_H_
+
+#include <stdint.h>
+
+#include "sgx_screen.h"
+
+/* Only one sampled unit can actually be submitted - see the note on
+ * xpsb_frame_set_ntex(). More can be described, which is how the tables were
+ * checked, so the limit is on submitting rather than on binding. */
+#define SGX_MAX_SAMPLERS	8
+#define SGX_MAX_SUBMITTABLE_SAMPLERS	1
+
+/* pipe_sampler_state, reduced to what the hardware has a field for. */
+enum sgx_wrap {
+	SGX_WRAP_REPEAT = 0,
+	SGX_WRAP_CLAMP_TO_EDGE,
+	SGX_WRAP_MIRROR_REPEAT
+};
+
+enum sgx_filter {
+	SGX_FILTER_NEAREST = 0,
+	SGX_FILTER_LINEAR
+};
+
+struct sgx_sampler_state {
+	enum sgx_wrap wrap_s, wrap_t;
+	enum sgx_filter min_filter, mag_filter;
+};
+
+/* pipe_sampler_view: the texture itself. */
+struct sgx_sampler_view {
+	uint32_t gpu_va;
+	uint32_t width, height, stride;
+	enum sgx_format format;
+};
+
+enum sgx_sampler_status {
+	SGX_SAMPLER_OK = 0,
+	SGX_SAMPLER_BAD_UNIT,
+	SGX_SAMPLER_BAD_FORMAT,		/* not samplable on this hardware */
+	SGX_SAMPLER_BAD_SIZE,
+	SGX_SAMPLER_BAD_STRIDE,		/* not bpp * align(width, 32) */
+	SGX_SAMPLER_UNBOUND		/* no view on that unit */
+};
+
+const char *sgx_sampler_status_name(enum sgx_sampler_status st);
+
+/* Validate a view against what the hardware can address. Called before the
+ * words are built, because xpsb_tex_state() reports a bad surface the same way
+ * whatever is wrong with it. */
+enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v);
+
+/* Build the two texture-unit words for a view and a sampler state. */
+enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
+					  const struct sgx_sampler_state *st,
+					  uint32_t *w0, uint32_t *w1);
+
+#endif
