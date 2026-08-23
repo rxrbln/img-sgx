@@ -1144,11 +1144,34 @@ unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
 	return n + xpsb_vidshader_emit_coeff_regs(p + n, sgx_coeffs);
 }
 
+/* The three ISP background-object registers, decoded in
+ * gl-re/scene-management.md section 5 and confirmed on hardware here:
+ *
+ *   0x4c4  background object pointer, ((gpu + pre_add) >> 4) | (ncoord << 25).
+ *          Relocated against buffer 3 at pre_add 0x50 - rastgeom record 1, the
+ *          load-back object - where the ordinary raster stream uses record 0,
+ *          the clear. Pointing this back at record 0 makes a recovered frame
+ *          lose everything the partial render drew, which is what it is for.
+ *   0x4bc  low 8 bits the background stencil value, bits 9:8 control. The low
+ *          byte provably does nothing without a stencil test: 0x2ff and 0x200
+ *          render identically.
+ *   0x4b8  background depth, an IEEE-754 float. Rewriting it with the same
+ *          bits is byte-identical; 0.0f instead of 1.0f loses 171110 of 249920
+ *          covered pixels, everything failing the depth test against a near
+ *          background.
+ *
+ * Bit 8 of 0x4bc is why the recovery used to lose the tail of a flushed macro
+ * tile. psb_dri.so writes stencil|0x300 in the ordinary raster chunk and
+ * stencil|0x200 here, and 0x200 is what was captured - but on this frame the
+ * bit has to stay set, or every recovery drops geometry. With it set, three
+ * scenes over three heap sizes all come back byte-identical to the same scene
+ * rendered without a recovery; with it clear, all of them lose. What bit 8
+ * selects is NOT established - that it is required is measured. */
 unsigned xpsb_gen_oom_stream(uint32_t *p)
 {
 	static const uint32_t s[] = {
 		0x04c4, 0x02008005,			/* relocated */
-		0x04bc, 0x00000200,
+		0x04bc, 0x00000300,
 		0x04b8, 0x3f800000,
 	};
 	memcpy(p, s, sizeof s);
