@@ -67,9 +67,10 @@ are unresolved at modpost time; against a config with `CONFIG_DRM` it links
 normally.
 
 **It is not a working driver and does not pretend to be.** `SUBMIT` validates
-everything it can and then returns `-ENODEV`: the kick sequences are in the
-module and tested, but the scene setup they have to follow is not, and no
-device with MMIO is bound. What is implemented is the part that has to be right whatever the
+everything it can and then returns `-ENODEV`. The whole hardware sequence -
+scene binding, the DPM phases, both kicks - is in the module and tested against
+the bare-metal original, but no device with MMIO is bound, the scene cookie is
+not built, and there is no fence. What is implemented is the part that has to be right whatever the
 hardware logic looks like:
 
 - **GEM objects** on the shmem helpers, with write-combining by default. A
