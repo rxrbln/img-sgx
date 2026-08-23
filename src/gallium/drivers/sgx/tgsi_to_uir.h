@@ -1,0 +1,96 @@
+/* TGSI to UIR - the front end a Gallium driver needs.
+ *
+ * usse-cc compiles GLSL, which is not what a Gallium driver is handed. Gallium
+ * hands a driver TGSI (or NIR, which Mesa can lower to TGSI), and the backend
+ * that turns UIR into SGX535 machine code already exists and already runs on
+ * silicon. So the missing link is exactly this: TGSI in, UIR out.
+ *
+ * The input is decoded TGSI rather than raw tokens. Token parsing is Mesa's
+ * job and its result is a struct much like this one; keeping them separate
+ * means this file is about the *mapping* - which is the part that needs the
+ * hardware knowledge - and is testable without Mesa in the loop.
+ *
+ * Opcode numbers come from Mesa's own p_shader_tokens.h, extracted by
+ * extract-opcodes.sh rather than transcribed.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+#ifndef _TGSI_TO_UIR_H_
+#define _TGSI_TO_UIR_H_
+
+#include "usse_ir.h"
+
+/* TGSI_FILE_*, in Mesa's numbering. */
+enum tgsi_file {
+	TGSI_F_NULL = 0,
+	TGSI_F_CONSTANT,
+	TGSI_F_INPUT,
+	TGSI_F_OUTPUT,
+	TGSI_F_TEMPORARY,
+	TGSI_F_SAMPLER,
+	TGSI_F_ADDRESS,
+	TGSI_F_IMMEDIATE,
+	TGSI_F_SYSTEM_VALUE
+};
+
+struct tgsi_src {
+	enum tgsi_file file;
+	unsigned index;
+	unsigned char swizzle;		/* 2 bits per channel, 0xe4 identity */
+	unsigned char negate, absolute;
+	float imm[4];			/* when file is TGSI_F_IMMEDIATE */
+};
+
+struct tgsi_dst {
+	enum tgsi_file file;
+	unsigned index;
+	unsigned char writemask;	/* bit0 = x .. bit3 = w */
+};
+
+struct tgsi_insn {
+	unsigned opcode;		/* TGSI_OPCODE_*, Mesa's numbering */
+	unsigned char saturate;
+	struct tgsi_dst dst;
+	struct tgsi_src src[4];
+	unsigned nsrc;
+};
+
+/* Why a TGSI instruction could not be translated. */
+enum tgsi_xlat_status {
+	TGSI_XLAT_OK = 0,
+	TGSI_XLAT_UNSUPPORTED_OPCODE,
+	TGSI_XLAT_UNSUPPORTED_FILE,
+	TGSI_XLAT_BAD_OPERANDS
+};
+
+/* Translate one instruction, appending to the shader. Some TGSI opcodes expand
+ * to more than one UIR instruction, so this may emit several. */
+enum tgsi_xlat_status tgsi_insn_to_uir(struct uir_shader *s,
+				       const struct tgsi_insn *in);
+
+/* Translate a whole instruction list. On failure *at is the index that failed. */
+enum tgsi_xlat_status tgsi_to_uir(struct uir_shader *s,
+				  const struct tgsi_insn *insns, unsigned n,
+				  unsigned *at);
+
+const char *tgsi_xlat_status_name(enum tgsi_xlat_status st);
+
+/* Exposed for the test: is this TGSI opcode translatable at all? */
+int tgsi_opcode_supported(unsigned opcode);
+
+/* The mapping table itself, so a test can check the numbers this file actually
+ * uses against Mesa's rather than against a second copy of them. A parallel
+ * list in the test was the first attempt and it verified nothing: renumbering
+ * an opcode here left the test passing. */
+struct tgsi_uir_map {
+	const char *name;	/* the TGSI mnemonic, for looking Mesa's up */
+	unsigned tgsi;		/* the number this file believes */
+	int uir;		/* enum uir_op */
+	unsigned nsrc;
+};
+
+const struct tgsi_uir_map *tgsi_uir_mapping(unsigned *n);
+
+#endif
