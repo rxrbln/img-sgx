@@ -46,13 +46,22 @@ enum xpsb_heap_pds {
 	XPSB_HEAP_PDS_COUNT
 };
 
+/* What the heap is being built for. Passing NULL where a config is expected
+ * means the captured one - 128x128, 8888, stride 128 - which is what test_heap
+ * diffs against. */
+struct xpsb_heap_cfg {
+	int w, h;
+	unsigned stride;	/* in pixels */
+	uint32_t fmt;
+};
+
 /* Emit one program at *p; returns the dwords written. */
 unsigned xpsb_heap_pds_emit(uint32_t *p, enum xpsb_heap_pds which);
 
 /* Write the whole parameter heap. Reproduces the transcribed capture exactly;
  * xpsb_heap_literals() reports how much of it is still a literal table, which
  * is the number this file exists to drive to zero. */
-void xpsb_heap_synth(uint32_t *heap);
+void xpsb_heap_synth(uint32_t *heap, const struct xpsb_heap_cfg *cfg);
 unsigned xpsb_heap_literals(void);
 unsigned xpsb_heap_synthesised(void);
 

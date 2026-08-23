@@ -291,9 +291,10 @@ void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test)
 	/* Synthesised rather than transcribed - see xpsb_heap.c. What is still
 	 * a literal table lives there too, and test_heap gates the migration
 	 * by diffing the result against the capture dword for dword. */
-	xpsb_heap_synth(h);
+	struct xpsb_heap_cfg cfg;
 
-	heap_dest_fields(h, w, hgt, sp, XPSB_FMT_8888);
+	cfg.w = w; cfg.h = hgt; cfg.stride = sp; cfg.fmt = XPSB_FMT_8888;
+	xpsb_heap_synth(h, &cfg);
 
 	/* The per-draw ISP word 0x1148 was captured as 0x01d00000: compare func
 	 * [24:22] = ALWAYS with depth write-disable [20] set. A depth buffer is
