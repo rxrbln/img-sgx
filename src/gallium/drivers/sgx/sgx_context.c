@@ -8,6 +8,7 @@
 #include "sgx_cookie.h"
 #include "sgx_drm.h"
 #include "xpsb_frame.h"
+#include "sgx_sampler.h"
 
 #include <string.h>
 #include <errno.h>
@@ -162,6 +163,75 @@ int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs)
 	return 0;
 }
 
+int sgx_set_sampler_view(struct sgx_context *ctx, unsigned unit,
+			 const struct sgx_sampler_view *v)
+{
+	enum sgx_sampler_status st;
+
+	if (!ctx || unit >= SGX_MAX_SAMPLERS)
+		return -EINVAL;
+	if (!v) {
+		ctx->view_bound &= ~(1u << unit);
+		memset(&ctx->views[unit], 0, sizeof(ctx->views[unit]));
+	} else {
+		st = sgx_sampler_view_check(v);
+		if (st != SGX_SAMPLER_OK)
+			return -EINVAL;
+		ctx->views[unit] = *v;
+		ctx->view_bound |= 1u << unit;
+	}
+	/* Recount rather than track: unbinding the highest unit has to shrink
+	 * it, and a stale count submits a unit with no view. */
+	ctx->nviews = 0;
+	for (unsigned i = 0; i < SGX_MAX_SAMPLERS; i++)
+		if (ctx->view_bound & (1u << i))
+			ctx->nviews = i + 1;
+	return 0;
+}
+
+int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
+			   const struct sgx_sampler_state *st)
+{
+	if (!ctx || unit >= SGX_MAX_SAMPLERS)
+		return -EINVAL;
+	if (st)
+		ctx->samplers[unit] = *st;
+	else
+		memset(&ctx->samplers[unit], 0, sizeof(ctx->samplers[unit]));
+	return 0;
+}
+
+/* Write each bound unit's pair of words into the heap. The captured layout
+ * puts unit 0 at XPSB_TEXCTL_OFF and the units are two dwords apart. */
+static int ctx_emit_samplers(struct sgx_context *ctx)
+{
+	uint32_t *heap;
+	unsigned i;
+
+	if (!ctx->nviews)
+		return 0;
+	if (!ctx->bo[SGX_CTX_BO_HEAP].map)
+		return -EINVAL;
+	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+	for (i = 0; i < ctx->nviews; i++) {
+		uint32_t w0 = 0, w1 = 0;
+		uint64_t at = XPSB_TEXCTL_OFF / 4 + (uint64_t)i * 2;
+
+		if (!(ctx->view_bound & (1u << i)))
+			continue;
+		if (sgx_sampler_words(&ctx->views[i], &ctx->samplers[i],
+				      &w0, &w1) != SGX_SAMPLER_OK)
+			return -EINVAL;
+		if ((at + 2) * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
+			return -ENOSPC;
+		heap[at] = w0;
+		heap[at + 1] = w1;
+		ctx->tex_emitted++;
+	}
+	return 0;
+}
+
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 {
 	if (!ctx || !vertex_count)
@@ -235,6 +305,9 @@ int sgx_flush(struct sgx_context *ctx)
 	 * runs. Uploading them at flush rather than at bind is what makes two
 	 * draws with the same shaders cost one upload. */
 	ret = ctx_upload_pools(ctx);
+	if (ret)
+		return ret;
+	ret = ctx_emit_samplers(ctx);
 	if (ret)
 		return ret;
 

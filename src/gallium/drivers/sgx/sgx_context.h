@@ -21,6 +21,7 @@
 
 #include "sgx_state.h"
 #include "sgx_shader.h"
+#include "sgx_sampler.h"
 #include "sgx_winsys.h"
 
 /* The objects a frame needs, one per address window. The SGX reaches these
@@ -63,10 +64,19 @@ struct sgx_context {
 	 * no fixed-function fallback, so there is nothing to fall back to. */
 	const struct sgx_shader *vs, *fs;
 
+	/* Sampler units. A view and a state are separate objects in Gallium and
+	 * separate here, but the hardware has one pair of words per unit, so
+	 * they are combined when the frame is built rather than at bind. */
+	struct sgx_sampler_view views[SGX_MAX_SAMPLERS];
+	struct sgx_sampler_state samplers[SGX_MAX_SAMPLERS];
+	unsigned view_bound;		/* bitmask of units with a view    */
+	unsigned nviews;		/* highest bound unit, plus one    */
+
 	/* The secondary attribute bank the bound programs need filled before
 	 * they run, recomputed on bind. A flush uploads it. */
 	unsigned sa_dwords;
 	unsigned uploads;	/* pools uploaded, for the test to count */
+	unsigned tex_emitted;	/* sampler word pairs written            */
 
 	unsigned draws;		/* draws accumulated since the last flush */
 	unsigned flushes;
@@ -91,6 +101,15 @@ void sgx_bind_rasterizer(struct sgx_context *ctx,
  * caller has no way to know which of the two was bad. */
 int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);
+
+/* pipe_context::set_sampler_views and ::bind_sampler_states. A NULL view
+ * unbinds the unit. The view is validated here rather than at draw, so a
+ * texture the descriptor cannot express is reported while the caller still
+ * knows which one it was. */
+int sgx_set_sampler_view(struct sgx_context *ctx, unsigned unit,
+			 const struct sgx_sampler_view *v);
+int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
+			   const struct sgx_sampler_state *st);
 
 /* pipe_context::draw_vbo, reduced to what the hardware needs to know */
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count);
