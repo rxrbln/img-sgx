@@ -69,8 +69,9 @@ normally.
 **It is not a working driver and does not pretend to be.** `SUBMIT` validates
 everything it can and then returns `-ENODEV`. The whole hardware sequence -
 scene binding, the DPM phases, both kicks - is in the module and tested against
-the bare-metal original, but no device with MMIO is bound, the scene cookie is
-not built, and there is no fence. What is implemented is the part that has to be right whatever the
+the bare-metal original, and the scene cookie is built and checked against the
+bound parameter heap. What is missing is device plumbing: no MMIO is bound and
+there is no fence. What is implemented is the part that has to be right whatever the
 hardware logic looks like:
 
 - **GEM objects** on the shmem helpers, with write-combining by default. A
