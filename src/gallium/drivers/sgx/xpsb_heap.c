@@ -95,14 +95,10 @@ const struct xpsb_heap_dw xpsb_heap_rest[] = {
 	{ 0x00090, 0x00000010 }, { 0x000a8, 0x00000020 }, { 0x000b1, 0x000054c5 },
 	{ 0x000b2, 0x01e00100 }, { 0x000b3, 0x0e000000 }, { 0x000b9, 0x04001000 },
 	{ 0x000ba, 0x00010000 }, { 0x000d8, 0x00000020 }, { 0x000d9, 0x0fc0aa00 },
-	{ 0x000da, 0x804ea000 }, { 0x000f0, 0x0000002c }, { 0x01128, 0x00000010 },
-	{ 0x01131, 0x00000045 }, { 0x01132, 0x07f00100 }, { 0x01133, 0x02000000 },
-	{ 0x01147, 0x00004f41 }, { 0x01148, 0x01d00000 }, { 0x01150, 0x3f000000 },
-	{ 0x01151, 0x3f000000 }, { 0x01153, 0x0b001800 }, { 0x01154, 0x358637bd },
-	{ 0x01155, 0x00000005 }, { 0x10000, 0x031f8000 }, { 0x10001, 0x80000000 },
-	{ 0x10010, 0x00000008 }, { 0x10012, 0x00000002 }, { 0x10013, 0x10000000 },
-	{ 0x10014, 0x0007f800 }, { 0x10015, 0x07f00000 }, { 0x10016, 0x08000000 },
-	{ 0x10038, 0x00000020 }, { 0x10039, 0x0000f800 }, { 0x1003a, 0x804ca000 },
+	{ 0x000da, 0x804ea000 }, { 0x01128, 0x00000010 }, { 0x01131, 0x00000045 },
+	{ 0x01132, 0x07f00100 }, { 0x01133, 0x02000000 }, { 0x01147, 0x00004f41 },
+	{ 0x01153, 0x0b001800 }, { 0x01154, 0x358637bd }, { 0x01155, 0x00000005 },
+	{ 0x10001, 0x80000000 },
 };
 const unsigned xpsb_heap_rest_n =
 	sizeof xpsb_heap_rest / sizeof xpsb_heap_rest[0];
@@ -384,6 +380,43 @@ static void heap_tex_fields(uint32_t *h)
 	}
 }
 
+/* The third scene block repeats three runs of the first verbatim. Emitting the
+ * copy from the original rather than listing the same words twice records that
+ * they are the same thing - whatever they turn out to mean. The blocks are not
+ * a uniform +0x10000 copy of each other, so only these three runs mirror. */
+static const struct { uint32_t dst, src, n; } mirror[] = {
+	{ 0x10010, 0x00010, 1 },	/* the count word              */
+	{ 0x10012, 0x00012, 5 },	/* the scene header run        */
+	{ 0x10038, 0x00050, 3 },	/* the load-back state block   */
+};
+
+/* The remaining fields whose encoding is known.
+ *
+ * XPSB_PRESENT_STRIDE is the panel surface the present blit targets, which is
+ * why it is 1600 rather than the render size: (stride - 1) << 15 is the same
+ * surface-descriptor field heap_size_fields() writes for the render target.
+ *
+ * The per-draw ISP word is the captured default - compare function ALWAYS in
+ * bits 24:22 with depth write-disable in bit 20 - which xpsb_gen_heap() then
+ * rewrites for the depth and blend state the caller asked for.
+ *
+ * The vertex stride is the eleven-float record; xpsb_gen_vtxdma() overwrites it
+ * when a different number of sampled units is configured. */
+#define XPSB_PRESENT_STRIDE 1600u
+#define ISP_FUNC_ALWAYS     (7u << 22)
+#define ISP_DEPTH_WRITE_OFF (1u << 20)
+
+static void heap_misc_fields(uint32_t *h)
+{
+	const float half = 0.5f;
+
+	h[0x10000] = (XPSB_PRESENT_STRIDE - 1u) << 15;
+	h[0x01148] = ISP_FUNC_ALWAYS | ISP_DEPTH_WRITE_OFF;
+	h[XPSB_VTXSTRIDE_DW] = 11u * 4u;
+	memcpy(&h[0x01150], &half, 4);
+	memcpy(&h[0x01151], &half, 4);
+}
+
 /* Where each program sits. The heap carries several copies of most of them,
  * one per state block. */
 static const struct { uint32_t at; enum xpsb_heap_pds prog; } pds_at[] = {
@@ -435,6 +468,10 @@ void xpsb_heap_synth(uint32_t *heap, const struct xpsb_heap_cfg *cfg)
 					   pds_bind[i].pri_size);
 	}
 	heap_tex_fields(heap);
+	heap_misc_fields(heap);
+	for (i = 0; i < sizeof mirror / sizeof mirror[0]; i++)
+		memcpy(heap + mirror[i].dst, heap + mirror[i].src,
+		       mirror[i].n * 4);
 	heap_size_fields(heap, cfg->w, cfg->h, cfg->stride, cfg->fmt);
 }
 
