@@ -47,6 +47,10 @@
 #define T_IF	74
 #define T_ELSE	77
 #define T_ENDIF	78
+#define T_BRK	73
+#define T_CONT	96
+#define T_BGNLOOP 99
+#define T_ENDLOOP 101
 
 /* The mapping. A TGSI opcode with a direct UIR equivalent is one entry; the
  * ones that are not are handled in the switch below. */
@@ -108,6 +112,7 @@ const char *tgsi_xlat_status_name(enum tgsi_xlat_status st)
 	case TGSI_XLAT_UNSUPPORTED_FILE:	return "unsupported register file";
 	case TGSI_XLAT_BAD_OPERANDS:		return "bad operands";
 	case TGSI_XLAT_CF_UNBALANCED:		return "unbalanced control flow";
+	case TGSI_XLAT_CF_NO_LOOP:		return "break or continue outside a loop";
 	case TGSI_XLAT_CF_NEEDS_CONTEXT:	return "control flow needs a context";
 	}
 	return "?";
@@ -209,8 +214,9 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 			return TGSI_XLAT_BAD_OPERANDS;
 		if (ctx->depth >= TGSI_MAX_CF_DEPTH)
 			return TGSI_XLAT_CF_UNBALANCED;
-		ctx->cf[ctx->depth].else_label = uir_alloc_label(s);
-		ctx->cf[ctx->depth].endif_label = uir_alloc_label(s);
+		ctx->cf[ctx->depth].kind = TGSI_CF_IF;
+		ctx->cf[ctx->depth].a = uir_alloc_label(s);
+		ctx->cf[ctx->depth].b = uir_alloc_label(s);
 		ctx->cf[ctx->depth].has_else = 0;
 
 		/* SEQ against the implicit zero gives "condition is false",
@@ -224,14 +230,15 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 			return TGSI_XLAT_UNSUPPORTED_FILE;
 		b->src[0].negate = !b->src[0].negate;
 		b->nsrc = 1;
-		b->branch_target = ctx->cf[ctx->depth].else_label;
+		b->branch_target = ctx->cf[ctx->depth].a;
 		ctx->depth++;
 		return TGSI_XLAT_OK;
 
 	case T_ELSE: {
 		struct uir_insn *lbl;
 
-		if (!ctx->depth)
+		if (!ctx->depth ||
+		    ctx->cf[ctx->depth - 1].kind != TGSI_CF_IF)
 			return TGSI_XLAT_CF_UNBALANCED;
 		if (ctx->cf[ctx->depth - 1].has_else)
 			return TGSI_XLAT_CF_UNBALANCED;
@@ -239,11 +246,11 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 		b = uir_emit(s, UIR_BR);
 		if (!b)
 			return TGSI_XLAT_BAD_OPERANDS;
-		b->branch_target = ctx->cf[ctx->depth - 1].endif_label;
+		b->branch_target = ctx->cf[ctx->depth - 1].b;
 		lbl = uir_emit(s, UIR_LABEL);
 		if (!lbl)
 			return TGSI_XLAT_BAD_OPERANDS;
-		lbl->label_id = ctx->cf[ctx->depth - 1].else_label;
+		lbl->label_id = ctx->cf[ctx->depth - 1].a;
 		ctx->cf[ctx->depth - 1].has_else = 1;
 		return TGSI_XLAT_OK;
 	}
@@ -251,7 +258,8 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 	case T_ENDIF: {
 		struct uir_insn *lbl;
 
-		if (!ctx->depth)
+		if (!ctx->depth ||
+		    ctx->cf[ctx->depth - 1].kind != TGSI_CF_IF)
 			return TGSI_XLAT_CF_UNBALANCED;
 		ctx->depth--;
 		/* Without an ELSE the false path jumps straight here, so the
@@ -261,14 +269,70 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 			lbl = uir_emit(s, UIR_LABEL);
 			if (!lbl)
 				return TGSI_XLAT_BAD_OPERANDS;
-			lbl->label_id = ctx->cf[ctx->depth].else_label;
+			lbl->label_id = ctx->cf[ctx->depth].a;
 		}
 		lbl = uir_emit(s, UIR_LABEL);
 		if (!lbl)
 			return TGSI_XLAT_BAD_OPERANDS;
-		lbl->label_id = ctx->cf[ctx->depth].endif_label;
+		lbl->label_id = ctx->cf[ctx->depth].b;
 		return TGSI_XLAT_OK;
 	}
+
+	case T_BGNLOOP: {
+		struct uir_insn *lbl;
+
+		if (ctx->depth >= TGSI_MAX_CF_DEPTH)
+			return TGSI_XLAT_CF_UNBALANCED;
+		ctx->cf[ctx->depth].kind = TGSI_CF_LOOP;
+		ctx->cf[ctx->depth].a = uir_alloc_label(s);	/* top   */
+		ctx->cf[ctx->depth].b = uir_alloc_label(s);	/* break */
+		ctx->cf[ctx->depth].has_else = 0;
+		lbl = uir_emit(s, UIR_LABEL);
+		if (!lbl)
+			return TGSI_XLAT_BAD_OPERANDS;
+		lbl->label_id = ctx->cf[ctx->depth].a;
+		ctx->depth++;
+		return TGSI_XLAT_OK;
+	}
+
+	case T_ENDLOOP: {
+		struct uir_insn *lbl;
+
+		if (!ctx->depth ||
+		    ctx->cf[ctx->depth - 1].kind != TGSI_CF_LOOP)
+			return TGSI_XLAT_CF_UNBALANCED;
+		ctx->depth--;
+		b = uir_emit(s, UIR_BR);		/* back to the top */
+		if (!b)
+			return TGSI_XLAT_BAD_OPERANDS;
+		b->branch_target = ctx->cf[ctx->depth].a;
+		lbl = uir_emit(s, UIR_LABEL);		/* where BRK lands */
+		if (!lbl)
+			return TGSI_XLAT_BAD_OPERANDS;
+		lbl->label_id = ctx->cf[ctx->depth].b;
+		return TGSI_XLAT_OK;
+	}
+
+	case T_BRK:
+	case T_CONT: {
+		unsigned d = ctx->depth;
+
+		/* Walk out to the innermost enclosing loop, past any IFs.
+		 * Targeting ctx->cf[depth - 1] blindly breaks the IF instead,
+		 * which is a shader that loops the wrong number of times. */
+		while (d && ctx->cf[d - 1].kind != TGSI_CF_LOOP)
+			d--;
+		if (!d)
+			return TGSI_XLAT_CF_NO_LOOP;
+		b = uir_emit(s, UIR_BR);
+		if (!b)
+			return TGSI_XLAT_BAD_OPERANDS;
+		b->branch_target = (in->opcode == T_BRK)
+				 ? ctx->cf[d - 1].b   /* out of the loop */
+				 : ctx->cf[d - 1].a;  /* back to the top */
+		return TGSI_XLAT_OK;
+	}
+
 	default:
 		return TGSI_XLAT_UNSUPPORTED_OPCODE;
 	}
@@ -290,8 +354,13 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 	if (!s || !in)
 		return TGSI_XLAT_BAD_OPERANDS;
 
-	if (in->opcode == T_IF || in->opcode == T_ELSE || in->opcode == T_ENDIF)
+	switch (in->opcode) {
+	case T_IF: case T_ELSE: case T_ENDIF:
+	case T_BGNLOOP: case T_ENDLOOP: case T_BRK: case T_CONT:
 		return xlat_cf(s, ctx, in);
+	default:
+		break;
+	}
 
 	for (i = 0; i < direct_n; i++) {
 		if (direct[i].tgsi != in->opcode)

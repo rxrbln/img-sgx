@@ -64,6 +64,7 @@ enum tgsi_xlat_status {
 	TGSI_XLAT_UNSUPPORTED_FILE,
 	TGSI_XLAT_BAD_OPERANDS,
 	TGSI_XLAT_CF_UNBALANCED,	/* ELSE or ENDIF with no IF, or too deep */
+	TGSI_XLAT_CF_NO_LOOP,		/* BRK or CONT outside any loop */
 	TGSI_XLAT_CF_NEEDS_CONTEXT	/* control flow without a ctx */
 };
 
@@ -74,9 +75,16 @@ enum tgsi_xlat_status {
  * scribbling. */
 #define TGSI_MAX_CF_DEPTH	16
 
+/* One stack for both constructs, with a kind, because BRK inside an IF inside
+ * a loop has to leave the *loop*. A separate if-stack and loop-stack gets that
+ * right only by accident, and a BRK that breaks the wrong block is a shader
+ * that runs the wrong number of times rather than one that fails to build. */
+enum tgsi_cf_kind { TGSI_CF_IF, TGSI_CF_LOOP };
+
 struct tgsi_xlat_ctx {
 	struct {
-		uint32_t else_label, endif_label;
+		enum tgsi_cf_kind kind;
+		uint32_t a, b;		/* IF: else, endif. LOOP: top, break */
 		int has_else;
 	} cf[TGSI_MAX_CF_DEPTH];
 	unsigned depth;
