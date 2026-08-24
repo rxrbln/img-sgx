@@ -76,6 +76,11 @@ int sgx_get_scanout(struct sgx_winsys *ws, struct sgx_scanout *out);
 int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 		 uint32_t data_master, uint32_t *reg, uint32_t *offset);
 
+/* Take a binding back, so the address it held can be given to another object.
+ * A render target's address is fixed by the frame's relocations, so which
+ * object is at it changes as the bound framebuffer does. */
+int sgx_bo_unbind(struct sgx_winsys *ws, struct sgx_bo *bo);
+
 int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 		   uint64_t gpu_va);
 

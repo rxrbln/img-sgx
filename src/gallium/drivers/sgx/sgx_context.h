@@ -116,6 +116,8 @@ struct sgx_context {
 	unsigned nve;
 	unsigned vtx_uploaded;	/* vertices written for the last draw */
 	int target_is_scanout;	/* the display owns it; do not allocate */
+	struct sgx_bo *target_bo;	/* the caller's, if it owns the target */
+	uint32_t clear_color;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
 	int cookie_valid;
@@ -167,6 +169,19 @@ void sgx_bind_rasterizer(struct sgx_context *ctx,
  * set: it decides the size. */
 int sgx_use_scanout(struct sgx_context *ctx);
 
+/* Render into an object the caller owns rather than one the context allocates
+ * - the colour buffer a pipe_resource stands for. The frame's relocations put
+ * the target at one address, so binding one there unbinds whatever was there
+ * before; only the bound framebuffer's colour buffer is at it. Call before the
+ * framebuffer is set, which is what allocates around it. */
+int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo);
+
+/* The colour the frame's clearing draws write. Only the low 21 bits of the
+ * packed pixel reach the hardware: the clear is a USSE program whose immediate
+ * is that wide, so the red channel keeps five of its eight bits. Black, and
+ * anything dark, is exact. */
+int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed);
+
 int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims);
 
 int sgx_set_vertex_buffers(struct sgx_context *ctx,
@@ -175,6 +190,12 @@ int sgx_set_vertex_elements(struct sgx_context *ctx,
 			    const struct sgx_vertex_element *ve, unsigned n);
 
 int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs);
+
+/* The frame's own vertex program, which is what the hardware runs whatever the
+ * caller bound: a caller's vertex shader is executed on the CPU, so what the
+ * part sees is already in screen space and needs nothing but a pass-through.
+ * A draw is refused without a vertex program bound, and this is the one. */
+const struct sgx_shader *sgx_passthrough_vs(void);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);
 
 /* pipe_context::set_sampler_views and ::bind_sampler_states. A NULL view

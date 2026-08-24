@@ -107,11 +107,23 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 		if (h && r->stride > SGX_RESOURCE_MAX_BYTES / h)
 			return SGX_RESOURCE_BAD_SIZE;
 		r->size = r->stride * h;
+		/* The raster pass writes past the last row - sgxtri gives the
+		 * target 32 rows of slack and so does the context's own
+		 * allocation, so one the caller supplies needs the same or the
+		 * overrun lands outside the object. */
+		if (bind & SGX_BIND_RENDER_TARGET)
+			r->size = r->stride * (h + 32);
 	}
 
 	ret = sgx_bo_new(ws, &r->bo, r->size, 0);
 	if (ret)
 		return SGX_RESOURCE_NOMEM;
+	if (bind & SGX_BIND_RENDER_TARGET) {
+		/* Its address is the one the frame's relocations use, and only
+		 * the bound framebuffer's colour buffer is at it, so it is
+		 * assigned when the resource becomes the target. */
+		return SGX_RESOURCE_OK;
+	}
 	ret = sgx_bo_bind(ws, &r->bo, (uint32_t)window);
 	if (ret) {
 		/* The object exists even though the bind failed, so it has to
@@ -131,7 +143,7 @@ void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
 	/* Unbind and close, rather than just forgetting the struct. Forgetting
 	 * it leaks the object in the kernel, where the binding holds a
 	 * reference that nothing else will ever drop. */
-	if (r->bound)
+	if (r->bo.handle)
 		sgx_bo_free(ws, &r->bo);
 	memset(r, 0, sizeof(*r));
 }
@@ -139,7 +151,10 @@ void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
 enum sgx_resource_status
 sgx_resource_map(struct sgx_resource *r, struct sgx_winsys *ws, void **out)
 {
-	if (!r || !ws || !out || !r->bound)
+	/* On the object existing, not on it having an address: a render
+	 * target has no address until it is the bound framebuffer's, and is
+	 * mappable throughout. */
+	if (!r || !ws || !out || !r->bo.handle)
 		return SGX_RESOURCE_NOT_MAPPED;
 	if (!r->map) {
 		if (sgx_bo_map(ws, &r->bo))

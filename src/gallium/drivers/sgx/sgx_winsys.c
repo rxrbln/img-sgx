@@ -176,6 +176,28 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	return 0;
 }
 
+int sgx_bo_unbind(struct sgx_winsys *ws, struct sgx_bo *bo)
+{
+	struct drm_sgx_vm_bind a;
+	int ret;
+
+	if (!ws || !bo)
+		return -EINVAL;
+	if (!bo->gpu_va)
+		return 0;
+	memset(&a, 0, sizeof a);
+	a.handle = bo->handle;
+	a.flags = SGX_BIND_UNBIND;
+	a.gpu_va = bo->gpu_va;
+	a.size = bo->size;
+	a.window = bo->window;
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
+	if (ret)
+		return ret;
+	bo->gpu_va = 0;
+	return 0;
+}
+
 int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 		   uint64_t gpu_va)
 {

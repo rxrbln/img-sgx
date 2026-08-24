@@ -38,7 +38,7 @@ struct sgx_resource {
 	uint32_t stride;		/* bytes per row, as the hardware reads */
 	uint32_t size;
 	unsigned bind;
-	int bound;
+	int bound;			/* it has a GPU address */
 	void *map;
 	unsigned map_count;		/* nesting, so unmap matches map */
 };

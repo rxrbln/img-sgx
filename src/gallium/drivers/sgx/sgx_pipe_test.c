@@ -27,6 +27,7 @@
 #include "pipe/p_state.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_shader_tokens.h"
+#include "tgsi/tgsi_ureg.h"
 #include "util/format/u_formats.h"
 
 #include "sgx_context.h"
@@ -65,6 +66,8 @@ static void *mock_mmap(void *dev, uint64_t off, size_t len)
 
 	return (off + len > sizeof m->mem) ? NULL : m->mem + off;
 }
+
+const struct sgx_rasterizer_state *sgx_pipe_rast_hw(const void *state);
 
 static int fails;
 static void ok(const char *what, long got, long want)
@@ -469,24 +472,24 @@ int main(void)
 		ok("  a rasterizer state is created", (long)(o != NULL), 1);
 		checks++;
 		ok("    culling the front is 1",
-		   (long)((const struct sgx_rasterizer_state *)o)->cull_face, 1);
+		   (long)sgx_pipe_rast_hw(o)->cull_face, 1);
 		checks++;
 		ok("    and front_ccw carried",
-		   (long)((const struct sgx_rasterizer_state *)o)->front_ccw, 1);
+		   (long)sgx_pipe_rast_hw(o)->front_ccw, 1);
 		checks++;
 		pc->delete_rasterizer_state(pc, o);
 
 		rs.cull_face = PIPE_FACE_NONE;
 		o = pc->create_rasterizer_state(pc, &rs);
 		ok("    culling nothing is 0",
-		   (long)((const struct sgx_rasterizer_state *)o)->cull_face, 0);
+		   (long)sgx_pipe_rast_hw(o)->cull_face, 0);
 		checks++;
 		pc->delete_rasterizer_state(pc, o);
 
 		rs.cull_face = PIPE_FACE_BACK;
 		o = pc->create_rasterizer_state(pc, &rs);
 		ok("    culling the back is 2",
-		   (long)((const struct sgx_rasterizer_state *)o)->cull_face, 2);
+		   (long)sgx_pipe_rast_hw(o)->cull_face, 2);
 		checks++;
 		pc->delete_rasterizer_state(pc, o);
 
@@ -516,7 +519,11 @@ int main(void)
 
 				memset(&in, 0, sizeof in);
 				in.Type = TGSI_TOKEN_TYPE_INSTRUCTION;
-				in.NrTokens = 3;
+				/* The tokens that follow, not counting this
+				 * one - a destination and a source. That is
+				 * what Mesa's builder writes; see the note in
+				 * tgsi_parse.c. */
+				in.NrTokens = 2;
 				in.Opcode = TGSI_OPCODE_MOV;
 				in.NumDstRegs = 1;
 				in.NumSrcRegs = 1;
@@ -533,7 +540,7 @@ int main(void)
 
 				memset(&in, 0, sizeof in);
 				in.Type = TGSI_TOKEN_TYPE_INSTRUCTION;
-				in.NrTokens = 1;
+				in.NrTokens = 0;	/* END has none */
 				in.Opcode = TGSI_OPCODE_END;
 				memcpy(&toks[nt++], &in, 4);
 
@@ -551,7 +558,33 @@ int main(void)
 			fs = pc->create_fs_state(pc, &ss);
 			ok("  a fragment shader compiles from real tokens",
 			   (long)(fs != NULL), 1); checks++;
-			vs = pc->create_vs_state(pc, &ss);
+			/* The vertex shader is the draw module's, and it will
+			 * be executed rather than merely accepted, so it has
+			 * to be a whole program - declarations included. ureg
+			 * writes one; the hand-built stream above stays where
+			 * it is, because what it checks is the decoder. */
+			{
+				struct ureg_program *u =
+					ureg_create(MESA_SHADER_VERTEX);
+				struct ureg_src in0 =
+					ureg_DECL_vs_input(u, 0);
+				struct ureg_src in1 =
+					ureg_DECL_vs_input(u, 1);
+				struct ureg_dst out0 = ureg_DECL_output(
+					u, TGSI_SEMANTIC_POSITION, 0);
+				struct ureg_dst out1 = ureg_DECL_output(
+					u, TGSI_SEMANTIC_COLOR, 0);
+				struct pipe_shader_state vss;
+
+				ureg_MOV(u, out0, in0);
+				ureg_MOV(u, out1, in1);
+				ureg_END(u);
+				memset(&vss, 0, sizeof(vss));
+				vss.type = PIPE_SHADER_IR_TGSI;
+				vss.tokens = ureg_get_tokens(u, NULL);
+				vs = pc->create_vs_state(pc, &vss);
+				ureg_destroy(u);
+			}
 			ok("  and a vertex shader", (long)(vs != NULL), 1);
 			checks++;
 			if (fs && vs) {
@@ -564,15 +597,19 @@ int main(void)
 				ok("    with the fragment stage",
 				   (long)shf->stage, UIR_STAGE_FRAGMENT);
 				checks++;
-				ok("    the vertex one has the other stage",
-				   (long)((const struct sgx_shader *)vs)->stage,
-				   UIR_STAGE_VERTEX); checks++;
+				/* Nothing to check on the vertex side: the object
+				 * is the draw module's, because that is what
+				 * runs a caller's vertex shader. What the
+				 * hardware runs is the frame's own program. */
 			}
 
-			/* NIR is not handled, and must be refused rather than
-			 * compiled from whatever tokens happens to hold */
+			/* NIR is handled now - it is what mesa/st hands a
+			 * driver - but it goes through nir_to_tgsi, so a
+			 * state that says NIR and carries nothing has to be
+			 * refused rather than dereferenced. */
 			ss.type = PIPE_SHADER_IR_NIR;
-			ok("  a NIR shader is refused",
+			ss.ir.nir = NULL;
+			ok("  a NIR shader with no shader is refused",
 			   (long)(pc->create_fs_state(pc, &ss) == NULL), 1);
 			checks++;
 			ss.type = PIPE_SHADER_IR_TGSI;
@@ -633,6 +670,19 @@ int main(void)
 			 * from a rejected one. */
 			pc->bind_fs_state(pc, fs);
 			pc->bind_vs_state(pc, vs);
+			/* The draw module wants one too - it reads the cull
+			 * and shade state out of it on every draw. */
+			{
+				struct pipe_rasterizer_state rs0;
+
+				memset(&rs0, 0, sizeof(rs0));
+				rs0.half_pixel_center = 1;
+				rs0.bottom_edge_rule = 1;
+				rs0.depth_clip_near = 1;
+				rs0.depth_clip_far = 1;
+				pc->bind_rasterizer_state(pc,
+					pc->create_rasterizer_state(pc, &rs0));
+			}
 			{
 				struct pipe_framebuffer_state fb;
 
@@ -645,13 +695,73 @@ int main(void)
 			kept_vs = vs;
 		}
 
-		/* draw_vbo, which is where Gallium batches several ranges */
+		/* draw_vbo, which is where Gallium batches several ranges.
+		 *
+		 * The vertex stage runs in the draw module, so a draw needs
+		 * vertices to transform: without them nothing reaches the
+		 * hardware layer and the count below would be zero whatever
+		 * the driver did. */
 		{
 			struct pipe_draw_info info;
 			struct pipe_draw_start_count_bias dr[3];
 			struct sgx_context *sc = sgx_pipe_inner(pc);
+			static float verts[64 * 8];
+			struct pipe_vertex_element vel[2];
+			struct pipe_vertex_buffer vbuf;
+			void *o_vel;
+			unsigned vi;
+
+			/* Positions in clip space with w = 1, and a colour:
+			 * the draw module divides by w and maps through the
+			 * viewport, so neither may be left at zero. */
+			for (vi = 0; vi < 64; vi++) {
+				float *v = verts + vi * 8;
+
+				v[0] = (vi % 3) * 0.4f - 0.4f;
+				v[1] = (vi % 2) * 0.4f - 0.2f;
+				v[2] = 0.0f;
+				v[3] = 1.0f;
+				v[4] = 1.0f; v[5] = 0.5f; v[6] = 0.25f;
+				v[7] = 1.0f;
+			}
+
+			/* Without this the viewport is all zeroes and every
+			 * vertex lands on the same point, so nothing is a
+			 * triangle and no draw reaches the hardware. */
+			{
+				struct pipe_viewport_state vp;
+
+				memset(&vp, 0, sizeof(vp));
+				vp.scale[0] = 32.0f; vp.scale[1] = -32.0f;
+				vp.scale[2] = 0.5f;
+				vp.translate[0] = 32.0f; vp.translate[1] = 32.0f;
+				vp.translate[2] = 0.5f;
+				pc->set_viewport_states(pc, 0, 1, &vp);
+			}
+
+			memset(vel, 0, sizeof(vel));
+			vel[0].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+			vel[0].src_offset = 0;
+			vel[0].src_stride = 32;
+			vel[0].vertex_buffer_index = 0;
+			vel[1].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+			vel[1].src_offset = 16;
+			vel[1].src_stride = 32;
+			vel[1].vertex_buffer_index = 0;
+			o_vel = pc->create_vertex_elements_state(pc, 2, vel);
+			pc->bind_vertex_elements_state(pc, o_vel);
+
+			memset(&vbuf, 0, sizeof(vbuf));
+			vbuf.is_user_buffer = true;
+			vbuf.buffer.user = verts;
+			pc->set_vertex_buffers(pc, 1, &vbuf);
 
 			memset(&info, 0, sizeof(info));
+			info.mode = MESA_PRIM_TRIANGLES;
+			/* Zero instances is zero primitives, so a draw with a
+			 * memset info draws nothing however good the rest is. */
+			info.instance_count = 1;
+			info.max_index = ~0u;
 			memset(dr, 0, sizeof(dr));
 			dr[0].count = 3; dr[1].count = 6; dr[2].count = 0;
 
@@ -677,6 +787,7 @@ int main(void)
 			   (long)(pc->draw_vbo != NULL &&
 				  pc->buffer_map != NULL &&
 				  pc->buffer_unmap != NULL), 1); checks++;
+			pc->delete_vertex_elements_state(pc, o_vel);
 		}
 
 		/* --- a whole frame, through the vtable only ---
@@ -719,6 +830,9 @@ int main(void)
 			pc->set_framebuffer_state(pc, &fb);
 
 			memset(&info, 0, sizeof(info));
+			info.mode = MESA_PRIM_TRIANGLES;
+			info.instance_count = 1;
+			info.max_index = ~0u;
 			memset(&dr, 0, sizeof(dr));
 			dr.count = 36;
 			pc->draw_vbo(pc, &info, 0, NULL, &dr, 1);

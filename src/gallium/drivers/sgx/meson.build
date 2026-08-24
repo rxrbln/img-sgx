@@ -3,6 +3,7 @@
 
 files_sgx = files(
   'sgx_pipe.c',
+  'sgx_pipe_vbuf.c',
   'sgx_screen.c',
   'sgx_context.c',
   'sgx_state.c',

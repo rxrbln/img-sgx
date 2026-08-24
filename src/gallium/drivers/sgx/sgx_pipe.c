@@ -30,6 +30,14 @@
 #include "util/u_math.h"
 #include "draw/draw_context.h"
 #include "nir/nir_to_tgsi.h"
+#include "tgsi/tgsi_dump.h"
+#include "util/u_upload_mgr.h"
+#include "util/u_transfer.h"
+#include "util/u_framebuffer.h"
+#include "util/u_helpers.h"
+#include "draw/draw_vbuf.h"
+
+#include "sgx_pipe_vbuf.h"
 
 #include "sgx_context.h"
 #include "sgx_screen.h"
@@ -39,6 +47,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 struct sgx_pipe_screen {
@@ -50,6 +59,18 @@ struct sgx_pipe_screen {
 struct sgx_pipe_context {
 	struct pipe_context base;
 	struct sgx_context ctx;
+
+	/* The vertex stage: the caller's vertex shader runs here, and what
+	 * comes out is what the hardware's pass-through program expects. */
+	struct draw_context *draw;
+	struct vbuf_render *vbuf;
+
+	struct pipe_framebuffer_state fb;
+	struct pipe_viewport_state viewport;
+	void *vs;			/* struct draw_vertex_shader * */
+
+	struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
+	unsigned nvb;
 };
 
 /* A resource is a Gallium object in front of one of ours. The layout - and in
@@ -65,6 +86,33 @@ struct sgx_pipe_resource {
  * time anything can hold a fence the work behind it is done. There is one
  * fence object, shared and never signalled late, rather than a per-submit one
  * that would only ever be asked a question it already knows the answer to. */
+/* SGX_DEBUG=1 reports what the adapter did with each call it could not
+ * otherwise report on: a shader that did not compile and a draw that was
+ * refused are both silent from above, and both show as an empty frame. */
+static int sgx_debug(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SGX_DEBUG");
+
+		on = e && *e && *e != '0';
+	}
+	return on;
+}
+
+#define sgx_dbg(...) do { if (sgx_debug()) fprintf(stderr, "sgx: " __VA_ARGS__); } while (0)
+
+struct sgx_pipe_rast {
+	struct pipe_rasterizer_state pipe;
+	struct sgx_rasterizer_state hw;
+};
+
+struct sgx_pipe_velems {
+	struct pipe_vertex_element el[PIPE_MAX_ATTRIBS];
+	unsigned n;
+};
+
 struct sgx_pipe_fence {
 	struct pipe_reference reference;
 };
@@ -379,6 +427,9 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->max_texture_lod_bias = 16.0f;
 }
 
+static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
+					 struct pipe_resource *pres);
+
 /* --- resources ---------------------------------------------------------- */
 
 static unsigned sgx_bind_of_pipe(unsigned bind)
@@ -499,6 +550,11 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 
 	if (!c)
 		return;
+	if (c->base.stream_uploader)
+		u_upload_destroy(c->base.stream_uploader);
+	if (c->draw)
+		draw_destroy(c->draw);
+	util_unreference_framebuffer_state(&c->fb);
 	/* releases the objects the context owns */
 	sgx_context_fini(&c->ctx);
 	free(c);
@@ -609,28 +665,34 @@ static void sgx_pipe_delete_state(struct pipe_context *pc, void *state)
 static void *sgx_pipe_create_rast(struct pipe_context *pc,
 				  const struct pipe_rasterizer_state *in)
 {
-	struct sgx_rasterizer_state *r = calloc(1, sizeof(*r));
+	struct sgx_pipe_rast *r = calloc(1, sizeof(*r));
 
 	(void)pc;
 	if (!r)
 		return NULL;
+	/* Gallium's copy is kept as well as the translation: the draw module
+	 * is handed the state it was given, not the hardware's view of it. */
+	r->pipe = *in;
 	/* Gallium's cull_face is a bitmask of faces; the hardware has one
 	 * three-valued field, so culling both is not expressible and is
 	 * reported as culling the back rather than silently culling one. */
-	r->cull_face = (in->cull_face == PIPE_FACE_FRONT) ? 1u :
-		       (in->cull_face == PIPE_FACE_NONE) ? 0u : 2u;
-	r->front_ccw = in->front_ccw;
-	r->flatshade = in->flatshade;
+	r->hw.cull_face = (in->cull_face == PIPE_FACE_FRONT) ? 1u :
+			  (in->cull_face == PIPE_FACE_NONE) ? 0u : 2u;
+	r->hw.front_ccw = in->front_ccw;
+	r->hw.flatshade = in->flatshade;
 	return r;
 }
 
 static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_rast *r = state;
 
-	if (state)
-		sgx_bind_rasterizer(&c->ctx,
-				    (const struct sgx_rasterizer_state *)state);
+	/* Before the driver's own, as the draw module's note asks: it binds
+	 * its own rasterizer state and would undo this. */
+	draw_set_rasterizer_state(c->draw, r ? &r->pipe : NULL, state);
+	if (r)
+		sgx_bind_rasterizer(&c->ctx, &r->hw);
 }
 
 static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
@@ -646,7 +708,357 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	if (fb->nr_cbufs)
 		f.cbuf_format =
 			(uint32_t)sgx_format_of(fb->cbufs[0].format);
-	sgx_set_framebuffer(&c->ctx, &f);
+
+	util_copy_framebuffer_state(&c->fb, fb);
+	/* The hardware renders into the caller's colour buffer, so the object
+	 * behind it takes the target's address before the frame around it is
+	 * built. */
+	if (fb->nr_cbufs && fb->cbufs[0].texture) {
+		struct sgx_pipe_resource *r =
+			(struct sgx_pipe_resource *)fb->cbufs[0].texture;
+		int ret = sgx_use_target(&c->ctx, &r->r.bo);
+
+		if (ret) {
+			sgx_dbg("framebuffer: the colour buffer would not take "
+				"the target address: %d\n", ret);
+			return;
+		}
+	}
+	{
+		int ret = sgx_set_framebuffer(&c->ctx, &f);
+
+		sgx_dbg("framebuffer: %ux%u, %u colour buffer(s), depth %d: %d\n",
+			f.width, f.height, fb->nr_cbufs, f.has_zsbuf, ret);
+	}
+}
+
+/* pipe_context::clear. The frame clears as it begins - the clearing draws are
+ * part of it - so this is the colour they write rather than a separate pass.
+ * Depth and stencil are cleared by the same frame whenever depth is on, which
+ * is why only the colour is taken here. */
+static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
+			   uint32_t color_mask, uint8_t stencil_mask,
+			   const struct pipe_scissor_state *scissor,
+			   const union pipe_color_union *color,
+			   double depth, unsigned stencil)
+{
+	(void)color_mask; (void)stencil_mask;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	uint32_t packed;
+
+	(void)scissor; (void)depth; (void)stencil;
+	if (!(buffers & PIPE_CLEAR_COLOR) || !color)
+		return;
+	packed = (uint32_t)(CLAMP(color->f[3], 0.0f, 1.0f) * 255.0f + 0.5f) << 24 |
+		 (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
+		 (uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
+		 (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+	sgx_set_clear_color(&c->ctx, packed);
+}
+
+static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
+					 unsigned start, unsigned n,
+					 const struct pipe_viewport_state *vp)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (!n || !vp)
+		return;
+	c->viewport = vp[0];
+	draw_set_viewport_states(c->draw, start, n, vp);
+}
+
+/* State the hardware has no path for yet. Accepting it and doing nothing is
+ * wrong in a way that shows on screen; refusing it is wrong in a way that
+ * stops the driver being usable at all. These are the second kind: they are
+ * accepted, and what they would have changed is listed in the driver's
+ * README rather than left to be discovered. */
+static void *sgx_pipe_create_blend(struct pipe_context *pc,
+				   const struct pipe_blend_state *b)
+{
+	(void)pc;
+	return mem_dup(b, sizeof(*b));
+}
+
+static void sgx_pipe_bind_blend(struct pipe_context *pc, void *state)
+{
+	(void)pc; (void)state;
+}
+
+static void sgx_pipe_set_blend_color(struct pipe_context *pc,
+				     const struct pipe_blend_color *bc)
+{
+	(void)pc; (void)bc;
+}
+
+static void sgx_pipe_set_stencil_ref(struct pipe_context *pc,
+				     const struct pipe_stencil_ref ref)
+{
+	(void)pc; (void)ref;
+}
+
+static void sgx_pipe_set_sample_mask(struct pipe_context *pc, unsigned mask)
+{
+	(void)pc; (void)mask;
+}
+
+static void sgx_pipe_set_scissor_states(struct pipe_context *pc,
+					unsigned start, unsigned n,
+					const struct pipe_scissor_state *sc)
+{
+	(void)pc; (void)start; (void)n; (void)sc;
+}
+
+static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
+					 mesa_shader_stage stage, unsigned index,
+					 const struct pipe_constant_buffer *cb)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	const void *p = NULL;
+	unsigned size = 0;
+
+	if (cb) {
+		if (cb->user_buffer) {
+			p = cb->user_buffer;
+			size = cb->buffer_size;
+		} else if (cb->buffer) {
+			p = sgx_pipe_resource_cpu(pc, cb->buffer);
+			p = p ? (const char *)p + cb->buffer_offset : NULL;
+			size = cb->buffer_size;
+		}
+	}
+	/* The vertex stage's constants are the draw module's, since that is
+	 * what runs the program. The fragment stage's go into the secondary
+	 * attribute bank when the frame is built. */
+	draw_set_mapped_constant_buffer(c->draw, stage, index, p, size);
+}
+
+static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
+				       mesa_shader_stage stage,
+				       unsigned start, unsigned n,
+				       unsigned unbind,
+				       struct pipe_sampler_view **views)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned i;
+
+	if (stage != MESA_SHADER_FRAGMENT)
+		return;
+	for (i = 0; i < n; i++) {
+		struct pipe_sampler_view *pv = views ? views[i] : NULL;
+		struct sgx_sampler_view v;
+
+		if (!pv || !pv->texture) {
+			sgx_set_sampler_view(&c->ctx, start + i, NULL);
+			continue;
+		}
+		{
+			struct sgx_pipe_resource *r =
+				(struct sgx_pipe_resource *)pv->texture;
+
+			memset(&v, 0, sizeof(v));
+			v.gpu_va = (uint32_t)r->r.bo.gpu_va;
+			v.format = r->r.format;
+			v.width = r->r.width;
+			v.height = r->r.height;
+			v.stride = r->r.stride;
+			sgx_set_sampler_view(&c->ctx, start + i, &v);
+		}
+	}
+	for (i = 0; i < unbind; i++)
+		sgx_set_sampler_view(&c->ctx, start + n + i, NULL);
+}
+
+static struct pipe_sampler_view *
+sgx_pipe_create_sampler_view(struct pipe_context *pc,
+			     struct pipe_resource *texture,
+			     const struct pipe_sampler_view *templ)
+{
+	struct pipe_sampler_view *v = CALLOC_STRUCT(pipe_sampler_view);
+
+	(void)pc;
+	if (!v)
+		return NULL;
+	*v = *templ;
+	v->reference.count = 1;
+	v->texture = NULL;
+	pipe_resource_reference(&v->texture, texture);
+	v->context = pc;
+	return v;
+}
+
+static void sgx_pipe_sampler_view_destroy(struct pipe_context *pc,
+					  struct pipe_sampler_view *v)
+{
+	(void)pc;
+	pipe_resource_reference(&v->texture, NULL);
+	FREE(v);
+}
+
+static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
+					   const struct pipe_sampler_state *st)
+{
+	struct sgx_sampler_state *s = CALLOC_STRUCT(sgx_sampler_state);
+
+	(void)pc;
+	if (!s)
+		return NULL;
+	s->min_filter = st->min_img_filter == PIPE_TEX_FILTER_LINEAR ?
+			SGX_FILTER_LINEAR : SGX_FILTER_NEAREST;
+	s->mag_filter = st->mag_img_filter == PIPE_TEX_FILTER_LINEAR ?
+			SGX_FILTER_LINEAR : SGX_FILTER_NEAREST;
+	s->wrap_s = (enum sgx_wrap)st->wrap_s;
+	s->wrap_t = (enum sgx_wrap)st->wrap_t;
+	return s;
+}
+
+static void sgx_pipe_bind_sampler_states(struct pipe_context *pc,
+					 mesa_shader_stage stage,
+					 unsigned start, unsigned n,
+					 void **states)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned i;
+
+	if (stage != MESA_SHADER_FRAGMENT)
+		return;
+	for (i = 0; i < n; i++)
+		sgx_bind_sampler_state(&c->ctx, start + i,
+				       states ? states[i] : NULL);
+}
+
+/* --- transfers ---------------------------------------------------------- */
+
+static void *sgx_pipe_texture_map(struct pipe_context *pc,
+				  struct pipe_resource *pres, unsigned level,
+				  unsigned usage, const struct pipe_box *box,
+				  struct pipe_transfer **out)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	struct pipe_transfer *t;
+	void *p = NULL;
+
+	(void)level;
+	if (!r || sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+		return NULL;
+	t = CALLOC_STRUCT(pipe_transfer);
+	if (!t) {
+		sgx_resource_unmap(&r->r);
+		return NULL;
+	}
+	t->resource = NULL;
+	pipe_resource_reference(&t->resource, pres);
+	t->level = level;
+	t->usage = usage;
+	t->box = *box;
+	t->stride = r->r.stride ? r->r.stride : pres->width0;
+	t->layer_stride = t->stride * pres->height0;
+	*out = t;
+	return (char *)p + (size_t)box->y * t->stride +
+	       (size_t)box->x * (r->r.stride && pres->height0 ?
+				 r->r.stride / ((r->r.width + 31u) & ~31u) : 1);
+}
+
+static void sgx_pipe_texture_unmap(struct pipe_context *pc,
+				   struct pipe_transfer *t)
+{
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)t->resource;
+
+	(void)pc;
+	if (r)
+		sgx_resource_unmap(&r->r);
+	pipe_resource_reference(&t->resource, NULL);
+	FREE(t);
+}
+
+static void sgx_pipe_buffer_subdata(struct pipe_context *pc,
+				    struct pipe_resource *pres, unsigned usage,
+				    unsigned offset, unsigned size,
+				    const void *data)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	void *p = NULL;
+
+	(void)usage;
+	if (!r || sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+		return;
+	if ((uint64_t)offset + size <= r->r.size)
+		memcpy((char *)p + offset, data, size);
+	sgx_resource_unmap(&r->r);
+}
+
+static void sgx_pipe_texture_subdata(struct pipe_context *pc,
+				     struct pipe_resource *pres, unsigned level,
+				     unsigned usage, const struct pipe_box *box,
+				     const void *data, unsigned stride,
+				     uintptr_t layer_stride)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	unsigned bpp = sgx_format_bytes(r ? r->r.format : SGX_FMT_NONE);
+	void *p = NULL;
+	int y;
+
+	(void)level; (void)usage; (void)layer_stride;
+	if (!r || !bpp ||
+	    sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+		return;
+	for (y = 0; y < (int)box->depth * (int)box->height; y++)
+		memcpy((char *)p + (size_t)(box->y + y) * r->r.stride +
+		       (size_t)box->x * bpp,
+		       (const char *)data + (size_t)y * stride,
+		       (size_t)box->width * bpp);
+	sgx_resource_unmap(&r->r);
+}
+
+/* Called on every draw whether the state means anything to the hardware or
+ * not, so they exist to be called rather than to do anything. */
+static void sgx_pipe_set_polygon_stipple(struct pipe_context *pc,
+					 const struct pipe_poly_stipple *st)
+{
+	(void)pc; (void)st;
+}
+
+static void sgx_pipe_set_clip_state(struct pipe_context *pc,
+				    const struct pipe_clip_state *clip)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	draw_set_clip_state(c->draw, clip);
+}
+
+static void sgx_pipe_set_min_samples(struct pipe_context *pc, unsigned n)
+{
+	(void)pc; (void)n;
+}
+
+static void sgx_pipe_set_active_query_state(struct pipe_context *pc, bool on)
+{
+	(void)pc; (void)on;
+}
+
+static void sgx_pipe_flush_resource(struct pipe_context *pc,
+				    struct pipe_resource *r)
+{
+	(void)pc; (void)r;
+}
+
+static void sgx_pipe_set_debug_callback(struct pipe_context *pc,
+					const struct util_debug_callback *cb)
+{
+	(void)pc; (void)cb;
+}
+
+static void sgx_pipe_texture_barrier(struct pipe_context *pc, unsigned flags)
+{
+	(void)pc; (void)flags;
+}
+
+static void sgx_pipe_memory_barrier(struct pipe_context *pc, unsigned flags)
+{
+	(void)pc; (void)flags;
 }
 
 static void sgx_pipe_flush(struct pipe_context *pc,
@@ -655,9 +1067,15 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
 	(void)flags;
-	sgx_flush(&c->ctx);
+	if (c->ctx.draws) {
+		int ret = sgx_flush(&c->ctx);
+
+		sgx_dbg("flush: %u draw(s), %d\n", c->ctx.draws, ret);
+	} else {
+		sgx_dbg("flush: nothing to submit\n");
+	}
 	if (fence)
-		*fence = NULL;
+		*fence = (struct pipe_fence_handle *)&sgx_the_fence;
 }
 
 /* pipe_context::create_fs_state and ::create_vs_state.
@@ -668,6 +1086,10 @@ static void sgx_pipe_flush(struct pipe_context *pc,
  * was, and by draw time neither does anything else. */
 static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    const struct pipe_shader_state *st,
+				    int stage);
+
+static void *sgx_pipe_create_shader(struct pipe_context *pc,
+				    const struct pipe_shader_state *st,
 				    int stage)
 {
 	struct sgx_shader *sh;
@@ -675,11 +1097,39 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	unsigned n = 0;
 	int tstage = 0;
 
-	(void)pc;
-	/* NIR is not handled. A driver that quietly accepted it would compile
-	 * whatever the tokens pointer happened to hold. */
-	if (!st || st->type != PIPE_SHADER_IR_TGSI || !st->tokens)
+	sgx_dbg("create shader: stage %d, ir %d\n", stage, st ? (int)st->type : -1);
+	if (!st)
 		return NULL;
+	/* mesa/st hands drivers NIR now, so the tokens this compiler takes
+	 * come from nir_to_tgsi rather than from the state tracker. The tokens
+	 * are freed below: they exist only to be compiled. */
+	if (st->type == PIPE_SHADER_IR_NIR && st->ir.nir) {
+		struct pipe_shader_state conv = *st;
+		void *sh;
+
+		conv.type = PIPE_SHADER_IR_TGSI;
+		conv.tokens = nir_to_tgsi(st->ir.nir, pc->screen);
+		if (!conv.tokens) {
+			sgx_dbg("stage %d: nir_to_tgsi produced nothing\n", stage);
+			return NULL;
+		}
+		if (sgx_debug()) {
+			const uint32_t *t = (const uint32_t *)conv.tokens;
+			unsigned k, ntok = (t[0] & 0xffu) + ((t[0] >> 8) & 0xffffffu);
+
+			fprintf(stderr, "sgx: nir_to_tgsi produced %u tokens:\n", ntok);
+			for (k = 0; k < ntok && k < 64; k++)
+				fprintf(stderr, "  [%2u] %08x\n", k, t[k]);
+			tgsi_dump(conv.tokens, 0);
+		}
+		sh = sgx_pipe_create_shader(pc, &conv, stage);
+		FREE((void *)conv.tokens);
+		return sh;
+	}
+	if (st->type != PIPE_SHADER_IR_TGSI || !st->tokens) {
+		sgx_dbg("stage %d: shader is neither NIR nor TGSI\n", stage);
+		return NULL;
+	}
 
 	/* The length comes from the header, not from a guess. tgsi_header
 	 * carries HeaderSize in bits [7:0] and BodySize in [31:8], and the
@@ -692,11 +1142,21 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		unsigned body = (tok[0] >> 8) & 0xffffffu;
 		unsigned ntok = hdr + body;
 
-		if (!hdr || ntok < 2 || ntok > 65536)
+		if (!hdr || ntok < 2 || ntok > 65536) {
+			sgx_dbg("stage %d: a %u token header is not one\n",
+				stage, ntok);
 			return NULL;
-		if (tgsi_parse_tokens(tok, ntok, insns, 256, &n, &tstage) !=
-		    TGSI_PARSE_OK)
-			return NULL;
+		}
+		{
+			int pr = tgsi_parse_tokens(tok, ntok, insns, 256, &n,
+						  &tstage);
+
+			if (pr != TGSI_PARSE_OK) {
+				sgx_dbg("stage %d: %u tokens did not parse: %s\n",
+					stage, ntok, tgsi_parse_status_name(pr));
+				return NULL;
+			}
+		}
 	}
 
 	sh = calloc(1, sizeof(*sh));
@@ -704,9 +1164,13 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		return NULL;
 	if (sgx_shader_from_tgsi(sh, stage, insns, n, NULL, 0, NULL, 0) !=
 	    SGX_SHADER_OK) {
+		sgx_dbg("stage %d: %u TGSI instructions did not compile\n",
+			stage, n);
 		free(sh);
 		return NULL;
 	}
+	sgx_dbg("stage %d: %u TGSI in, %u USSE out, %u temps\n", stage, n,
+		sh->ninsns, sh->ntemps);
 	return sh;
 }
 
@@ -716,16 +1180,22 @@ static void *sgx_pipe_create_fs(struct pipe_context *pc,
 	return sgx_pipe_create_shader(pc, st, UIR_STAGE_FRAGMENT);
 }
 
+/* The vertex shader is the draw module's: it is what executes it. The
+ * hardware still runs the frame's pass-through program, which is what the
+ * draw module's output is shaped for. */
 static void *sgx_pipe_create_vs(struct pipe_context *pc,
 				const struct pipe_shader_state *st)
 {
-	return sgx_pipe_create_shader(pc, st, UIR_STAGE_VERTEX);
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	return draw_create_vertex_shader(c->draw, st);
 }
 
 static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
+	sgx_dbg("bind fs: %s\n", state ? "a compiled program" : "none");
 	sgx_bind_fs(&c->ctx, (const struct sgx_shader *)state);
 }
 
@@ -733,7 +1203,21 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
-	sgx_bind_vs(&c->ctx, (const struct sgx_shader *)state);
+	c->vs = state;
+	sgx_dbg("bind vs: %s\n", state ? "the caller's, for the draw module" : "none");
+	draw_bind_vertex_shader(c->draw, state);
+	/* The hardware's own vertex program is the frame's pass-through, and
+	 * the context refuses a draw without one bound. It is the same program
+	 * whatever the caller's shader is, because the caller's runs in the
+	 * draw module. */
+	sgx_bind_vs(&c->ctx, sgx_passthrough_vs());
+}
+
+static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	draw_delete_vertex_shader(c->draw, state);
 }
 
 /* pipe_context::set_vertex_buffers and the vertex element state.
@@ -752,40 +1236,21 @@ static unsigned sgx_pipe_float_comps(uint8_t f)
 	return 0;
 }
 
-struct sgx_pipe_velems {
-	struct sgx_vertex_element el[SGX_MAX_VERTEX_ELEMENTS];
-	unsigned n;
-};
-
+/* The vertex elements and buffers go to the draw module, which is what reads
+ * them: it runs the vertex shader, and the hardware never sees the caller's
+ * layout at all. */
 static void *sgx_pipe_create_velems(struct pipe_context *pc, unsigned n,
 				    const struct pipe_vertex_element *el)
 {
-	static const unsigned slot_of[3] = { 0, 4, 8 };
 	struct sgx_pipe_velems *v;
-	unsigned i;
 
 	(void)pc;
-	if (!el || n > SGX_MAX_VERTEX_ELEMENTS)
+	if (!el || n > PIPE_MAX_ATTRIBS)
 		return NULL;
 	v = calloc(1, sizeof(*v));
 	if (!v)
 		return NULL;
-	for (i = 0; i < n; i++) {
-		unsigned ncomp = sgx_pipe_float_comps(el[i].src_format);
-
-		/* Anything that is not plain 32-bit floats would need a
-		 * conversion this does not do, and drawing it as if it were
-		 * floats would be worse than refusing it. */
-		if (!ncomp) {
-			free(v);
-			return NULL;
-		}
-		v->el[i].src_offset = el[i].src_offset;
-		v->el[i].vb_index = el[i].vertex_buffer_index;
-		v->el[i].ncomp = ncomp;
-		v->el[i].stride = el[i].src_stride;
-		v->el[i].slot = slot_of[i < 3 ? i : 2];
-	}
+	memcpy(v->el, el, n * sizeof(*el));
 	v->n = n;
 	return v;
 }
@@ -795,10 +1260,7 @@ static void sgx_pipe_bind_velems(struct pipe_context *pc, void *state)
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_velems *v = state;
 
-	if (!v)
-		sgx_set_vertex_elements(&c->ctx, NULL, 0);
-	else
-		sgx_set_vertex_elements(&c->ctx, v->el, v->n);
+	draw_set_vertex_elements(c->draw, v ? v->n : 0, v ? v->el : NULL);
 }
 
 static void sgx_pipe_delete_velems(struct pipe_context *pc, void *state)
@@ -811,32 +1273,30 @@ static void sgx_pipe_set_vertex_buffers(struct pipe_context *pc, unsigned n,
 					const struct pipe_vertex_buffer *vb)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
-	struct sgx_vertex_buffer out[SGX_MAX_VERTEX_ELEMENTS];
 	unsigned i;
 
-	memset(out, 0, sizeof out);
-	if (!vb || n > SGX_MAX_VERTEX_ELEMENTS) {
-		sgx_set_vertex_buffers(&c->ctx, NULL, 0);
+	if (n > PIPE_MAX_ATTRIBS)
 		return;
-	}
-	for (i = 0; i < n; i++) {
-		struct sgx_resource *r = (struct sgx_resource *)vb[i].buffer.resource;
-		void *p = NULL;
+	for (i = 0; i < PIPE_MAX_ATTRIBS; i++)
+		c->vb[i] = (i < n && vb) ? vb[i] :
+			   (struct pipe_vertex_buffer){ 0 };
+	c->nvb = n;
+	draw_set_vertex_buffers(c->draw, n, vb);
+}
 
-		if (vb[i].is_user_buffer) {
-			out[i].data = vb[i].buffer.user;
-			out[i].size = (uint64_t)-1;
-		} else if (r && sgx_resource_map(r, c->ctx.ws, &p) ==
-			   SGX_RESOURCE_OK) {
-			out[i].data = p;
-			out[i].size = r->bo.size;
-		}
-		out[i].offset = vb[i].buffer_offset;
-		/* Mesa moved the stride into the element state; it is the same
-		 * value for every element that names this buffer. */
-		out[i].stride = 0;
-	}
-	sgx_set_vertex_buffers(&c->ctx, out, n);
+/* The draw module reads vertices and indices with the CPU, so a resource has
+ * to be mapped for it. The mapping is left in place: a resource is mapped once
+ * and drawn from many times, and the winsys counts the nesting. */
+static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
+					 struct pipe_resource *pres)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	void *p = NULL;
+
+	if (!r || sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+		return NULL;
+	return p;
 }
 
 /* pipe_context::draw_vbo. Gallium batches several draws into one call, and
@@ -851,16 +1311,36 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	unsigned i;
 
-	(void)drawid_offset;
-	/* Indirect draws read their parameters from a buffer, which needs a
-	 * hardware path this part does not have. Dropping the call is the only
-	 * option, and it is better than drawing something else. */
-	if (indirect || !info || !draws)
-		return;
+	/* The vertex data has to be where the draw module can read it, which
+	 * is the CPU: it runs the vertex shader. */
+	for (i = 0; i < c->nvb; i++) {
+		const struct pipe_vertex_buffer *vb = &c->vb[i];
+		const void *p = NULL;
 
-	for (i = 0; i < num_draws; i++)
-		if (draws[i].count)
-			sgx_draw(&c->ctx, draws[i].count);
+		if (vb->is_user_buffer)
+			p = vb->buffer.user;
+		else if (vb->buffer.resource)
+			p = sgx_pipe_resource_cpu(pc, vb->buffer.resource);
+		draw_set_mapped_vertex_buffer(c->draw, i, p,
+					      p ? ~(size_t)0 : 0);
+	}
+	if (info->index_size) {
+		const void *p = info->has_user_indices ? info->index.user :
+			sgx_pipe_resource_cpu(pc, info->index.resource);
+
+		draw_set_indexes(c->draw, p, info->index_size, ~0u);
+	}
+
+	/* An indirect draw takes its count from a buffer the hardware would
+	 * have to read. Dropping it is better than drawing something else. */
+	if (indirect) {
+		sgx_dbg("draw_vbo: an indirect draw has no path here\n");
+		return;
+	}
+	sgx_dbg("draw_vbo: mode %u, %u range(s), %u instance(s), %u buffer(s)\n",
+		info->mode, num_draws, info->instance_count, c->nvb);
+	draw_vbo(c->draw, info, drawid_offset, indirect, draws, num_draws, 0);
+	draw_flush(c->draw);
 }
 
 /* pipe_context::buffer_map and ::texture_map. */
@@ -911,7 +1391,37 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	if (!c)
 		return NULL;
 	c->base.screen = screen;
+	c->base.priv = priv;
 	sgx_context_init(&c->ctx, s->ws);
+
+	c->draw = draw_create(&c->base);
+	if (!c->draw) {
+		free(c);
+		return NULL;
+	}
+	c->vbuf = sgx_vbuf_create(&c->ctx, c->draw);
+	if (!c->vbuf) {
+		draw_destroy(c->draw);
+		free(c);
+		return NULL;
+	}
+	{
+		struct draw_stage *stage = draw_vbuf_stage(c->draw, c->vbuf);
+
+		if (!stage) {
+			c->vbuf->destroy(c->vbuf);
+			draw_destroy(c->draw);
+			free(c);
+			return NULL;
+		}
+		draw_set_rasterize_stage(c->draw, stage);
+		/* The stage and the backend are set separately; the fast path
+		 * that bypasses the pipeline goes straight to the backend. */
+		draw_set_render(c->draw, c->vbuf);
+	}
+
+	c->base.stream_uploader = u_upload_create_default(&c->base);
+	c->base.const_uploader = c->base.stream_uploader;
 
 	c->base.create_depth_stencil_alpha_state = sgx_pipe_create_dsa;
 	c->base.bind_depth_stencil_alpha_state = sgx_pipe_bind_dsa;
@@ -924,7 +1434,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.delete_fs_state = sgx_pipe_delete_state;
 	c->base.create_vs_state = sgx_pipe_create_vs;
 	c->base.bind_vs_state = sgx_pipe_bind_vs;
-	c->base.delete_vs_state = sgx_pipe_delete_state;
+	c->base.delete_vs_state = sgx_pipe_delete_vs;
 	c->base.draw_vbo = sgx_pipe_draw_vbo;
 	c->base.create_vertex_elements_state = sgx_pipe_create_velems;
 	c->base.bind_vertex_elements_state = sgx_pipe_bind_velems;
@@ -935,6 +1445,34 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.buffer_unmap = sgx_pipe_buffer_unmap;
 	c->base.flush = sgx_pipe_flush;
 	c->base.destroy = sgx_pipe_context_destroy;
+	c->base.clear = sgx_pipe_clear;
+	c->base.set_viewport_states = sgx_pipe_set_viewport_states;
+	c->base.set_scissor_states = sgx_pipe_set_scissor_states;
+	c->base.create_blend_state = sgx_pipe_create_blend;
+	c->base.bind_blend_state = sgx_pipe_bind_blend;
+	c->base.delete_blend_state = sgx_pipe_delete_state;
+	c->base.set_blend_color = sgx_pipe_set_blend_color;
+	c->base.set_stencil_ref = sgx_pipe_set_stencil_ref;
+	c->base.set_sample_mask = sgx_pipe_set_sample_mask;
+	c->base.set_constant_buffer = sgx_pipe_set_constant_buffer;
+	c->base.set_sampler_views = sgx_pipe_set_sampler_views;
+	c->base.create_sampler_view = sgx_pipe_create_sampler_view;
+	c->base.sampler_view_destroy = sgx_pipe_sampler_view_destroy;
+	c->base.create_sampler_state = sgx_pipe_create_sampler_state;
+	c->base.bind_sampler_states = sgx_pipe_bind_sampler_states;
+	c->base.delete_sampler_state = sgx_pipe_delete_state;
+	c->base.texture_map = sgx_pipe_texture_map;
+	c->base.texture_unmap = sgx_pipe_texture_unmap;
+	c->base.buffer_subdata = sgx_pipe_buffer_subdata;
+	c->base.texture_subdata = sgx_pipe_texture_subdata;
+	c->base.texture_barrier = sgx_pipe_texture_barrier;
+	c->base.memory_barrier = sgx_pipe_memory_barrier;
+	c->base.set_polygon_stipple = sgx_pipe_set_polygon_stipple;
+	c->base.set_clip_state = sgx_pipe_set_clip_state;
+	c->base.set_min_samples = sgx_pipe_set_min_samples;
+	c->base.set_active_query_state = sgx_pipe_set_active_query_state;
+	c->base.flush_resource = sgx_pipe_flush_resource;
+	c->base.set_debug_callback = sgx_pipe_set_debug_callback;
 	return &c->base;
 }
 
@@ -945,6 +1483,16 @@ struct sgx_context *sgx_pipe_inner(struct pipe_context *pc);
 struct sgx_context *sgx_pipe_inner(struct pipe_context *pc)
 {
 	return &((struct sgx_pipe_context *)pc)->ctx;
+}
+
+/* Exposed for the test: the hardware half of a rasterizer state object, which
+ * now carries Gallium's copy as well because the draw module is handed the
+ * state it was given. */
+const struct sgx_rasterizer_state *sgx_pipe_rast_hw(const void *state);
+
+const struct sgx_rasterizer_state *sgx_pipe_rast_hw(const void *state)
+{
+	return &((const struct sgx_pipe_rast *)state)->hw;
 }
 
 /* Exposed for the test: the conversions, which are where this file can be

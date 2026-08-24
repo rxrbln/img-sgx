@@ -62,6 +62,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	ctx->ws = ws;
 	ctx->isp_dirty = 1;
 	ctx->max_prims = SGX_DPM_DEFAULT_MAX_PRIMS;
+	ctx->clear_color = XPSB_CLEAR_DEFAULT;
 	return 0;
 }
 
@@ -142,7 +143,7 @@ static int ctx_build_frame(struct sgx_context *ctx)
 
 	xpsb_gen_heap(heap, (int)ctx->fb.width, (int)ctx->fb.height,
 		      ctx->stride, 1);
-	xpsb_gen_usse(use, XPSB_CLEAR_DEFAULT);
+	xpsb_gen_usse(use, ctx->clear_color);
 	xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
 			       (int)ctx->fb.width, (int)ctx->fb.height, 0);
 	ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v, 0, 1);
@@ -244,7 +245,7 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
 	if (ret)
 		return ret;
-	if (!ctx->target_is_scanout) {
+	if (!ctx->target_is_scanout && !ctx->target_bo) {
 		ret = ctx_alloc(ctx, SGX_CTX_BO_TARGET, target_size);
 		if (ret)
 			return ret;
@@ -295,6 +296,19 @@ static void ctx_update_sa(struct sgx_context *ctx)
 	unsigned f = ctx->fs ? ctx->fs->nsecattr : 0;
 
 	ctx->sa_dwords = v > f ? v : f;
+}
+
+const struct sgx_shader *sgx_passthrough_vs(void)
+{
+	/* Nothing of it is uploaded - the frame carries the program already -
+	 * so it is the empty shader of the right stage, which is what says
+	 * "the frame's own". */
+	static const struct sgx_shader vs = {
+		.stage = UIR_STAGE_VERTEX,
+		.compiled = 1,
+	};
+
+	return &vs;
 }
 
 int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs)
@@ -392,6 +406,47 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	return 0;
 }
 
+int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
+{
+	int ret;
+
+	if (!ctx || !bo)
+		return -EINVAL;
+	if (ctx->target_bo == bo)
+		return 0;
+	/* Whatever holds the target address gives it up first: the context's
+	 * own allocation, or the object bound last time. */
+	if (ctx->bound[SGX_CTX_BO_TARGET]) {
+		sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET]);
+		ctx->bound[SGX_CTX_BO_TARGET] = 0;
+	} else if (ctx->target_bo) {
+		sgx_bo_unbind(ctx->ws, ctx->target_bo);
+	}
+	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
+			     sgx_ctx_va[SGX_CTX_BO_TARGET]);
+	if (ret)
+		return ret;
+	ctx->target_bo = bo;
+	ctx->target_is_scanout = 0;
+	/* The relocations read the target's address out of the frame's own
+	 * object, so it carries the caller's. */
+	ctx->bo[SGX_CTX_BO_TARGET] = *bo;
+	return 0;
+}
+
+int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
+{
+	if (!ctx)
+		return -EINVAL;
+	packed &= 0x1fffffu;
+	if (ctx->clear_color == packed)
+		return 0;
+	ctx->clear_color = packed;
+	/* The colour is an immediate inside the frame's USSE programs, so the
+	 * frame has to be built again to carry it. */
+	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
+}
+
 int sgx_use_scanout(struct sgx_context *ctx)
 {
 	struct sgx_scanout so;
@@ -474,7 +529,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	char *b = ctx->bo[SGX_CTX_BO_VTX].map;
 	float *out;
 	uint16_t *idx;
-	unsigned k, e;
+	unsigned k, e, base;
 
 	if (!ctx->nve || !ctx->nvb)
 		return 0;		/* keep the built-in triangle */
@@ -482,11 +537,18 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		return -EINVAL;
 	if (count > XPSB_MAX_VTX)
 		return -ENOSPC;
-	if ((size_t)XPSB_IDX_OFF + (size_t)count * 2 > ctx->bo[SGX_CTX_BO_VTX].size)
+	if ((size_t)XPSB_IDX_OFF +
+	    ((size_t)ctx->vtx_uploaded + count) * 2 > ctx->bo[SGX_CTX_BO_VTX].size)
 		return -ENOSPC;
 
-	out = (float *)(b + XPSB_VTX_OFF);
-	idx = (uint16_t *)(b + XPSB_IDX_OFF);
+	/* Draws accumulate into one frame: the state tracker issues several
+	 * per frame and each is appended, because a flush is a whole frame -
+	 * clear included - so one per draw would clear away the last. */
+	base = ctx->vtx_uploaded;
+	if (base + count > XPSB_MAX_VTX)
+		return -ENOSPC;
+	out = (float *)(b + XPSB_VTX_OFF) + (size_t)base * SGX_VTX_FLOATS;
+	idx = (uint16_t *)(b + XPSB_IDX_OFF) + base;
 
 	for (k = 0; k < count; k++) {
 		float *o = out + (size_t)k * SGX_VTX_FLOATS;
@@ -515,12 +577,12 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			for (i = 0; i < v->ncomp; i++)
 				memcpy(&o[v->slot + i], p + i * 4, 4);
 		}
-		idx[k] = (uint16_t)k;
+		idx[k] = (uint16_t)(base + k);
 	}
 
-	ctx->nidx = count;
-	ctx->vtx_uploaded = count;
-	*(uint32_t *)(b + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | count;
+	ctx->vtx_uploaded = base + count;
+	ctx->nidx = ctx->vtx_uploaded;
+	*(uint32_t *)(b + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | ctx->nidx;
 	return 0;
 }
 
@@ -822,6 +884,7 @@ int sgx_flush(struct sgx_context *ctx)
 
 	ctx->last_fence = fence;
 	ctx->draws = 0;
+	ctx->vtx_uploaded = 0;	/* the next frame starts its own vertices */
 	ctx->flushes++;
 	return 0;
 }

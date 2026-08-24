@@ -106,7 +106,15 @@ enum tgsi_parse_status tgsi_parse_tokens(const uint32_t *tokens, unsigned ntok,
 			unsigned k, at = i + 1;
 			struct tgsi_insn *o;
 
-			if (!nrtok || i + nrtok > ntok)
+			/* An instruction's NrTokens counts the tokens that
+			 * follow it, not itself: tgsi_default_instruction()
+			 * starts it at zero and instruction_grow() raises it
+			 * once per token added. So END, which has none, has a
+			 * count of zero and is not truncated. A declaration
+			 * and an immediate are the other way round - Mesa's
+			 * own parser reads their data as NrTokens - 1 - which
+			 * is why they are stepped over differently below. */
+			if (i + 1 + nrtok > ntok)
 				return TGSI_PARSE_TRUNCATED;
 			if (n >= cap)
 				return TGSI_PARSE_TOO_MANY;
@@ -119,7 +127,7 @@ enum tgsi_parse_status tgsi_parse_tokens(const uint32_t *tokens, unsigned ntok,
 				at++;
 			if (ndst > 1 || nsrc > 4)
 				return TGSI_PARSE_BAD_TOKEN;
-			if (at + ndst + nsrc > i + nrtok)
+			if (at + ndst + nsrc > i + 1 + nrtok)
 				return TGSI_PARSE_TRUNCATED;
 
 			o = &out[n];
@@ -160,7 +168,7 @@ enum tgsi_parse_status tgsi_parse_tokens(const uint32_t *tokens, unsigned ntok,
 			}
 			o->nsrc = nsrc;
 			n++;
-			i += nrtok;
+			i += 1 + nrtok;
 			continue;
 		}
 
