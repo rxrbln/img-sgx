@@ -76,11 +76,11 @@
 #define SGX_DPM_PT_ENTRY_BYTES	32u
 #define SGX_DPM_PT_REGION_MASK	0x0fffffffull
 
-static u64 sgx_dpm_pt_bytes(u64 param_va, u32 pages)
+static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 {
 	u64 first = (param_va & SGX_DPM_PT_REGION_MASK) >> 12;
 
-	return PAGE_ALIGN((first + pages) * SGX_DPM_PT_ENTRY_BYTES);
+	return PAGE_ALIGN((first + mapped_pages) * SGX_DPM_PT_ENTRY_BYTES);
 }
 
 /* The DPM's page table is indexed by the heap page's index inside its 256 MiB
@@ -256,6 +256,11 @@ static __maybe_unused void sgx_kick_env_init(struct sgx_kick_env *e, struct sgx_
 	e->now_us = sgx_reg_now;
 	e->use_ctrl = use_ctrl;
 }
+
+/* Unnamed: the page index the DPM is handing out. It is what says how close
+ * the heap is to the end of its range. */
+#define SGX_R_DPM_ALLOC_PTR	0x0700
+#define SGX_DPM_WRAP_MARGIN	128u
 
 /* The SGX state is a member of gma500's private data. One device, one driver,
  * so this is a lookup and not a container_of on a drm_device this code owns. */
@@ -1058,9 +1063,14 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			ret = -ENOSPC;
 			goto out;
 		}
+		/* Sized from the heap that is mapped, not from the page count
+		 * the DPM is told about. The table is indexed by page index
+		 * and the DPM reaches past its own limit at the wrap; a table
+		 * that stops at the limit is read off the end there, and the
+		 * index it comes back with is nowhere. sgxtri sizes it from
+		 * ta_mem_cap for the same reason. */
 		ret = sgx_scene_ensure(dev, sf, scene_size, param_va,
-				       sgx_dpm_pages(cookie[1],
-						     (u32)(param_sz >> 12)));
+				       (u32)(param_sz >> 12));
 	}
 	if (ret)
 		goto out;
@@ -1079,6 +1089,28 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * wreckage. */
 	sgx->dpm_dirty = true;
 	sgx->frames++;
+
+	if (sgx->frames == 3) {
+		static const struct { u32 off; const char *name; } r[] = {
+			{ 0x0480, "DPM_STATE" }, { 0x0630, "DPM_ALLOC_MODE" },
+			{ 0x063c, "DPM_CONTEXT" }, { 0x0658, "DPM_PARTIAL" },
+			{ 0x065c, "DPM_ZLS_ENABLE" }, { 0x062c, "DPM_PAGE_TABLE" },
+			{ 0x0634, "DPM_STATE_TABLE" }, { 0x069c, "DPM_MODE" },
+			{ 0x0408, "3D_PARAM_BASE" }, { 0x0404, "3D_STATUS" },
+			{ 0x0414, "ISP_CTRL" }, { 0x0220, "TA_PARAM_BASE" },
+			{ 0x0234, "TA_ZLS_BASE" }, { 0x024c, "TA_CTRL2" },
+			{ 0x0274, "TA_STATE" }, { 0x0618, "DPM_TA_BASE" },
+			{ 0x061c, "DPM_TA_SPAN" }, { 0x0648, "DPM_TA_TAIL_2" },
+			{ 0x0668, "DPM_TA_TAIL" }, { 0x0638, "DPM_TA_GLOBAL" },
+			{ 0x0620, "DPM_TA_LOCAL_A" }, { 0x0624, "DPM_TA_LOCAL_B" },
+			{ 0x0628, "DPM_TA_LOCAL_C" },
+		};
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(r); i++)
+			drm_info(dev, "REG %-16s 0x%08x\n", r[i].name,
+				 readl(sgx->regs + r[i].off));
+	}
 	/* A frame that stalls is recovered and tried again. The core comes back
 	 * from sgx_stall_recover() in the state a fresh one is in, so a retry
 	 * is a first attempt rather than a second one on damaged hardware, and
@@ -1137,7 +1169,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				 sf->dpm_cookie[6], cookie[1]);
 		}
 		ret = sgx_ta_mem_load(&sgx->scene.k, (u32)pt_va, (u32)param_va,
-				      SGX_H_MEM_FLAG_TA | SGX_H_MEM_FLAG_RASTER |
+				      SGX_H_MEM_FLAG_TA |
+				      SGX_H_MEM_FLAG_RASTER |
+				      SGX_H_MEM_FLAG_HOSTA |
+				      SGX_H_MEM_FLAG_HOSTD |
 				      SGX_H_MEM_FLAG_INIT, sf->dpm_cookie);
 		if (ret) {
 			drm_err(dev, "the DPM did not take the heap\n");

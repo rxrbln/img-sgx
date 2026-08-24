@@ -114,11 +114,20 @@ static inline int sgx_fire_raster(struct sgx_scene_env *sc,
 static inline int sgx_wait_event(const struct sgx_kick_env *e,
 				 unsigned int ev, unsigned int timeout_us)
 {
+	unsigned int st;
 	int ret = sgx_poll_reg(e, SGX_K_EVENT_STATUS, ev, ev, timeout_us);
 
 	if (ret)
 		return ret;
-	e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR, ev);
+	/* Acknowledge the out-of-memory bits raised in the same status word,
+	 * not only the event waited for. They are sticky: left set, every
+	 * later wait sees them, and the DPM does not carry on recycling
+	 * parameter memory - the page index walks off the end of the heap
+	 * instead of coming back round. The kernel's own handler drops them
+	 * the same way, because the task they belong to has already been
+	 * dispatched by the time they are read. */
+	st = e->rd(e->priv, SGX_K_EVENT_STATUS);
+	e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR, ev | (st & SGX_F_EV_OOM_MASK));
 	return 0;
 }
 
