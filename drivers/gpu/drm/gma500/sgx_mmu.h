@@ -1,0 +1,75 @@
+/* The SGX MMU: turning a binding into page table entries.
+ *
+ * VM_BIND used to record a binding in an rb-tree and stop there, which is
+ * bookkeeping - the hardware knew nothing about it, so a submit would fire the
+ * tiler at addresses that translate to nothing. This is the part that makes a
+ * binding real.
+ *
+ * Two levels, 1024 entries each, 4 KiB pages, exactly as psb_mmu.c does it and
+ * as tools/baremetal/sgxtri.c reimplements it - that implementation renders
+ * frames on this hardware, so the encodings here are transcribed from it
+ * rather than derived again.
+ *
+ * Invalid entries are zero. psb_mmu_alloc_pd() calls that trapping page
+ * faults: a stray access lands in BIF_FAULT with an address, instead of
+ * silently reading whatever page a non-zero invalid entry happened to name.
+ *
+ * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+#ifndef _SGX_MMU_H_
+#define _SGX_MMU_H_
+
+#include <linux/types.h>
+
+#define SGX_MMU_PDES		1024
+#define SGX_MMU_PTES		1024
+#define SGX_PTE_SHIFT		12
+#define SGX_PDE_SHIFT		22
+
+#define SGX_PTE_VALID		0x0001u
+#define SGX_PTE_WO		0x0002u
+#define SGX_PTE_RO		0x0004u
+#define SGX_PTE_CACHED		0x0008u
+
+/* The BIF registers that point the hardware at a directory and flush it. */
+#define SGX_CR_BIF_CTRL			0x0c00
+#define SGX_CB_CTRL_INVALDC		(1u << 3)
+#define SGX_CR_BIF_INT_STAT		0x0c04
+#define SGX_CR_BIF_FAULT		0x0c08
+#define SGX_CR_BIF_DIR_LIST_BASE0	0x0c84
+
+/* One address space. Per file, because the address space is. */
+struct sgx_mmu {
+	u32 *pd;			/* the page directory page */
+	unsigned long pd_phys;
+	u32 *pt[SGX_MMU_PDES];		/* page tables, allocated on demand */
+};
+
+/* psb_mmu.c:210-222. The type argument uses the PSB_MMU_*_MEMORY encoding,
+ * which is deliberately not the same as the entry bits. */
+static inline u32 sgx_mmu_pte(u32 pfn, int type)
+{
+	u32 mask = SGX_PTE_VALID;
+
+	if (type & 0x1)
+		mask |= SGX_PTE_CACHED;
+	if (type & 0x2)
+		mask |= SGX_PTE_RO;
+	if (type & 0x4)
+		mask |= SGX_PTE_WO;
+	return (pfn << SGX_PTE_SHIFT) | mask;
+}
+
+static inline unsigned sgx_mmu_pde_of(u64 va)
+{
+	return (unsigned)(va >> SGX_PDE_SHIFT) & (SGX_MMU_PDES - 1);
+}
+
+static inline unsigned sgx_mmu_pte_of(u64 va)
+{
+	return (unsigned)(va >> SGX_PTE_SHIFT) & (SGX_MMU_PTES - 1);
+}
+
+#endif
