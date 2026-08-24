@@ -37,8 +37,17 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 
 void sgx_context_fini(struct sgx_context *ctx)
 {
-	if (ctx)
-		memset(ctx, 0, sizeof(*ctx));
+	unsigned i;
+
+	if (!ctx)
+		return;
+	/* The context owns its four objects, so it releases them. Zeroing the
+	 * struct without this leaves them bound in the kernel for the lifetime
+	 * of the file descriptor. */
+	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
+		if (ctx->bound[i])
+			sgx_bo_free(ctx->ws, &ctx->bo[i]);
+	memset(ctx, 0, sizeof(*ctx));
 }
 
 static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,

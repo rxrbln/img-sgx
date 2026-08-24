@@ -126,6 +126,34 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 	return 0;
 }
 
+void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
+{
+	struct drm_gem_close c;
+
+	if (!ws || !bo || !bo->handle)
+		return;
+
+	if (bo->gpu_va) {
+		struct drm_sgx_vm_bind a;
+
+		memset(&a, 0, sizeof a);
+		a.handle = bo->handle;
+		a.flags = SGX_BIND_UNBIND;
+		a.gpu_va = bo->gpu_va;
+		a.size = bo->size;
+		a.window = bo->window;
+		/* Unbind first: the kernel holds a reference for the binding,
+		 * so closing the handle without it leaks the object rather
+		 * than freeing it. */
+		(void)ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
+	}
+
+	memset(&c, 0, sizeof c);
+	c.handle = bo->handle;
+	(void)ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_GEM_CLOSE, &c);
+	memset(bo, 0, sizeof(*bo));
+}
+
 int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 	       const uint32_t *raster, uint32_t raster_dwords,
 	       struct sgx_bo *const *bos, uint32_t nbo,

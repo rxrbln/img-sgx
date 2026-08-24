@@ -109,9 +109,13 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 
 void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
 {
-	(void)ws;
 	if (!r)
 		return;
+	/* Unbind and close, rather than just forgetting the struct. Forgetting
+	 * it leaks the object in the kernel, where the binding holds a
+	 * reference that nothing else will ever drop. */
+	if (r->bound)
+		sgx_bo_free(ws, &r->bo);
 	memset(r, 0, sizeof(*r));
 }
 

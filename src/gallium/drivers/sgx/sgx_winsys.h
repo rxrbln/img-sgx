@@ -62,3 +62,13 @@ uint64_t sgx_window_size(uint32_t window);
  * inject, done for real. Kept separate from sgx_winsys_create() so the tests
  * can supply their own without this file ever opening anything. */
 struct sgx_winsys *sgx_winsys_create_drm(int fd);
+
+/* Release a buffer object: unbind it if it is bound, then close the handle.
+ *
+ * Note what this does *not* do. The address allocator is a bump allocator, so
+ * freeing an object does not return its address range - a workload that
+ * creates and destroys objects in a loop will exhaust a window even though
+ * nothing is bound. That is a real limitation and it is written down rather
+ * than left to be discovered; a free list is the fix when something needs it.
+ */
+void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo);
