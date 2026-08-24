@@ -155,6 +155,45 @@ the eleven-float record the tiler reads. `sgx_pipe_vbuf.c` describes that record
 to the draw module, takes the vertices back, and expands strips and fans on the
 way, since the frame draws one triangle list.
 
+## Textures
+
+A caller's texture is sampled by a caller's GLSL, and at 64x64 the result is
+byte-identical to softpipe rendering the same program on the same machine.
+
+The texel is **delivered, not sampled**: this frame's texture unit samples per
+fragment and hands the result over as a primary attribute - `pa0` is the
+iterated colour and `pa[1 + u]` is unit *u*'s texel. A `TEX` therefore compiles
+to a read of that register, and the coordinate is the iterated one, out of the
+vertex record's coordinate slot. A computed coordinate has no path and is
+refused rather than sampled somewhere else.
+
+### The size is not in the descriptor
+
+`xpsb_tex_state_mode()` builds a word whose bits [23:12] and [11:0] are
+transcribed as width - 1 and height - 1. **They are inert.** Rendering a 64x64
+texture three times, with the descriptor claiming 16, 32 and 64, produces
+byte-identical frames.
+
+What the sampler actually uses is 64x64 - the size the captured frame's texture
+had - whatever the driver asks for, so a texture of another size is sampled
+over a sub-rectangle of itself. Measured, against a full quad of 13456 pixels:
+
+| texture | pixels covered |
+| --- | --- |
+| 16x16 | 435 |
+| 32x32 | 1682 |
+| 64x64 | 13456 |
+
+Halving the coordinates a 32x32 texture is sampled with doubles the covered
+extent in each axis, as it should, but only reaches half the quad - so the row
+pitch is coming from the same fixed 64 as the extent.
+
+The size and the pitch are therefore carried somewhere other than the word the
+generator places at heap `0x34c`. The DOUTI control word - a constant from a
+table in `xpsb_frame.c`, `0x0fc0aa00` for one unit - and the DOUTT payload are
+where to look, and sweeping them on hardware is the next step. Until then a
+texture is correct at 64x64 and wrong at any other size.
+
 ## What is still fixed
 
 - **The target's channel order.** The frame does not program the pixel-format
