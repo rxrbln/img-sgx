@@ -26,6 +26,11 @@
 #define SGX_BIND_VERTEX_BUFFER	(1u << 2)
 #define SGX_BIND_INDEX_BUFFER	(1u << 3)
 
+/* The largest object worth allowing. The surface window is 128 MiB and the
+ * parameter window 254 MiB, so nothing legitimate approaches this; it exists so
+ * that a size computation cannot wrap. */
+#define SGX_RESOURCE_MAX_BYTES	0x08000000u
+
 struct sgx_resource {
 	struct sgx_bo bo;
 	enum sgx_format format;		/* SGX_FMT_NONE for a plain buffer */

@@ -70,6 +70,12 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 		 * descriptor, so the row padding does not apply. */
 		if (bind & (SGX_BIND_SAMPLER_VIEW | SGX_BIND_RENDER_TARGET))
 			return SGX_RESOURCE_BAD_BIND;
+		/* Nothing bounds a buffer's dimensions the way a texture's are
+		 * bounded, so w * h can wrap. It wraps to a small number, the
+		 * allocation succeeds, and the caller believes it has the
+		 * buffer it asked for - which is worse than failing. */
+		if (h && w > SGX_RESOURCE_MAX_BYTES / h)
+			return SGX_RESOURCE_BAD_SIZE;
 		r->stride = w;
 		r->size = w * h;
 	} else {
@@ -94,6 +100,12 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 		r->stride = sgx_resource_stride(fmt, w);
 		if (!r->stride)
 			return SGX_RESOURCE_BAD_FORMAT;
+		/* The size limits above make this safe today - 4 bytes times
+		 * 2048 padded times 2048 is 16 MiB - but the check is here
+		 * rather than in a comment, because the limits are a table
+		 * someone will edit. */
+		if (h && r->stride > SGX_RESOURCE_MAX_BYTES / h)
+			return SGX_RESOURCE_BAD_SIZE;
 		r->size = r->stride * h;
 	}
 
