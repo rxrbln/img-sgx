@@ -25,6 +25,11 @@
 #define SGX_BIND_RENDER_TARGET	(1u << 1)
 #define SGX_BIND_VERTEX_BUFFER	(1u << 2)
 #define SGX_BIND_INDEX_BUFFER	(1u << 3)
+/* The depth buffer. It has no entry in the format table - the frame owns it
+ * and never describes it with a surface descriptor - so it is laid out here by
+ * what the hardware writes rather than by a pixel format: four bytes a pixel,
+ * the same row padding as a render target, and the same rows of slack. */
+#define SGX_BIND_DEPTH_STENCIL	(1u << 4)
 
 /* The largest object worth allowing. The surface window is 128 MiB and the
  * parameter window 254 MiB, so nothing legitimate approaches this; it exists so

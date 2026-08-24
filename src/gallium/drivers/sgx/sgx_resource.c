@@ -39,7 +39,8 @@ int sgx_resource_window(unsigned bind)
 	/* Render targets and textures are both reached through the surface
 	 * window; vertex and index data are not, and putting them there would
 	 * bind them behind the wrong requestor. */
-	if (bind & (SGX_BIND_SAMPLER_VIEW | SGX_BIND_RENDER_TARGET))
+	if (bind & (SGX_BIND_SAMPLER_VIEW | SGX_BIND_RENDER_TARGET |
+		    SGX_BIND_DEPTH_STENCIL))
 		return SGX_VM_SURFACE;
 	if (bind & (SGX_BIND_VERTEX_BUFFER | SGX_BIND_INDEX_BUFFER))
 		return SGX_VM_RASTGEOM;
@@ -65,7 +66,13 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 	r->height = h;
 	r->bind = bind;
 
-	if (fmt == SGX_FMT_NONE) {
+	if (bind & SGX_BIND_DEPTH_STENCIL) {
+		if (w > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE) ||
+		    h > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE))
+			return SGX_RESOURCE_BAD_SIZE;
+		r->stride = 4u * ((w + 31u) & ~31u);
+		r->size = r->stride * (h + 32u);
+	} else if (fmt == SGX_FMT_NONE) {
 		/* A plain buffer. Nothing reads it through a surface
 		 * descriptor, so the row padding does not apply. */
 		if (bind & (SGX_BIND_SAMPLER_VIEW | SGX_BIND_RENDER_TARGET))
@@ -118,7 +125,7 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 	ret = sgx_bo_new(ws, &r->bo, r->size, 0);
 	if (ret)
 		return SGX_RESOURCE_NOMEM;
-	if (bind & SGX_BIND_RENDER_TARGET) {
+	if (bind & (SGX_BIND_RENDER_TARGET | SGX_BIND_DEPTH_STENCIL)) {
 		/* Its address is the one the frame's relocations use, and only
 		 * the bound framebuffer's colour buffer is at it, so it is
 		 * assigned when the resource becomes the target. */

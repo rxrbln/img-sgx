@@ -127,6 +127,7 @@ static enum sgx_format sgx_format_of(enum pipe_format f)
 	case PIPE_FORMAT_B5G5R5A1_UNORM:	return SGX_FMT_A1R5G5B5;
 	case PIPE_FORMAT_B5G6R5_UNORM:		return SGX_FMT_R5G6B5;
 	case PIPE_FORMAT_B8G8R8A8_UNORM:	return SGX_FMT_A8R8G8B8;
+	case PIPE_FORMAT_B8G8R8X8_UNORM:	return SGX_FMT_A8R8G8B8;
 	case PIPE_FORMAT_R8G8B8A8_UNORM:	return SGX_FMT_A8B8G8R8;
 	case PIPE_FORMAT_YUYV:			return SGX_FMT_YUY2;
 	case PIPE_FORMAT_UYVY:			return SGX_FMT_UYVY;
@@ -215,8 +216,19 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	if (bind & PIPE_BIND_SAMPLER_VIEW)
 		need |= SGX_FMT_BIND_SAMPLER;
 	if (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET |
-		    PIPE_BIND_SCANOUT))
+		    PIPE_BIND_SCANOUT)) {
+		/* The hardware can render either channel order - the format
+		 * table says so - but this driver's frame does not program the
+		 * target's pixel-format field, so what comes out is always the
+		 * order the captured frame used. Offering the other one makes
+		 * mesa/st choose it and every red pixel comes out blue. */
+		if (format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+		    format != PIPE_FORMAT_B8G8R8X8_UNORM &&
+		    format != PIPE_FORMAT_B5G6R5_UNORM &&
+		    format != PIPE_FORMAT_B5G5R5A1_UNORM)
+			return false;
 		need |= SGX_FMT_BIND_RENDER;
+	}
 	if (!need)
 		return false;
 	return sgx_format_supported(f, need) != 0;
@@ -471,13 +483,10 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		h = 1;
 		bind = sgx_bind_of_pipe(templ->bind);
 	} else if (util_format_is_depth_or_stencil(templ->format)) {
-		/* Storage the frame will not read: the depth buffer it uses is
-		 * its own.  It is allocated so that the size the state tracker
-		 * accounts for is the size that exists. */
 		fmt = SGX_FMT_NONE;
-		w = templ->width0 * templ->height0 * 4;
-		h = 1;
-		bind = SGX_BIND_RENDER_TARGET;
+		w = templ->width0;
+		h = templ->height0;
+		bind = SGX_BIND_DEPTH_STENCIL;
 	} else {
 		fmt = sgx_format_of(templ->format);
 		w = templ->width0;
