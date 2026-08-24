@@ -35,11 +35,31 @@ so a module needs only a matching **vermagic** string and a `struct module` of
 the right size. Both are properties of the *config*, not of the kernel binary,
 so a module built against matching sources with a matching config loads.
 
-## Deriving the config from the target
+## Use the target's own config
 
-Nothing on the target carries its `.config` - no `/proc/config.gz`, no
-`/lib/modules/*/build`. It can be reconstructed from what the running kernel
-shows:
+**The target has its config: `/boot/kconfig-7.1.6-t2`.** T2 names it `kconfig-`,
+not `config-`, which is why an earlier look for `/boot/config*` found nothing
+and concluded there was none. A copy is in `target-kconfig-7.1.6-t2` beside
+this file.
+
+Use it directly:
+
+```sh
+cp /boot/kconfig-7.1.6-t2 linux-7.1/.config
+sed -i 's/^CONFIG_LOCALVERSION=""/CONFIG_LOCALVERSION="-t2"/' linux-7.1/.config
+make ARCH=i386 olddefconfig && make ARCH=i386 -j modules_prepare
+```
+
+`LOCALVERSION` is the one edit: T2 supplies `-t2` outside the config, and
+`UTS_RELEASE` has to come out as `7.1.6-t2` for the vermagic to match. It
+affects the version string and nothing else.
+
+Everything below was how the config was reconstructed before that file was
+found. It is kept because the *checks* are still worth running - `hw-bringup.sh`
+runs them before loading anything - but reconstructing a config option at a
+time is not the way to do this, and it cost several rounds and two oopses.
+
+## Reconstructing it the hard way, if a target ever lacks one
 
 | what to match | how it was read off the target |
 | --- | --- |
@@ -61,6 +81,24 @@ and on 32-bit the arithmetic is unambiguous: `CONFIG_TRACING` adds 8,
 `/sys/kernel/tracing`, so `CONFIG_FTRACE=n` removes exactly those three and
 exactly 32 bytes. That is a measurement, not a guess: the size is checked with
 `objdump` before the module ever goes near the machine.
+
+## What it took, in the end
+
+With the target's own config the module loads and binds first time:
+
+```
+# insmod sgx_drv.ko
+[drm] Initialized sgx 0.1.0 for 0000:00:02.0 on minor 0
+# ls /dev/dri/
+card0  renderD128
+```
+
+Guessing the config got as far as loading but not binding. Two distinct oopses
+came out of it, both the same shape - an indirect call landing in a string
+table, because a struct the module and the kernel share had a different layout.
+The first was `struct drm_device` through gma500's i2c path; the second was
+reached through `drm_dev_register` itself. Neither was diagnosable from the
+oops alone, and both disappeared when the real config was used.
 
 ## The part that is not the module: DRM's ABI
 
