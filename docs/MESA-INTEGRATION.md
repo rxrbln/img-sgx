@@ -206,10 +206,13 @@ extent in each axis, as it should, but only reaches half the quad - so the row
 pitch is coming from the same fixed 64 as the extent.
 
 The size and the pitch are therefore carried somewhere other than the word the
-generator places at heap `0x34c`. The DOUTI control word - a constant from a
-table in `xpsb_frame.c`, `0x0fc0aa00` for one unit - and the DOUTT payload are
-where to look, and sweeping them on hardware is the next step. Until then a
-texture is correct at 64x64 and wrong at any other size.
+generator places at heap `0x34c`. Where is the open question: writing arbitrary
+values over heap dwords in and around the primary PDS region - `0x340` to
+`0x3a0`, and `0x0`, `0x10`, `0x40`, `0x148` and `0x1000` as controls - changed
+nothing either, so those offsets are not what the hardware reads for this frame
+and the sweep has to start from the stream the kernel is given rather than from
+the heap. Until then a texture is correct at 64x64 and wrong at any other
+size.
 
 ## What is still fixed
 
