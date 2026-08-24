@@ -25,7 +25,15 @@
 #ifndef _UAPI_SGX_DRM_H_
 #define _UAPI_SGX_DRM_H_
 
+/* One header, two contexts: the kernel has the real <drm/drm.h>, the host
+ * tests have a stub. There used to be two copies of this file for that reason
+ * and they had already drifted - SGX_VM_SCENE existed in one and not the
+ * other. kernel/sgx_drm.h is a symlink to this now, so they cannot. */
+#ifdef __KERNEL__
+#include <drm/drm.h>
+#else
 #include "drm.h"
+#endif
 
 #if defined(__cplusplus)
 extern "C" {
@@ -84,6 +92,8 @@ struct drm_sgx_vm_bind {
 #define SGX_VM_PDS		1	/* heap, USSE and PDS programs */
 #define SGX_VM_SURFACE		2	/* render targets, depth, textures */
 #define SGX_VM_RASTGEOM		3
+#define SGX_VM_SCENE		4	/* the scene and the DPM's own tables */
+#define SGX_VM_COUNT		5	/* windows, so nothing hardcodes four */
 	__u32 pad;
 };
 

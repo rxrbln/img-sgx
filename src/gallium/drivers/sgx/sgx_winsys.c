@@ -12,16 +12,17 @@
 /* Mirrors the table the kernel enforces. Keeping a copy here rather than
  * asking every time is only safe because GET_PARAM reports the same values and
  * sgx_winsys_create() checks them - a driver that assumed would drift. */
-static struct { uint64_t start, size, next; } win[4] = {
+static struct { uint64_t start, size, next; } win[SGX_VM_COUNT] = {
 	{ 0x30100000ull, 0x0fe00000ull, 0 },
 	{ 0x20010000ull, 0x00ff0000ull, 0 },
 	{ 0x80000000ull, 0x08000000ull, 0 },
 	{ 0x30000000ull, 0x00100000ull, 0 },
+	{ 0x40000000ull, 0x02000000ull, 0 },
 };
 
 struct sgx_winsys {
 	struct sgx_ioctl_ops ops;
-	uint64_t next[4];
+	uint64_t next[SGX_VM_COUNT];
 };
 
 uint64_t sgx_window_start(uint32_t w) { return w < 4 ? win[w].start : 0; }
@@ -41,7 +42,7 @@ struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
 
 	/* The kernel is the authority on the address map; check rather than
 	 * assume the compiled-in copy still matches it. */
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < SGX_VM_COUNT; i++) {
 		struct drm_sgx_get_param p;
 
 		memset(&p, 0, sizeof p);
@@ -106,7 +107,7 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 	uint64_t va;
 	int ret;
 
-	if (!ws || !bo || window >= 4)
+	if (!ws || !bo || window >= SGX_VM_COUNT)
 		return -EINVAL;
 	va = ws->next[window];
 	if (va + bo->size > win[window].start + win[window].size)

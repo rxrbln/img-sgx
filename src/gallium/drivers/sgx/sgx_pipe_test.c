@@ -72,9 +72,10 @@ static void ok(const char *what, long got, long want)
 
 /* A mock kernel, so the context tests need no device. Only the calls a screen
  * and a context make before submitting are answered. */
-static const struct { uint64_t start, size; } mwin[4] = {
+static const struct { uint64_t start, size; } mwin[SGX_VM_COUNT] = {
 	{ 0x30100000ull, 0x0fe00000ull }, { 0x20010000ull, 0x00ff0000ull },
 	{ 0x80000000ull, 0x08000000ull }, { 0x30000000ull, 0x00100000ull },
+	{ 0x40000000ull, 0x02000000ull },
 };
 
 static int mock_ioctl(void *dev, unsigned long req, void *arg)
@@ -101,7 +102,7 @@ static int mock_ioctl(void *dev, unsigned long req, void *arg)
 	case DRM_IOCTL_SGX_VM_BIND: {
 		struct drm_sgx_vm_bind *a = arg;
 
-		if (a->window >= 4)
+		if (a->window >= SGX_VM_COUNT)
 			return -EINVAL;
 		if (a->flags & SGX_BIND_UNBIND)
 			return 0;
@@ -143,7 +144,7 @@ static int mock_ioctl(void *dev, unsigned long req, void *arg)
 	case DRM_IOCTL_SGX_GET_PARAM: {
 		struct drm_sgx_get_param *p = arg;
 
-		if (p->index >= 4) return -EINVAL;
+		if (p->index >= SGX_VM_COUNT) return -EINVAL;
 		p->value = p->param == SGX_PARAM_VM_START ? mwin[p->index].start
 			 : p->param == SGX_PARAM_VM_SIZE  ? mwin[p->index].size
 			 : 0;
