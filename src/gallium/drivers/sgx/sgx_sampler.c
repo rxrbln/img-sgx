@@ -8,6 +8,7 @@
 #include "xpsb_frame.h"
 
 #include <string.h>
+#include <stdlib.h>
 
 const char *sgx_sampler_status_name(enum sgx_sampler_status st)
 {

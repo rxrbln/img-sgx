@@ -167,6 +167,23 @@ to a read of that register, and the coordinate is the iterated one, out of the
 vertex record's coordinate slot. A computed coordinate has no path and is
 refused rather than sampled somewhere else.
 
+### Nothing in the descriptor is read
+
+Not the size, and not the rest of it either. Every bit of both texture-state
+words was flipped on hardware, one at a time, and not one of them moved a
+pixel: bits 16 to 31 of word 0 and bits 3 to 13 - the wrap modes and the
+filters - and the format bits of word 1. The size fields are covered below
+because they are the ones a driver notices first.
+
+The only thing a driver can currently change about a texture is **which memory
+is sampled**, and that works because the address is a relocation rather than a
+descriptor field. Everything else - size, pitch, wrap, filter, format - is the
+captured frame's, which is why 64x64 nearest-filtered RGBA is exactly right and
+nothing else is.
+
+That is the single gap that blocks a general driver: Quake 3, Qt and any
+compositor need textures of arbitrary size, and none of them are 64x64.
+
 ### The size is not in the descriptor
 
 `xpsb_tex_state_mode()` builds a word whose bits [23:12] and [11:0] are
