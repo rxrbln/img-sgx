@@ -56,13 +56,6 @@ int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 uint64_t sgx_window_start(uint32_t window);
 uint64_t sgx_window_size(uint32_t window);
 
-#endif
-
-/* A winsys on a real DRM file descriptor: the ioctl and mmap the tests
- * inject, done for real. Kept separate from sgx_winsys_create() so the tests
- * can supply their own without this file ever opening anything. */
-struct sgx_winsys *sgx_winsys_create_drm(int fd);
-
 /* Release a buffer object: unbind it if it is bound, then close the handle.
  *
  * Note what this does *not* do. The address allocator is a bump allocator, so
@@ -72,3 +65,10 @@ struct sgx_winsys *sgx_winsys_create_drm(int fd);
  * than left to be discovered; a free list is the fix when something needs it.
  */
 void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo);
+
+/* A winsys on a real DRM file descriptor: the ioctl and mmap the tests
+ * inject, done for real. Kept separate from sgx_winsys_create() so the tests
+ * can supply their own without this file ever opening anything. */
+struct sgx_winsys *sgx_winsys_create_drm(int fd);
+
+#endif

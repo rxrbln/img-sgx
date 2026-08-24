@@ -245,23 +245,23 @@ int main(void)
 	 * whoever is here next finds out from a test rather than from a frame.
 	 */
 	ok("PIPE_FUNC_* and SGX_FUNC_* still agree",
-	   (long)(PIPE_FUNC_NEVER == SGX_FUNC_NEVER &&
-		  PIPE_FUNC_LESS == SGX_FUNC_LESS &&
-		  PIPE_FUNC_EQUAL == SGX_FUNC_EQUAL &&
-		  PIPE_FUNC_LEQUAL == SGX_FUNC_LEQUAL &&
-		  PIPE_FUNC_GREATER == SGX_FUNC_GREATER &&
-		  PIPE_FUNC_NOTEQUAL == SGX_FUNC_NOTEQUAL &&
-		  PIPE_FUNC_GEQUAL == SGX_FUNC_GEQUAL &&
-		  PIPE_FUNC_ALWAYS == SGX_FUNC_ALWAYS), 1); checks++;
+	   (long)((int)PIPE_FUNC_NEVER == (int)SGX_FUNC_NEVER &&
+		  (int)PIPE_FUNC_LESS == (int)SGX_FUNC_LESS &&
+		  (int)PIPE_FUNC_EQUAL == (int)SGX_FUNC_EQUAL &&
+		  (int)PIPE_FUNC_LEQUAL == (int)SGX_FUNC_LEQUAL &&
+		  (int)PIPE_FUNC_GREATER == (int)SGX_FUNC_GREATER &&
+		  (int)PIPE_FUNC_NOTEQUAL == (int)SGX_FUNC_NOTEQUAL &&
+		  (int)PIPE_FUNC_GEQUAL == (int)SGX_FUNC_GEQUAL &&
+		  (int)PIPE_FUNC_ALWAYS == (int)SGX_FUNC_ALWAYS), 1); checks++;
 	ok("PIPE_STENCIL_OP_* and SGX_STENCIL_* still agree",
-	   (long)(PIPE_STENCIL_OP_KEEP == SGX_STENCIL_KEEP &&
-		  PIPE_STENCIL_OP_ZERO == SGX_STENCIL_ZERO &&
-		  PIPE_STENCIL_OP_REPLACE == SGX_STENCIL_REPLACE &&
-		  PIPE_STENCIL_OP_INCR == SGX_STENCIL_INCR &&
-		  PIPE_STENCIL_OP_DECR == SGX_STENCIL_DECR &&
-		  PIPE_STENCIL_OP_INCR_WRAP == SGX_STENCIL_INCR_WRAP &&
-		  PIPE_STENCIL_OP_DECR_WRAP == SGX_STENCIL_DECR_WRAP &&
-		  PIPE_STENCIL_OP_INVERT == SGX_STENCIL_INVERT), 1); checks++;
+	   (long)((int)PIPE_STENCIL_OP_KEEP == (int)SGX_STENCIL_KEEP &&
+		  (int)PIPE_STENCIL_OP_ZERO == (int)SGX_STENCIL_ZERO &&
+		  (int)PIPE_STENCIL_OP_REPLACE == (int)SGX_STENCIL_REPLACE &&
+		  (int)PIPE_STENCIL_OP_INCR == (int)SGX_STENCIL_INCR &&
+		  (int)PIPE_STENCIL_OP_DECR == (int)SGX_STENCIL_DECR &&
+		  (int)PIPE_STENCIL_OP_INCR_WRAP == (int)SGX_STENCIL_INCR_WRAP &&
+		  (int)PIPE_STENCIL_OP_DECR_WRAP == (int)SGX_STENCIL_DECR_WRAP &&
+		  (int)PIPE_STENCIL_OP_INVERT == (int)SGX_STENCIL_INVERT), 1); checks++;
 
 	/* Bindings */
 	ok("a sampler view binding maps",
