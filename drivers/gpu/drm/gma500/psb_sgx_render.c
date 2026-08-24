@@ -181,6 +181,7 @@ struct sgx_file {
 	u32 scene_cookie[SGX_C_COOKIE_DWORDS];
 	u32 scene_w, scene_h;
 	u32 scene_need, clear_start, clear_pages;
+	void *scene_cpu;	/* the scene, mapped, so it can be cleared */
 	bool dpm_loaded;
 
 	/* The scene and the DPM's page table are the driver's, not the
@@ -685,6 +686,20 @@ static void sgx_drop_object(struct sgx_file *sf, struct drm_gem_object **obj,
 /* The scene has to be at least as large as the cookie says, and it grows with
  * the render target, so it is allocated on the first submit that needs it and
  * reallocated if a later one needs more. */
+/* The scene's mapping is held for as long as the object is, so it has to go
+ * back before the object does or the shmem helper warns and the pages stay
+ * pinned. */
+static void sgx_scene_unmap(struct sgx_file *sf)
+{
+	struct iosys_map map;
+
+	if (!sf->scene_cpu || !sf->scene_obj)
+		return;
+	iosys_map_set_vaddr(&map, sf->scene_cpu);
+	drm_gem_shmem_vunmap_locked(to_drm_gem_shmem_obj(sf->scene_obj), &map);
+	sf->scene_cpu = NULL;
+}
+
 static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
 			    u32 scene_size, u64 param_va, u32 dpm_pages)
 {
@@ -692,6 +707,7 @@ static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
 	int ret = 0;
 
 	if (!sf->scene_obj || sf->scene_size < scene_size) {
+		sgx_scene_unmap(sf);
 		sgx_drop_object(sf, &sf->scene_obj, sf->scene_va,
 				sf->scene_size);
 		ret = sgx_own_object(dev, sf, SGX_SCENE_VA,
@@ -700,6 +716,7 @@ static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
 		if (ret)
 			return ret;
 		sf->scene_size = PAGE_ALIGN(scene_size);
+		sf->scene_cpu = NULL;
 	}
 
 	if (sf->dpm_pt_obj && sf->dpm_pt_size != pt_size)
@@ -766,6 +783,7 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 			kfree(b);
 		}
 	}
+	sgx_scene_unmap(sf);
 	sgx_drop_object(sf, &sf->scene_obj, sf->scene_va, sf->scene_size);
 	sgx_drop_object(sf, &sf->dpm_pt_obj, sf->dpm_pt_va, sf->dpm_pt_size);
 	sgx_mmu_fini(&sf->mmu);
@@ -1089,39 +1107,44 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * that fails is exactly the one that leaves the core needing a restart,
 	 * and marking it only on success meant the next client inherited the
 	 * wreckage. */
+	/* The scene's region array is cleared at the start of every frame.
+	 * sgxtri does it in frame_scene_clear() and nothing here did: the
+	 * records from the frame before were still in place, and the DPM
+	 * tracks its pages through them, so it never took any back. */
+	if (sf->scene_obj && sf->clear_pages) {
+		if (!sf->scene_cpu) {
+			struct iosys_map map;
+
+			ret = drm_gem_shmem_vmap_locked(
+				to_drm_gem_shmem_obj(sf->scene_obj), &map);
+			if (ret) {
+				drm_err(dev, "cannot map the scene: %d\n", ret);
+				goto unlock;
+			}
+			sf->scene_cpu = map.vaddr;
+		}
+		{
+			size_t at = (size_t)sf->clear_start << 12;
+			size_t n = (size_t)sf->clear_pages << 12;
+
+			if (at + n > sf->scene_size) {
+				drm_err(dev,
+					"scene clear %zu+%zu past a %llu byte scene\n",
+					at, n, sf->scene_size);
+				ret = -EINVAL;
+				goto unlock;
+			}
+			memset((char *)sf->scene_cpu + at, 0, n);
+			/* The scene is ordinary cached memory and the GPU
+			 * reads it without snooping, so the zeroes have to be
+			 * out of the CPU's cache before the tiler looks. */
+			drm_clflush_virt_range((char *)sf->scene_cpu + at, n);
+		}
+	}
+
 	sgx->dpm_dirty = true;
 	sgx->frames++;
 
-	if (sgx->frames >= 85 && sgx->frames <= 88) {
-		drm_info(dev,
-			 "f%llu ptr 0x%08x ptr2 0x%08x span 0x%08x tail2 0x%08x tail 0x%08x A 0x%08x state 0x%08x\n",
-			 sgx->frames,
-			 readl(sgx->regs + 0x0700), readl(sgx->regs + 0x0710),
-			 readl(sgx->regs + 0x061c), readl(sgx->regs + 0x0648),
-			 readl(sgx->regs + 0x0668), readl(sgx->regs + 0x0620),
-			 readl(sgx->regs + 0x0480));
-	}
-	if (sgx->frames == 3) {
-		static const struct { u32 off; const char *name; } r[] = {
-			{ 0x0480, "DPM_STATE" }, { 0x0630, "DPM_ALLOC_MODE" },
-			{ 0x063c, "DPM_CONTEXT" }, { 0x0658, "DPM_PARTIAL" },
-			{ 0x065c, "DPM_ZLS_ENABLE" }, { 0x062c, "DPM_PAGE_TABLE" },
-			{ 0x0634, "DPM_STATE_TABLE" }, { 0x069c, "DPM_MODE" },
-			{ 0x0408, "3D_PARAM_BASE" }, { 0x0404, "3D_STATUS" },
-			{ 0x0414, "ISP_CTRL" }, { 0x0220, "TA_PARAM_BASE" },
-			{ 0x0234, "TA_ZLS_BASE" }, { 0x024c, "TA_CTRL2" },
-			{ 0x0274, "TA_STATE" }, { 0x0618, "DPM_TA_BASE" },
-			{ 0x061c, "DPM_TA_SPAN" }, { 0x0648, "DPM_TA_TAIL_2" },
-			{ 0x0668, "DPM_TA_TAIL" }, { 0x0638, "DPM_TA_GLOBAL" },
-			{ 0x0620, "DPM_TA_LOCAL_A" }, { 0x0624, "DPM_TA_LOCAL_B" },
-			{ 0x0628, "DPM_TA_LOCAL_C" },
-		};
-		unsigned int i;
-
-		for (i = 0; i < ARRAY_SIZE(r); i++)
-			drm_info(dev, "REG %-16s 0x%08x\n", r[i].name,
-				 readl(sgx->regs + r[i].off));
-	}
 	/* A frame that stalls is recovered and tried again. The core comes back
 	 * from sgx_stall_recover() in the state a fresh one is in, so a retry
 	 * is a first attempt rather than a second one on damaged hardware, and
