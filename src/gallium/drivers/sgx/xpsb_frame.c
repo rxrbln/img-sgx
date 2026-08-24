@@ -17,7 +17,9 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #define _LARGEFILE64_SOURCE
 #include <errno.h>
 #include <string.h>
