@@ -46,6 +46,7 @@ extern "C" {
 #define DRM_SGX_SUBMIT			0x04
 #define DRM_SGX_GET_PARAM		0x05
 #define DRM_SGX_USE_BASE		0x06
+#define DRM_SGX_SCANOUT			0x07
 
 /*
  * A buffer object. Nothing here is SGX specific except the flags: the display
@@ -124,6 +125,10 @@ struct drm_sgx_submit {
 	__u32 bo_count;
 	__u32 flags;
 #define SGX_SUBMIT_NO_PRESENT	(1 << 0)
+/* Ask for out_sync_fd. Without this no descriptor is created: the fire is
+ * synchronous and the fence is signalled before it is handed out, so a caller
+ * that does not wait on one was only leaking it. */
+#define SGX_SUBMIT_FENCE_OUT	(1 << 1)
 
 	/* The render target's geometry, which the kernel needs to size the
 	 * scene and the parameter heap - xpsb_scene_info() and
@@ -164,6 +169,23 @@ struct drm_sgx_use_base {
 };
 
 /*
+ * The console framebuffer, as a render target.
+ *
+ * The 3D core renders into the memory the display is already scanning out, so
+ * a frame becomes visible without anything copying it. The kernel maps that
+ * memory into the caller's address space at the render-target window and says
+ * where and how big it is; there is no handle, because the buffer is the
+ * driver's and userspace never gets to own it.
+ */
+struct drm_sgx_scanout {
+	__u64 gpu_va;			/* out: where it was mapped */
+	__u32 pitch;			/* out: bytes per row */
+	__u32 width, height;		/* out */
+	__u32 size;			/* out */
+	__u32 pad;
+};
+
+/*
  * Parameters. Kept small on purpose: anything userspace can derive, it should.
  */
 struct drm_sgx_get_param {
@@ -183,6 +205,7 @@ struct drm_sgx_get_param {
 #define DRM_IOCTL_SGX_SUBMIT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_SUBMIT,    struct drm_sgx_submit)
 #define DRM_IOCTL_SGX_GET_PARAM	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_GET_PARAM, struct drm_sgx_get_param)
 #define DRM_IOCTL_SGX_USE_BASE	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_USE_BASE,  struct drm_sgx_use_base)
+#define DRM_IOCTL_SGX_SCANOUT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_SCANOUT,   struct drm_sgx_scanout)
 
 #if defined(__cplusplus)
 }

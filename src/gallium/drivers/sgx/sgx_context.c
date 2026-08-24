@@ -238,14 +238,17 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	/* The raster pass writes a surface wider than the framebuffer, so the
 	 * target and the depth buffer carry the same padding sgxtri gives
 	 * them: stride rounded to 32, and 32 rows beyond the height. */
-	ctx->stride = (ctx->fb.width + 31u) & ~31u;
+	ctx->stride = ctx->target_is_scanout ? ctx->scanout_pitch / 4
+					     : ((ctx->fb.width + 31u) & ~31u);
 	target_size = (uint64_t)ctx->stride * (ctx->fb.height + 32u) * 4;
 	ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
 	if (ret)
 		return ret;
-	ret = ctx_alloc(ctx, SGX_CTX_BO_TARGET, target_size);
-	if (ret)
-		return ret;
+	if (!ctx->target_is_scanout) {
+		ret = ctx_alloc(ctx, SGX_CTX_BO_TARGET, target_size);
+		if (ret)
+			return ret;
+	}
 	return ctx_build_frame(ctx);
 }
 
@@ -386,6 +389,32 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 		heap[at + 1] = w1;
 		ctx->tex_emitted++;
 	}
+	return 0;
+}
+
+int sgx_use_scanout(struct sgx_context *ctx)
+{
+	struct sgx_scanout so;
+	int ret;
+
+	if (!ctx)
+		return -EINVAL;
+	ret = sgx_get_scanout(ctx->ws, &so);
+	if (ret)
+		return ret;
+	/* The kernel maps it where an allocated target would have gone, so the
+	 * frame's relocations need no adjusting. */
+	if (so.gpu_va != sgx_ctx_va[SGX_CTX_BO_TARGET])
+		return -EINVAL;
+	/* The relocations source the target's address from the object, so it
+	 * has to carry the scanout's even though nothing was allocated for it
+	 * and nothing is bound: the kernel already mapped it. */
+	ctx->bo[SGX_CTX_BO_TARGET].gpu_va = so.gpu_va;
+	ctx->bo[SGX_CTX_BO_TARGET].size = so.size;
+	ctx->target_is_scanout = 1;
+	ctx->scanout_pitch = so.pitch;
+	ctx->scanout_w = so.width;
+	ctx->scanout_h = so.height;
 	return 0;
 }
 

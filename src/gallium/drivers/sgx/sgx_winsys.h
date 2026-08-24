@@ -57,6 +57,16 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window);
  * reference nothing. */
 /* Ask the kernel which USE base register covers a range of code, and the
  * offset within it. Relocations of USE_REG/USE_OFFSET records need both. */
+/* The console framebuffer as a render target: the kernel maps it at the
+ * render-target window and reports its geometry. Nothing is allocated and
+ * nothing is copied. */
+struct sgx_scanout {
+	uint64_t gpu_va;
+	uint32_t pitch, width, height, size;
+};
+
+int sgx_get_scanout(struct sgx_winsys *ws, struct sgx_scanout *out);
+
 int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 		 uint32_t data_master, uint32_t *reg, uint32_t *offset);
 

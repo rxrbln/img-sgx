@@ -1,0 +1,1618 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * PowerVR SGX535 render node for Poulsbo.
+ *
+ * This is the kernel half of the interface in driver/uapi/sgx_drm.h. It is not
+ * a working driver: nothing here touches the SGX yet. What it does implement is
+ * the parts that have to be right before the hardware logic is worth moving in
+ * - object lifetime, the address space, and the validation the old psb driver
+ * never had - so that the UAPI can be exercised and argued with rather than
+ * frozen on paper.
+ *
+ * Deliberately different from psb in three ways, each for a reason measured in
+ * this project rather than assumed:
+ *
+ *   - Userspace assigns GPU addresses through VM_BIND and the kernel validates
+ *     them. psb applied 77 TA and 16 raster relocations per frame.
+ *   - Every register offset in a submitted stream is checked against a
+ *     whitelist. psb submitted whatever userspace wrote.
+ *   - The scene and the out-of-memory recovery stay in the kernel, so there is
+ *     no oom_cmds and no scene cookie in the UAPI. That recovery drops geometry
+ *     silently when it is wrong, which is not a failure mode to delegate.
+ *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ */
+#include <linux/delay.h>
+#include <linux/module.h>
+#include <linux/rbtree.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include <drm/drm_drv.h>
+#include "psb_drv.h"
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_cache.h>
+#include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
+
+#include "sgx_drm.h"
+#include <asm/cacheflush.h>
+#include <linux/dma-fence.h>
+#include <linux/file.h>
+
+#include <drm/drm_print.h>
+#include <linux/sync_file.h>
+#include <linux/io.h>
+#include <linux/ktime.h>
+
+
+#include "sgx_check.h"
+#include "sgx_mmu.h"
+#include "sgx_kick.h"
+#include "sgx_scene.h"
+#include "sgx_cookie.h"
+#include "sgx_fire.h"
+#include "sgx_heap.h"
+#include "sgx_init.h"
+#include "sgx_use.h"
+
+/* Where the driver's own structures live inside the scene window. These are
+ * the addresses tools/baremetal/sgxtri.c uses and renders with. */
+/* PDS_EXEC_BASE is the start of the PDS window's 256 MiB region, not the
+ * window start: sgxtri programs PSB_MEM_PDS_START, one page below the
+ * first binding at 0x20010000. */
+#define SGX_PDS_EXEC_VA		0x20000000u
+#define SGX_SCENE_VA		0x40800000ull
+#define SGX_DPM_PT_VA		0x41000000ull
+
+/* The DPM's page table is indexed by the heap page's index inside its 256 MiB
+ * region, so it has to reach the last page the heap occupies - and not extend
+ * past it. sgxtri sizes it exactly that way (frame_ta_mem_load): first index
+ * plus page count, times the entry width. A table larger than the heap gives
+ * the DPM entries for pages that do not exist, and the tiler then faults on a
+ * page index of 0xffff. */
+#define SGX_DPM_PT_ENTRY_BYTES	32u
+#define SGX_DPM_PT_REGION_MASK	0x0fffffffull
+
+static u64 sgx_dpm_pt_bytes(u64 param_va, u32 pages)
+{
+	u64 first = (param_va & SGX_DPM_PT_REGION_MASK) >> 12;
+
+	return PAGE_ALIGN((first + pages) * SGX_DPM_PT_ENTRY_BYTES);
+}
+
+/* The DPM's page table is indexed by the heap page's index inside its 256 MiB
+ * region, not by its offset within the heap, so it has to reach the last page
+ * the heap occupies rather than merely hold one entry per page. Sizing it any
+ * larger is not harmless: the table's extent is what bounds the DPM, so a
+ * table with room for pages the heap does not have gets them allocated, and
+ * the tiler then writes past the end of the heap with nothing mapped there and
+ * no out-of-memory event - the DPM believed it had the room.
+ * sgxtri's frame_ta_mem_load() sizes it the same way. */
+#define SGX_DPM_PT_ENTRY_BYTES	32u
+#define SGX_DPM_PT_REGION_MASK	0x0fffffffull
+
+/* What the DPM is told it has, which is not the whole bound heap.
+ *
+ * sgxtri maps four times its estimate and hands the DPM the estimate alone;
+ * the rest is headroom the tiler can overrun into and the out-of-memory path
+ * can grow into. Mapping exactly what the DPM is told means any overrun lands
+ * on nothing mapped, and the tiler faults with no out-of-memory event, because
+ * from the DPM's side there was room. Same constants as
+ * gallium/sgx_context.h. */
+#define SGX_DPM_RESERVE_PAGES	0x600u
+#define SGX_DPM_MIN_WORK_PAGES	0x41u
+#define SGX_DPM_BYTES_PER_MTILE	4096u
+#define SGX_DPM_BYTES_PER_PRIM	256u
+#define SGX_DPM_PRIM_SPREAD	4u
+#define SGX_DPM_MAX_PRIMS	4096u
+
+static unsigned int sgx_dpm_prims = SGX_DPM_MAX_PRIMS;
+module_param_named(sgx_dpm_prims, sgx_dpm_prims, uint, 0644);
+MODULE_PARM_DESC(dpm_prims,
+	"primitives the DPM heap estimate is sized for (0 uses the bound heap)");
+
+static u32 sgx_dpm_pages(u32 mtiles, u32 bound_pages)
+{
+	u64 work = (u64)mtiles * SGX_DPM_BYTES_PER_MTILE +
+		   (u64)sgx_dpm_prims * SGX_DPM_BYTES_PER_PRIM *
+		   SGX_DPM_PRIM_SPREAD;
+	u32 pages = (u32)((work + 4095u) >> 12);
+
+	if (!sgx_dpm_prims)
+		return bound_pages;
+
+	if (pages < SGX_DPM_MIN_WORK_PAGES)
+		pages = SGX_DPM_MIN_WORK_PAGES;
+	pages += SGX_DPM_RESERVE_PAGES;
+	return pages;
+}
+
+#define DRIVER_NAME	"sgx"
+#define DRIVER_DESC	"PowerVR SGX535 render node"
+
+/* The four address windows the SGX reaches through different requestors, each
+ * with its own base register. They are not one flat space, so a binding says
+ * which it is for and the kernel keeps them apart. Values follow the layout
+ * tools/baremetal/sgxtri.c drives the hardware with. */
+static const struct {
+	u64 start, size;
+	const char *name;
+} sgx_windows[] = {
+	[SGX_VM_PARAM]    = { 0x30100000ull, 0x0fe00000ull, "parameter heap" },
+	[SGX_VM_PDS]      = { 0x20010000ull, 0x00ff0000ull, "heap, USSE, PDS" },
+	[SGX_VM_SURFACE]  = { 0x80000000ull, 0x08000000ull, "render targets" },
+	[SGX_VM_RASTGEOM] = { 0x30000000ull, 0x00100000ull, "raster geometry" },
+	/* The scene is not in the parameter window. sgxtri puts the scene at
+	 * 0x40800000, the DPM's page table at 0x41000000 and the out-of-memory
+	 * resume's private table at 0x40700000, all separate from the
+	 * parameter heap at 0x30100000 - and a submit needs both. Four windows
+	 * could not express that. */
+	[SGX_VM_SCENE]    = { 0x40000000ull, 0x02000000ull, "scene and DPM tables" },
+};
+
+/* The address space is per *file*, not per device.
+ *
+ * A render node is meant to be opened by several unprivileged clients at once.
+ * One address space shared between them means one client's bind can collide
+ * with another's, and one client can name an address another client bound -
+ * which is the whole isolation property a render node is supposed to have.
+ * This was device-wide until it was noticed; nothing in the host tests could
+ * see it, because they open one file.
+ */
+struct sgx_file {
+	struct mutex vm_lock;
+	struct rb_root vm[ARRAY_SIZE(sgx_windows)];
+	struct sgx_mmu mmu;
+
+	/* The DPM's view of the parameter heap. Loaded once per file, because
+	 * loading it is a handshake with the hardware and the heap does not
+	 * move between frames. */
+	u32 dpm_cookie[16];
+	bool dpm_loaded;
+
+	/* The scene and the DPM's page table are the driver's, not the
+	 * caller's. The cookie that describes the scene is built here from the
+	 * render target size, so the memory it describes belongs here too -
+	 * and userspace naming them would let it name two objects the kernel
+	 * has to trust. */
+	struct drm_gem_object *scene_obj;
+	u64 scene_va, scene_size;
+	struct drm_gem_object *dpm_pt_obj;
+	u64 dpm_pt_va, dpm_pt_size;
+
+	struct sgx_use_regs use;
+};
+
+
+static void sgx_core_restart(struct sgx_device *sgx);
+static void sgx_dpm_reset(struct sgx_device *sgx);
+static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
+			      const char *what);
+
+static bool sgx_recover = true;
+module_param_named(sgx_recover, sgx_recover, bool, 0644);
+MODULE_PARM_DESC(recover, "reset the core after a frame that did not finish");
+
+static bool sgx_reset = true;
+module_param_named(sgx_reset, sgx_reset, bool, 0644);
+MODULE_PARM_DESC(reset,
+	"reset the core through D3hot at probe and when the last client closes");
+
+static const char *sgx_fence_get_name(struct dma_fence *f)
+{
+	return DRIVER_NAME;
+}
+
+/* Frames are fired synchronously and the fence is signalled before it is
+ * handed out, so there is no timeline to wait on beyond the ioctl itself.
+ * That is honest rather than convenient: the hardware has no completion
+ * interrupt wired up here, so a fence that claimed to be pending would be a
+ * fence nothing could ever signal. */
+static const struct dma_fence_ops sgx_fence_ops = {
+	.get_driver_name = sgx_fence_get_name,
+	.get_timeline_name = sgx_fence_get_name,
+};
+
+struct sgx_binding {
+	struct rb_node node;
+	u64 gpu_va, size;
+	struct drm_gem_object *obj;
+	u32 window;
+};
+
+static __maybe_unused unsigned int sgx_reg_rd(void *priv, unsigned int off)
+{
+	return readl((void __iomem *)priv + off);
+}
+
+static __maybe_unused void sgx_reg_wr(void *priv, unsigned int off, unsigned int val)
+{
+	writel(val, (void __iomem *)priv + off);
+}
+
+static __maybe_unused unsigned long long sgx_reg_now(void *priv)
+{
+	(void)priv;
+	return ktime_to_us(ktime_get());
+}
+
+static __maybe_unused void sgx_kick_env_init(struct sgx_kick_env *e, struct sgx_device *sgx,
+			      unsigned int use_ctrl)
+{
+	e->priv = (void *)sgx->regs;
+	e->rd = sgx_reg_rd;
+	e->wr = sgx_reg_wr;
+	e->now_us = sgx_reg_now;
+	e->use_ctrl = use_ctrl;
+}
+
+/* The SGX state is a member of gma500's private data. One device, one driver,
+ * so this is a lookup and not a container_of on a drm_device this code owns. */
+static struct sgx_device *psb_sgx_of(struct drm_device *dev)
+{
+	return &to_drm_psb_private(dev)->sgx;
+}
+
+static int sgx_check_stream(const u32 *s, u32 dwords)
+{
+	int r = sgx_stream_bad_at(s, dwords, NULL);
+
+	return r == 0 ? 0 : (r < 0 ? -EINVAL : -EACCES);
+}
+
+/* ---- address space ---- */
+
+static struct sgx_binding *sgx_vm_find(struct rb_root *root, u64 va, u64 size)
+{
+	struct rb_node *n = root->rb_node;
+
+	while (n) {
+		struct sgx_binding *b = rb_entry(n, struct sgx_binding, node);
+
+		if (va + size <= b->gpu_va)
+			n = n->rb_left;
+		else if (va >= b->gpu_va + b->size)
+			n = n->rb_right;
+		else
+			return b;		/* overlaps */
+	}
+	return NULL;
+}
+
+static int sgx_vm_insert(struct rb_root *root, struct sgx_binding *ins)
+{
+	struct rb_node **n = &root->rb_node, *parent = NULL;
+
+	while (*n) {
+		struct sgx_binding *b = rb_entry(*n, struct sgx_binding, node);
+
+		parent = *n;
+		if (ins->gpu_va + ins->size <= b->gpu_va)
+			n = &(*n)->rb_left;
+		else if (ins->gpu_va >= b->gpu_va + b->size)
+			n = &(*n)->rb_right;
+		else
+			return -EEXIST;
+	}
+	rb_link_node(&ins->node, parent, n);
+	rb_insert_color(&ins->node, root);
+	return 0;
+}
+
+/* ---- ioctls ---- */
+
+static int sgx_ioctl_gem_new(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct drm_sgx_gem_new *args = data;
+	struct drm_gem_shmem_object *shmem;
+	int ret;
+
+	if (!args->size || (args->size & ~PAGE_MASK))
+		return -EINVAL;
+	/* drm_sgx_gem_new is fully packed - size, flags, handle - so there is
+	 * no pad here to check. */
+	if (!sgx_flags_ok(args->flags, SGX_BO_SCANOUT | SGX_BO_CPU_CACHED))
+		return -EINVAL;
+
+	shmem = drm_gem_shmem_create(dev, args->size);
+	if (IS_ERR(shmem))
+		return PTR_ERR(shmem);
+
+	/* The parameter heap is read by the DPM without snooping, so a cached
+	 * mapping there is a correctness bug rather than a performance choice.
+	 * Uncached is the default and CPU_CACHED has to be asked for. */
+	shmem->map_wc = !(args->flags & SGX_BO_CPU_CACHED);
+
+	ret = drm_gem_handle_create(file, &shmem->base, &args->handle);
+	drm_gem_object_put(&shmem->base);
+	return ret;
+}
+
+static int sgx_ioctl_gem_map(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct drm_sgx_gem_map *args = data;
+	struct drm_gem_object *obj;
+	int ret;
+
+	if (!sgx_pad_ok(args->pad))
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+	ret = drm_gem_create_mmap_offset(obj);
+	if (!ret)
+		args->offset = drm_vma_node_offset_addr(&obj->vma_node);
+	drm_gem_object_put(obj);
+	return ret;
+}
+
+static int sgx_ioctl_gem_wait(struct drm_device *dev, void *data,
+			      struct drm_file *file)
+{
+	struct drm_sgx_gem_wait *args = data;
+	struct drm_gem_object *obj;
+	long ret;
+
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+	ret = dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_READ, true,
+				    args->timeout_ns < 0 ? MAX_SCHEDULE_TIMEOUT
+				    : nsecs_to_jiffies(args->timeout_ns));
+	drm_gem_object_put(obj);
+	if (ret == 0)
+		return -ETIMEDOUT;
+	return ret < 0 ? ret : 0;
+}
+
+/* The page directory and its tables are ordinary pages the hardware walks by
+ * physical address, so they must be lowmem and they must be flushed out of the
+ * CPU's caches after every write - psb_mmu.c clflushes each line it touches
+ * and so does the bare-metal implementation. Skipping that leaves the SGX
+ * walking a stale directory, which faults at an address that looks nothing
+ * like the one that was mapped. */
+static void sgx_mmu_flush_range(void *p, size_t n)
+{
+	clflush_cache_range(p, n);
+}
+
+static int sgx_mmu_init(struct sgx_mmu *m)
+{
+	memset(m, 0, sizeof(*m));
+	m->pd = (u32 *)get_zeroed_page(GFP_KERNEL);
+	if (!m->pd)
+		return -ENOMEM;
+	m->pd_phys = virt_to_phys(m->pd);
+	sgx_mmu_flush_range(m->pd, PAGE_SIZE);
+	return 0;
+}
+
+static void sgx_mmu_fini(struct sgx_mmu *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < SGX_MMU_PDES; i++)
+		if (m->pt[i])
+			free_page((unsigned long)m->pt[i]);
+	if (m->pd)
+		free_page((unsigned long)m->pd);
+	memset(m, 0, sizeof(*m));
+}
+
+static u32 *sgx_mmu_table(struct sgx_mmu *m, u64 va)
+{
+	unsigned int pde = sgx_mmu_pde_of(va);
+	u32 *pt;
+
+	if (m->pt[pde])
+		return m->pt[pde];
+	pt = (u32 *)get_zeroed_page(GFP_KERNEL);
+	if (!pt)
+		return NULL;
+	sgx_mmu_flush_range(pt, PAGE_SIZE);
+	m->pt[pde] = pt;
+	m->pd[pde] = (u32)(virt_to_phys(pt) & ~0xfffUL) | SGX_PTE_VALID;
+	sgx_mmu_flush_range(&m->pd[pde], sizeof(m->pd[pde]));
+	return pt;
+}
+
+/* Map an object's pages at its GPU address, or clear them again. */
+/* Stolen memory is one contiguous physical range, so there is no page array to
+ * walk - the frame numbers run on from the base. */
+static int sgx_mmu_bind_phys(struct sgx_mmu *m, u64 gpu_va, phys_addr_t phys,
+			     u64 size)
+{
+	u64 i, n = size >> SGX_PTE_SHIFT;
+
+	for (i = 0; i < n; i++) {
+		u64 va = gpu_va + (i << SGX_PTE_SHIFT);
+		u32 *pt = sgx_mmu_table(m, va);
+		unsigned int idx = sgx_mmu_pte_of(va);
+
+		if (!pt)
+			return -ENOMEM;
+		pt[idx] = sgx_mmu_pte((u32)((phys >> SGX_PTE_SHIFT) + i),
+				      SGX_PTE_VALID | SGX_PTE_CACHED);
+		sgx_mmu_flush_range(&pt[idx], sizeof(pt[idx]));
+	}
+	return 0;
+}
+
+static int sgx_mmu_bind(struct sgx_mmu *m, struct drm_gem_object *obj,
+			u64 gpu_va, u64 offset, u64 size, bool unbind)
+{
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+	struct page **pages;
+	u64 i, n = size >> SGX_PTE_SHIFT;
+
+	pages = shmem->pages;
+	if (!unbind && !pages)
+		return -EINVAL;
+
+	/* These pages are mapped write-combining for userspace, but they are
+	 * still cached in the kernel's direct map from whatever they were
+	 * before. A dirty line surviving there can be written back over what
+	 * the GPU is reading, which is a frame that fails for no reason the
+	 * hardware can report - and it gets likelier the more memory the
+	 * session has cycled through. The bare-metal reference never sees it:
+	 * its pool is one region, mapped once. */
+	if (!unbind)
+		drm_clflush_pages(&pages[offset >> SGX_PTE_SHIFT], n);
+
+	/* How scattered this object is, physically. The bare-metal reference
+	 * hands the DPM one contiguous, megabyte-aligned block; a GEM object
+	 * is whatever the page allocator had. If that matters to the DPM this
+	 * is the number that will track the failures. */
+	if (!unbind && n > 1) {
+		u64 runs = 1;
+
+		for (i = 1; i < n; i++)
+			if (page_to_pfn(pages[(offset >> SGX_PTE_SHIFT) + i]) !=
+			    page_to_pfn(pages[(offset >> SGX_PTE_SHIFT) + i - 1]) + 1)
+				runs++;
+		pr_debug("sgx: bind 0x%08llx: %llu pages in %llu run(s)\n",
+			 gpu_va, n, runs);
+	}
+
+	for (i = 0; i < n; i++) {
+		u64 va = gpu_va + (i << SGX_PTE_SHIFT);
+		u32 *pt = sgx_mmu_table(m, va);
+		unsigned int idx = sgx_mmu_pte_of(va);
+
+		if (!pt)
+			return -ENOMEM;
+		if (unbind)
+			pt[idx] = 0;
+		else
+			pt[idx] = sgx_mmu_pte(
+				page_to_pfn(pages[(offset >> SGX_PTE_SHIFT) + i]),
+				0);
+		sgx_mmu_flush_range(&pt[idx], sizeof(pt[idx]));
+	}
+	return 0;
+}
+
+/* psb_mmu.c:144-150 - the TLB invalidate is a pulse, not a one-shot. */
+/* psb_reset.c:81 - INT_STAT is write-1-to-clear and the fault address latches
+ * until BIF_CTRL's CLEAR_FAULT is pulsed. Without this a report names a fault
+ * that already happened, possibly from before this module was even loaded. */
+static void sgx_fault_clear(struct sgx_device *sgx)
+{
+	u32 ctrl;
+	u32 was = readl(sgx->regs + SGX_CR_BIF_INT_STAT);
+
+	/* Unconditional, and a short pulse. Skipping it when no fault is
+	 * latched measured worse - the pulse evidently does more for the BIF
+	 * than clear the status - and the long hold gma500 uses belongs in
+	 * sgx_spank() on the recovery path, not in front of every kick. */
+	writel(was, sgx->regs + SGX_CR_BIF_INT_STAT);
+	ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
+	writel(ctrl | SGX_CB_CTRL_CLEAR_FAULT, sgx->regs + SGX_CR_BIF_CTRL);
+	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+	writel(ctrl & ~SGX_CB_CTRL_CLEAR_FAULT, sgx->regs + SGX_CR_BIF_CTRL);
+	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+}
+
+/* Xpsb_sgx_check_lockup: eleven progress registers XORed into a signature.
+ * If it moves, the core is working, however slowly; if three samples agree
+ * with each other and with an earlier one, nothing is advancing. This is what
+ * tells a timeout that is too short from a core that is stuck. */
+#define SGX_R_TA_SIG_BASE	0x0308
+#define SGX_R_ISP_SIG_BASE	0x04cc
+#define SGX_R_MISC_SIG		0x0b08
+
+static u32 sgx_progress_sig(struct sgx_device *sgx)
+{
+	return readl(sgx->regs + SGX_R_ISP_SIG_BASE + 0x18) ^
+	       readl(sgx->regs + SGX_R_ISP_SIG_BASE + 0x14) ^
+	       readl(sgx->regs + SGX_R_ISP_SIG_BASE + 0x00) ^
+	       readl(sgx->regs + SGX_R_ISP_SIG_BASE + 0x04) ^
+	       readl(sgx->regs + SGX_R_ISP_SIG_BASE + 0x08) ^
+	       readl(sgx->regs + SGX_R_ISP_SIG_BASE + 0x0c) ^
+	       readl(sgx->regs + SGX_R_TA_SIG_BASE + 0x00) ^
+	       readl(sgx->regs + SGX_R_TA_SIG_BASE + 0x04) ^
+	       readl(sgx->regs + SGX_R_TA_SIG_BASE + 0x08) ^
+	       readl(sgx->regs + SGX_R_TA_SIG_BASE + 0x0c) ^
+	       (readl(sgx->regs + SGX_R_MISC_SIG) & 0xffff);
+}
+
+/* psb_reset.c:66-100 decodes these two registers. Reported when something
+ * times out, because "did not finish" on its own says nothing about why - and
+ * an MMU fault names the address and the requestor that asked for it. */
+static void sgx_report_faults(struct sgx_device *sgx, const char *where)
+{
+	static const char * const req[] = {
+		NULL, "cache", "TA", "VDM", "2D", "PBE", "TSP", "ISP",
+		"USSE/PDS", "host"
+	};
+	u32 stat = readl(sgx->regs + SGX_CR_BIF_INT_STAT);
+	u32 addr = readl(sgx->regs + SGX_CR_BIF_FAULT);
+	char who[64] = "";
+	unsigned int i;
+
+	if (!stat) {
+		drm_err(sgx->ddev, "%s: no MMU fault (BIF_INT_STAT 0)\n",
+			where);
+		return;
+	}
+	for (i = 1; i < ARRAY_SIZE(req); i++)
+		if (stat & (1u << i))
+			strlcat(who, req[i], sizeof(who)),
+			strlcat(who, " ", sizeof(who));
+	drm_err(sgx->ddev,
+		"%s: MMU fault at 0x%08x, requestors: %s(BIF_INT_STAT 0x%08x)\n",
+		where, addr & ~0xfffu, who, stat);
+}
+
+static void sgx_mmu_invalidate(struct sgx_device *sgx)
+{
+	u32 ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
+
+	writel(ctrl | SGX_CB_CTRL_INVALDC, sgx->regs + SGX_CR_BIF_CTRL);
+	wmb();
+	writel(ctrl & ~SGX_CB_CTRL_INVALDC, sgx->regs + SGX_CR_BIF_CTRL);
+	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+}
+
+static void sgx_mmu_arm(struct sgx_device *sgx, struct sgx_mmu *m)
+{
+	/* Both hardware contexts get the same directory. The bank field
+	 * layout is not documented anywhere, so whichever context a requestor
+	 * picks is then correct - which is what psb_drv.c:637-639 does. */
+	writel((u32)m->pd_phys, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE0);
+	writel((u32)m->pd_phys, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE1 + 4);
+	wmb();
+	sgx_mmu_invalidate(sgx);
+
+	/* Read the directory back once. If the hardware did not take it,
+	 * every translation fails and the first requestor to try reports a
+	 * fault at whatever it asked for - which says nothing about the real
+	 * cause unless this is checked. */
+	if (!m->verified) {
+		u32 back = readl(sgx->regs + SGX_CR_BIF_DIR_LIST_BASE0);
+		u32 ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
+
+		static const u32 probe[] = { 0x20010000, 0x20800000, 0x30000000,
+					     0x30100000, 0x40000000, 0x40800000 };
+		unsigned int q;
+
+		drm_info(sgx->ddev,
+			 "page directory 0x%08lx, reads back 0x%08x, BIF_CTRL 0x%08x\n",
+			 m->pd_phys, back, ctrl);
+		for (q = 0; q < ARRAY_SIZE(probe); q++) {
+			unsigned int pde = sgx_mmu_pde_of(probe[q]);
+			u32 *pt = m->pt[pde];
+
+			drm_info(sgx->ddev, "  va 0x%08x: pde=0x%08x pte=0x%08x\n",
+				 probe[q], m->pd[pde],
+				 pt ? pt[sgx_mmu_pte_of(probe[q])] : 0xdeadbeef);
+		}
+		m->verified = true;
+	}
+}
+
+/* Let the SGX's requestors translate. The field is inverted, so this clears
+ * bits. Nothing did it, and an untranslated tiler kicks and never finishes. */
+static void sgx_mmu_enable_requestors(struct sgx_device *sgx)
+{
+	u32 ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
+
+	writel(ctrl & ~SGX_MMU_ER_MASK, sgx->regs + SGX_CR_BIF_CTRL);
+	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+}
+
+/* Allocate one driver-owned object and map it into a window at a fixed
+ * address. Fixed rather than allocated because these are the addresses the
+ * bare-metal implementation uses, and the DPM's own tables sit at known
+ * offsets from them. */
+static int sgx_own_object(struct drm_device *dev, struct sgx_file *sf,
+			  u64 va, u64 size, struct drm_gem_object **out,
+			  u64 *out_va)
+{
+	struct drm_gem_shmem_object *shmem;
+	int ret;
+
+	shmem = drm_gem_shmem_create(dev, size);
+	if (IS_ERR(shmem))
+		return PTR_ERR(shmem);
+	ret = drm_gem_shmem_pin(shmem);
+	if (ret) {
+		drm_gem_object_put(&shmem->base);
+		return ret;
+	}
+	ret = sgx_mmu_bind(&sf->mmu, &shmem->base, va, 0, size, false);
+	if (ret) {
+		drm_gem_shmem_unpin(shmem);
+		drm_gem_object_put(&shmem->base);
+		return ret;
+	}
+	*out = &shmem->base;
+	*out_va = va;
+	return 0;
+}
+
+static void sgx_drop_object(struct sgx_file *sf, struct drm_gem_object **obj,
+			    u64 va, u64 size)
+{
+	if (!*obj)
+		return;
+	sgx_mmu_bind(&sf->mmu, *obj, va, 0, size, true);
+	drm_gem_shmem_unpin(to_drm_gem_shmem_obj(*obj));
+	drm_gem_object_put(*obj);
+	*obj = NULL;
+}
+
+/* The scene has to be at least as large as the cookie says, and it grows with
+ * the render target, so it is allocated on the first submit that needs it and
+ * reallocated if a later one needs more. */
+static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
+			    u32 scene_size, u64 param_va, u32 dpm_pages)
+{
+	u64 pt_size = sgx_dpm_pt_bytes(param_va, dpm_pages);
+	int ret = 0;
+
+	if (!sf->scene_obj || sf->scene_size < scene_size) {
+		sgx_drop_object(sf, &sf->scene_obj, sf->scene_va,
+				sf->scene_size);
+		ret = sgx_own_object(dev, sf, SGX_SCENE_VA,
+				     PAGE_ALIGN(scene_size), &sf->scene_obj,
+				     &sf->scene_va);
+		if (ret)
+			return ret;
+		sf->scene_size = PAGE_ALIGN(scene_size);
+	}
+
+	if (sf->dpm_pt_obj && sf->dpm_pt_size != pt_size)
+		sgx_drop_object(sf, &sf->dpm_pt_obj, sf->dpm_pt_va,
+				sf->dpm_pt_size);
+	if (!sf->dpm_pt_obj) {
+		ret = sgx_own_object(dev, sf, SGX_DPM_PT_VA, pt_size,
+				     &sf->dpm_pt_obj, &sf->dpm_pt_va);
+		if (ret)
+			return ret;
+		sf->dpm_pt_size = pt_size;
+	}
+	return ret;
+}
+
+static int sgx_open(struct drm_device *dev, struct drm_file *file)
+{
+	struct sgx_file *sf = kzalloc(sizeof(*sf), GFP_KERNEL);
+	struct sgx_device *sgx = psb_sgx_of(dev);
+	unsigned int i;
+
+	if (!sf)
+		return -ENOMEM;
+	mutex_lock(&sgx->fire_lock);
+	sgx->open_count++;
+	mutex_unlock(&sgx->fire_lock);
+	mutex_init(&sf->vm_lock);
+	for (i = 0; i < ARRAY_SIZE(sf->vm); i++)
+		sf->vm[i] = RB_ROOT;
+	if (sgx_mmu_init(&sf->mmu)) {
+		mutex_destroy(&sf->vm_lock);
+		kfree(sf);
+		return -ENOMEM;
+	}
+	file->driver_priv = sf;
+	return 0;
+}
+
+/* A client that exits without unbinding leaves its bindings behind, and each
+ * one holds a reference on its object. Without this they live until the module
+ * is unloaded - and the addresses stay occupied, so the next client cannot use
+ * them either. */
+static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
+{
+	struct sgx_file *sf = file->driver_priv;
+	unsigned int i;
+
+	(void)dev;
+	if (!sf)
+		return;
+	for (i = 0; i < ARRAY_SIZE(sf->vm); i++) {
+		struct rb_node *n = rb_first(&sf->vm[i]);
+
+		while (n) {
+			struct sgx_binding *b =
+				rb_entry(n, struct sgx_binding, node);
+
+			n = rb_next(n);
+			sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0, b->size,
+				     true);
+			drm_gem_shmem_unpin(to_drm_gem_shmem_obj(b->obj));
+			rb_erase(&b->node, &sf->vm[i]);
+			drm_gem_object_put(b->obj);
+			kfree(b);
+		}
+	}
+	sgx_drop_object(sf, &sf->scene_obj, sf->scene_va, sf->scene_size);
+	sgx_drop_object(sf, &sf->dpm_pt_obj, sf->dpm_pt_va, sf->dpm_pt_size);
+	sgx_mmu_fini(&sf->mmu);
+	mutex_destroy(&sf->vm_lock);
+	kfree(sf);
+	file->driver_priv = NULL;
+
+	/* Last one out puts the core back the way probe found it. */
+	{
+		struct sgx_device *sgx = psb_sgx_of(dev);
+		bool last;
+
+		mutex_lock(&sgx->fire_lock);
+		if (sgx->open_count)
+			sgx->open_count--;
+		last = !sgx->open_count && sgx->dpm_dirty;
+		if (last)
+			sgx->dpm_dirty = false;
+		mutex_unlock(&sgx->fire_lock);
+		if (last && sgx_reset)
+			sgx_core_restart(sgx);
+	}
+}
+
+static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct drm_sgx_vm_bind *args = data;
+	struct sgx_file *sf = file->driver_priv;
+	struct drm_gem_object *obj;
+	struct sgx_binding *b;
+	int ret = 0;
+
+	if (args->window >= ARRAY_SIZE(sgx_windows))
+		return -EINVAL;
+	if (!sgx_flags_ok(args->flags, SGX_BIND_UNBIND))
+		return -EINVAL;
+	if (!sgx_pad_ok(args->pad))
+		return -EINVAL;
+	if (!args->size || (args->size & ~PAGE_MASK) ||
+	    (args->gpu_va & ~PAGE_MASK) || (args->offset & ~PAGE_MASK))
+		return -EINVAL;
+	if (!sgx_in_window(args->gpu_va, args->size,
+			   sgx_windows[args->window].start,
+			   sgx_windows[args->window].size))
+		return -ERANGE;
+
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+	if (args->offset + args->size > obj->size) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+
+	if (!sf) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+
+	mutex_lock(&sf->vm_lock);
+	if (args->flags & SGX_BIND_UNBIND) {
+		b = sgx_vm_find(&sf->vm[args->window], args->gpu_va, args->size);
+		if (!b || b->obj != obj) {
+			ret = -ENOENT;
+		} else {
+			sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0, b->size,
+				     true);
+			drm_gem_shmem_unpin(to_drm_gem_shmem_obj(b->obj));
+			rb_erase(&b->node, &sf->vm[args->window]);
+			drm_gem_object_put(b->obj);
+			kfree(b);
+		}
+	} else {
+		b = kzalloc(sizeof(*b), GFP_KERNEL);
+		if (!b) {
+			ret = -ENOMEM;
+		} else {
+			b->gpu_va = args->gpu_va;
+			b->size = args->size;
+			b->obj = obj;
+			b->window = args->window;
+			ret = sgx_vm_insert(&sf->vm[args->window], b);
+			if (!ret) {
+				/* The pages have to exist before they can be
+				 * mapped; a shmem object allocates them
+				 * lazily. On failure the binding comes back
+				 * out of the tree, so there is exactly one
+				 * kfree on every path. */
+				ret = drm_gem_shmem_pin(
+					to_drm_gem_shmem_obj(obj));
+				if (!ret)
+					ret = sgx_mmu_bind(&sf->mmu, obj,
+							   args->gpu_va,
+							   args->offset,
+							   args->size, false);
+				if (ret)
+					rb_erase(&b->node,
+						 &sf->vm[args->window]);
+			}
+			if (ret)
+				kfree(b);
+			else
+				drm_gem_object_get(obj);
+		}
+	}
+	mutex_unlock(&sf->vm_lock);
+	drm_gem_object_put(obj);
+	return ret;
+}
+
+/* Does any single binding in the parameter window cover scene_size bytes? The
+ * scene is one contiguous allocation - cookie[7] through cookie[11] are offsets
+ * into it - so a submit whose heap is too small points the DPM's page and state
+ * tables past the end of the object, which faults rather than renders. */
+/* The first binding in a window, and its size. Used to find the scene and the
+ * parameter heap without userspace naming them again in the submit. */
+static u64 sgx_window_va(struct sgx_file *sf, unsigned int window, u64 *size)
+{
+	struct rb_node *n;
+	u64 va = 0;
+
+	if (!sf)
+		return 0;
+	mutex_lock(&sf->vm_lock);
+	n = rb_first(&sf->vm[window]);
+	if (n) {
+		struct sgx_binding *b = rb_entry(n, struct sgx_binding, node);
+
+		va = b->gpu_va;
+		if (size)
+			*size = b->size;
+	}
+	mutex_unlock(&sf->vm_lock);
+	return va;
+}
+
+
+#define SGX_FIRE_TIMEOUT_US	2000000u	/* as sgxtri waits: 2 s */
+
+/* Hand back a fence for the frame just fired. It is created signalled: the
+ * fire above was synchronous, so by here the work is done. */
+static int sgx_submit_fence(struct sgx_device *sgx, struct drm_sgx_submit *args)
+{
+	struct dma_fence *f;
+	struct sync_file *sf;
+	int fd;
+
+	args->out_sync_fd = -1;
+	f = kzalloc(sizeof(*f), GFP_KERNEL);
+	if (!f)
+		return -ENOMEM;
+	dma_fence_init(f, &sgx_fence_ops, &sgx->fence_lock, sgx->fence_ctx,
+		       ++sgx->fence_seqno);
+	dma_fence_signal(f);
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		dma_fence_put(f);
+		return fd;
+	}
+	sf = sync_file_create(f);
+	dma_fence_put(f);
+	if (!sf) {
+		put_unused_fd(fd);
+		return -ENOMEM;
+	}
+	fd_install(fd, sf->file);
+	args->out_sync_fd = fd;
+	return 0;
+}
+
+static int sgx_ioctl_submit(struct drm_device *dev, void *data,
+			    struct drm_file *file)
+{
+	struct drm_sgx_submit *args = data;
+	struct sgx_device *sgx = psb_sgx_of(dev);
+	struct sgx_file *sf = file->driver_priv;
+	struct sgx_cookie_caps caps = { 0, 0 };	/* SGX535 rev 1.2.1 */
+	u32 cookie[SGX_C_COOKIE_DWORDS];
+	u32 scene_size, clear_start, clear_pages;
+	u32 *ta = NULL, *ras = NULL;
+	u32 rca = 0;
+	u64 heap_va;
+	int ret;
+
+	if (!sgx_flags_ok(args->flags, SGX_SUBMIT_NO_PRESENT |
+				       SGX_SUBMIT_FENCE_OUT))
+		return -EINVAL;
+	if (!args->width || !args->height ||
+	    args->width > 2048 || args->height > 2048)
+		return -EINVAL;
+	if (!args->ta_stream_count || args->ta_stream_count > 4096 ||
+	    args->raster_stream_count > 4096)
+		return -EINVAL;
+
+	/* The object list. Userspace names every object the frame touches, and
+	 * until now the kernel carried the field and ignored it - which made
+	 * the winsys filling it in, and the tests asserting it arrived,
+	 * assertions about nothing.
+	 *
+	 * Checking it is cheap and it is the difference between a submit that
+	 * references an object this client bound and one that references a
+	 * handle it made up. */
+	if (args->bo_count) {
+		u32 *handles;
+		u32 k;
+
+		if (args->bo_count > 64)
+			return -EINVAL;
+		handles = memdup_user(u64_to_user_ptr(args->bo_handles),
+				      args->bo_count * sizeof(u32));
+		if (IS_ERR(handles))
+			return PTR_ERR(handles);
+		for (k = 0; k < args->bo_count; k++) {
+			struct drm_gem_object *o =
+				drm_gem_object_lookup(file, handles[k]);
+
+			if (!o) {
+				kfree(handles);
+				return -ENOENT;
+			}
+			drm_gem_object_put(o);
+		}
+		kfree(handles);
+	}
+
+	/* The scene cookie: macro-tile geometry and the heap layout the fire
+	 * path reads. Userspace does not supply it and must not - the recovery
+	 * path depends on the sizes matching what the DPM was programmed with. */
+	sgx_scene_info(&caps, args->width, args->height, cookie, &scene_size,
+		       &clear_start, &clear_pages);
+
+	ta = memdup_user(u64_to_user_ptr(args->ta_stream),
+			 args->ta_stream_count * sizeof(u32));
+	if (IS_ERR(ta))
+		return PTR_ERR(ta);
+	ret = sgx_check_stream(ta, args->ta_stream_count);
+	if (ret)
+		goto out;
+
+	if (args->raster_stream_count) {
+		ras = memdup_user(u64_to_user_ptr(args->raster_stream),
+				  args->raster_stream_count * sizeof(u32));
+		if (IS_ERR(ras)) {
+			ret = PTR_ERR(ras);
+			ras = NULL;
+			goto out;
+		}
+		ret = sgx_check_stream(ras, args->raster_stream_count);
+		if (ret)
+			goto out;
+	}
+
+	/* Everything above is validation. Below is the frame.
+	 *
+	 * The scene lives at the parameter heap's GPU address: cookie[7]
+	 * through cookie[11] are offsets into it, so the fire path needs the
+	 * base and the cookie together or it programs the DPM at nothing. */
+	/* The fire path's offset is the *scene*, not the parameter heap:
+	 * cookie[7] through cookie[11] are offsets into the scene, and on this
+	 * hardware the two live in different windows. */
+	{
+		u64 param_sz = 0;
+		u64 param_va = sgx_window_va(sf, SGX_VM_PARAM, &param_sz);
+
+		/* The page table is sized from the heap, so the heap has to be
+		 * bound before the scene is made ready. */
+		if (!param_va) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		ret = sgx_scene_ensure(dev, sf, scene_size, param_va,
+				       sgx_dpm_pages(cookie[1],
+						     (u32)(param_sz >> 12)));
+	}
+	if (ret)
+		goto out;
+	heap_va = sf->scene_va;
+	mutex_lock(&sgx->fire_lock);
+	/* Checked inside the lock, not before it: the mapping can go away
+	 * between the test and the first register write otherwise. */
+	if (!sgx->regs) {
+		mutex_unlock(&sgx->fire_lock);
+		ret = -ENODEV;
+		goto out;
+	}
+	/* Set before anything is programmed, not after it has worked: a submit
+	 * that fails is exactly the one that leaves the core needing a restart,
+	 * and marking it only on success meant the next client inherited the
+	 * wreckage. */
+	sgx->dpm_dirty = true;
+	/* A frame that stalls is recovered and tried again. The core comes back
+	 * from sgx_stall_recover() in the state a fresh one is in, so a retry
+	 * is a first attempt rather than a second one on damaged hardware, and
+	 * a transient stall costs latency instead of a frame. It is bounded:
+	 * a frame the hardware will never finish must fail, not spin. */
+	ret = 0;
+	sgx_kick_env_init(&sgx->scene.k, sgx, sgx->use_ctrl);
+	/* Point the hardware at this file's address space. Every submit does
+	 * it: another file may have run in between, and its directory is not
+	 * this one. */
+	sgx_mmu_arm(sgx, &sf->mmu);
+	/* and this file's USE base registers, for the same reason */
+	sgx_use_arm(&sgx->scene.k, &sf->use);
+
+	/* The DPM has to know where the parameter heap is before a scene can
+	 * be tiled into it. Once per file: the load is a handshake, and the
+	 * heap does not move between frames. */
+	if (!sf->dpm_loaded) {
+		u64 param_sz = 0;
+		u64 param_va = sgx_window_va(sf, SGX_VM_PARAM, &param_sz);
+		u64 pt_va = sf->dpm_pt_va;
+		u32 sz;
+
+		if (!param_va || !pt_va) {
+			ret = -ENOSPC;
+			goto unlock;
+		}
+		{
+			u32 have = (u32)(param_sz >> 12);
+			u32 dp = sgx_dpm_pages(cookie[1], have);
+
+			/* Refuse rather than trim. Handing the DPM fewer pages
+			 * than the scene needs does not make it bin less: the
+			 * tiler runs off the end of the heap, faults, and the
+			 * core is then wedged until the machine is power
+			 * cycled - no soft reset, D3hot or fault clear brings
+			 * it back. An error the caller can act on is worth
+			 * more than a frame it will not get anyway. */
+			if (dp > have) {
+				drm_err(dev,
+					"parameter heap too small for %ux%u: %u pages needed, %u bound\n",
+					args->width, args->height, dp, have);
+				ret = -ENOSPC;
+				goto unlock;
+			}
+			ret = sgx_ta_mem_info(dp, sf->dpm_cookie, &sz);
+			if (ret)
+				goto unlock;
+			drm_dbg(dev,
+				"DPM: heap 0x%08llx %llu pages mapped, %u given; pt 0x%08llx %llu bytes\n",
+				 param_va, param_sz >> 12, dp, pt_va,
+				 sf->dpm_pt_size);
+			drm_dbg(dev,
+				"DPM cookie: pages %u avail %u tail %u, mtiles %u\n",
+				 sf->dpm_cookie[2], sf->dpm_cookie[3],
+				 sf->dpm_cookie[6], cookie[1]);
+		}
+		ret = sgx_ta_mem_load(&sgx->scene.k, (u32)pt_va, (u32)param_va,
+				      SGX_H_MEM_FLAG_TA | SGX_H_MEM_FLAG_RASTER |
+				      SGX_H_MEM_FLAG_INIT, sf->dpm_cookie);
+		if (ret) {
+			drm_err(dev, "the DPM did not take the heap\n");
+			sgx_stall_recover(sgx, sf, "a heap the DPM refused");
+			goto unlock;
+		}
+		sf->dpm_loaded = true;
+		/* What the DPM ended up with, to hold against sgxtri's. */
+		drm_dbg(dev,
+			"DPM regs: base 0x%08x span 0x%08x tail 0x%08x global 0x%08x\n",
+			 readl(sgx->regs + SGX_H_DPM_TA_BASE),
+			 readl(sgx->regs + SGX_H_DPM_TA_BASE + 4),
+			 readl(sgx->regs + SGX_H_DPM_TA_TAIL_2),
+			 readl(sgx->regs + SGX_H_DPM_TA_GLOBAL));
+		drm_dbg(dev,
+			"DPM regs: localA 0x%08x localB 0x%08x localC 0x%08x tailreg 0x%08x\n",
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_A),
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_B),
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_C),
+			 readl(sgx->regs + SGX_H_DPM_TA_TAIL));
+	}
+
+	/* Everything the frame reads - the state heap, the shader code, the
+	 * draw records, the geometry - was written by userspace through
+	 * write-combining mappings, and a syscall does not drain the write
+	 * combining buffers. Without a fence here the tiler can read what was
+	 * in memory before the frame was built, which faults nowhere and shows
+	 * up as a frame that simply never finishes. */
+	wmb();
+	sgx_fault_clear(sgx);
+	ret = sgx_fire_ta(&sgx->scene, ta, args->ta_stream_count, cookie,
+			  (u32)heap_va, &rca);
+	if (ret)
+		goto unlock;
+	ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_TA_FINISHED,
+			     SGX_FIRE_TIMEOUT_US);
+	if (ret) {
+		u32 ev = readl(sgx->regs + SGX_K_EVENT_STATUS);
+
+		if (ev & SGX_F_EV_OOM_MASK)
+			drm_err(dev,
+				"tiler ran out of parameter memory (events 0x%08x)\n",
+				ev);
+		else
+			drm_err(dev, "tiler did not finish (events 0x%08x)\n",
+				ev);
+		sgx_report_faults(sgx, "tiler");
+		sgx_stall_recover(sgx, sf, "a tiler that did not finish");
+		goto unlock;
+	}
+
+	if (args->raster_stream_count) {
+		wmb();
+		ret = sgx_fire_raster(&sgx->scene, ras,
+				      args->raster_stream_count, cookie,
+				      (u32)heap_va, &rca);
+		if (ret)
+			goto unlock;
+		ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
+				     SGX_FIRE_TIMEOUT_US);
+		if (ret) {
+			u32 ev = readl(sgx->regs + SGX_K_EVENT_STATUS);
+			u32 s1 = sgx_progress_sig(sgx), s2, s3;
+
+			udelay(200);
+			s2 = sgx_progress_sig(sgx);
+			udelay(200);
+			s3 = sgx_progress_sig(sgx);
+
+			if (ev & SGX_F_EV_OOM_MASK)
+				drm_err(dev,
+					"render ran out of parameter memory (events 0x%08x)\n",
+					ev);
+			else
+				drm_err(dev,
+					"render did not finish (events 0x%08x), core %s: 0x%08x 0x%08x 0x%08x\n",
+					ev,
+					(s1 == s2 && s2 == s3) ?
+					"stalled" : "still working",
+					s1, s2, s3);
+			sgx_report_faults(sgx, "render");
+			sgx_stall_recover(sgx, sf,
+					  "a render that did not finish");
+			goto unlock;
+		}
+
+		/* The render ending is only half of a frame. psb_raster_done()
+		 * runs when RASTER_DONE and DEALLOC have both arrived, and
+		 * DEALLOC is DPM_3D_MEM_FREE: the 3D core telling the DPM it
+		 * has finished handing parameter pages back. Without this wait
+		 * the next frame's tiler bins into pages still being reclaimed
+		 * underneath it. A fire that answered RASTER frees nothing, so
+		 * that case is skipped - psb_schedule.c:718-720 synthesises it
+		 * rather than waiting. */
+		if (rca != SGX_S_RASTER) {
+			ret = sgx_wait_event(&sgx->scene.k,
+					     SGX_F_EV_DPM_3D_MEM_FREE,
+					     SGX_FIRE_TIMEOUT_US);
+			if (ret) {
+				drm_err(dev,
+					"the 3D core never freed its parameter memory\n");
+				sgx_report_faults(sgx, "dealloc");
+				sgx_stall_recover(sgx, sf,
+						  "a deallocation that did not finish");
+				goto unlock;
+			}
+		}
+	}
+
+unlock:
+	mutex_unlock(&sgx->fire_lock);
+	if (ret)
+		goto out;
+
+	if (!(args->flags & SGX_SUBMIT_FENCE_OUT)) {
+		args->out_sync_fd = -1;
+		goto out;
+	}
+	ret = sgx_submit_fence(sgx, args);
+out:
+	kfree(ta);
+	kfree(ras);
+	return ret;
+}
+
+static int sgx_ioctl_use_base(struct drm_device *dev, void *data,
+			      struct drm_file *file)
+{
+	struct drm_sgx_use_base *args = data;
+	struct sgx_file *sf = file->driver_priv;
+	u32 reg = 0, off = 0;
+	int ret;
+
+	(void)dev;
+	if (!sf)
+		return -EINVAL;
+	if (args->data_master > SGX_USE_DM_PIXEL)
+		return -EINVAL;
+	if (!args->size || args->gpu_va > 0xffffffffull)
+		return -EINVAL;
+
+	mutex_lock(&sf->vm_lock);
+	ret = sgx_use_grab(&sf->use, (u32)args->gpu_va, args->size,
+			   args->data_master, &reg, &off);
+	mutex_unlock(&sf->vm_lock);
+	if (ret)
+		return ret;
+	args->reg = reg;
+	args->offset = off;
+	return 0;
+}
+
+static int sgx_ioctl_get_param(struct drm_device *dev, void *data,
+			       struct drm_file *file)
+{
+	struct drm_sgx_get_param *args = data;
+
+	switch (args->param) {
+	case SGX_PARAM_CORE_ID:
+		args->value = 0x01130000;	/* SGX535 revision 1.2.1 */
+		return 0;
+	case SGX_PARAM_CORE_CLOCK:
+		args->value = 200000000;	/* measured on the message bus */
+		return 0;
+	case SGX_PARAM_VM_START:
+		if (args->index >= ARRAY_SIZE(sgx_windows))
+			return -EINVAL;
+		args->value = sgx_windows[args->index].start;
+		return 0;
+	case SGX_PARAM_VM_SIZE:
+		if (args->index >= ARRAY_SIZE(sgx_windows))
+			return -EINVAL;
+		args->value = sgx_windows[args->index].size;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/* Hand the caller the console framebuffer as a render target.
+ *
+ * The buffer is gma500's and stays gma500's: this maps it into the caller's
+ * GPU address space at the render-target window and nothing more. Rendering
+ * into it is then rendering into what the display is scanning out, with no
+ * copy anywhere. */
+static int sgx_ioctl_scanout(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct drm_sgx_scanout *args = data;
+	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	struct sgx_file *sf = file->driver_priv;
+	u64 va = sgx_windows[SGX_VM_SURFACE].start;
+	phys_addr_t phys;
+	u64 size;
+	int ret;
+
+	if (!sf || !sgx_pad_ok(args->pad))
+		return -EINVAL;
+	if (!dev_priv->scanout.valid)
+		return -ENODEV;
+
+	phys = dev_priv->stolen_base + dev_priv->scanout.offset;
+	size = PAGE_ALIGN(dev_priv->scanout.size);
+	if (!sgx_in_window(va, size, sgx_windows[SGX_VM_SURFACE].start,
+			   sgx_windows[SGX_VM_SURFACE].size))
+		return -ENOSPC;
+
+	mutex_lock(&sf->vm_lock);
+	ret = sgx_mmu_bind_phys(&sf->mmu, va, phys, size);
+	mutex_unlock(&sf->vm_lock);
+	if (ret)
+		return ret;
+
+	args->gpu_va = va;
+	args->pitch = dev_priv->scanout.pitch;
+	args->width = dev_priv->scanout.width;
+	args->height = dev_priv->scanout.height;
+	args->size = dev_priv->scanout.size;
+	drm_dbg(dev, "scanout at phys 0x%llx mapped at 0x%08llx, %ux%u pitch %u\n",
+		(u64)phys, va, args->width, args->height, args->pitch);
+	return 0;
+}
+
+const struct drm_ioctl_desc psb_sgx_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(SGX_GEM_NEW,   sgx_ioctl_gem_new,   DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_GEM_MAP,   sgx_ioctl_gem_map,   DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_GEM_WAIT,  sgx_ioctl_gem_wait,  DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_VM_BIND,   sgx_ioctl_vm_bind,   DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_SUBMIT,    sgx_ioctl_submit,    DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_GET_PARAM, sgx_ioctl_get_param, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_USE_BASE,  sgx_ioctl_use_base,  DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_SCANOUT,   sgx_ioctl_scanout,   DRM_RENDER_ALLOW),
+};
+
+DEFINE_DRM_GEM_FOPS(sgx_fops);
+
+/* A true reset, so a bad state does not cost a reboot.
+ *
+ * The block soft reset in sgx_cold_init() does not recover a DPM left
+ * mid-operation by a failed submit: the next heap load times out, and so does
+ * every one after it. The device's PCI power management capability does
+ * recover it. Its No_Soft_Reset bit is clear, which means a D3hot to D0
+ * transition performs an internal reset and does not preserve state - which is
+ * the whole point here - and the kernel already picks that method for this
+ * device ("pm" in its reset_method).
+ *
+ * The punit route gma500 uses on Cedarview is not available: the message bus
+ * on this host bridge answers 0x80000000 to every port and offset, so the
+ * graphics island's APM base cannot be read and the island cannot be gated
+ * directly.
+ */
+static void sgx_hw_reset(struct pci_dev *pdev)
+{
+	if (!sgx_reset)
+		return;
+	/* The transition is done by hand rather than through
+	 * pci_reset_function(), which takes the device lock - and probe is
+	 * already called holding it, so asking for it here deadlocks insmod in
+	 * pci_dev_lock with no way out but a power cycle. */
+	pci_save_state(pdev);
+	if (pci_set_power_state(pdev, PCI_D3hot)) {
+		dev_warn(&pdev->dev, "could not enter D3hot; not reset\n");
+		pci_restore_state(pdev);
+		return;
+	}
+	msleep(20);
+	{
+		/* current_state is what the core believes; PMCSR is what the
+		 * device reports. A transition the device did not make is a
+		 * reset that did not happen. */
+		u16 pmcsr = 0;
+		int pm = pdev->pm_cap;
+
+		if (pm)
+			pci_read_config_word(pdev, pm + PCI_PM_CTRL, &pmcsr);
+		dev_info(&pdev->dev, "in D3hot: core says D%d, PMCSR 0x%04x\n",
+			 pdev->current_state, pmcsr);
+	}
+	if (pci_set_power_state(pdev, PCI_D0))
+		dev_warn(&pdev->dev, "could not return to D0\n");
+	else
+		dev_info(&pdev->dev, "reset through D3hot (No_Soft_Reset is clear)\n");
+	pci_restore_state(pdev);
+	msleep(20);
+}
+
+#define SGX_R_ISP_CTRL		0x0414
+#define SGX_R_DPM_STATE		0x0480
+#define SGX_R_DPM_ALLOC_MODE	0x0630
+#define SGX_R_DPM_CONTEXT	0x063c
+#define SGX_R_DPM_PARTIAL	0x0658
+#define SGX_R_DPM_ZLS_ENABLE	0x065c
+
+/* sgxtri's frame_dpm_reset(). A frame that did not finish leaves the DPM's
+ * allocation mode walked into another context, DPM_PARTIAL and DPM_CONTEXT set
+ * for a partial render, two bits stuck in DPM_STATE and ISP_CTRL missing bit 8
+ * - none of which the next frame's clean-scene bind undoes. Rendering on top
+ * of that produces a wrong frame, or none, even when nothing was ever short of
+ * memory. The list was established by diffing every register the recovery
+ * touches between a clean frame's end and a recovered one's; see the comment
+ * on frame_dpm_reset() in tools/baremetal/sgxtri.c.
+ *
+ * The allocation mode is written even when it matches, because the DPM acts on
+ * the write and the cached copy is no longer what the hardware holds - which
+ * is also why this belongs only on the recovery path. sgxtri calls it when a
+ * frame came back out of memory and nowhere else; calling it before every load
+ * issues a spurious DPM action per frame, and measured 0 renders in 10 where
+ * leaving it out gave 9. */
+static void sgx_dpm_reset(struct sgx_device *sgx)
+{
+	writel(0, sgx->regs + SGX_R_DPM_ZLS_ENABLE);
+	writel(0, sgx->regs + SGX_R_DPM_PARTIAL);
+	writel(0, sgx->regs + SGX_R_DPM_CONTEXT);
+	sgx->scene.alloc_mode = sgx->alloc_mode0;
+	writel(sgx->alloc_mode0, sgx->regs + SGX_R_DPM_ALLOC_MODE);
+	writel(readl(sgx->regs + SGX_R_DPM_STATE) & ~6u,
+	       sgx->regs + SGX_R_DPM_STATE);
+	writel((readl(sgx->regs + SGX_R_ISP_CTRL) & ~0x100u) |
+	       (sgx->isp_ctrl0 & 0x100u), sgx->regs + SGX_R_ISP_CTRL);
+}
+
+/* gma500's psb_spank(): reset every block, then hold CLEAR_FAULT long enough
+ * for the BIF to actually drop the fault. The timing is theirs - a read-back
+ * between assert and deassert is not enough. */
+static void sgx_spank(struct sgx_device *sgx)
+{
+	u32 ctrl;
+
+	writel(SGX_CS_RESET_BIF | SGX_CS_RESET_DPM | SGX_CS_RESET_TA |
+	       SGX_CS_RESET_USE | SGX_CS_RESET_ISP | SGX_CS_RESET_TSP |
+	       SGX_CS_RESET_TWOD, sgx->regs + SGX_CR_SOFT_RESET);
+	(void)readl(sgx->regs + SGX_CR_SOFT_RESET);
+	msleep(1);
+	writel(0, sgx->regs + SGX_CR_SOFT_RESET);
+	wmb();
+
+	ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
+	writel(ctrl | SGX_CB_CTRL_CLEAR_FAULT, sgx->regs + SGX_CR_BIF_CTRL);
+	wmb();
+	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+	msleep(1);
+	writel(ctrl & ~SGX_CB_CTRL_CLEAR_FAULT, sgx->regs + SGX_CR_BIF_CTRL);
+	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+	writel((u32)sgx_windows[SGX_VM_SURFACE].start,
+	       sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE);
+}
+
+/* sgxtri's sgx_cold_init(). The module used to program only the vopt/USE side
+ * and leave the rest as found, which worked only because a bare-metal run had
+ * cold-initialised the core first; from a clean boot the ISP faulted at
+ * 0x00101000, its 0x30101000 fetch missing BIF_3D_REQ_BASE. */
+static void sgx_cold_init(struct sgx_device *sgx)
+{
+	unsigned int i;
+	u32 val;
+
+	if (readl(sgx->regs + SGX_CR_CLKGATECTL) != SGX_CLKGATE_ALL_ON) {
+		writel(SGX_CLKGATE_ALL_ON, sgx->regs + SGX_CR_CLKGATECTL);
+		(void)readl(sgx->regs + SGX_CR_CLKGATECTL);
+	}
+
+	/* psb_regman.c:133-166 - every managed USE base starts at 0, DM PIXEL. */
+	for (i = 0; i < SGX_USE_REG_NUM; i++)
+		writel((u32)SGX_CUC_DM_PIXEL << SGX_CUC_BASE_DM_SHIFT,
+		       sgx->regs + SGX_CR_USE_CODE_BASE(SGX_USE_REG_FIRST + i));
+
+	val = SGX_CS_RESET_BIF | SGX_CS_RESET_DPM | SGX_CS_RESET_TA |
+	      SGX_CS_RESET_USE | SGX_CS_RESET_ISP | SGX_CS_RESET_TSP |
+	      SGX_CS_RESET_TWOD;
+	writel(val, sgx->regs + SGX_CR_SOFT_RESET);
+	(void)readl(sgx->regs + SGX_CR_SOFT_RESET);
+	usleep_range(1000, 2000);
+	writel(0, sgx->regs + SGX_CR_SOFT_RESET);
+	(void)readl(sgx->regs + SGX_CR_SOFT_RESET);
+	sgx_fault_clear(sgx);
+
+	writel(0, sgx->regs + SGX_CR_BIF_BANK0);
+	writel(0, sgx->regs + SGX_CR_BIF_BANK1);
+	(void)readl(sgx->regs + SGX_CR_BIF_BANK1);
+
+	/* psb_sgx.c:306-307, psb_drv.c:665-666 - the 2D, PDS and 3D data
+	 * masters each offset their requests by one of these. */
+	writel((u32)sgx_windows[SGX_VM_SURFACE].start,
+	       sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE);
+	writel(SGX_PDS_EXEC_VA, sgx->regs + SGX_CR_PDS_EXEC_BASE);
+	writel((u32)sgx_windows[SGX_VM_RASTGEOM].start,
+	       sgx->regs + SGX_CR_BIF_3D_REQ_BASE);
+
+	writel(0, sgx->regs + SGX_CR_EVENT_HOST_ENABLE);
+	writel(0, sgx->regs + SGX_CR_EVENT_HOST_ENABLE2);
+	writel(readl(sgx->regs + SGX_CR_EVENT_STATUS),
+	       sgx->regs + SGX_CR_EVENT_HOST_CLEAR);
+	writel(readl(sgx->regs + SGX_CR_EVENT_STATUS2),
+	       sgx->regs + SGX_CR_EVENT_HOST_CLEAR2);
+	(void)readl(sgx->regs + SGX_CR_EVENT_STATUS);
+}
+
+/* A frame that did not finish leaves the core mid-scene: the TA still holds
+ * the parameter heap, the ISP still holds the render, and the next client
+ * inherits both. Reset the blocks the way gma500 does, clear the fault it
+ * left, and bring the core back up so the next submit starts from a known
+ * state instead of the wreckage of this one.
+ *
+ * The DPM has to be reloaded afterwards, so the per-file flag is dropped: the
+ * heap this client had is no longer what the hardware holds. */
+static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
+			      const char *what)
+{
+	struct sgx_kick_env e;
+
+	if (!sgx_recover)
+		return;
+	drm_warn(sgx->ddev, "recovering the core after %s\n", what);
+	sgx_spank(sgx);
+	sgx_kick_env_init(&e, sgx, 0);
+	sgx_cold_init(sgx);
+	sgx_mmu_enable_requestors(sgx);
+	sgx_set_vopt(&e, sgx->vopt);
+	sgx->use_ctrl = sgx_hw_init(&e, sgx->vopt);
+	sgx->alloc_mode0 = sgx->scene.alloc_mode;
+	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
+	sgx_dpm_reset(sgx);
+	if (sf)
+		sf->dpm_loaded = false;
+	sgx->dpm_dirty = false;
+}
+
+/* Put the core back to just-probed state: the PCI reset that actually clears
+ * the DPM, then the same bring-up probe does. Called when the last client has
+ * gone, so nothing is mid-frame. */
+static void sgx_core_restart(struct sgx_device *sgx)
+{
+	struct sgx_kick_env e;
+
+	if (!sgx->regs)
+		return;
+	if (sgx->pdev)
+		sgx_hw_reset(sgx->pdev);
+	sgx_kick_env_init(&e, sgx, 0);
+	sgx_cold_init(sgx);
+	sgx_mmu_enable_requestors(sgx);
+	sgx_set_vopt(&e, sgx->vopt);
+	sgx->use_ctrl = sgx_hw_init(&e, sgx->vopt);
+	sgx->alloc_mode0 = sgx->scene.alloc_mode;
+	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
+}
+
+/* Bring the 3D core up. Called from psb_driver_load() once gma500 has mapped
+ * the SGX window, so this neither claims a device nor registers a drm_device:
+ * there is one of each already. */
+int psb_sgx_init(struct drm_device *dev)
+{
+	struct sgx_device *sgx = psb_sgx_of(dev);
+	void __iomem *regs = to_drm_psb_private(dev)->sgx_reg;
+	int ret;
+
+	sgx->ddev = dev;
+
+	ret = drmm_mutex_init(sgx->ddev, &sgx->fire_lock);
+	if (ret)
+		return ret;
+	spin_lock_init(&sgx->fence_lock);
+	sgx->fence_ctx = dma_fence_context_alloc(1);
+	sgx->regs = regs;
+
+	/* Bring the core up before anything can submit to it. Nothing did this
+	 * until now, and a tiler kicked on an uninitialised core simply never
+	 * finishes. */
+	{
+		struct sgx_kick_env e;
+
+		sgx_kick_env_init(&e, sgx, 0);
+		sgx_cold_init(sgx);
+		sgx_mmu_enable_requestors(sgx);
+		sgx_set_vopt(&e, sgx->vopt);
+		sgx->use_ctrl = sgx_hw_init(&e, sgx->vopt);
+		sgx->alloc_mode0 = sgx->scene.alloc_mode;
+		sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
+		sgx->hw_up = true;
+		drm_info(sgx->ddev, "core up, USE_CTRL 0x%08x\n",
+			 sgx->use_ctrl);
+	}
+
+	return 0;
+}
+
+/* gma500 owns the mapping and the drm_device, so there is nothing to undo here
+ * beyond leaving the core somewhere the next load can bring it up from. */
+void psb_sgx_fini(struct drm_device *dev)
+{
+	struct sgx_device *sgx = psb_sgx_of(dev);
+
+	if (sgx->regs && sgx->hw_up)
+		sgx_spank(sgx);
+	sgx->hw_up = false;
+	sgx->regs = NULL;
+}
+
+
+/* The header hands gma500 a constant; this is what keeps it honest. */
+static void __maybe_unused psb_sgx_ioctl_count_check(void)
+{
+	BUILD_BUG_ON(ARRAY_SIZE(psb_sgx_ioctls) != PSB_SGX_NUM_IOCTLS);
+}
+
+int psb_sgx_open(struct drm_device *dev, struct drm_file *file)
+{
+	return sgx_open(dev, file);
+}
+
+void psb_sgx_postclose(struct drm_device *dev, struct drm_file *file)
+{
+	sgx_postclose(dev, file);
+}

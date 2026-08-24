@@ -101,6 +101,25 @@ int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo)
 	return bo->map ? 0 : -ENOMEM;
 }
 
+int sgx_get_scanout(struct sgx_winsys *ws, struct sgx_scanout *out)
+{
+	struct drm_sgx_scanout a;
+	int ret;
+
+	if (!ws || !out)
+		return -EINVAL;
+	memset(&a, 0, sizeof a);
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_SCANOUT, &a);
+	if (ret)
+		return ret;
+	out->gpu_va = a.gpu_va;
+	out->pitch = a.pitch;
+	out->width = a.width;
+	out->height = a.height;
+	out->size = a.size;
+	return 0;
+}
+
 int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 		 uint32_t data_master, uint32_t *reg, uint32_t *offset)
 {
@@ -233,6 +252,8 @@ int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 	a.bo_count = nbo;
 	a.width = width;
 	a.height = height;
+	/* No fence is asked for: the fire is synchronous, so one would be a
+	 * descriptor per frame with nothing ever waiting on it. */
 	a.in_sync_fd = -1;
 	a.out_sync_fd = -1;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_SUBMIT, &a);

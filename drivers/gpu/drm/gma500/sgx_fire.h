@@ -38,6 +38,10 @@
 
 #define SGX_F_EV_TA_FINISHED	0x00002000u
 #define SGX_F_EV_END_RENDER	0x00040000u
+/* psb_schedule.c:863-865 - the 3D core telling the DPM it has finished handing
+ * parameter pages back. The render ending is only half of a frame; the other
+ * half is this. */
+#define SGX_F_EV_DPM_3D_MEM_FREE	0x00000001u
 
 /* Apply a validated {offset,value} stream. Validation is the caller's job and
  * has already happened by here - this writes what it is given. */

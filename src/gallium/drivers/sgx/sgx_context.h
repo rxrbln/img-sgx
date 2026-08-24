@@ -115,6 +115,8 @@ struct sgx_context {
 	struct sgx_vertex_element ve[SGX_MAX_VERTEX_ELEMENTS];
 	unsigned nve;
 	unsigned vtx_uploaded;	/* vertices written for the last draw */
+	int target_is_scanout;	/* the display owns it; do not allocate */
+	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
 	int cookie_valid;
 
@@ -159,6 +161,12 @@ void sgx_bind_rasterizer(struct sgx_context *ctx,
  * caller has no way to know which of the two was bad. */
 /* The scene the parameter heap is sized for. Set before the framebuffer, which
  * is where the heap is allocated. */
+/* Render into the console framebuffer itself. The target is then the display's
+ * memory, mapped by the kernel at the same window an allocated one would use,
+ * so the frame becomes visible without a copy. Call before the framebuffer is
+ * set: it decides the size. */
+int sgx_use_scanout(struct sgx_context *ctx);
+
 int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims);
 
 int sgx_set_vertex_buffers(struct sgx_context *ctx,
