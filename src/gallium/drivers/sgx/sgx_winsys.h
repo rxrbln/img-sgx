@@ -37,6 +37,12 @@ struct sgx_ioctl_ops {
 struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops);
 void sgx_winsys_destroy(struct sgx_winsys *ws);
 
+/* The device the winsys was made from, for the callers that have to hand it
+ * back - a pipe_screen is asked for its file descriptor. Negative if the
+ * winsys is a test's rather than a device's. */
+int sgx_winsys_fd(struct sgx_winsys *ws);
+void sgx_winsys_set_fd(struct sgx_winsys *ws, int fd);
+
 int sgx_bo_new(struct sgx_winsys *ws, struct sgx_bo *bo, uint64_t size,
 	       uint32_t flags);
 int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo);

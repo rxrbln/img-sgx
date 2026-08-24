@@ -10,6 +10,7 @@ files_sgx = files(
   'sgx_sampler.c',
   'sgx_resource.c',
   'sgx_winsys.c',
+  'sgx_winsys_drm.c',
   # the compiler: TGSI in, SGX535 machine code out
   'tgsi_parse.c',
   'tgsi_to_uir.c',
@@ -33,7 +34,7 @@ libsgx = static_library(
   gnu_symbol_visibility : 'hidden',
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux,
                          include_directories('.')],
-  dependencies : [idep_mesautil],
+  dependencies : [idep_nir, idep_mesautil],
   c_args : ['-DGALLIUM_SGX'],
 )
 
@@ -41,3 +42,20 @@ driver_sgx = declare_dependency(
   compile_args : '-DGALLIUM_SGX',
   link_with : [libsgx],
 )
+
+# The vtable test, built here because sgx_pipe.c now needs the draw module and
+# nir_to_tgsi: outside this build there is no honest way to compile it. It
+# drives the vtables into a mock kernel, so it needs no device.
+if get_option('build-tests')
+  test('sgx-pipe',
+    executable(
+      'sgx_pipe_test',
+      files('sgx_pipe_test.c'),
+      include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux,
+                             include_directories('.')],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libsgx, libgallium],
+    ),
+    suite : ['sgx'],
+  )
+endif

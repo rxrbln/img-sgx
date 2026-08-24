@@ -41,11 +41,15 @@ static void *drm_mmap(void *dev, uint64_t offset, size_t len)
 struct sgx_winsys *sgx_winsys_create_drm(int fd)
 {
 	struct sgx_ioctl_ops ops;
+	struct sgx_winsys *ws;
 
 	if (fd < 0)
 		return NULL;
 	ops.ioctl = drm_ioctl;
 	ops.mmap = drm_mmap;
 	ops.dev = (void *)(intptr_t)fd;
-	return sgx_winsys_create(&ops);
+	ws = sgx_winsys_create(&ops);
+	if (ws)
+		sgx_winsys_set_fd(ws, fd);
+	return ws;
 }

@@ -23,6 +23,13 @@
 #include "pipe/p_state.h"
 #include "pipe/p_defines.h"
 #include "util/format/u_formats.h"
+#include "util/format/u_format.h"
+#include "util/u_screen.h"
+#include "util/u_memory.h"
+#include "util/u_inlines.h"
+#include "util/u_math.h"
+#include "draw/draw_context.h"
+#include "nir/nir_to_tgsi.h"
 
 #include "sgx_context.h"
 #include "sgx_screen.h"
@@ -43,6 +50,23 @@ struct sgx_pipe_screen {
 struct sgx_pipe_context {
 	struct pipe_context base;
 	struct sgx_context ctx;
+};
+
+/* A resource is a Gallium object in front of one of ours. The layout - and in
+ * particular the stride, which the hardware derives from the width rather than
+ * being told - is entirely the layer below's business. */
+struct sgx_pipe_resource {
+	struct pipe_resource base;
+	struct sgx_resource r;
+	struct sgx_winsys *ws;
+};
+
+/* The kernel's submit does not return until the render has ended, so by the
+ * time anything can hold a fence the work behind it is done. There is one
+ * fence object, shared and never signalled late, rather than a per-submit one
+ * that would only ever be asked a question it already knows the answer to. */
+struct sgx_pipe_fence {
+	struct pipe_reference reference;
 };
 
 /* Mesa's format enumeration onto the hardware's. Only the formats the
@@ -128,6 +152,15 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	if (target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_RECT &&
 	    target != PIPE_BUFFER)
 		return false;		/* no 3D or cube descriptor */
+	/* The depth buffer is the frame's own, four bytes a pixel and never
+	 * described by a surface descriptor, so it has no code in the format
+	 * table - it is answered for here rather than being refused as an
+	 * unknown format. */
+	if (util_format_is_depth_or_stencil(format))
+		return (bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW)) == 0 &&
+		       (format == PIPE_FORMAT_Z24X8_UNORM ||
+			format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+			format == PIPE_FORMAT_Z16_UNORM);
 	if (f == SGX_FMT_NONE)
 		return false;
 
@@ -162,12 +195,134 @@ static const char *sgx_pipe_get_device_vendor(struct pipe_screen *ps)
 /* Map the caps that have a measured answer. Mesa's default for anything not
  * set here is zero, which is the honest answer for a capability this driver
  * does not have. */
+/* What the hardware can do, in Gallium's terms.
+ *
+ * The vertex stage runs in the draw module - the hardware's vertex program is
+ * still the frame's pass-through, so a caller's vertex shader is executed on
+ * the CPU and what reaches the tiler is already in screen space. That is why
+ * the vertex shader caps come from draw_init_shader_caps() rather than from
+ * anything measured here: they describe draw's interpreter, which is what will
+ * actually run the program.
+ *
+ * The fragment caps are the hardware's, and every one of them carries where it
+ * came from in sgx_screen.c.
+ */
+static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
+{
+	struct pipe_shader_caps *c =
+		(struct pipe_shader_caps *)&ps->shader_caps[MESA_SHADER_VERTEX];
+
+	draw_init_shader_caps(c);
+	c->supported_irs = (1 << PIPE_SHADER_IR_NIR) | (1 << PIPE_SHADER_IR_TGSI);
+	/* mesa/st insists the two stages agree, and the fragment pipeline has
+	 * no integer path at all. */
+	c->integers = false;
+	c->int16 = false;
+	c->fp16 = false;
+	c->fp16_derivatives = false;
+	c->fp16_const_buffers = false;
+	c->glsl_16bit_load_dst = false;
+	c->indirect_temp_addr = false;
+	c->max_texture_samplers = 0;
+	c->max_sampler_views = 0;
+	c->max_shader_buffers = 0;
+	c->max_shader_images = 0;
+
+	c = (struct pipe_shader_caps *)&ps->shader_caps[MESA_SHADER_FRAGMENT];
+	c->supported_irs = (1 << PIPE_SHADER_IR_NIR) | (1 << PIPE_SHADER_IR_TGSI);
+	c->max_instructions = 512;
+	c->max_alu_instructions = 512;
+	c->max_tex_instructions = 512;
+	c->max_tex_indirections = 8;
+	c->max_control_flow_depth = 8;
+	c->max_inputs = 8;
+	c->max_outputs = 1;
+	c->max_temps = 32;
+	c->max_const_buffer0_size =
+		sgx_screen_cap(SGX_CAP_MAX_VERTEX_UNIFORMS) * sizeof(float[4]);
+	c->max_const_buffers = 1;
+	c->max_texture_samplers = sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
+	c->max_sampler_views = sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
+	c->indirect_const_addr = true;
+	c->tgsi_any_inout_decl_range = true;
+}
+
+/* The fragment stage takes NIR and hands it to nir_to_tgsi, so the NIR it can
+ * accept is whatever that pass can lower; the vertex stage runs in the draw
+ * module's interpreter and takes what that can. Both sets are the ones i915
+ * uses, which is the driver in the tree that is in the same position: no
+ * integers, TGSI underneath, and the vertex stage in software.
+ */
+static const nir_shader_compiler_options sgx_fs_nir_options = {
+   .fdot_replicates = true,
+   .float_mul_add32 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
+   .lower_bitops = true, /* nir_to_tgsi needs it without integers */
+   .lower_extract_byte = true,
+   .lower_extract_word = true,
+   .lower_fdiv = true,
+   .lower_fdph = true,
+   .lower_flrp32 = true,
+   .lower_fmod = true,
+   .lower_sincos = true,
+   .lower_uniforms_to_ubo = true,
+   .force_indirect_unrolling = nir_var_all,
+   .force_indirect_unrolling_sampler = true,
+   .max_unroll_iterations = 32,
+   .no_integers = true,
+   .has_fused_comp_and_csel = true,
+};
+
+static const struct nir_shader_compiler_options sgx_vs_nir_options = {
+   .lower_bitops = true, /* nir_to_tgsi needs it without integers */
+   .lower_scmp = true,
+   .lower_flrp32 = true,
+   .lower_flrp64 = true,
+   .lower_fsat = true,
+   .lower_bitfield_insert = true,
+   .lower_bitfield_extract = true,
+   .lower_fdph = true,
+   .lower_fmod = true,
+   .lower_hadd = true,
+   .lower_uadd_sat = true,
+   .lower_usub_sat = true,
+   .lower_iadd_sat = true,
+   .lower_pack_snorm_2x16 = true,
+   .lower_pack_snorm_4x8 = true,
+   .lower_pack_unorm_2x16 = true,
+   .lower_pack_unorm_4x8 = true,
+   .lower_pack_half_2x16 = true,
+   .lower_pack_split = true,
+   .lower_unpack_snorm_2x16 = true,
+   .lower_unpack_snorm_4x8 = true,
+   .lower_unpack_unorm_2x16 = true,
+   .lower_unpack_unorm_4x8 = true,
+   .lower_unpack_half_2x16 = true,
+   .lower_extract_byte = true,
+   .lower_extract_word = true,
+   .lower_uadd_carry = true,
+   .lower_usub_borrow = true,
+   .lower_mul_2x32_64 = true,
+   .lower_ifind_msb = true,
+   .max_unroll_iterations = 32,
+   .lower_cs_local_index_to_id = true,
+   .lower_uniforms_to_ubo = true,
+   .lower_device_index_to_zero = true,
+   /* .support_16bit_alu = true, */
+   .support_indirect_inputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
+   .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
+   .no_integers = true,
+   .has_fused_comp_and_csel = true,
+};
+
+
 static void sgx_pipe_init_caps(struct pipe_screen *ps)
 {
 	/* pipe_screen::caps is const to callers; a driver fills it in at
 	 * creation, which is what the cast is for and the only place it is
 	 * legitimate. */
 	struct pipe_caps *c = (struct pipe_caps *)(uintptr_t)&ps->caps;
+
+	u_init_pipe_screen_caps(ps, 1);
 
 	c->max_render_targets = sgx_screen_cap(SGX_CAP_MAX_RENDER_TARGETS);
 	c->npot_textures = sgx_screen_cap(SGX_CAP_NPOT_TEXTURES) != 0;
@@ -179,10 +334,161 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->max_texture_cube_levels = 0;
 	c->vertex_color_unclamped = true;
 	c->mixed_colorbuffer_formats = false;
+
+	/* GLSL 1.20 is what a driver without integers can honestly claim, and
+	 * it is what ES 2.0 needs. */
+	c->glsl_feature_level = 120;
+	c->glsl_feature_level_compatibility = 120;
+
+	/* All from the draw module, which is what runs the vertex stage. */
+	c->user_vertex_buffers = true;
+	c->vertex_element_instance_divisor = true;
+	c->primitive_restart = true;
+	c->primitive_restart_fixed_index = true;
+	c->vs_instanceid = true;
+	c->vertex_color_clamped = true;
+	c->shareable_shaders = false;	/* they hold draw's per-context state */
+
+	c->mixed_framebuffer_sizes = true;
+	c->mixed_color_depth_bits = true;
+	c->blend_equation_separate = true;
+	c->tgsi_texcoord = true;
+	c->max_varyings = 8;
+	c->max_vertex_attrib_stride = 2048;
+	c->max_viewports = 1;
+	c->constant_buffer_offset_alignment = 16;
+	c->min_map_buffer_alignment = 64;
+	c->fs_coord_origin_upper_left = true;
+	c->fs_coord_pixel_center_half_integer = true;
+	c->endianness = PIPE_ENDIAN_LITTLE;
+	c->uma = true;
+	c->vendor_id = 0x8086;
+	c->device_id = 0x8108;
+
+	c->min_line_width = 1;
+	c->min_line_width_aa = 1;
+	c->min_point_size = 1;
+	c->min_point_size_aa = 1;
+	c->line_width_granularity = 0.1f;
+	c->point_size_granularity = 0.1f;
+	c->max_line_width = 7.5f;
+	c->max_line_width_aa = 7.5f;
+	c->max_point_size = 255.0f;
+	c->max_point_size_aa = 255.0f;
+	c->max_texture_anisotropy = 1.0f;
+	c->max_texture_lod_bias = 16.0f;
+}
+
+/* --- resources ---------------------------------------------------------- */
+
+static unsigned sgx_bind_of_pipe(unsigned bind)
+{
+	unsigned out = 0;
+
+	if (bind & PIPE_BIND_SAMPLER_VIEW)
+		out |= SGX_BIND_SAMPLER_VIEW;
+	if (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET |
+		    PIPE_BIND_SCANOUT | PIPE_BIND_SHARED))
+		out |= SGX_BIND_RENDER_TARGET;
+	if (bind & PIPE_BIND_VERTEX_BUFFER)
+		out |= SGX_BIND_VERTEX_BUFFER;
+	if (bind & PIPE_BIND_INDEX_BUFFER)
+		out |= SGX_BIND_INDEX_BUFFER;
+	return out;
+}
+
+static struct pipe_resource *
+sgx_pipe_resource_create(struct pipe_screen *ps,
+			 const struct pipe_resource *templ)
+{
+	struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)ps;
+	struct sgx_pipe_resource *r = CALLOC_STRUCT(sgx_pipe_resource);
+	enum sgx_format fmt;
+	uint32_t w, h;
+	unsigned bind;
+
+	if (!r)
+		return NULL;
+	r->base = *templ;
+	r->base.screen = ps;
+	r->ws = s->ws;
+	pipe_reference_init(&r->base.reference, 1);
+
+	if (templ->target == PIPE_BUFFER) {
+		fmt = SGX_FMT_NONE;
+		w = templ->width0;
+		h = 1;
+		bind = sgx_bind_of_pipe(templ->bind);
+	} else if (util_format_is_depth_or_stencil(templ->format)) {
+		/* Storage the frame will not read: the depth buffer it uses is
+		 * its own.  It is allocated so that the size the state tracker
+		 * accounts for is the size that exists. */
+		fmt = SGX_FMT_NONE;
+		w = templ->width0 * templ->height0 * 4;
+		h = 1;
+		bind = SGX_BIND_RENDER_TARGET;
+	} else {
+		fmt = sgx_format_of(templ->format);
+		w = templ->width0;
+		h = templ->height0;
+		bind = sgx_bind_of_pipe(templ->bind);
+		if (fmt == SGX_FMT_NONE || !bind) {
+			FREE(r);
+			return NULL;
+		}
+	}
+	if (sgx_resource_create(&r->r, s->ws, fmt, w, h, bind) !=
+	    SGX_RESOURCE_OK) {
+		FREE(r);
+		return NULL;
+	}
+	return &r->base;
+}
+
+static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
+				      struct pipe_resource *pres)
+{
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+
+	(void)ps;
+	if (!r)
+		return;
+	sgx_resource_destroy(&r->r, r->ws);
+	FREE(r);
+}
+
+/* --- fences ------------------------------------------------------------- */
+
+static struct sgx_pipe_fence sgx_the_fence;
+
+static void sgx_pipe_fence_reference(struct pipe_screen *ps,
+				     struct pipe_fence_handle **dst,
+				     struct pipe_fence_handle *src)
+{
+	(void)ps;
+	*dst = src;
+}
+
+static bool sgx_pipe_fence_finish(struct pipe_screen *ps,
+				  struct pipe_context *pc,
+				  struct pipe_fence_handle *fence,
+				  uint64_t timeout)
+{
+	(void)ps; (void)pc; (void)fence; (void)timeout;
+	/* The submit ioctl returns when the render has ended, so a fence that
+	 * exists is a fence that has already passed. */
+	return true;
+}
+
+static int sgx_pipe_get_screen_fd(struct pipe_screen *ps)
+{
+	return ((struct sgx_pipe_screen *)ps)->fd;
 }
 
 struct pipe_screen *sgx_screen_create(int fd);
 struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws);
+struct pipe_context *sgx_context_create(struct pipe_screen *screen,
+					void *priv, unsigned flags);
 
 /* pipe_context::destroy. Mesa calls this unconditionally when a context goes
  * away - it is not optional, and leaving it NULL is a crash on teardown rather
@@ -234,14 +540,23 @@ struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws)
 
 	if (!s)
 		return NULL;
-	s->fd = -1;
+	s->fd = ws ? sgx_winsys_fd(ws) : -1;
 	s->ws = ws;
 	s->base.destroy = sgx_pipe_screen_destroy;
 	s->base.get_name = sgx_pipe_get_name;
 	s->base.get_vendor = sgx_pipe_get_vendor;
 	s->base.get_device_vendor = sgx_pipe_get_device_vendor;
 	s->base.is_format_supported = sgx_pipe_is_format_supported;
+	s->base.context_create = sgx_context_create;
+	s->base.resource_create = sgx_pipe_resource_create;
+	s->base.resource_destroy = sgx_pipe_resource_destroy;
+	s->base.fence_reference = sgx_pipe_fence_reference;
+	s->base.fence_finish = sgx_pipe_fence_finish;
+	s->base.get_screen_fd = sgx_pipe_get_screen_fd;
+	s->base.nir_options[MESA_SHADER_VERTEX] = &sgx_vs_nir_options;
+	s->base.nir_options[MESA_SHADER_FRAGMENT] = &sgx_fs_nir_options;
 	sgx_pipe_init_caps(&s->base);
+	sgx_pipe_init_shader_caps(&s->base);
 	return &s->base;
 }
 

@@ -23,7 +23,19 @@ static struct { uint64_t start, size, next; } win[SGX_VM_COUNT] = {
 struct sgx_winsys {
 	struct sgx_ioctl_ops ops;
 	uint64_t next[SGX_VM_COUNT];
+	int fd;			/* -1 unless a real device backs this */
 };
+
+int sgx_winsys_fd(struct sgx_winsys *ws)
+{
+	return ws ? ws->fd : -1;
+}
+
+void sgx_winsys_set_fd(struct sgx_winsys *ws, int fd)
+{
+	if (ws)
+		ws->fd = fd;
+}
 
 uint64_t sgx_window_start(uint32_t w) { return w < 4 ? win[w].start : 0; }
 uint64_t sgx_window_size(uint32_t w)  { return w < 4 ? win[w].size  : 0; }
@@ -39,6 +51,7 @@ struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
 	if (!ws)
 		return NULL;
 	ws->ops = *ops;
+	ws->fd = -1;
 
 	/* The kernel is the authority on the address map; check rather than
 	 * assume the compiled-in copy still matches it. */
