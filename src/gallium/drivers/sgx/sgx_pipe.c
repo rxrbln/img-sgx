@@ -194,6 +194,131 @@ struct pipe_screen *sgx_screen_create(void)
 	return &s->base;
 }
 
+/* --- pipe_context ------------------------------------------------------
+ *
+ * State objects are created, bound and deleted separately in Gallium, and the
+ * translation belongs at *create* rather than at bind: Gallium creates a state
+ * object once and binds it many times, so converting on every bind would
+ * repeat work the API is shaped to avoid.
+ */
+
+static void *sgx_pipe_create_dsa(struct pipe_context *pc,
+				 const struct pipe_depth_stencil_alpha_state *in)
+{
+	struct sgx_dsa_state *d = calloc(1, sizeof(*d));
+	unsigned i;
+
+	(void)pc;
+	if (!d)
+		return NULL;
+	d->depth_enabled = in->depth_enabled;
+	d->depth_writemask = in->depth_writemask;
+	d->depth_func = sgx_func_of(in->depth_func);
+	for (i = 0; i < 2; i++) {
+		d->stencil[i].enabled = in->stencil[i].enabled;
+		d->stencil[i].func = sgx_func_of(in->stencil[i].func);
+		d->stencil[i].fail_op = sgx_stencil_op_of(in->stencil[i].fail_op);
+		d->stencil[i].zfail_op = sgx_stencil_op_of(in->stencil[i].zfail_op);
+		d->stencil[i].zpass_op = sgx_stencil_op_of(in->stencil[i].zpass_op);
+		d->stencil[i].valuemask = in->stencil[i].valuemask;
+		d->stencil[i].writemask = in->stencil[i].writemask;
+	}
+	return d;
+}
+
+static void sgx_pipe_bind_dsa(struct pipe_context *pc, void *state)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (state)
+		sgx_bind_dsa(&c->ctx, (const struct sgx_dsa_state *)state);
+}
+
+static void sgx_pipe_delete_state(struct pipe_context *pc, void *state)
+{
+	(void)pc;
+	free(state);
+}
+
+static void *sgx_pipe_create_rast(struct pipe_context *pc,
+				  const struct pipe_rasterizer_state *in)
+{
+	struct sgx_rasterizer_state *r = calloc(1, sizeof(*r));
+
+	(void)pc;
+	if (!r)
+		return NULL;
+	/* Gallium's cull_face is a bitmask of faces; the hardware has one
+	 * three-valued field, so culling both is not expressible and is
+	 * reported as culling the back rather than silently culling one. */
+	r->cull_face = (in->cull_face == PIPE_FACE_FRONT) ? 1u :
+		       (in->cull_face == PIPE_FACE_NONE) ? 0u : 2u;
+	r->front_ccw = in->front_ccw;
+	r->flatshade = in->flatshade;
+	return r;
+}
+
+static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (state)
+		sgx_bind_rasterizer(&c->ctx,
+				    (const struct sgx_rasterizer_state *)state);
+}
+
+static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
+				     const struct pipe_framebuffer_state *fb)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_framebuffer f;
+
+	memset(&f, 0, sizeof(f));
+	f.width = fb->width;
+	f.height = fb->height;
+	f.has_zsbuf = fb->zsbuf.texture != NULL;
+	if (fb->nr_cbufs)
+		f.cbuf_format =
+			(uint32_t)sgx_format_of(fb->cbufs[0].format);
+	sgx_set_framebuffer(&c->ctx, &f);
+}
+
+static void sgx_pipe_flush(struct pipe_context *pc,
+			   struct pipe_fence_handle **fence, unsigned flags)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	(void)flags;
+	sgx_flush(&c->ctx);
+	if (fence)
+		*fence = NULL;
+}
+
+struct pipe_context *sgx_context_create(struct pipe_screen *screen,
+					void *priv, unsigned flags);
+
+struct pipe_context *sgx_context_create(struct pipe_screen *screen,
+					void *priv, unsigned flags)
+{
+	struct sgx_pipe_context *c = calloc(1, sizeof(*c));
+
+	(void)priv;
+	(void)flags;
+	if (!c)
+		return NULL;
+	c->base.screen = screen;
+
+	c->base.create_depth_stencil_alpha_state = sgx_pipe_create_dsa;
+	c->base.bind_depth_stencil_alpha_state = sgx_pipe_bind_dsa;
+	c->base.delete_depth_stencil_alpha_state = sgx_pipe_delete_state;
+	c->base.create_rasterizer_state = sgx_pipe_create_rast;
+	c->base.bind_rasterizer_state = sgx_pipe_bind_rast;
+	c->base.delete_rasterizer_state = sgx_pipe_delete_state;
+	c->base.set_framebuffer_state = sgx_pipe_set_framebuffer;
+	c->base.flush = sgx_pipe_flush;
+	return &c->base;
+}
+
 /* Exposed for the test: the conversions, which are where this file can be
  * wrong in a way nothing else would notice. */
 enum sgx_format sgx_pipe_format_of(enum pipe_format f);
