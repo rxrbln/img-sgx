@@ -421,6 +421,109 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 	sgx_bind_vs(&c->ctx, (const struct sgx_shader *)state);
 }
 
+/* pipe_context::set_vertex_buffers and the vertex element state.
+ *
+ * Gallium describes a vertex any way the application likes; the hardware's
+ * record is eleven floats. The conversion is by element index: the first is
+ * the position, the second the colour, the third a coordinate set. */
+/* Only 32-bit float vertex data, and the component count with it. */
+static unsigned sgx_pipe_float_comps(uint8_t f)
+{
+	/* pipe_vertex_element stores only the low eight bits of the format. */
+	if (f == (uint8_t)PIPE_FORMAT_R32_FLOAT)          return 1;
+	if (f == (uint8_t)PIPE_FORMAT_R32G32_FLOAT)       return 2;
+	if (f == (uint8_t)PIPE_FORMAT_R32G32B32_FLOAT)    return 3;
+	if (f == (uint8_t)PIPE_FORMAT_R32G32B32A32_FLOAT) return 4;
+	return 0;
+}
+
+struct sgx_pipe_velems {
+	struct sgx_vertex_element el[SGX_MAX_VERTEX_ELEMENTS];
+	unsigned n;
+};
+
+static void *sgx_pipe_create_velems(struct pipe_context *pc, unsigned n,
+				    const struct pipe_vertex_element *el)
+{
+	static const unsigned slot_of[3] = { 0, 4, 8 };
+	struct sgx_pipe_velems *v;
+	unsigned i;
+
+	(void)pc;
+	if (!el || n > SGX_MAX_VERTEX_ELEMENTS)
+		return NULL;
+	v = calloc(1, sizeof(*v));
+	if (!v)
+		return NULL;
+	for (i = 0; i < n; i++) {
+		unsigned ncomp = sgx_pipe_float_comps(el[i].src_format);
+
+		/* Anything that is not plain 32-bit floats would need a
+		 * conversion this does not do, and drawing it as if it were
+		 * floats would be worse than refusing it. */
+		if (!ncomp) {
+			free(v);
+			return NULL;
+		}
+		v->el[i].src_offset = el[i].src_offset;
+		v->el[i].vb_index = el[i].vertex_buffer_index;
+		v->el[i].ncomp = ncomp;
+		v->el[i].stride = el[i].src_stride;
+		v->el[i].slot = slot_of[i < 3 ? i : 2];
+	}
+	v->n = n;
+	return v;
+}
+
+static void sgx_pipe_bind_velems(struct pipe_context *pc, void *state)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_velems *v = state;
+
+	if (!v)
+		sgx_set_vertex_elements(&c->ctx, NULL, 0);
+	else
+		sgx_set_vertex_elements(&c->ctx, v->el, v->n);
+}
+
+static void sgx_pipe_delete_velems(struct pipe_context *pc, void *state)
+{
+	(void)pc;
+	free(state);
+}
+
+static void sgx_pipe_set_vertex_buffers(struct pipe_context *pc, unsigned n,
+					const struct pipe_vertex_buffer *vb)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_vertex_buffer out[SGX_MAX_VERTEX_ELEMENTS];
+	unsigned i;
+
+	memset(out, 0, sizeof out);
+	if (!vb || n > SGX_MAX_VERTEX_ELEMENTS) {
+		sgx_set_vertex_buffers(&c->ctx, NULL, 0);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		struct sgx_resource *r = (struct sgx_resource *)vb[i].buffer.resource;
+		void *p = NULL;
+
+		if (vb[i].is_user_buffer) {
+			out[i].data = vb[i].buffer.user;
+			out[i].size = (uint64_t)-1;
+		} else if (r && sgx_resource_map(r, c->ctx.ws, &p) ==
+			   SGX_RESOURCE_OK) {
+			out[i].data = p;
+			out[i].size = r->bo.size;
+		}
+		out[i].offset = vb[i].buffer_offset;
+		/* Mesa moved the stride into the element state; it is the same
+		 * value for every element that names this buffer. */
+		out[i].stride = 0;
+	}
+	sgx_set_vertex_buffers(&c->ctx, out, n);
+}
+
 /* pipe_context::draw_vbo. Gallium batches several draws into one call, and
  * each is a separate primitive range, so each is a separate draw here. */
 static void sgx_pipe_draw_vbo(struct pipe_context *pc,
@@ -508,6 +611,10 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.bind_vs_state = sgx_pipe_bind_vs;
 	c->base.delete_vs_state = sgx_pipe_delete_state;
 	c->base.draw_vbo = sgx_pipe_draw_vbo;
+	c->base.create_vertex_elements_state = sgx_pipe_create_velems;
+	c->base.bind_vertex_elements_state = sgx_pipe_bind_velems;
+	c->base.delete_vertex_elements_state = sgx_pipe_delete_velems;
+	c->base.set_vertex_buffers = sgx_pipe_set_vertex_buffers;
 	c->base.set_framebuffer_state = sgx_pipe_set_framebuffer;
 	c->base.buffer_map = sgx_pipe_buffer_map;
 	c->base.buffer_unmap = sgx_pipe_buffer_unmap;

@@ -38,7 +38,7 @@ struct cg {
 	struct usse_layout *lay;
 	char *err;
 	size_t errn;
-	int failed, allow_unlowered, fragment;
+	int failed, allow_unlowered, fragment, frag_out_packed;
 
 	uint32_t *vbase, *vfirst, *vlast;
 	uint8_t *vwidth;
@@ -1027,7 +1027,17 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		break;
 
 	case UIR_EMIT:
-		if (c->fragment) {
+		if (c->fragment && c->frag_out_packed) {
+			memset(&proto, 0, sizeof proto);
+			proto.op = USSE_MOV;
+			proto.mask = 1;
+			proto.dst.bank = USSE_OUT;
+			proto.dst.num = 0;
+			proto.src[1].bank = USSE_TEMP;
+			proto.src[1].num = (uint8_t)c->fragout;
+			proto.end = 1;
+			emit(c, &proto);
+		} else if (c->fragment) {
 			static const struct { unsigned bm, s1, s2; } pk[2] = {
 				{ 0x6, 1, 0 }, { 0x9, 2, 3 }
 			};
@@ -1107,6 +1117,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.errn = errn;
 	c.allow_unlowered = allow_unlowered;
 	c.fragment = s->stage == UIR_STAGE_FRAGMENT;
+	c.frag_out_packed = opts && opts->frag_out_packed;
 	c.moe_known = 1;	/* reset state is increment 1 on every slot */
 	if (err && errn) err[0] = 0;
 

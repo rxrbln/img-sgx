@@ -55,6 +55,11 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window);
  * such a stream has to put its objects exactly there. Bump-allocating would
  * put the second object immediately after the first and the stream would
  * reference nothing. */
+/* Ask the kernel which USE base register covers a range of code, and the
+ * offset within it. Relocations of USE_REG/USE_OFFSET records need both. */
+int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
+		 uint32_t data_master, uint32_t *reg, uint32_t *offset);
+
 int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 		   uint64_t gpu_va);
 

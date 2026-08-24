@@ -101,6 +101,26 @@ int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo)
 	return bo->map ? 0 : -ENOMEM;
 }
 
+int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
+		 uint32_t data_master, uint32_t *reg, uint32_t *offset)
+{
+	struct drm_sgx_use_base a;
+	int ret;
+
+	if (!ws || !reg || !offset)
+		return -EINVAL;
+	memset(&a, 0, sizeof a);
+	a.gpu_va = gpu_va;
+	a.size = size;
+	a.data_master = data_master;
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_USE_BASE, &a);
+	if (ret)
+		return ret;
+	*reg = a.reg;
+	*offset = a.offset;
+	return 0;
+}
+
 static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 		   uint64_t va)
 {

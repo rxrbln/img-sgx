@@ -23,6 +23,7 @@
 #include "sgx_shader.h"
 #include "sgx_sampler.h"
 #include "sgx_winsys.h"
+#include "xpsb_frame.h"
 
 /* The objects a frame needs, one per address window. The SGX reaches these
  * through different requestors with different base registers, so which window
@@ -32,6 +33,10 @@ enum sgx_ctx_bo {
 	SGX_CTX_BO_HEAP,	/* state, PDS programs and USSE code */
 	SGX_CTX_BO_TARGET,	/* the render target */
 	SGX_CTX_BO_RASTGEOM,	/* raster geometry */
+	SGX_CTX_BO_USSE,	/* shader code, its own requestor window */
+	SGX_CTX_BO_VTX,		/* draw records, vertices and indices */
+	SGX_CTX_BO_DEPTH,	/* depth and stencil */
+	SGX_CTX_BO_TEX,		/* texture data */
 	SGX_CTX_BO_COUNT
 };
 
@@ -39,6 +44,49 @@ struct sgx_framebuffer {
 	uint32_t width, height;
 	uint32_t cbuf_format;
 	int has_zsbuf;
+};
+
+/* The DPM parameter heap, not the scene. sgx_ta_mem_info() holds back
+ * 0x600 pages whatever is asked for and refuses anything at or below 0x61f, so
+ * a heap only becomes useful at 0x640 pages. The three byte figures are the
+ * same generous starting points sgxtri uses; they are not derived from a
+ * display-list encoding this project has. */
+#define SGX_DPM_RESERVE_PAGES		0x600u
+#define SGX_DPM_TAIL_PAGES		0x40u
+#define SGX_DPM_MIN_WORK_PAGES		(SGX_DPM_TAIL_PAGES + 1u)
+#define SGX_DPM_BYTES_PER_MTILE		4096u
+#define SGX_DPM_BYTES_PER_PRIM		256u
+#define SGX_DPM_PRIM_MTILE_SPREAD	4u
+#define SGX_DPM_DEFAULT_MAX_PRIMS	4096u
+/* The heap is mapped four times the estimate the kernel hands the DPM, as
+ * sgxtri's dpm_param_cap() does: the tiler overruns the estimate, and without
+ * mapped memory behind it that overrun is an MMU fault with no out-of-memory
+ * event to explain it. The DPM packs page indices in 16 bits, which is what
+ * bounds the cap. */
+#define SGX_DPM_CAP_MULTIPLIER		4u
+#define SGX_DPM_MAX_PAGE_INDEX		0x10000u
+
+/* Room for all four streams at the offsets the captured frame used. */
+#define SGX_CMD_BYTES			(XPSB_RAS_CMD_OFF + 4096u)
+
+/* What a draw needs from the caller's vertex state. The hardware's vertex
+ * record is a fixed 11 floats - position, colour, one coordinate set - so an
+ * element is described by where its floats are and how many there are. */
+#define SGX_MAX_VERTEX_ELEMENTS	8
+#define SGX_VTX_FLOATS		11
+
+struct sgx_vertex_element {
+	unsigned src_offset;	/* bytes into the vertex */
+	unsigned vb_index;
+	unsigned ncomp;		/* float components, 1 to 4 */
+	unsigned stride;	/* bytes between vertices */
+	unsigned slot;		/* first hardware float: 0 pos, 4 colour, 8 uv */
+};
+
+struct sgx_vertex_buffer {
+	const void *data;	/* the mapped resource */
+	unsigned offset, stride;
+	uint64_t size;
 };
 
 struct sgx_context {
@@ -58,6 +106,16 @@ struct sgx_context {
 	/* the scene cookie, from the framebuffer size */
 	uint32_t cookie[16];
 	uint32_t scene_size, clear_start, clear_pages;
+	uint32_t max_prims;	/* the largest scene a frame may bin */
+	uint32_t stride;	/* render target stride in pixels */
+	unsigned ndraw, draw_cmd_off, nidx;
+	unsigned fs_uploaded;	/* instructions written to the USSE slot */
+	struct sgx_vertex_buffer vb[SGX_MAX_VERTEX_ELEMENTS];
+	unsigned nvb;
+	struct sgx_vertex_element ve[SGX_MAX_VERTEX_ELEMENTS];
+	unsigned nve;
+	unsigned vtx_uploaded;	/* vertices written for the last draw */
+	uint32_t *cmd;		/* the four streams, host side */
 	int cookie_valid;
 
 	/* The bound programs. A draw without both is refused: the hardware has
@@ -99,6 +157,15 @@ void sgx_bind_rasterizer(struct sgx_context *ctx,
 /* pipe_context::bind_vs_state and ::bind_fs_state. A shader that did not
  * compile is refused here rather than at draw time, because by draw time the
  * caller has no way to know which of the two was bad. */
+/* The scene the parameter heap is sized for. Set before the framebuffer, which
+ * is where the heap is allocated. */
+int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims);
+
+int sgx_set_vertex_buffers(struct sgx_context *ctx,
+			   const struct sgx_vertex_buffer *vb, unsigned n);
+int sgx_set_vertex_elements(struct sgx_context *ctx,
+			    const struct sgx_vertex_element *ve, unsigned n);
+
 int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);
 

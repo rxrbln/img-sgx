@@ -36,6 +36,7 @@
 /* The BIF registers that point the hardware at a directory and flush it. */
 #define SGX_CR_BIF_CTRL			0x0c00
 #define SGX_CB_CTRL_INVALDC		(1u << 3)
+#define SGX_CB_CTRL_CLEAR_FAULT		(1u << 4)
 #define SGX_CR_BIF_INT_STAT		0x0c04
 #define SGX_CR_BIF_FAULT		0x0c08
 #define SGX_CR_BIF_DIR_LIST_BASE0	0x0c84
@@ -47,6 +48,33 @@
  * that requestor's translation. Leaving it as the hardware comes up means the
  * SGX does not go through the MMU at all, which is a tiler that kicks and
  * never finishes. */
+
+/* The three base registers the 3D and 2D data masters offset their requests
+ * by, and the block reset. sgxtri's sgx_cold_init() programs all of them;
+ * leaving BIF_3D_REQ_BASE at 0 makes the ISP fetch 0x30101000 as 0x00101000. */
+#define SGX_CR_CLKGATECTL		0x0000
+#define SGX_CLKGATE_ALL_ON		0x01111111u
+#define SGX_CR_SOFT_RESET		0x0080
+#define SGX_CS_RESET_BIF		(1u << 0)
+#define SGX_CS_RESET_TWOD		(1u << 1)
+#define SGX_CS_RESET_DPM		(1u << 2)
+#define SGX_CS_RESET_TA			(1u << 3)
+#define SGX_CS_RESET_USE		(1u << 4)
+#define SGX_CS_RESET_ISP		(1u << 5)
+#define SGX_CS_RESET_TSP		(1u << 6)
+#define SGX_CR_PDS_EXEC_BASE		0x0ab8
+#define SGX_CR_BIF_TWOD_REQ_BASE	0x0c88
+#define SGX_CR_BIF_3D_REQ_BASE		0x0cac
+
+/* psb_irq.c:238-239 - masking the line leaves the status registers working,
+ * which is what lets the module poll them. */
+#define SGX_CR_EVENT_HOST_ENABLE2	0x0110
+#define SGX_CR_EVENT_HOST_CLEAR2	0x0114
+#define SGX_CR_EVENT_STATUS2		0x0118
+#define SGX_CR_EVENT_STATUS		0x012c
+#define SGX_CR_EVENT_HOST_ENABLE	0x0130
+#define SGX_CR_EVENT_HOST_CLEAR		0x0134
+
 #define SGX_MMU_ER_MASK			0x0001ff00u
 
 /* One address space. Per file, because the address space is. */

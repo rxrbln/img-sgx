@@ -170,6 +170,12 @@ struct uir_codegen_opts {
 	int optimise;		/* 0 = none, 1 = peephole, 2 = full      */
 	int max_temps;		/* hardware temp budget; 0 = default      */
 	int allow_dual_issue;
+	/* The fragment output is already in the render target's format, so
+	 * ending the program is a move rather than a float-to-unorm8 pack.
+	 * Which applies depends on how the attributes are delivered: the
+	 * captured frame hands the fragment program a packed 8888 dword in a
+	 * primary attribute, and packing that again produces nonsense. */
+	int frag_out_packed;
 };
 
 /* Literal pool. A compiled shader does not carry its constants inline: it

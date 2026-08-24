@@ -113,7 +113,120 @@ compiles under Mesa's flags, its vtables have the right shapes, it is in the
 loader's table, and it links into the DRI shared object with the right driver
 name.
 
-It does **not** show a working driver. Nothing has loaded that `.so` against a
-device, because the kernel module it would talk to has never been loaded on
-hardware. The build proves integration, not function, and no amount of green
-build output changes that.
+It also, now, renders. `make hw-gallium MESA=<mesa source root>` builds
+`test/sgx_hw_gallium.c` - the same vtable sequence `pipe-test` drives into a
+mock kernel - as a static 32-bit binary against the real module:
+
+```
+$ ./sgx-hw-gallium /dev/dri/renderD128 out.ppm
+Gallium driver on /dev/dri/renderD128
+  screen: SGX535, Imagination Technologies
+  shaders compiled and bound
+  framebuffer 128x128, objects allocated and bound
+  draw: 1
+  flush: 0 draw(s) left pending
+frame submitted and completed through the Gallium driver
+wrote out.ppm (128x128)
+```
+
+On a Nokia Booklet 3G the frame comes back bit-identical to `work/bm-tri.ppm`,
+the bare-metal reference, repeatably and with no MMU fault. Everything from
+`pipe_context::draw_vbo` down - shader compilation, object allocation and
+binding, the DPM heap load, the relocation pass, the tiler and the render - is
+this project's code running on the hardware.
+
+## What the hardware run covers
+
+The test binds its own vertex buffer through `set_vertex_buffers`, with a
+triangle deliberately unlike the frame's built-in one, and compiles its
+fragment shader from TGSI tokens. On hardware:
+
+- the rendered triangle's outline matches the vertices the caller supplied,
+  row by row - the geometry is the application's, not the capture's;
+- the fragment colour is the caller's per-vertex red, green and blue,
+  smoothly interpolated across 4225 distinct colours;
+- the frame is byte-for-byte what the hand-written reference program
+  `mov o0, pa0` produces, so the compiled program is not merely running, it is
+  producing the right pixels.
+
+Two defects had to be fixed to get there, both real and both invisible to the
+host tests:
+
+- the backend ended every fragment program by packing four floats into `o0`
+  with `pcku8f32`. The frame delivers the interpolated colour already packed as
+  an 8888 dword in a primary attribute, and the pixel back end reads `o0` as
+  that same dword, so packing it again produced a flat colour. Ending the
+  program is a move; `uir_codegen_opts::frag_out_packed` selects it.
+- nothing set the task's temporary-register count, heap dword `0xd1` bits
+  [31:27]. The captured program used no temporaries, so a compiled one writing
+  `r16` wrote out of range and the move that read it back returned something
+  else. The driver now writes `uir_codegen_result::ntemps`, which for this
+  shader is exactly the 20 that makes it correct.
+
+## glxgears
+
+`make hw-gears MESA=<mesa source root>` builds `test/sgx_hw_gears.c`, which
+takes the three-gear scene from `tools/baremetal/gears.c` - the same geometry
+`glxgears` draws, transformed and lit on the CPU because the frame's vertex
+program is still the captured pass-through - and puts it through
+`pipe_context`: 1680 vertices, 800 triangles, the caller's colours, depth
+tested.
+
+```
+$ ./sgx-hw-gears -o gears.ppm
+glxgears through SGX535 on /dev/dri/renderD128
+  320x240: 96 macro-tiles, parameter heap 10624 KiB, scene 8992 B
+  frame 0: 1680 vertices, 800 triangles, angle 0
+```
+
+It renders the three gears correctly at 320x240 - teeth, Gouraud shading and
+the depth-tested interlock - and `-a <degrees>` rotates them.
+
+### On the panel
+
+`--fb` blits each finished frame into the VESA framebuffer the BIOS left, so the
+gears are visible on the machine's own screen rather than only in a PPM. The SGX
+renders; this is only how the result becomes visible, centred and unscaled, so
+what reaches the panel is exactly what the GPU produced.
+
+```
+$ ./sgx-hw-gears -s 800 592 --fb -n 30
+  panel: 800x600, 32 bpp, stride 3200
+  frame 0: 1680 vertices, 800 triangles, angle 0
+  frame 29: 1680 vertices, 800 triangles, angle 58
+```
+
+Thirty frames in one context, animated, measured on the machine:
+
+| size | 30 frames | rate |
+| --- | --- | --- |
+| 320x240 | 681 ms | 44 fps |
+| 640x480 | 1792 ms | 16 fps |
+| 800x592 | 2619 ms | 11 fps |
+
+Multi-frame in a single context used to fail on the second frame, and the larger
+sizes never completed at all. Both were the direct-map aliasing bug - see
+`driver/docs/LOADING-ON-HARDWARE.md`, "The bug that looked like every other bug".
+
+### Where it stops, and why
+
+Every render size tried now works - 320x240, 480x352, 640x480 and 800x592 -
+and the frames are byte-stable. What is still missing is an
+out-of-parameter-memory path: `sgxtri` recovers from one with a partial render
+and this driver does not, so a scene large enough to exhaust the heap will fail
+rather than degrade.
+
+A long investigation into the DPM's limit derivation is recorded in the git
+history and was a dead end: the heap sizing was never wrong. Measured with
+`SGXTRI_PARAM_ACCOUNT=1`, a gears frame touches 25 pages at 320x240 and 41 at
+640x480 against 779 to 1003 available.
+
+## What is still fixed
+
+The vertex program is not the caller's. `create_vs_state` compiles and binds a
+vertex shader, but the frame still runs the captured pass-through, so positions
+arrive in screen space rather than being transformed - the caller supplies
+screen coordinates. Only 32-bit float vertex formats are accepted, and a draw
+is always non-indexed: `ctx_upload_vertices()` emits sequential indices and
+ignores an index buffer. The texture the frame carries is the generated
+checkerboard, not a caller-supplied one.

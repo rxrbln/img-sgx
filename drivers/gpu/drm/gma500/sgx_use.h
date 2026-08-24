@@ -29,6 +29,7 @@
 
 #define SGX_CR_USE_CODE_BASE(i)	(0x0a0cu + ((unsigned)(i) << 2))
 #define SGX_CUC_BASE_DM_SHIFT		25
+#define SGX_CUC_DM_PIXEL		1
 #define SGX_CUC_BASE_ADDR_ALIGNSHIFT	7
 
 struct sgx_use_regs {

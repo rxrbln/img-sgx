@@ -50,7 +50,11 @@ struct mockdev {
 	int refused;			/* the offset a stream was refused on */
 	uint32_t last_w, last_h, last_nbo, last_ta, last_ras;
 	unsigned closes;
-	unsigned char mem[0x40000];
+	/* One arena, a separate region per handle: the objects a frame needs
+	 * are larger than one shared mapping at offset zero. */
+	unsigned char mem[32u << 20];
+	uint64_t obj_off[64], obj_size[64];
+	uint64_t arena_used;
 };
 
 static struct mockdev mdev;
@@ -85,14 +89,33 @@ static int mock_ioctl(void *dev, unsigned long req, void *arg)
 	switch (req) {
 	case DRM_IOCTL_SGX_GEM_NEW: {
 		struct drm_sgx_gem_new *a = arg;
+		uint64_t sz = (a->size + 4095u) & ~4095ull;
 
+		if (m->next_handle + 1u >= 64u)
+			return -ENOSPC;
+		if (m->arena_used + sz > sizeof m->mem)
+			return -ENOMEM;
 		a->handle = ++m->next_handle;
+		m->obj_off[a->handle] = m->arena_used;
+		m->obj_size[a->handle] = sz;
+		m->arena_used += sz;
+		return 0;
+	}
+	case DRM_IOCTL_SGX_USE_BASE: {
+		struct drm_sgx_use_base *a = arg;
+
+		if (a->data_master > SGX_USE_DM_PIXEL) return -EINVAL;
+		if (!a->size) return -EINVAL;
+		a->reg = 3;
+		a->offset = (uint32_t)a->gpu_va & 0x0007ffffu;
 		return 0;
 	}
 	case DRM_IOCTL_SGX_GEM_MAP: {
 		struct drm_sgx_gem_map *a = arg;
 
-		a->offset = 0;
+		if (a->handle >= 64u || !m->obj_size[a->handle])
+			return -ENOENT;
+		a->offset = m->obj_off[a->handle];
 		return 0;
 	}
 	case DRM_IOCTL_GEM_CLOSE: {
@@ -715,7 +738,7 @@ int main(void)
 			ok("  the raster stream is not empty",
 			   (long)(mdev.last_ras > 0), 1); checks++;
 			ok("  every object the frame needs was listed",
-			   (long)mdev.last_nbo, 4); checks++;
+			   (long)mdev.last_nbo, SGX_CTX_BO_COUNT); checks++;
 			/* The objects were allocated and bound the first time a
 			 * framebuffer was set, earlier in this test, and they
 			 * persist. A frame that rebound them every time would

@@ -27,6 +27,15 @@
 #define SGX_F_RESET_ISP		0x00000020u	/* _PSB_CS_RESET_ISP_RESET, bit 5 */
 
 /* Events the two passes end on, from psb_reg.h. */
+/* psb_irq.c:249-252 - the DPM raises these when the parameter heap runs out.
+ * A wait that only tests its own event reports "did not finish" for what is
+ * really out-of-memory, which is a different problem with a different fix. */
+#define SGX_F_EV_DPM_OOM_MT	(1u << 1)
+#define SGX_F_EV_DPM_OOM_GBL	(1u << 2)
+#define SGX_F_EV_DPM_MEM_THRESH	(1u << 3)
+#define SGX_F_EV_OOM_MASK	(SGX_F_EV_DPM_OOM_MT | SGX_F_EV_DPM_OOM_GBL | \
+				 SGX_F_EV_DPM_MEM_THRESH)
+
 #define SGX_F_EV_TA_FINISHED	0x00002000u
 #define SGX_F_EV_END_RENDER	0x00040000u
 

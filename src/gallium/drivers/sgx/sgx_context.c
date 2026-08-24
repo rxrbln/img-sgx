@@ -10,6 +10,7 @@
 #include "xpsb_frame.h"
 #include "sgx_sampler.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 
@@ -23,6 +24,34 @@ static const uint32_t sgx_ctx_window[SGX_CTX_BO_COUNT] = {
 	[SGX_CTX_BO_HEAP]     = SGX_VM_PDS,
 	[SGX_CTX_BO_TARGET]   = SGX_VM_SURFACE,
 	[SGX_CTX_BO_RASTGEOM] = SGX_VM_RASTGEOM,
+	[SGX_CTX_BO_USSE]     = SGX_VM_PDS,
+	[SGX_CTX_BO_VTX]      = SGX_VM_SCENE,
+	[SGX_CTX_BO_DEPTH]    = SGX_VM_SURFACE,
+	[SGX_CTX_BO_TEX]      = SGX_VM_SURFACE,
+};
+
+/* Where each object has to sit. The heap and the shader code share a window
+ * but not an address, and the frame's relocations are generated against these
+ * exact addresses, so they are fixed rather than allocated. */
+static const uint64_t sgx_ctx_va[SGX_CTX_BO_COUNT] = {
+	[SGX_CTX_BO_PARAM]    = 0x30100000ull,
+	[SGX_CTX_BO_HEAP]     = 0x20010000ull,
+	[SGX_CTX_BO_TARGET]   = 0x80000000ull,
+	[SGX_CTX_BO_RASTGEOM] = 0x30000000ull,
+	[SGX_CTX_BO_USSE]     = 0x20800000ull,
+	[SGX_CTX_BO_VTX]      = 0x40000000ull,
+	[SGX_CTX_BO_DEPTH]    = 0x80800000ull,
+	[SGX_CTX_BO_TEX]      = 0x81000000ull,
+};
+
+/* The sizes the captured frame's buffers had; xpsb_frame_bufs carries the
+ * same figures for the buffers that are not sized by the framebuffer. */
+static const uint64_t sgx_ctx_size[SGX_CTX_BO_COUNT] = {
+	[SGX_CTX_BO_HEAP]     = 7864320ull,
+	[SGX_CTX_BO_RASTGEOM] =   98304ull,
+	[SGX_CTX_BO_USSE]     =  131072ull,
+	[SGX_CTX_BO_VTX]      = 4554752ull,
+	[SGX_CTX_BO_TEX]      =   98304ull,
 };
 
 int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
@@ -32,6 +61,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->ws = ws;
 	ctx->isp_dirty = 1;
+	ctx->max_prims = SGX_DPM_DEFAULT_MAX_PRIMS;
 	return 0;
 }
 
@@ -60,10 +90,108 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 	ret = sgx_bo_new(ctx->ws, &ctx->bo[which], size, 0);
 	if (ret)
 		return ret;
-	ret = sgx_bo_bind(ctx->ws, &ctx->bo[which], sgx_ctx_window[which]);
+	ret = sgx_bo_bind_at(ctx->ws, &ctx->bo[which], sgx_ctx_window[which],
+			     sgx_ctx_va[which]);
 	if (ret)
 		return ret;
 	ctx->bound[which] = 1;
+	return 0;
+}
+
+/* The heap the DPM bins a scene into, sized as sgxtri sizes it. */
+static uint64_t sgx_dpm_param_bytes(const struct sgx_context *ctx)
+{
+	uint64_t work = (uint64_t)ctx->cookie[1] * SGX_DPM_BYTES_PER_MTILE +
+			(uint64_t)ctx->max_prims * SGX_DPM_BYTES_PER_PRIM *
+			SGX_DPM_PRIM_MTILE_SPREAD;
+	uint32_t pages = (uint32_t)((work + 4095u) >> 12);
+
+	if (pages < SGX_DPM_MIN_WORK_PAGES)
+		pages = SGX_DPM_MIN_WORK_PAGES;
+	return (uint64_t)(pages + SGX_DPM_RESERVE_PAGES) << 12;
+}
+
+/* The frame's static content: the state heap, the shader code, the raster
+ * geometry, the draw records and the geometry itself. sgxtri's frame_build()
+ * writes the same buffers; this is that sequence with the parts driven by
+ * environment variables and by its own capture hooks left out. */
+static int ctx_build_frame(struct sgx_context *ctx)
+{
+	struct xpsb_surface_desc dest, tex;
+	struct xpsb_quad q;
+	uint32_t w0, w1;
+	float vtx[4 * XPSB_VTX_STRIDE_MAX];
+	uint16_t idx[6];
+	uint32_t *heap, *use;
+	char *v;
+	int ret;
+	unsigned i;
+
+	for (i = 0; i < SGX_CTX_BO_COUNT; i++) {
+		if (!ctx->bound[i] || ctx->bo[i].map)
+			continue;
+		ret = sgx_bo_map(ctx->ws, &ctx->bo[i]);
+		if (ret)
+			return ret;
+	}
+	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	use  = ctx->bo[SGX_CTX_BO_USSE].map;
+	v    = ctx->bo[SGX_CTX_BO_VTX].map;
+	if (!heap || !use || !v)
+		return -EINVAL;
+
+	xpsb_gen_heap(heap, (int)ctx->fb.width, (int)ctx->fb.height,
+		      ctx->stride, 1);
+	xpsb_gen_usse(use, XPSB_CLEAR_DEFAULT);
+	xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
+			       (int)ctx->fb.width, (int)ctx->fb.height, 0);
+	ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v, 0, 1);
+	ctx->draw_cmd_off = xpsb_draw_cmd_off(0);
+
+	memset(&dest, 0, sizeof dest);
+	dest.w = ctx->fb.width;
+	dest.h = ctx->fb.height;
+	dest.stride = ctx->stride * 4;
+	dest.format = XPSB_FMT_8888;
+	if (xpsb_heap_set_dest(heap, &dest))
+		return -EINVAL;
+
+	/* The captured fragment program samples one unit, so it needs a
+	 * texture: without one the triangle rasterises in the right shape and
+	 * shades black. A checkerboard makes it obvious the GPU drew it. */
+	memset(&tex, 0, sizeof tex);
+	tex.w = 64;
+	tex.h = 64;
+	tex.stride = 64 * 4;
+	tex.format = XPSB_FMT_8888;
+	tex.umode = XPSB_WRAP_REPEAT;
+	tex.vmode = XPSB_WRAP_REPEAT;
+	tex.minfilter = XPSB_FILTER_NEAREST;
+	tex.magfilter = XPSB_FILTER_NEAREST;
+	if (xpsb_tex_state_mode(&w0, &w1, &tex, XPSB_TEXCTL_CAPTURE))
+		return -EINVAL;
+	heap[XPSB_TEXCTL_OFF / 4] = w0;
+	heap[XPSB_TEXSTATE_OFF / 4] = w1;
+	for (i = 0; i < 64 * 64; i++)
+		((uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[i] =
+			(((i >> 3) ^ (i >> 9)) & 1) ? 0xffffffffu : 0xff2060c0u;
+
+	/* One triangle from the quad generator's four vertices, the index
+	 * count cut to three. Until set_vertex_buffers is wired this is the
+	 * geometry every draw gets. */
+	memset(&q, 0, sizeof q);
+	q.x0 = 8.0f;
+	q.y0 = 8.0f;
+	q.x1 = (float)ctx->fb.width - 8.0f;
+	q.y1 = (float)ctx->fb.height - 8.0f;
+	q.u1 = 1.0f; q.v1 = 1.0f;
+	q.r = 1.0f; q.g = 1.0f; q.b = 1.0f; q.a = 1.0f;
+	if (!xpsb_gen_quad_n(vtx, idx, &q, 1, NULL))
+		return -EINVAL;
+	memcpy(v + XPSB_VTX_OFF, vtx, 4 * xpsb_vtx_stride(1) * sizeof vtx[0]);
+	memcpy(v + XPSB_IDX_OFF, idx, sizeof idx);
+	ctx->nidx = 3;
+	*(uint32_t *)(v + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | ctx->nidx;
 	return 0;
 }
 
@@ -84,21 +212,41 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 		       &ctx->scene_size, &ctx->clear_start, &ctx->clear_pages);
 	ctx->cookie_valid = 1;
 
-	/* The parameter heap has to hold the whole scene: cookie[7] through
-	 * cookie[11] are offsets into one contiguous allocation, so this is a
-	 * floor and not an estimate. */
-	ret = ctx_alloc(ctx, SGX_CTX_BO_PARAM, ctx->scene_size);
+	/* The parameter heap is what the DPM bins into, and it is not the
+	 * scene: sizing it to scene_size gave two pages, which
+	 * sgx_ta_mem_info() refuses outright. */
+	ret = ctx_alloc(ctx, SGX_CTX_BO_PARAM, sgx_dpm_param_bytes(ctx));
 	if (ret)
 		return ret;
-	ret = ctx_alloc(ctx, SGX_CTX_BO_HEAP, 0x20000);
+	ret = ctx_alloc(ctx, SGX_CTX_BO_HEAP, sgx_ctx_size[SGX_CTX_BO_HEAP]);
 	if (ret)
 		return ret;
-	ret = ctx_alloc(ctx, SGX_CTX_BO_RASTGEOM, 0x10000);
+	ret = ctx_alloc(ctx, SGX_CTX_BO_RASTGEOM,
+			sgx_ctx_size[SGX_CTX_BO_RASTGEOM]);
+	if (ret)
+		return ret;
+	ret = ctx_alloc(ctx, SGX_CTX_BO_USSE, sgx_ctx_size[SGX_CTX_BO_USSE]);
+	if (ret)
+		return ret;
+	ret = ctx_alloc(ctx, SGX_CTX_BO_VTX, sgx_ctx_size[SGX_CTX_BO_VTX]);
+	if (ret)
+		return ret;
+	ret = ctx_alloc(ctx, SGX_CTX_BO_TEX, sgx_ctx_size[SGX_CTX_BO_TEX]);
 	if (ret)
 		return ret;
 
-	target_size = (uint64_t)fb->width * fb->height * 4;
-	return ctx_alloc(ctx, SGX_CTX_BO_TARGET, target_size);
+	/* The raster pass writes a surface wider than the framebuffer, so the
+	 * target and the depth buffer carry the same padding sgxtri gives
+	 * them: stride rounded to 32, and 32 rows beyond the height. */
+	ctx->stride = (ctx->fb.width + 31u) & ~31u;
+	target_size = (uint64_t)ctx->stride * (ctx->fb.height + 32u) * 4;
+	ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
+	if (ret)
+		return ret;
+	ret = ctx_alloc(ctx, SGX_CTX_BO_TARGET, target_size);
+	if (ret)
+		return ret;
+	return ctx_build_frame(ctx);
 }
 
 static void ctx_update_state(struct sgx_context *ctx);
@@ -241,6 +389,112 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	return 0;
 }
 
+int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims)
+{
+	if (!ctx || !prims)
+		return -EINVAL;
+	ctx->max_prims = prims;
+	return 0;
+}
+
+int sgx_set_vertex_buffers(struct sgx_context *ctx,
+			   const struct sgx_vertex_buffer *vb, unsigned n)
+{
+	if (!ctx || n > SGX_MAX_VERTEX_ELEMENTS)
+		return -EINVAL;
+	if (n && !vb)
+		return -EINVAL;
+	memset(ctx->vb, 0, sizeof ctx->vb);
+	if (n)
+		memcpy(ctx->vb, vb, n * sizeof *vb);
+	ctx->nvb = n;
+	return 0;
+}
+
+int sgx_set_vertex_elements(struct sgx_context *ctx,
+			    const struct sgx_vertex_element *ve, unsigned n)
+{
+	unsigned i;
+
+	if (!ctx || n > SGX_MAX_VERTEX_ELEMENTS)
+		return -EINVAL;
+	if (n && !ve)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		if (!ve[i].ncomp || ve[i].ncomp > 4)
+			return -EINVAL;
+		if (ve[i].vb_index >= SGX_MAX_VERTEX_ELEMENTS)
+			return -EINVAL;
+		/* the record is 11 floats and an element may not run off it */
+		if (ve[i].slot + ve[i].ncomp > SGX_VTX_FLOATS)
+			return -EINVAL;
+	}
+	memset(ctx->ve, 0, sizeof ctx->ve);
+	if (n)
+		memcpy(ctx->ve, ve, n * sizeof *ve);
+	ctx->nve = n;
+	return 0;
+}
+
+/* Convert the caller's vertices into the hardware's record and put them where
+ * the draw record already points, exactly as sgxtri's frame_set_mesh() does.
+ * Positions are taken as they arrive: the frame's vertex program is a
+ * pass-through, so they are screen space, not clip space. */
+static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
+{
+	char *b = ctx->bo[SGX_CTX_BO_VTX].map;
+	float *out;
+	uint16_t *idx;
+	unsigned k, e;
+
+	if (!ctx->nve || !ctx->nvb)
+		return 0;		/* keep the built-in triangle */
+	if (!b)
+		return -EINVAL;
+	if (count > XPSB_MAX_VTX)
+		return -ENOSPC;
+	if ((size_t)XPSB_IDX_OFF + (size_t)count * 2 > ctx->bo[SGX_CTX_BO_VTX].size)
+		return -ENOSPC;
+
+	out = (float *)(b + XPSB_VTX_OFF);
+	idx = (uint16_t *)(b + XPSB_IDX_OFF);
+
+	for (k = 0; k < count; k++) {
+		float *o = out + (size_t)k * SGX_VTX_FLOATS;
+
+		/* what the caller does not supply, the record still needs */
+		o[0] = o[1] = o[2] = 0.0f; o[3] = 1.0f;
+		o[4] = o[5] = o[6] = o[7] = 1.0f;
+		o[8] = o[9] = 0.0f; o[10] = 1.0f;
+
+		for (e = 0; e < ctx->nve; e++) {
+			const struct sgx_vertex_element *v = &ctx->ve[e];
+			const struct sgx_vertex_buffer *s = &ctx->vb[v->vb_index];
+			const unsigned char *p;
+			uint64_t at;
+			unsigned i;
+
+			unsigned stride = v->stride ? v->stride : s->stride;
+
+			if (!s->data || !stride)
+				return -EINVAL;
+			at = (uint64_t)s->offset + (uint64_t)k * stride +
+			     v->src_offset;
+			if (at + (uint64_t)v->ncomp * 4 > s->size)
+				return -EINVAL;
+			p = (const unsigned char *)s->data + at;
+			for (i = 0; i < v->ncomp; i++)
+				memcpy(&o[v->slot + i], p + i * 4, 4);
+		}
+		idx[k] = (uint16_t)k;
+	}
+
+	ctx->nidx = count;
+	ctx->vtx_uploaded = count;
+	*(uint32_t *)(b + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | count;
+	return 0;
+}
+
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 {
 	if (!ctx || !vertex_count)
@@ -252,6 +506,12 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	if (!ctx->vs || !ctx->fs)
 		return -EINVAL;
 	ctx_update_state(ctx);
+	{
+		int ret = ctx_upload_vertices(ctx, vertex_count);
+
+		if (ret)
+			return ret;
+	}
 	ctx->draws++;
 	return 0;
 }
@@ -259,6 +519,50 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 /* Copy each bound program's literal pool into the heap object, at the offset
  * its pool_base names. The secondary PDS program DMAs it from there into the
  * sa bank; see work/uniform-abi/. */
+/* Put the compiled fragment program where the frame's binding words already
+ * point. The captured frame carries its own program in that slot; sgxtri
+ * replaces it the same way for its Gouraud path, so a compiled one that fits
+ * the slot runs in its place. */
+static int ctx_upload_fs(struct sgx_context *ctx)
+{
+	uint32_t *slot;
+	unsigned i;
+
+	if (!ctx->fs || !ctx->fs->compiled)
+		return 0;
+	if (!ctx->bo[SGX_CTX_BO_USSE].map)
+		return -EINVAL;
+	/* Two dwords per instruction, and the slot ends where the vertex
+	 * program's begins. A longer program would run into it. */
+	if (ctx->fs->ninsns * 2 > (XPSB_USSE_VTX_OFF - XPSB_USSE_FRAG_OFF) / 4)
+		return -ENOSPC;
+
+	slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map +
+			    XPSB_USSE_FRAG_OFF);
+	memset(slot, 0, XPSB_USSE_SLOT_DW * 4);
+	for (i = 0; i < ctx->fs->ninsns; i++) {
+		slot[i * 2]     = (uint32_t)(ctx->fs->code[i] & 0xffffffffu);
+		slot[i * 2 + 1] = (uint32_t)(ctx->fs->code[i] >> 32);
+	}
+	/* The task's temporary-register count: heap dword 0xd1, bits [31:27]
+	 * of the primary PDS DOUTU payload. The captured program used none, so
+	 * a compiled one writing r16 wrote out of range and the move that read
+	 * it back returned something else. */
+	{
+		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+		unsigned n = ctx->fs->ntemps;
+
+		if (n > 31)
+			return -ENOSPC;
+		if (heap)
+			heap[XPSB_HEAP_USE_TEMPS] =
+				(heap[XPSB_HEAP_USE_TEMPS] & ~0xf8000000u) |
+				((uint32_t)n << 27);
+	}
+	ctx->fs_uploaded = ctx->fs->ninsns;
+	return 0;
+}
+
 static int ctx_upload_pools(struct sgx_context *ctx)
 {
 	const struct sgx_shader *sh[2];
@@ -292,9 +596,86 @@ static int ctx_upload_pools(struct sgx_context *ctx)
 	return 0;
 }
 
+/* sgxtri's apply_relocs(). A relocation names a source buffer whose GPU
+ * address the value is built from and a destination buffer the dword is
+ * written into; USE records go through the kernel, which owns the base
+ * registers. */
+#define SGX_RELOC_SHIFT_MASK	0x0000ffffu
+#define SGX_RELOC_ALSHIFT_MASK	0xffff0000u
+#define SGX_RELOC_ALSHIFT_SHIFT	16
+
+static int ctx_apply_relocs(struct sgx_context *ctx,
+			    const struct xpsb_reloc *rel, unsigned n,
+			    const int *list, unsigned nlist, uint32_t **dstv,
+			    const unsigned *dstn)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++) {
+		const struct xpsb_reloc *r = &rel[i];
+		uint32_t val, shift, align_shift, background;
+		uint32_t *dst;
+		uint64_t src;
+
+		if (r->buffer >= nlist || r->dst_buffer >= nlist)
+			return -EINVAL;
+		src = ctx->bo[list[r->buffer]].gpu_va;
+		if (!src)
+			return -EINVAL;
+		if (!dstv[r->dst_buffer] || r->where >= dstn[r->dst_buffer])
+			return -EINVAL;
+		dst = dstv[r->dst_buffer] + r->where;
+		background = r->background;
+
+		if (r->reloc_op == XPSB_RELOC_OP_OFFSET) {
+			val = (uint32_t)src + r->pre_add;
+		} else if (r->reloc_op == XPSB_RELOC_OP_USE_REG ||
+			   r->reloc_op == XPSB_RELOC_OP_USE_OFFSET) {
+			uint32_t reg = 0, off = 0;
+			int ret = sgx_use_base(ctx->ws, src + r->pre_add,
+					       r->arg0, r->arg1, &reg, &off);
+
+			if (ret)
+				return ret;
+			val = (r->reloc_op == XPSB_RELOC_OP_USE_REG) ? reg : off;
+			/* psb_sgx.c:758-766 - a USE_OFFSET record takes its
+			 * background from the dword the USE_REG record before
+			 * it just wrote, not from the table. */
+			if (r->reloc_op == XPSB_RELOC_OP_USE_OFFSET)
+				background = *dst;
+		} else {
+			return -EINVAL;
+		}
+
+		shift = r->shift & SGX_RELOC_SHIFT_MASK;
+		align_shift = (r->shift & SGX_RELOC_ALSHIFT_MASK) >>
+			      SGX_RELOC_ALSHIFT_SHIFT;
+		val = (val >> align_shift) << shift;
+		*dst = (background & ~r->mask) | (val & r->mask);
+	}
+	return 0;
+}
+
+/* Which context object stands in for each of the captured frame's buffers.
+ * The command buffer has no GPU address here - the streams are passed to the
+ * kernel by the submit - so it maps to the heap, which no relocation sources
+ * through it. */
+static const int ctx_ta_list[XPSB_FRAME_NBUF + 1] = {
+	SGX_CTX_BO_HEAP, SGX_CTX_BO_TARGET, SGX_CTX_BO_USSE,
+	SGX_CTX_BO_RASTGEOM, SGX_CTX_BO_HEAP, SGX_CTX_BO_VTX,
+	SGX_CTX_BO_DEPTH, SGX_CTX_BO_TEX, SGX_CTX_BO_TEX
+};
+
+/* xpsb_raster_list is { 0, -1, 2, 1, 3, 4 }; the -1 is the X-owned
+ * destination, which here is the render target. */
+static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
+	SGX_CTX_BO_HEAP, SGX_CTX_BO_TARGET, SGX_CTX_BO_USSE,
+	SGX_CTX_BO_TARGET, SGX_CTX_BO_RASTGEOM, SGX_CTX_BO_HEAP
+};
+
 int sgx_flush(struct sgx_context *ctx)
 {
-	uint32_t ta[512], ta_ras[512], ras[512];
+	uint32_t *cmd;
 	unsigned nta, nta_ras, nras;
 	struct sgx_bo *bos[SGX_CTX_BO_COUNT];
 	unsigned nh = 0, i;
@@ -319,21 +700,92 @@ int sgx_flush(struct sgx_context *ctx)
 	ret = ctx_emit_samplers(ctx);
 	if (ret)
 		return ret;
+	ret = ctx_upload_fs(ctx);
+	if (ret)
+		return ret;
 
-	nta     = xpsb_gen_ta_stream(ta);
-	nta_ras = xpsb_gen_ta_raster_stream(ta_ras, (int)ctx->fb.width,
+	/* All four streams go into one command buffer at the offsets the
+	 * captured frame used, because relocations address dwords within it.
+	 * It stays on the host: the submit copies the two the kernel runs. */
+	if (!ctx->cmd) {
+		ctx->cmd = calloc(1, SGX_CMD_BYTES);
+		if (!ctx->cmd)
+			return -ENOMEM;
+	}
+	cmd = ctx->cmd;
+	nta     = xpsb_gen_ta_stream(cmd + XPSB_TA_TA_OFF / 4);
+	nta_ras = xpsb_gen_ta_raster_stream(cmd + XPSB_TA_CMD_OFF / 4,
+					    (int)ctx->fb.width,
 					    (int)ctx->fb.height);
-	nras    = xpsb_gen_raster_stream(ras, (int)ctx->fb.width,
+	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
+					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
-	if (!nta || !nras)
+	xpsb_gen_oom_stream(cmd + XPSB_TA_OOM_OFF / 4);
+	if (!nta || !nta_ras || !nras)
 		return -EINVAL;
-	(void)nta_ras;
+
+	/* Every address in those streams is a placeholder until this runs. */
+	{
+		struct xpsb_reloc tarel[XPSB_MAX_TA_RELOCS];
+		struct xpsb_reloc rasrel[XPSB_NUM_RAS_RELOCS];
+		struct xpsb_reloc_cfg cfg;
+		uint32_t *dstv[XPSB_FRAME_NBUF + 1];
+		unsigned dstn[XPSB_FRAME_NBUF + 1];
+		unsigned nrel, nrasrel;
+
+		memset(&cfg, 0, sizeof cfg);
+		cfg.first_draw = 0;
+		cfg.ntex = 1;
+		nrel = xpsb_gen_ta_relocs(tarel, &cfg);
+		nrasrel = xpsb_gen_raster_relocs(rasrel, &cfg);
+		if (!nrel || !nrasrel)
+			return -EINVAL;
+
+		/* The indices do not fit the fourteen dwords the heap holds,
+		 * so the one relocation that produces their address is
+		 * retargeted into the vertex buffer, as xpsb_frame.c's
+		 * write_relocs() does for the DRM path. */
+		for (i = 0; i < nrel; i++)
+			if (tarel[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
+			    tarel[i].buffer == XPSB_BUF_HEAP &&
+			    tarel[i].pre_add == 0x3e4 &&
+			    tarel[i].dst_buffer == XPSB_BUF_VTX) {
+				tarel[i].buffer = XPSB_BUF_VTX;
+				tarel[i].pre_add = XPSB_IDX_OFF;
+			}
+
+		memset(dstv, 0, sizeof dstv);
+		memset(dstn, 0, sizeof dstn);
+		dstv[XPSB_BUF_HEAP] = ctx->bo[SGX_CTX_BO_HEAP].map;
+		dstn[XPSB_BUF_HEAP] =
+			(unsigned)(ctx->bo[SGX_CTX_BO_HEAP].size / 4);
+		dstv[XPSB_BUF_VTX] = ctx->bo[SGX_CTX_BO_VTX].map;
+		dstn[XPSB_BUF_VTX] =
+			(unsigned)(ctx->bo[SGX_CTX_BO_VTX].size / 4);
+		dstv[XPSB_BUF_RASTGEOM] = ctx->bo[SGX_CTX_BO_RASTGEOM].map;
+		dstn[XPSB_BUF_RASTGEOM] =
+			(unsigned)(ctx->bo[SGX_CTX_BO_RASTGEOM].size / 4);
+		dstv[XPSB_BUF_CMD] = cmd;
+		dstn[XPSB_BUF_CMD] = SGX_CMD_BYTES / 4;
+
+		ret = ctx_apply_relocs(ctx, tarel, nrel, ctx_ta_list,
+				       XPSB_FRAME_NBUF + 1, dstv, dstn);
+		if (ret)
+			return ret;
+		ret = ctx_apply_relocs(ctx, rasrel, nrasrel, ctx_ras_list,
+				       XPSB_RAS_LIST_LEN, dstv, dstn);
+		if (ret)
+			return ret;
+	}
 
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
 		if (ctx->bound[i])
 			bos[nh++] = &ctx->bo[i];
 
-	ret = sgx_submit(ctx->ws, ta, nta, ras, nras, bos, nh,
+	/* The kernel's "raster" stream is the TA-raster one: it programs the
+	 * ISP and the pixel back end for the render the tiler feeds. */
+	ret = sgx_submit(ctx->ws, cmd + XPSB_TA_TA_OFF / 4, nta,
+			 cmd + XPSB_TA_CMD_OFF / 4, nta_ras, bos, nh,
 			 ctx->fb.width, ctx->fb.height, &fence);
 	if (ret)
 		return ret;

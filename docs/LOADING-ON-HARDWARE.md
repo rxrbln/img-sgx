@@ -159,6 +159,119 @@ and if those agree with the table, the modules already built should load and
 bind. If `drm_dev_init` complains again, the fault is somewhere this audit did
 not reach and the audit is what should be widened - not the guessing.
 
+## Loading it, and sharing the device with bare metal
+
+`sgx_drv` needs `drm_shmem_helper`, which nothing else on the target pulls in.
+On a fresh boot `insmod` fails with `Unknown symbol drm_gem_shmem_create`
+unless it is loaded first:
+
+```sh
+modprobe drm_shmem_helper
+insmod sgx_drv.ko
+```
+
+Bare-metal `sgxtri` needs its scratch hole pointed at real memory on this
+machine, and the default is not:
+
+```sh
+SGXTRI_HOLE=37000000:764d000 ./sgxtri tri --offscreen -o out.ppm --yes-i-can-power-cycle
+```
+
+The booklet has 1 GiB - BIOS-e820 ends System RAM at `0x3f6affff` - and
+sgxtri's default hole at `0x78000000` is unbacked address space between the top
+of RAM and the PCI window. Run without the override the DPM is handed a page
+table backed by nothing, `xpsb_ta_mem_load` times out, and the TA then faults on
+`0x41000000` for good: a wedge that survives a warm reboot and needs a power
+cycle. `work/heap-probe/probe-tri.sh` has always passed that variable.
+
+This is worth stating plainly because the failure does not look like its cause.
+A note here used to claim the DPM only takes a heap once per power-on, and that
+bare metal could not follow the module. Both were this same missing hole,
+blamed on whatever ran next.
+
+## The auxiliary header the kernel tree needs
+
+`sgx_drv.c` includes `<drm/gma_sgx_aux.h>`, the handover gma500 publishes for
+the 3D core. It is this project's header, not an upstream one, so it has to be
+copied into the tree before the module will build:
+
+```sh
+cp driver/kernel/gma_sgx_aux.h linux-7.1/include/drm/
+```
+
+It lived only inside a kernel tree once and was lost when that tree was
+replaced; the copy under `driver/kernel/` is the master.
+
+## The bug that looked like every other bug
+
+Frames failed intermittently - roughly 40 to 75 per cent, swinging between
+batches of the same binary - and the rate got worse the longer a session ran.
+It survived module reload, the D3hot reset, the block soft reset, a DPM reload
+and fault clearing. Only a cold boot restored it, which reads exactly like a
+wedged GPU.
+
+It was the CPU cache. A GEM shmem object is mapped write-combining for
+userspace but its pages are **still cached in the kernel's direct map** from
+whatever they held before, and a dirty line surviving there is written back on
+top of what the GPU is reading. `sgx_mmu_bind()` now calls
+`drm_clflush_pages()` on the pages it binds.
+
+The effect is not subtle: 50 consecutive frames where 20 had been failing, and
+480x352 and 640x480 - which had never once completed - worked immediately.
+
+Bare-metal `sgxtri` never showed any of it, which in hindsight was the clue: its
+pool is one region mapped once, so it has no aliasing problem. The right
+question was not what the GPU was doing differently, but what the CPU was.
+Nothing that follows about resets was wrong, and none of it was the cause.
+
+## Recovering a stalled core, and clearing a wedged one
+
+The module resets the core when a frame does not finish (`sgx_stall_recover()`),
+which is gma500's `psb_spank()` - every block reset, then `CLEAR_FAULT` *held*
+for a millisecond rather than pulsed - followed by the bring-up and sgxtri's
+`frame_dpm_reset()`. That last one matters and is easy to get wrong in both
+directions: it puts back the allocation mode, `DPM_PARTIAL`, `DPM_CONTEXT`,
+two bits of `DPM_STATE` and `ISP_CTRL` bit 8, all of which a partial render
+leaves changed. sgxtri calls it **only** after an out-of-memory recovery, and
+so does this. Calling it before every load instead measured 0 renders in 10
+where leaving it out gave 9 - the DPM acts on the write, so a redundant one is
+a spurious command, not a no-op.
+
+When the core is wedged rather than stalled, nothing in software recovers it -
+see the table below - but the machine does not need its power pulled:
+
+```sh
+echo pci  > /sys/kernel/reboot/type
+echo cold > /sys/kernel/reboot/mode
+reboot
+```
+
+The default reboot type here is `acpi`, which leaves the fault latched;
+`pci` (the CF9 register) with `mode=cold` clears it. That is the difference
+between needing someone at the machine and not.
+
+## A wedged core needs a real power cycle, and here is what does not fix it
+
+Once the SGX stops finishing frames it stays that way, and the reset the driver
+can reach does not recover it. Measured, not assumed:
+
+| mechanism | result |
+| --- | --- |
+| the block soft reset in `sgx_cold_init()` | does not clear it |
+| PCI D3hot to D0 (`sgx_hw_reset()`, module parameter `reset=1`) | the transition is real - PMCSR reads `0x0003` in D3hot and the device returns to D0 - and it does not clear it, although the device's No_Soft_Reset bit is clear |
+| the punit graphics power island, as `cdv_device.c` gates it | unreachable: the message bus on this host bridge answers `0x80000000` for every port and offset tried, with opcodes 0x10, 0x11, 0xd0 and 0xe0, so the APM base cannot be read |
+| ACPI power resources | the companion is a plain `LNXVIDEO` node with none |
+| `CLEAR_FAULT` held for a millisecond, gma500's timing | measured: `BIF_INT_STAT 0x00004004 -> 0x00004004`, with and without a page directory armed. The fault is re-raised, not un-cleared |
+| secondary bus reset | the device is on the root bus; there is no parent bridge to reset |
+
+So on this part a full power cycle is the only thing that clears it. That makes
+*not wedging it* the thing worth engineering: the trigger is a render that does
+not finish, and the driver has no recovery for one.
+
+The driver restarts the core when the last client closes (`sgx_core_restart()`),
+which is worth having - it is the difference between a clean core and one left
+mid-frame for the next client - but it is not a substitute for the above.
+
 ## Status
 
 The module loads and registers. Whether it *binds* is not yet known: the

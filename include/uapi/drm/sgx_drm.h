@@ -153,8 +153,12 @@ struct drm_sgx_use_base {
 	__u64 gpu_va;			/* where the code is */
 	__u32 size;
 	__u32 data_master;
-#define SGX_USE_DM_PIXEL	0
-#define SGX_USE_DM_VERTEX	1
+/* The hardware's own encoding, which is not the obvious order: psb_regman.c
+ * defaults every managed register to PIXEL by writing 1 into the field. The
+ * kernel passes this value straight through to CR_USE_CODE_BASE, so naming
+ * PIXEL 0 here would have selected VERTEX on the device. */
+#define SGX_USE_DM_VERTEX	0
+#define SGX_USE_DM_PIXEL	1
 	__u32 reg;			/* out: 3..15 */
 	__u32 offset;			/* out: gpu_va - the register's base */
 };

@@ -79,6 +79,11 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 		uir_add_binding(s, &bindings[i]);
 
 	memset(&opts, 0, sizeof(opts));
+	/* The frame delivers the interpolated colour as a packed 8888 dword in
+	 * a primary attribute, and the pixel back end reads o0 as that same
+	 * dword, so ending a fragment program is a move. Packing it as four
+	 * floats produced a flat colour on hardware. */
+	opts.frag_out_packed = 1;
 	memset(&res, 0, sizeof(res));
 	/* uir_codegen() returns the instruction count; negative is failure. */
 	rc = uir_codegen(s, &opts, sh->code, SGX_SHADER_MAX_CODE, &res,
