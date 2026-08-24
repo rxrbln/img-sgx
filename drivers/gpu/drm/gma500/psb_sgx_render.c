@@ -130,6 +130,8 @@ static u32 sgx_dpm_pages(u32 mtiles, u32 bound_pages)
 	return pages;
 }
 
+#undef DRIVER_NAME
+#undef DRIVER_DESC
 #define DRIVER_NAME	"sgx"
 #define DRIVER_DESC	"PowerVR SGX535 render node"
 
@@ -1090,6 +1092,15 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	sgx->dpm_dirty = true;
 	sgx->frames++;
 
+	if (sgx->frames >= 85 && sgx->frames <= 88) {
+		drm_info(dev,
+			 "f%llu ptr 0x%08x ptr2 0x%08x span 0x%08x tail2 0x%08x tail 0x%08x A 0x%08x state 0x%08x\n",
+			 sgx->frames,
+			 readl(sgx->regs + 0x0700), readl(sgx->regs + 0x0710),
+			 readl(sgx->regs + 0x061c), readl(sgx->regs + 0x0648),
+			 readl(sgx->regs + 0x0668), readl(sgx->regs + 0x0620),
+			 readl(sgx->regs + 0x0480));
+	}
 	if (sgx->frames == 3) {
 		static const struct { u32 off; const char *name; } r[] = {
 			{ 0x0480, "DPM_STATE" }, { 0x0630, "DPM_ALLOC_MODE" },
@@ -1292,6 +1303,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			}
 		}
 	}
+
 
 unlock:
 	mutex_unlock(&sgx->fire_lock);
