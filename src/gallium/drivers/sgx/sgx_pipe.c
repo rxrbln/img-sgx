@@ -36,6 +36,8 @@
 
 struct sgx_pipe_screen {
 	struct pipe_screen base;
+	int fd;
+	struct sgx_winsys *ws;
 };
 
 struct sgx_pipe_context {
@@ -179,14 +181,34 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->mixed_colorbuffer_formats = false;
 }
 
-struct pipe_screen *sgx_screen_create(void);
+struct pipe_screen *sgx_screen_create(int fd);
+struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws);
 
-struct pipe_screen *sgx_screen_create(void)
+/* Acquiring the device and building the screen are separate, because they fail
+ * for different reasons and because a test needs the second without the first.
+ * sgx_winsys_create_drm() checks the device really is one of ours - it reads
+ * the address windows back through GET_PARAM - so an fd for something else
+ * fails here rather than at the first submit. */
+struct pipe_screen *sgx_screen_create(int fd)
+{
+	struct sgx_winsys *ws = NULL;
+
+	if (fd >= 0) {
+		ws = sgx_winsys_create_drm(fd);
+		if (!ws)
+			return NULL;
+	}
+	return sgx_screen_create_ws(ws);
+}
+
+struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws)
 {
 	struct sgx_pipe_screen *s = calloc(1, sizeof(*s));
 
 	if (!s)
 		return NULL;
+	s->fd = -1;
+	s->ws = ws;
 	s->base.get_name = sgx_pipe_get_name;
 	s->base.get_vendor = sgx_pipe_get_vendor;
 	s->base.get_device_vendor = sgx_pipe_get_device_vendor;
@@ -430,13 +452,20 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 					void *priv, unsigned flags)
 {
-	struct sgx_pipe_context *c = calloc(1, sizeof(*c));
+	struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)screen;
+	struct sgx_pipe_context *c;
 
 	(void)priv;
 	(void)flags;
+	/* No winsys means no device. Handing back a context that cannot submit
+	 * would fail at the first flush instead of here. */
+	if (!s || !s->ws)
+		return NULL;
+	c = calloc(1, sizeof(*c));
 	if (!c)
 		return NULL;
 	c->base.screen = screen;
+	sgx_context_init(&c->ctx, s->ws);
 
 	c->base.create_depth_stencil_alpha_state = sgx_pipe_create_dsa;
 	c->base.bind_depth_stencil_alpha_state = sgx_pipe_bind_dsa;

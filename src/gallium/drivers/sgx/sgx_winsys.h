@@ -57,3 +57,8 @@ uint64_t sgx_window_start(uint32_t window);
 uint64_t sgx_window_size(uint32_t window);
 
 #endif
+
+/* A winsys on a real DRM file descriptor: the ioctl and mmap the tests
+ * inject, done for real. Kept separate from sgx_winsys_create() so the tests
+ * can supply their own without this file ever opening anything. */
+struct sgx_winsys *sgx_winsys_create_drm(int fd);

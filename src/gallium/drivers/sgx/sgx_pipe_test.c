@@ -14,6 +14,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+
+#include "sgx_winsys.h"
+#include "sgx_drm.h"
 
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
@@ -32,7 +38,8 @@ enum sgx_format sgx_pipe_format_of(enum pipe_format f);
 unsigned sgx_pipe_bind_of(unsigned b);
 enum sgx_func sgx_pipe_func_of(unsigned f);
 enum sgx_stencil_op sgx_pipe_stencil_op_of(unsigned op);
-struct pipe_screen *sgx_screen_create(void);
+struct pipe_screen *sgx_screen_create(int fd);
+struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws);
 struct pipe_context *sgx_context_create(struct pipe_screen *, void *, unsigned);
 struct sgx_context *sgx_pipe_inner(struct pipe_context *);
 
@@ -44,9 +51,36 @@ static void ok(const char *what, long got, long want)
 	fails++;
 }
 
+/* A mock kernel, so the context tests need no device. Only the calls a screen
+ * and a context make before submitting are answered. */
+static const struct { uint64_t start, size; } mwin[4] = {
+	{ 0x30100000ull, 0x0fe00000ull }, { 0x20010000ull, 0x00ff0000ull },
+	{ 0x80000000ull, 0x08000000ull }, { 0x30000000ull, 0x00100000ull },
+};
+
+static int mock_ioctl(void *dev, unsigned long req, void *arg)
+{
+	(void)dev;
+	switch (req) {
+	case DRM_IOCTL_SGX_GET_PARAM: {
+		struct drm_sgx_get_param *p = arg;
+
+		if (p->index >= 4) return -EINVAL;
+		p->value = p->param == SGX_PARAM_VM_START ? mwin[p->index].start
+			 : p->param == SGX_PARAM_VM_SIZE  ? mwin[p->index].size
+			 : 0;
+		return p->param > SGX_PARAM_VM_SIZE ? -EINVAL : 0;
+	}
+	default:
+		return -ENOTTY;
+	}
+}
+
 int main(void)
 {
 	struct pipe_screen *ps;
+	struct sgx_winsys *mock_ws;
+	struct sgx_ioctl_ops mock_ops;
 	int checks = 0;
 
 	/* Formats: each Mesa format maps to the hardware code the generators
@@ -163,7 +197,15 @@ int main(void)
 		  SGX_BIND_VERTEX_BUFFER), SGX_BIND_VERTEX_BUFFER); checks++;
 
 	/* The screen */
-	ps = sgx_screen_create();
+	memset(&mock_ops, 0, sizeof(mock_ops));
+	mock_ops.ioctl = mock_ioctl;
+	mock_ws = sgx_winsys_create(&mock_ops);
+	if (!mock_ws) { printf("FAIL: no mock winsys\n"); return 1; }
+
+	/* -1: a screen with no device. It still answers capability queries,
+	 * which is what the loader asks before it has a context, and it must
+	 * refuse to make one. */
+	ps = sgx_screen_create(-1);
 	ok("a screen is created", (long)(ps != NULL), 1); checks++;
 	if (!ps) { printf("FAIL: %d of %d\n", fails + 1, checks); return 1; }
 
@@ -212,7 +254,34 @@ int main(void)
 
 	/* --- the context vtable --- */
 	{
-		struct pipe_context *pc = sgx_context_create(ps, NULL, 0);
+		struct pipe_context *pc;
+
+		ok("a context on a screen with no device is refused",
+		   (long)(sgx_context_create(ps, NULL, 0) == NULL), 1);
+		checks++;
+
+		/* the rest needs a context, so give the screen a winsys the
+		 * way the loader would - through a file descriptor. A closed
+		 * one is enough: nothing here submits. */
+		{
+			/* An fd for something that is not an SGX is refused
+			 * here rather than at the first submit, because the
+			 * winsys reads the address windows back to check. */
+			int fd = open("/dev/null", O_RDWR);
+
+			ok("a screen on a device that is not ours is refused",
+			   (long)(sgx_screen_create(fd) == NULL), 1); checks++;
+			if (fd >= 0)
+				close(fd);
+
+			free(ps);
+			ps = sgx_screen_create_ws(mock_ws);
+			ok("a screen with a winsys is created",
+			   (long)(ps != NULL), 1); checks++;
+			if (!ps) { printf("FAIL: %d of %d\n", fails, checks);
+				   return 1; }
+		}
+		pc = sgx_context_create(ps, NULL, 0);
 		struct pipe_depth_stencil_alpha_state dsa;
 		struct pipe_rasterizer_state rs;
 		void *o, *kept_fs = NULL, *kept_vs = NULL;
