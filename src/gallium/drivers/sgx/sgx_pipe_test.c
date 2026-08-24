@@ -13,14 +13,17 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 #include "pipe/p_defines.h"
+#include "pipe/p_shader_tokens.h"
 #include "util/format/u_formats.h"
 
 #include "sgx_context.h"
+#include "sgx_shader.h"
 #include "sgx_state.h"
 #include "sgx_screen.h"
 #include "sgx_resource.h"
@@ -31,6 +34,7 @@ enum sgx_func sgx_pipe_func_of(unsigned f);
 enum sgx_stencil_op sgx_pipe_stencil_op_of(unsigned op);
 struct pipe_screen *sgx_screen_create(void);
 struct pipe_context *sgx_context_create(struct pipe_screen *, void *, unsigned);
+struct sgx_context *sgx_pipe_inner(struct pipe_context *);
 
 static int fails;
 static void ok(const char *what, long got, long want)
@@ -211,7 +215,7 @@ int main(void)
 		struct pipe_context *pc = sgx_context_create(ps, NULL, 0);
 		struct pipe_depth_stencil_alpha_state dsa;
 		struct pipe_rasterizer_state rs;
-		void *o;
+		void *o, *kept_fs = NULL, *kept_vs = NULL;
 
 		ok("a context is created", (long)(pc != NULL), 1); checks++;
 		if (!pc) { printf("FAIL: %d of %d\n", fails, checks); return 1; }
@@ -306,6 +310,197 @@ int main(void)
 		checks++;
 		pc->delete_rasterizer_state(pc, o);
 
+		/* --- shaders, through the whole path: Mesa tokens in, a
+		 * compiled program bound, a draw, a flush --- */
+		{
+			struct pipe_shader_state ss;
+			uint32_t toks[64];
+			unsigned nt = 0;
+			void *fs, *vs;
+
+			/* built with Mesa's own structs, as in the decoder
+			 * test - the header's length is what the driver reads,
+			 * so it has to be right */
+			{
+				struct tgsi_header h;
+				struct tgsi_processor pr;
+				struct tgsi_instruction in;
+				struct tgsi_dst_register d;
+				struct tgsi_src_register sr;
+
+				memset(&h, 0, sizeof h);
+				memset(&pr, 0, sizeof pr);
+				pr.Processor = 1;
+				memcpy(&toks[nt++], &h, 4);
+				memcpy(&toks[nt++], &pr, 4);
+
+				memset(&in, 0, sizeof in);
+				in.Type = TGSI_TOKEN_TYPE_INSTRUCTION;
+				in.NrTokens = 3;
+				in.Opcode = TGSI_OPCODE_MOV;
+				in.NumDstRegs = 1;
+				in.NumSrcRegs = 1;
+				memcpy(&toks[nt++], &in, 4);
+				memset(&d, 0, sizeof d);
+				d.File = TGSI_FILE_OUTPUT;
+				d.WriteMask = 0xf;
+				memcpy(&toks[nt++], &d, 4);
+				memset(&sr, 0, sizeof sr);
+				sr.File = TGSI_FILE_INPUT;
+				sr.SwizzleX = 0; sr.SwizzleY = 1;
+				sr.SwizzleZ = 2; sr.SwizzleW = 3;
+				memcpy(&toks[nt++], &sr, 4);
+
+				memset(&in, 0, sizeof in);
+				in.Type = TGSI_TOKEN_TYPE_INSTRUCTION;
+				in.NrTokens = 1;
+				in.Opcode = TGSI_OPCODE_END;
+				memcpy(&toks[nt++], &in, 4);
+
+				/* now the header, which the driver uses to
+				 * bound the stream */
+				h.HeaderSize = 2;
+				h.BodySize = nt - 2;
+				memcpy(&toks[0], &h, 4);
+			}
+
+			memset(&ss, 0, sizeof(ss));
+			ss.type = PIPE_SHADER_IR_TGSI;
+			ss.tokens = (const struct tgsi_token *)toks;
+
+			fs = pc->create_fs_state(pc, &ss);
+			ok("  a fragment shader compiles from real tokens",
+			   (long)(fs != NULL), 1); checks++;
+			vs = pc->create_vs_state(pc, &ss);
+			ok("  and a vertex shader", (long)(vs != NULL), 1);
+			checks++;
+			if (fs && vs) {
+				const struct sgx_shader *shf = fs;
+
+				ok("    the fragment program has code",
+				   (long)(shf->ninsns > 0), 1); checks++;
+				ok("    and is marked compiled",
+				   (long)shf->compiled, 1); checks++;
+				ok("    with the fragment stage",
+				   (long)shf->stage, UIR_STAGE_FRAGMENT);
+				checks++;
+				ok("    the vertex one has the other stage",
+				   (long)((const struct sgx_shader *)vs)->stage,
+				   UIR_STAGE_VERTEX); checks++;
+			}
+
+			/* NIR is not handled, and must be refused rather than
+			 * compiled from whatever tokens happens to hold */
+			ss.type = PIPE_SHADER_IR_NIR;
+			ok("  a NIR shader is refused",
+			   (long)(pc->create_fs_state(pc, &ss) == NULL), 1);
+			checks++;
+			ss.type = PIPE_SHADER_IR_TGSI;
+			ss.tokens = NULL;
+			ok("  and so is one with no tokens",
+			   (long)(pc->create_fs_state(pc, &ss) == NULL), 1);
+			checks++;
+
+			/* a header claiming a length of zero */
+			ss.tokens = (const struct tgsi_token *)toks;
+			{
+				uint32_t saved = toks[0];
+
+				toks[0] = 0;
+				ok("  a header with no size is refused",
+				   (long)(pc->create_fs_state(pc, &ss) == NULL),
+				   1); checks++;
+				toks[0] = saved;
+			}
+
+			/* A header claiming a body far larger than the buffer.
+			 * The parser cannot know how much was allocated, so the
+			 * bound has to be applied here; without it this walks
+			 * off the end of toks[]. A zero header is caught by the
+			 * parser anyway, which is why that case alone did not
+			 * exercise the guard. */
+			{
+				/* Allocated to exactly the stream's length, as
+				 * Mesa allocates it, so a read past the end is
+				 * a heap overflow the sanitizer can see. On the
+				 * stack array above the parser stops on
+				 * uninitialised garbage while still inside the
+				 * buffer, and the guard's absence looks
+				 * harmless. */
+				uint32_t *heaptoks = malloc(nt * 4);
+				struct tgsi_header big;
+				struct pipe_shader_state hs;
+
+				memcpy(heaptoks, toks, nt * 4);
+				memset(&big, 0, sizeof big);
+				big.HeaderSize = 2;
+				big.BodySize = 0xfffff;
+				memcpy(&heaptoks[0], &big, 4);
+
+				memset(&hs, 0, sizeof(hs));
+				hs.type = PIPE_SHADER_IR_TGSI;
+				hs.tokens = (const struct tgsi_token *)heaptoks;
+				ok("  a header claiming more than exists is "
+				   "refused",
+				   (long)(pc->create_fs_state(pc, &hs) == NULL),
+				   1); checks++;
+				free(heaptoks);
+			}
+
+			/* Bind them, so the draws below actually reach the
+			 * hardware layer. Without a program bound every draw is
+			 * refused and a draw test cannot tell a dropped call
+			 * from a rejected one. */
+			pc->bind_fs_state(pc, fs);
+			pc->bind_vs_state(pc, vs);
+			{
+				struct pipe_framebuffer_state fb;
+
+				memset(&fb, 0, sizeof(fb));
+				fb.width = 64;
+				fb.height = 64;
+				pc->set_framebuffer_state(pc, &fb);
+			}
+			kept_fs = fs;
+			kept_vs = vs;
+		}
+
+		/* draw_vbo, which is where Gallium batches several ranges */
+		{
+			struct pipe_draw_info info;
+			struct pipe_draw_start_count_bias dr[3];
+			struct sgx_context *sc = sgx_pipe_inner(pc);
+
+			memset(&info, 0, sizeof(info));
+			memset(dr, 0, sizeof(dr));
+			dr[0].count = 3; dr[1].count = 6; dr[2].count = 0;
+
+			sc->draws = 0;
+			pc->draw_vbo(pc, &info, 0, NULL, dr, 3);
+			/* two ranges have a count, the third is empty */
+			ok("  each non-empty range is a draw",
+			   (long)sc->draws, 2); checks++;
+
+			/* an indirect draw has no hardware path; dropping it is
+			 * better than drawing something else */
+			{
+				struct pipe_draw_indirect_info ind;
+
+				memset(&ind, 0, sizeof(ind));
+				sc->draws = 0;
+				pc->draw_vbo(pc, &info, 0, &ind, dr, 3);
+				ok("  an indirect draw is dropped, and now "
+				   "that is distinguishable",
+				   (long)sc->draws, 0); checks++;
+			}
+			ok("  the entry points for draws and maps exist",
+			   (long)(pc->draw_vbo != NULL &&
+				  pc->buffer_map != NULL &&
+				  pc->buffer_unmap != NULL), 1); checks++;
+		}
+
+		if (kept_fs) pc->delete_fs_state(pc, kept_fs);
+		if (kept_vs) pc->delete_vs_state(pc, kept_vs);
 		free(pc);
 	}
 

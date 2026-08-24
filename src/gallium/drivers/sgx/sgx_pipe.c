@@ -28,6 +28,7 @@
 #include "sgx_screen.h"
 #include "sgx_resource.h"
 #include "sgx_sampler.h"
+#include "tgsi_parse.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -294,6 +295,135 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		*fence = NULL;
 }
 
+/* pipe_context::create_fs_state and ::create_vs_state.
+ *
+ * Gallium hands over a token stream, so this is where the decoder and the
+ * compiler meet Mesa. A shader that does not compile returns NULL rather than
+ * a broken object: by bind time the caller no longer knows which shader it
+ * was, and by draw time neither does anything else. */
+static void *sgx_pipe_create_shader(struct pipe_context *pc,
+				    const struct pipe_shader_state *st,
+				    int stage)
+{
+	struct sgx_shader *sh;
+	struct tgsi_insn insns[256];
+	unsigned n = 0;
+	int tstage = 0;
+
+	(void)pc;
+	/* NIR is not handled. A driver that quietly accepted it would compile
+	 * whatever the tokens pointer happened to hold. */
+	if (!st || st->type != PIPE_SHADER_IR_TGSI || !st->tokens)
+		return NULL;
+
+	/* The length comes from the header, not from a guess. tgsi_header
+	 * carries HeaderSize in bits [7:0] and BodySize in [31:8], and the
+	 * total is header plus body. Passing a fixed upper bound instead reads
+	 * past the end of whatever Mesa allocated - which is what the first
+	 * version of this did. */
+	{
+		const uint32_t *tok = (const uint32_t *)st->tokens;
+		unsigned hdr = tok[0] & 0xffu;
+		unsigned body = (tok[0] >> 8) & 0xffffffu;
+		unsigned ntok = hdr + body;
+
+		if (!hdr || ntok < 2 || ntok > 65536)
+			return NULL;
+		if (tgsi_parse_tokens(tok, ntok, insns, 256, &n, &tstage) !=
+		    TGSI_PARSE_OK)
+			return NULL;
+	}
+
+	sh = calloc(1, sizeof(*sh));
+	if (!sh)
+		return NULL;
+	if (sgx_shader_from_tgsi(sh, stage, insns, n, NULL, 0, NULL, 0) !=
+	    SGX_SHADER_OK) {
+		free(sh);
+		return NULL;
+	}
+	return sh;
+}
+
+static void *sgx_pipe_create_fs(struct pipe_context *pc,
+				const struct pipe_shader_state *st)
+{
+	return sgx_pipe_create_shader(pc, st, UIR_STAGE_FRAGMENT);
+}
+
+static void *sgx_pipe_create_vs(struct pipe_context *pc,
+				const struct pipe_shader_state *st)
+{
+	return sgx_pipe_create_shader(pc, st, UIR_STAGE_VERTEX);
+}
+
+static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	sgx_bind_fs(&c->ctx, (const struct sgx_shader *)state);
+}
+
+static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	sgx_bind_vs(&c->ctx, (const struct sgx_shader *)state);
+}
+
+/* pipe_context::draw_vbo. Gallium batches several draws into one call, and
+ * each is a separate primitive range, so each is a separate draw here. */
+static void sgx_pipe_draw_vbo(struct pipe_context *pc,
+			      const struct pipe_draw_info *info,
+			      unsigned drawid_offset,
+			      const struct pipe_draw_indirect_info *indirect,
+			      const struct pipe_draw_start_count_bias *draws,
+			      unsigned num_draws)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned i;
+
+	(void)drawid_offset;
+	/* Indirect draws read their parameters from a buffer, which needs a
+	 * hardware path this part does not have. Dropping the call is the only
+	 * option, and it is better than drawing something else. */
+	if (indirect || !info || !draws)
+		return;
+
+	for (i = 0; i < num_draws; i++)
+		if (draws[i].count)
+			sgx_draw(&c->ctx, draws[i].count);
+}
+
+/* pipe_context::buffer_map and ::texture_map. */
+static void *sgx_pipe_buffer_map(struct pipe_context *pc,
+				 struct pipe_resource *res, unsigned level,
+				 unsigned usage, const struct pipe_box *box,
+				 struct pipe_transfer **out)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_resource *r = (struct sgx_resource *)res;
+	void *p = NULL;
+
+	(void)level;
+	(void)usage;
+	(void)box;
+	if (out)
+		*out = NULL;
+	if (!r)
+		return NULL;
+	if (sgx_resource_map(r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+		return NULL;
+	return p;
+}
+
+static void sgx_pipe_buffer_unmap(struct pipe_context *pc,
+				  struct pipe_transfer *t)
+{
+	(void)pc;
+	(void)t;
+}
+
 struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 					void *priv, unsigned flags);
 
@@ -314,9 +444,27 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.create_rasterizer_state = sgx_pipe_create_rast;
 	c->base.bind_rasterizer_state = sgx_pipe_bind_rast;
 	c->base.delete_rasterizer_state = sgx_pipe_delete_state;
+	c->base.create_fs_state = sgx_pipe_create_fs;
+	c->base.bind_fs_state = sgx_pipe_bind_fs;
+	c->base.delete_fs_state = sgx_pipe_delete_state;
+	c->base.create_vs_state = sgx_pipe_create_vs;
+	c->base.bind_vs_state = sgx_pipe_bind_vs;
+	c->base.delete_vs_state = sgx_pipe_delete_state;
+	c->base.draw_vbo = sgx_pipe_draw_vbo;
 	c->base.set_framebuffer_state = sgx_pipe_set_framebuffer;
+	c->base.buffer_map = sgx_pipe_buffer_map;
+	c->base.buffer_unmap = sgx_pipe_buffer_unmap;
 	c->base.flush = sgx_pipe_flush;
 	return &c->base;
+}
+
+/* Exposed for the test: the context behind a pipe_context, so a test can see
+ * what a draw did without a second copy of the struct layout. */
+struct sgx_context *sgx_pipe_inner(struct pipe_context *pc);
+
+struct sgx_context *sgx_pipe_inner(struct pipe_context *pc)
+{
+	return &((struct sgx_pipe_context *)pc)->ctx;
 }
 
 /* Exposed for the test: the conversions, which are where this file can be
