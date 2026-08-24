@@ -49,6 +49,7 @@ struct mockdev {
 	unsigned submits, binds;
 	int refused;			/* the offset a stream was refused on */
 	uint32_t last_w, last_h, last_nbo, last_ta, last_ras;
+	unsigned closes;
 	unsigned char mem[0x40000];
 };
 
@@ -93,11 +94,17 @@ static int mock_ioctl(void *dev, unsigned long req, void *arg)
 		a->offset = 0;
 		return 0;
 	}
+	case DRM_IOCTL_GEM_CLOSE: {
+		m->closes++;
+		return 0;
+	}
 	case DRM_IOCTL_SGX_VM_BIND: {
 		struct drm_sgx_vm_bind *a = arg;
 
 		if (a->window >= 4)
 			return -EINVAL;
+		if (a->flags & SGX_BIND_UNBIND)
+			return 0;
 		if (!sgx_in_window(a->gpu_va, a->size, mwin[a->window].start,
 				   mwin[a->window].size))
 			return -EINVAL;
@@ -347,7 +354,14 @@ int main(void)
 			if (fd >= 0)
 				close(fd);
 
-			free(ps);
+			/* asserted before it is called: a NULL here crashes the
+			 * test before any failure can be reported, which reads
+			 * as a hang rather than a defect */
+			ok("the screen has a destroy entry point",
+			   (long)(ps->destroy != NULL), 1); checks++;
+			if (!ps->destroy) { printf("FAIL: %d of %d\n",
+						   fails, checks); return 1; }
+			ps->destroy(ps);
 			ps = sgx_screen_create_ws(mock_ws);
 			ok("a screen with a winsys is created",
 			   (long)(ps != NULL), 1); checks++;
@@ -728,10 +742,26 @@ int main(void)
 
 		if (kept_fs) pc->delete_fs_state(pc, kept_fs);
 		if (kept_vs) pc->delete_vs_state(pc, kept_vs);
-		free(pc);
+
+		/* Mesa calls destroy unconditionally; a NULL there is a crash
+		 * on every teardown, so the test tears down the way Mesa does
+		 * rather than free()ing behind the driver's back. */
+		ok("the context has a destroy entry point",
+		   (long)(pc->destroy != NULL), 1); checks++;
+		if (!pc->destroy) { printf("FAIL: %d of %d\n", fails, checks);
+				    return 1; }
+		{
+			unsigned c0 = mdev.closes;
+
+			pc->destroy(pc);
+			ok("  destroying it released the context's objects",
+			   (long)(mdev.closes > c0), 1); checks++;
+		}
 	}
 
-	free(ps);
+	if (ps->destroy)
+		ps->destroy(ps);
+
 	if (fails) { printf("FAIL: %d of %d\n", fails, checks); return 1; }
 	printf("ok: %d checks, 0 failures - the Gallium adapter agrees with the "
 	       "layer below it\n", checks);

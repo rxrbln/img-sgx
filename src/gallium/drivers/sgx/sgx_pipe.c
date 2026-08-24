@@ -184,6 +184,33 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 struct pipe_screen *sgx_screen_create(int fd);
 struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws);
 
+/* pipe_context::destroy. Mesa calls this unconditionally when a context goes
+ * away - it is not optional, and leaving it NULL is a crash on teardown rather
+ * than a missing feature. */
+static void sgx_pipe_context_destroy(struct pipe_context *pc)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (!c)
+		return;
+	/* releases the objects the context owns */
+	sgx_context_fini(&c->ctx);
+	free(c);
+}
+
+/* pipe_screen::destroy, likewise. The screen owns the winsys it created from
+ * the file descriptor, so it closes it. */
+static void sgx_pipe_screen_destroy(struct pipe_screen *ps)
+{
+	struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)ps;
+
+	if (!s)
+		return;
+	if (s->ws)
+		sgx_winsys_destroy(s->ws);
+	free(s);
+}
+
 /* Acquiring the device and building the screen are separate, because they fail
  * for different reasons and because a test needs the second without the first.
  * sgx_winsys_create_drm() checks the device really is one of ours - it reads
@@ -209,6 +236,7 @@ struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws)
 		return NULL;
 	s->fd = -1;
 	s->ws = ws;
+	s->base.destroy = sgx_pipe_screen_destroy;
 	s->base.get_name = sgx_pipe_get_name;
 	s->base.get_vendor = sgx_pipe_get_vendor;
 	s->base.get_device_vendor = sgx_pipe_get_device_vendor;
@@ -484,6 +512,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.buffer_map = sgx_pipe_buffer_map;
 	c->base.buffer_unmap = sgx_pipe_buffer_unmap;
 	c->base.flush = sgx_pipe_flush;
+	c->base.destroy = sgx_pipe_context_destroy;
 	return &c->base;
 }
 

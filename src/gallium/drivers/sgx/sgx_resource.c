@@ -101,8 +101,13 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 	if (ret)
 		return SGX_RESOURCE_NOMEM;
 	ret = sgx_bo_bind(ws, &r->bo, (uint32_t)window);
-	if (ret)
+	if (ret) {
+		/* The object exists even though the bind failed, so it has to
+		 * be closed here. Returning without this leaks it, and the
+		 * caller has no handle to close it with. */
+		sgx_bo_free(ws, &r->bo);
 		return SGX_RESOURCE_NOMEM;
+	}
 	r->bound = 1;
 	return SGX_RESOURCE_OK;
 }
