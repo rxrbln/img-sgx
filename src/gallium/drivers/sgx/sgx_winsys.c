@@ -101,16 +101,14 @@ int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo)
 	return bo->map ? 0 : -ENOMEM;
 }
 
-int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
+static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
+		   uint64_t va)
 {
 	struct drm_sgx_vm_bind a;
-	uint64_t va;
 	int ret;
 
-	if (!ws || !bo || window >= SGX_VM_COUNT)
-		return -EINVAL;
-	va = ws->next[window];
-	if (va + bo->size > win[window].start + win[window].size)
+	if (va < win[window].start ||
+	    va + bo->size > win[window].start + win[window].size)
 		return -ENOSPC;
 
 	memset(&a, 0, sizeof a);
@@ -121,9 +119,34 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
 	if (ret)
 		return ret;
-	ws->next[window] = va + bo->size;
 	bo->gpu_va = va;
 	bo->window = window;
+	return 0;
+}
+
+int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
+		   uint64_t gpu_va)
+{
+	if (!ws || !bo || window >= SGX_VM_COUNT)
+		return -EINVAL;
+	if (gpu_va & 0xfff)
+		return -EINVAL;
+	return bind_at(ws, bo, window, gpu_va);
+}
+
+int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
+{
+	uint64_t va;
+	int ret;
+
+	if (!ws || !bo || window >= SGX_VM_COUNT)
+		return -EINVAL;
+	va = ws->next[window] ? ws->next[window] : win[window].start;
+	va = (va + 0xfff) & ~0xfffull;
+	ret = bind_at(ws, bo, window, va);
+	if (ret)
+		return ret;
+	ws->next[window] = va + bo->size;
 	return 0;
 }
 

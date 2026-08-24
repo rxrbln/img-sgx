@@ -48,6 +48,16 @@ int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo);
  */
 int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window);
 
+/* Bind at an address the caller chooses rather than the next free one.
+ *
+ * The generated frame streams carry absolute GPU addresses - the heap at
+ * 0x20010000, the USSE code at 0x20800000, and so on - so anything replaying
+ * such a stream has to put its objects exactly there. Bump-allocating would
+ * put the second object immediately after the first and the stream would
+ * reference nothing. */
+int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
+		   uint64_t gpu_va);
+
 int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 	       const uint32_t *raster, uint32_t raster_dwords,
 	       struct sgx_bo *const *bos, uint32_t nbo,

@@ -45,6 +45,7 @@ extern "C" {
 #define DRM_SGX_VM_BIND			0x03
 #define DRM_SGX_SUBMIT			0x04
 #define DRM_SGX_GET_PARAM		0x05
+#define DRM_SGX_USE_BASE		0x06
 
 /*
  * A buffer object. Nothing here is SGX specific except the flags: the display
@@ -135,6 +136,30 @@ struct drm_sgx_submit {
 };
 
 /*
+ * USE base registers.
+ *
+ * A shader is fetched through one of thirteen base registers, and a PDS
+ * program names the register and an offset within it rather than an address.
+ * Those registers are a global hardware resource: a client that could write
+ * them could redirect another client's code fetch, so they are not in the
+ * submit whitelist and userspace cannot set them.
+ *
+ * Instead it asks. Given the address and size of some code and which data
+ * master will run it, the kernel allocates or reuses a base register and
+ * returns the register number and the offset within it - which is exactly what
+ * a PDS program needs to encode. The assignment lasts for the file.
+ */
+struct drm_sgx_use_base {
+	__u64 gpu_va;			/* where the code is */
+	__u32 size;
+	__u32 data_master;
+#define SGX_USE_DM_PIXEL	0
+#define SGX_USE_DM_VERTEX	1
+	__u32 reg;			/* out: 3..15 */
+	__u32 offset;			/* out: gpu_va - the register's base */
+};
+
+/*
  * Parameters. Kept small on purpose: anything userspace can derive, it should.
  */
 struct drm_sgx_get_param {
@@ -153,6 +178,7 @@ struct drm_sgx_get_param {
 #define DRM_IOCTL_SGX_VM_BIND	 DRM_IOW (DRM_COMMAND_BASE + DRM_SGX_VM_BIND,   struct drm_sgx_vm_bind)
 #define DRM_IOCTL_SGX_SUBMIT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_SUBMIT,    struct drm_sgx_submit)
 #define DRM_IOCTL_SGX_GET_PARAM	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_GET_PARAM, struct drm_sgx_get_param)
+#define DRM_IOCTL_SGX_USE_BASE	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_USE_BASE,  struct drm_sgx_use_base)
 
 #if defined(__cplusplus)
 }

@@ -39,12 +39,22 @@
 #define SGX_CR_BIF_INT_STAT		0x0c04
 #define SGX_CR_BIF_FAULT		0x0c08
 #define SGX_CR_BIF_DIR_LIST_BASE0	0x0c84
+#define SGX_CR_BIF_DIR_LIST_BASE1	0x0c38
+#define SGX_CR_BIF_BANK0		0x0c78
+#define SGX_CR_BIF_BANK1		0x0c7c
+
+/* psb_mmu.c:909-923 - the requestor field is inverted: a *set* bit disables
+ * that requestor's translation. Leaving it as the hardware comes up means the
+ * SGX does not go through the MMU at all, which is a tiler that kicks and
+ * never finishes. */
+#define SGX_MMU_ER_MASK			0x0001ff00u
 
 /* One address space. Per file, because the address space is. */
 struct sgx_mmu {
 	u32 *pd;			/* the page directory page */
 	unsigned long pd_phys;
 	u32 *pt[SGX_MMU_PDES];		/* page tables, allocated on demand */
+	bool verified;			/* the directory readback was logged */
 };
 
 /* psb_mmu.c:210-222. The type argument uses the PSB_MMU_*_MEMORY encoding,
