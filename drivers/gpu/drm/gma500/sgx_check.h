@@ -88,4 +88,22 @@ static inline int sgx_overlaps(unsigned long long a, unsigned long long alen,
 	return a < b + blen && b < a + alen;
 }
 
+/* Reserved fields must be zero and unknown flags must be refused.
+ *
+ * Not a style rule. A field that is ignored today cannot be given a meaning
+ * tomorrow: an old kernel accepts a new flag, ignores it, and does something
+ * other than what the caller asked - silently. Refusing what is not understood
+ * is what makes the interface extensible at all, and it is the first thing
+ * asked of a new UAPI.
+ */
+static inline int sgx_flags_ok(unsigned int flags, unsigned int known)
+{
+	return (flags & ~known) == 0;
+}
+
+static inline int sgx_pad_ok(unsigned int pad)
+{
+	return pad == 0;
+}
+
 #endif /* _SGX_CHECK_H_ */
