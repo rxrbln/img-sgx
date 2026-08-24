@@ -101,11 +101,11 @@ hardware logic looks like:
 
 `kernel/sgx_check.h` holds the two pieces that are pure logic - the register
 whitelist and the address-window arithmetic - so the module and a host test
-share them verbatim. `make test` runs thirty checks with no kernel involved:
+share them verbatim. `make test` runs them with no kernel involved:
 
 ```
 $ make test
-ok: 30 checks, 0 failures
+ok: 39 checks, 0 failures
 ```
 
 That matters for the whitelist in particular. It is a security boundary: if it
@@ -163,7 +163,7 @@ kernel. That is `sgx_context.c`, shaped like a `pipe_context` without being one.
 
 ```
 $ make context-test
-ok: 32 checks, 0 failures - state, cookie and winsys compose
+ok: 73 checks, 0 failures - state, cookie and winsys compose
 ```
 
 It is driven the way Gallium drives a driver - `bind_depth_stencil_alpha_state`,
@@ -257,7 +257,7 @@ converts between Mesa's enumerations and the hardware's.
 
 ```
 $ make pipe-test MESA=/path/to/mesa
-ok: 41 checks, 0 failures - the Gallium adapter agrees with the layer below it
+ok: 92 checks, 0 failures - the Gallium adapter agrees with the layer below it
 ```
 
 Keeping it thin is deliberate: a bug here is a wrong assignment, a bug below is
