@@ -49,6 +49,7 @@ struct sgx_device {
 
 	struct pci_dev *pdev;		/* NULL on the auxiliary path */
 	unsigned int open_count;
+	u64 frames;		/* submits since the core came up */
 	bool dpm_dirty;
 };
 

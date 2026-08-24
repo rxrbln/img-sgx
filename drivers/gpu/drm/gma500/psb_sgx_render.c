@@ -171,6 +171,14 @@ struct sgx_file {
 	 * loading it is a handshake with the hardware and the heap does not
 	 * move between frames. */
 	u32 dpm_cookie[16];
+	/* The scene cookie persists across frames. The fire path writes back
+	 * into dwords 13 to 15 - the allocation context and whether headroom
+	 * came back - and rebuilding it every submit threw that away, so the
+	 * DPM treated each frame as a fresh scene and never reused a page.
+	 * sgxtri keeps one per frame object for the same reason. */
+	u32 scene_cookie[SGX_C_COOKIE_DWORDS];
+	u32 scene_w, scene_h;
+	u32 scene_need, clear_start, clear_pages;
 	bool dpm_loaded;
 
 	/* The scene and the DPM's page table are the driver's, not the
@@ -930,9 +938,9 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	struct sgx_device *sgx = psb_sgx_of(dev);
 	struct sgx_file *sf = file->driver_priv;
 	struct sgx_cookie_caps caps = { 0, 0 };	/* SGX535 rev 1.2.1 */
-	u32 cookie[SGX_C_COOKIE_DWORDS];
-	u32 scene_size, clear_start, clear_pages;
-	u32 *ta = NULL, *ras = NULL;
+	u32 *cookie;
+	u32 scene_size;
+	u32 *ta = NULL, *ras = NULL, *oom = NULL;
 	u32 rca = 0;
 	u64 heap_va;
 	int ret;
@@ -944,7 +952,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	    args->width > 2048 || args->height > 2048)
 		return -EINVAL;
 	if (!args->ta_stream_count || args->ta_stream_count > 4096 ||
-	    args->raster_stream_count > 4096)
+	    args->raster_stream_count > 4096 ||
+	    args->oom_stream_count > 4096)
+		return -EINVAL;
+	if (!sgx_pad_ok(args->oom_pad))
 		return -EINVAL;
 
 	/* The object list. Userspace names every object the frame touches, and
@@ -980,9 +991,20 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 
 	/* The scene cookie: macro-tile geometry and the heap layout the fire
 	 * path reads. Userspace does not supply it and must not - the recovery
-	 * path depends on the sizes matching what the DPM was programmed with. */
-	sgx_scene_info(&caps, args->width, args->height, cookie, &scene_size,
-		       &clear_start, &clear_pages);
+	 * path depends on the sizes matching what the DPM was programmed with.
+	 *
+	 * Built once per geometry and kept: the fire writes scene state back
+	 * into it, and handing it a fresh one every frame is what made the DPM
+	 * allocate new parameter pages for each and never reuse any. */
+	cookie = sf->scene_cookie;
+	if (sf->scene_w != args->width || sf->scene_h != args->height) {
+		sgx_scene_info(&caps, args->width, args->height, cookie,
+			       &sf->scene_need, &sf->clear_start,
+			       &sf->clear_pages);
+		sf->scene_w = args->width;
+		sf->scene_h = args->height;
+	}
+	scene_size = sf->scene_need;
 
 	ta = memdup_user(u64_to_user_ptr(args->ta_stream),
 			 args->ta_stream_count * sizeof(u32));
@@ -1001,6 +1023,19 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			goto out;
 		}
 		ret = sgx_check_stream(ras, args->raster_stream_count);
+		if (ret)
+			goto out;
+	}
+
+	if (args->oom_stream_count) {
+		oom = memdup_user(u64_to_user_ptr(args->oom_stream),
+				  args->oom_stream_count * sizeof(u32));
+		if (IS_ERR(oom)) {
+			ret = PTR_ERR(oom);
+			oom = NULL;
+			goto out;
+		}
+		ret = sgx_check_stream(oom, args->oom_stream_count);
 		if (ret)
 			goto out;
 	}
@@ -1043,6 +1078,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * and marking it only on success meant the next client inherited the
 	 * wreckage. */
 	sgx->dpm_dirty = true;
+	sgx->frames++;
 	/* A frame that stalls is recovered and tried again. The core comes back
 	 * from sgx_stall_recover() in the state a fresh one is in, so a retry
 	 * is a first attempt rather than a second one on damaged hardware, and
@@ -1133,7 +1169,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	wmb();
 	sgx_fault_clear(sgx);
 	ret = sgx_fire_ta(&sgx->scene, ta, args->ta_stream_count, cookie,
-			  (u32)heap_va, &rca);
+			  (u32)heap_va, oom, args->oom_stream_count, &rca);
 	if (ret)
 		goto unlock;
 	ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_TA_FINISHED,
@@ -1157,7 +1193,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		wmb();
 		ret = sgx_fire_raster(&sgx->scene, ras,
 				      args->raster_stream_count, cookie,
-				      (u32)heap_va, &rca);
+				      (u32)heap_va, oom,
+				      args->oom_stream_count, &rca);
 		if (ret)
 			goto unlock;
 		ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
@@ -1182,6 +1219,16 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 					(s1 == s2 && s2 == s3) ?
 					"stalled" : "still working",
 					s1, s2, s3);
+			drm_err(dev,
+				"  frame %llu; DPM free 0x%08x state 0x%08x, TA state 0x%08x, ISP ctrl 0x%08x\n",
+				sgx->frames,
+				readl(sgx->regs + SGX_S_DPM_FREE),
+				readl(sgx->regs + SGX_S_DPM_STATE),
+				readl(sgx->regs + SGX_S_TA_STATE),
+				readl(sgx->regs + SGX_S_ISP_CTRL));
+			drm_err(dev, "  events2 0x%08x events3 0x%08x\n",
+				readl(sgx->regs + SGX_CR_EVENT_STATUS2),
+				readl(sgx->regs + 0x0138));
 			sgx_report_faults(sgx, "render");
 			sgx_stall_recover(sgx, sf,
 					  "a render that did not finish");
@@ -1224,6 +1271,7 @@ unlock:
 out:
 	kfree(ta);
 	kfree(ras);
+	kfree(oom);
 	return ret;
 }
 
@@ -1389,7 +1437,8 @@ static void sgx_hw_reset(struct pci_dev *pdev)
 }
 
 #define SGX_R_ISP_CTRL		0x0414
-#define SGX_R_DPM_STATE		0x0480
+#define SGX_S_TA_STATE		0x0274
+#define SGX_S_DPM_STATE		0x0480
 #define SGX_R_DPM_ALLOC_MODE	0x0630
 #define SGX_R_DPM_CONTEXT	0x063c
 #define SGX_R_DPM_PARTIAL	0x0658
@@ -1417,8 +1466,8 @@ static void sgx_dpm_reset(struct sgx_device *sgx)
 	writel(0, sgx->regs + SGX_R_DPM_CONTEXT);
 	sgx->scene.alloc_mode = sgx->alloc_mode0;
 	writel(sgx->alloc_mode0, sgx->regs + SGX_R_DPM_ALLOC_MODE);
-	writel(readl(sgx->regs + SGX_R_DPM_STATE) & ~6u,
-	       sgx->regs + SGX_R_DPM_STATE);
+	writel(readl(sgx->regs + SGX_S_DPM_STATE) & ~6u,
+	       sgx->regs + SGX_S_DPM_STATE);
 	writel((readl(sgx->regs + SGX_R_ISP_CTRL) & ~0x100u) |
 	       (sgx->isp_ctrl0 & 0x100u), sgx->regs + SGX_R_ISP_CTRL);
 }

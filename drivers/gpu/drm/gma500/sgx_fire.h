@@ -61,12 +61,16 @@ static inline void sgx_apply_stream(const struct sgx_kick_env *e,
  * branch. */
 static inline int sgx_fire_ta(struct sgx_scene_env *sc, const unsigned int *ta,
 			      unsigned int ta_dwords, unsigned int *cookie,
-			      unsigned int offset, unsigned int *rca)
+			      unsigned int offset,
+			      const unsigned int *oom, unsigned int oom_dwords,
+			      unsigned int *rca)
 {
 	sgx_apply_stream(&sc->k, ta, ta_dwords);
-	return sgx_scene_switch_fire(sc, 0, 0, cookie, offset,
+	return sgx_scene_switch_fire(sc, SGX_S_FIRE_FLAG_RASTER_DEALLOC, 0,
+				     cookie, offset,
 				     SGX_S_SCENE_ENGINE_TA,
-				     SGX_S_SCENE_FLAG_SETUP, NULL, 0, rca);
+				     SGX_S_SCENE_FLAG_SETUP, oom, oom_dwords,
+				     rca);
 }
 
 /* The raster pass.
@@ -83,7 +87,9 @@ static inline int sgx_fire_ta(struct sgx_scene_env *sc, const unsigned int *ta,
 static inline int sgx_fire_raster(struct sgx_scene_env *sc,
 				  const unsigned int *ras,
 				  unsigned int ras_dwords, unsigned int *cookie,
-				  unsigned int offset, unsigned int *rca)
+				  unsigned int offset,
+				  const unsigned int *oom,
+				  unsigned int oom_dwords, unsigned int *rca)
 {
 	const struct sgx_kick_env *e = &sc->k;
 
@@ -92,13 +98,14 @@ static inline int sgx_fire_raster(struct sgx_scene_env *sc,
 	sgx_apply_stream(e, ras, ras_dwords);
 
 	*rca = SGX_S_RETURN;
-	return sgx_scene_switch_fire(sc, 0, 0, cookie, offset,
+	return sgx_scene_switch_fire(sc, SGX_S_FIRE_FLAG_RASTER_DEALLOC, 0,
+				     cookie, offset,
 				     SGX_S_SCENE_ENGINE_RASTER,
 				     SGX_S_SCENE_FLAG_SETUP |
 				     SGX_S_SCENE_FLAG_SETUP_ONLY |
 				     SGX_S_SCENE_FLAG_DIRTY |
 				     SGX_S_SCENE_FLAG_COMPLETE,
-				     NULL, 0, rca);
+				     oom, oom_dwords, rca);
 }
 
 /* Wait for one of the two completion events and acknowledge it. Returns

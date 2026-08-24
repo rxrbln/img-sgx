@@ -63,6 +63,10 @@
 #define SGX_S_SCENE_FLAG_COMPLETE	(1u << 1)
 #define SGX_S_SCENE_FLAG_SETUP		(1u << 2)
 #define SGX_S_SCENE_FLAG_SETUP_ONLY	(1u << 3)
+/* The raster pass hands the parameter memory back when this is set. Without it
+ * the DPM keeps every page a frame binned into, and an animation walks off the
+ * end of the heap after a fixed number of frames. */
+#define SGX_S_FIRE_FLAG_RASTER_DEALLOC	(1u << 0)
 #define SGX_S_FIRE_FLAG_XHW_OOM		(1u << 24)
 #define SGX_S_SCENE_ENGINE_TA		0
 #define SGX_S_SCENE_ENGINE_RASTER	1

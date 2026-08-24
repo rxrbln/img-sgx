@@ -705,7 +705,7 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 int sgx_flush(struct sgx_context *ctx)
 {
 	uint32_t *cmd;
-	unsigned nta, nta_ras, nras;
+	unsigned nta, nta_ras, nras, noom;
 	struct sgx_bo *bos[SGX_CTX_BO_COUNT];
 	unsigned nh = 0, i;
 	int fence = -1;
@@ -749,7 +749,7 @@ int sgx_flush(struct sgx_context *ctx)
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
-	xpsb_gen_oom_stream(cmd + XPSB_TA_OOM_OFF / 4);
+	noom = xpsb_gen_oom_stream(cmd + XPSB_TA_OOM_OFF / 4);
 	if (!nta || !nta_ras || !nras)
 		return -EINVAL;
 
@@ -813,9 +813,10 @@ int sgx_flush(struct sgx_context *ctx)
 
 	/* The kernel's "raster" stream is the TA-raster one: it programs the
 	 * ISP and the pixel back end for the render the tiler feeds. */
-	ret = sgx_submit(ctx->ws, cmd + XPSB_TA_TA_OFF / 4, nta,
-			 cmd + XPSB_TA_CMD_OFF / 4, nta_ras, bos, nh,
-			 ctx->fb.width, ctx->fb.height, &fence);
+	ret = sgx_submit_oom(ctx->ws, cmd + XPSB_TA_TA_OFF / 4, nta,
+			     cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
+			     cmd + XPSB_TA_OOM_OFF / 4, noom, bos, nh,
+			     ctx->fb.width, ctx->fb.height, &fence);
 	if (ret)
 		return ret;
 

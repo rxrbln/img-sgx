@@ -121,6 +121,15 @@ struct drm_sgx_submit {
 	__u32 ta_stream_count;			/* in dwords, so 2 per pair */
 	__u32 raster_stream_count;
 
+	/* The out-of-memory command stream. The fire path branches on whether
+	 * it was given one - scene_fire_common() sets the cookie's bit 31 only
+	 * when num_oom_cmds is non-zero - so this is not optional decoration
+	 * for a frame that never runs out: without it the DPM does not recycle
+	 * parameter pages and an animation walks off the end of the heap. */
+	__u64 oom_stream;
+	__u32 oom_stream_count;
+	__u32 oom_pad;
+
 	__u64 bo_handles;			/* every object the frame touches */
 	__u32 bo_count;
 	__u32 flags;

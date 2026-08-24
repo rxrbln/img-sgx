@@ -217,10 +217,11 @@ void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 	memset(bo, 0, sizeof(*bo));
 }
 
-int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
-	       const uint32_t *raster, uint32_t raster_dwords,
-	       struct sgx_bo *const *bos, uint32_t nbo,
-	       uint32_t width, uint32_t height, int *out_fence)
+int sgx_submit_oom(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
+		   const uint32_t *raster, uint32_t raster_dwords,
+		   const uint32_t *oom, uint32_t oom_dwords,
+		   struct sgx_bo *const *bos, uint32_t nbo,
+		   uint32_t width, uint32_t height, int *out_fence)
 {
 	struct drm_sgx_submit a;
 	uint32_t *handles;
@@ -250,6 +251,8 @@ int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 	a.raster_stream_count = raster_dwords;
 	a.bo_handles = (uint64_t)(uintptr_t)handles;
 	a.bo_count = nbo;
+	a.oom_stream = (uint64_t)(uintptr_t)oom;
+	a.oom_stream_count = oom_dwords;
 	a.width = width;
 	a.height = height;
 	/* No fence is asked for: the fire is synchronous, so one would be a
@@ -261,4 +264,13 @@ int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 		*out_fence = a.out_sync_fd;
 	free(handles);
 	return ret;
+}
+
+int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
+	       const uint32_t *raster, uint32_t raster_dwords,
+	       struct sgx_bo *const *bos, uint32_t nbo,
+	       uint32_t width, uint32_t height, int *out_fence)
+{
+	return sgx_submit_oom(ws, ta, ta_dwords, raster, raster_dwords,
+			      NULL, 0, bos, nbo, width, height, out_fence);
 }

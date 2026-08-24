@@ -73,6 +73,14 @@ int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 		   uint64_t gpu_va);
 
+/* The out-of-memory stream goes with every frame, not only one that runs out:
+ * the fire path branches on having been given one. */
+int sgx_submit_oom(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
+		   const uint32_t *raster, uint32_t raster_dwords,
+		   const uint32_t *oom, uint32_t oom_dwords,
+		   struct sgx_bo *const *bos, uint32_t nbo,
+		   uint32_t width, uint32_t height, int *out_fence);
+
 int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 	       const uint32_t *raster, uint32_t raster_dwords,
 	       struct sgx_bo *const *bos, uint32_t nbo,
