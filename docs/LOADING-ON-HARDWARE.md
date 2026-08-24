@@ -128,6 +128,10 @@ rebuild against the corrected config has not been tested, because the target
 stopped answering after a reboot and has not come back. It is on wireless and
 may simply need the power button.
 
-Modules built this way are `[permanent]` in `lsmod` and cannot be removed, so
-iterating means rebooting between attempts. That is worth knowing before
-starting.
+The first attempt saw both modules load `[permanent]`, which would mean a
+reboot between attempts. That is **unexplained**. The modules carry
+`.exit.text` and `cleanup_module`, `CONFIG_MODULE_UNLOAD` is set in the module
+build, and the target's vermagic carries `mod_unload`, so all three of the
+usual causes are absent. `hw-bringup.sh` prints the `/proc/modules` line and
+attempts a removal, so the next run answers it rather than the guess being
+carried forward.
