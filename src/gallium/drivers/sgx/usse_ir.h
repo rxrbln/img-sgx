@@ -176,6 +176,20 @@ struct uir_codegen_opts {
 	 * captured frame hands the fragment program a packed 8888 dword in a
 	 * primary attribute, and packing that again produces nonsense. */
 	int frag_out_packed;
+	/* The texel is not sampled by the program. On the frame this driver
+	 * builds, the texture unit samples per fragment and the result is
+	 * delivered as a primary attribute - pa0 is the iterated colour and
+	 * pa[1 + u] is unit u's texel, measured on a two-unit frame. A TEX is
+	 * then a read of that register rather than an SMP, and the coordinate
+	 * is the iterated one, so a computed coordinate has no path and is
+	 * refused rather than sampled at the wrong place.
+	 *
+	 * Zero keeps the general form: the program issues SMP itself. */
+	int frag_tex_preiterated;
+	/* Which primary attribute unit 0's texel arrives in. One, measured on
+	 * the captured frame; the field exists so the driver can sweep it on
+	 * hardware rather than the number being written in twice. */
+	int frag_tex_pa_base;
 };
 
 /* Literal pool. A compiled shader does not carry its constants inline: it

@@ -865,13 +865,24 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			struct sgx_pipe_resource *r =
 				(struct sgx_pipe_resource *)pv->texture;
 
+			/* The frame relocates the texture address out of its
+			 * own object, so the caller's has to be that object
+			 * before the descriptor is built from its address. */
+			if (sgx_use_texture(&c->ctx, start + i, &r->r.bo)) {
+				sgx_dbg("view %u: the texture would not take "
+					"the unit's address\n", start + i);
+				continue;
+			}
 			memset(&v, 0, sizeof(v));
 			v.gpu_va = (uint32_t)r->r.bo.gpu_va;
 			v.format = r->r.format;
 			v.width = r->r.width;
 			v.height = r->r.height;
 			v.stride = r->r.stride;
-			sgx_set_sampler_view(&c->ctx, start + i, &v);
+			sgx_dbg("view %u: va 0x%08x fmt %d %ux%u stride %u -> %d\n",
+				start + i, v.gpu_va, (int)v.format, v.width,
+				v.height, v.stride,
+				sgx_set_sampler_view(&c->ctx, start + i, &v));
 		}
 	}
 	for (i = 0; i < unbind; i++)
@@ -904,6 +915,15 @@ static void sgx_pipe_sampler_view_destroy(struct pipe_context *pc,
 	FREE(v);
 }
 
+static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap)
+{
+	switch (pipe_wrap) {
+	case PIPE_TEX_WRAP_REPEAT:		return SGX_WRAP_REPEAT;
+	case PIPE_TEX_WRAP_MIRROR_REPEAT:	return SGX_WRAP_MIRROR_REPEAT;
+	default:				return SGX_WRAP_CLAMP_TO_EDGE;
+	}
+}
+
 static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 					   const struct pipe_sampler_state *st)
 {
@@ -916,8 +936,12 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 			SGX_FILTER_LINEAR : SGX_FILTER_NEAREST;
 	s->mag_filter = st->mag_img_filter == PIPE_TEX_FILTER_LINEAR ?
 			SGX_FILTER_LINEAR : SGX_FILTER_NEAREST;
-	s->wrap_s = (enum sgx_wrap)st->wrap_s;
-	s->wrap_t = (enum sgx_wrap)st->wrap_t;
+	/* Gallium's numbering is not the hardware's, and casting one to the
+	 * other made CLAMP_TO_EDGE into MIRROR_REPEAT. The part has three
+	 * modes; the ones it does not have are refused by taking the nearest
+	 * it does, which is what every driver without a border colour does. */
+	s->wrap_s = sgx_wrap_of(st->wrap_s);
+	s->wrap_t = sgx_wrap_of(st->wrap_t);
 	return s;
 }
 
@@ -1058,6 +1082,112 @@ static void sgx_pipe_set_debug_callback(struct pipe_context *pc,
 					const struct util_debug_callback *cb)
 {
 	(void)pc; (void)cb;
+}
+
+/* --- copies -------------------------------------------------------------
+ *
+ * On the CPU. Both resources are linear and mappable, and the state tracker
+ * uses a blit to upload texture data, so this is on the path of every
+ * glTexImage2D - but a copy the hardware could do is a copy this driver has no
+ * frame for yet, and doing it slowly is better than not at all.
+ */
+static void *sgx_pipe_map_res(struct sgx_pipe_context *c,
+			      struct pipe_resource *pres, unsigned *stride,
+			      enum pipe_format *fmt)
+{
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	void *p = NULL;
+
+	if (!r || sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+		return NULL;
+	*stride = r->r.stride;
+	*fmt = pres->format;
+	return p;
+}
+
+static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
+					  struct pipe_resource *dst,
+					  unsigned dst_level, unsigned dstx,
+					  unsigned dsty, unsigned dstz,
+					  struct pipe_resource *src,
+					  unsigned src_level,
+					  const struct pipe_box *box)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned ds = 0, ss = 0;
+	enum pipe_format df = PIPE_FORMAT_NONE, sf = PIPE_FORMAT_NONE;
+	void *dp, *sp;
+
+	(void)dst_level; (void)src_level; (void)dstz;
+	dp = sgx_pipe_map_res(c, dst, &ds, &df);
+	sp = sgx_pipe_map_res(c, src, &ss, &sf);
+	if (!dp || !sp) {
+		sgx_dbg("copy: a resource would not map\n");
+		goto out;
+	}
+	if (dst->target == PIPE_BUFFER || src->target == PIPE_BUFFER) {
+		unsigned bytes = box->width;
+
+		memcpy((char *)dp + dstx, (const char *)sp + box->x, bytes);
+		goto out;
+	}
+	if (!util_format_translate(df, dp, ds, dstx, dsty,
+				   sf, sp, ss, box->x, box->y,
+				   box->width, box->height))
+		sgx_dbg("copy: %s to %s is not a conversion util_format has\n",
+			util_format_short_name(sf), util_format_short_name(df));
+out:
+	if (sp)
+		sgx_resource_unmap(&((struct sgx_pipe_resource *)src)->r);
+	if (dp)
+		sgx_resource_unmap(&((struct sgx_pipe_resource *)dst)->r);
+}
+
+static void sgx_pipe_blit(struct pipe_context *pc,
+			  const struct pipe_blit_info *info)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned ds = 0, ss = 0;
+	enum pipe_format df = PIPE_FORMAT_NONE, sf = PIPE_FORMAT_NONE;
+	void *dp, *sp;
+	int x, y;
+
+	if (info->src.box.width == info->dst.box.width &&
+	    info->src.box.height == info->dst.box.height) {
+		sgx_pipe_resource_copy_region(pc, info->dst.resource,
+					      info->dst.level, info->dst.box.x,
+					      info->dst.box.y, info->dst.box.z,
+					      info->src.resource,
+					      info->src.level, &info->src.box);
+		return;
+	}
+	/* Scaled, so each destination pixel is sampled rather than copied.
+	 * Nearest only: the state tracker asks for a filtered blit when it is
+	 * scaling an image down for a mipmap, and this driver has no mipmaps. */
+	dp = sgx_pipe_map_res(c, info->dst.resource, &ds, &df);
+	sp = sgx_pipe_map_res(c, info->src.resource, &ss, &sf);
+	if (!dp || !sp) {
+		sgx_dbg("blit: a resource would not map\n");
+		goto out;
+	}
+	for (y = 0; y < info->dst.box.height; y++) {
+		for (x = 0; x < info->dst.box.width; x++) {
+			int sx = info->src.box.x + x * info->src.box.width /
+				 info->dst.box.width;
+			int sy = info->src.box.y + y * info->src.box.height /
+				 info->dst.box.height;
+
+			util_format_translate(df, dp, ds,
+					      info->dst.box.x + x,
+					      info->dst.box.y + y,
+					      sf, sp, ss, sx, sy, 1, 1);
+		}
+	}
+out:
+	if (sp)
+		sgx_resource_unmap(&((struct sgx_pipe_resource *)info->src.resource)->r);
+	if (dp)
+		sgx_resource_unmap(&((struct sgx_pipe_resource *)info->dst.resource)->r);
 }
 
 static void sgx_pipe_texture_barrier(struct pipe_context *pc, unsigned flags)
@@ -1482,6 +1612,8 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.set_active_query_state = sgx_pipe_set_active_query_state;
 	c->base.flush_resource = sgx_pipe_flush_resource;
 	c->base.set_debug_callback = sgx_pipe_set_debug_callback;
+	c->base.resource_copy_region = sgx_pipe_resource_copy_region;
+	c->base.blit = sgx_pipe_blit;
 	return &c->base;
 }
 

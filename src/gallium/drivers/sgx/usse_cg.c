@@ -39,6 +39,7 @@ struct cg {
 	char *err;
 	size_t errn;
 	int failed, allow_unlowered, fragment, frag_out_packed;
+	int frag_tex_preiterated, frag_tex_pa_base;
 
 	uint32_t *vbase, *vfirst, *vlast;
 	uint8_t *vwidth;
@@ -944,6 +945,37 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			return;
 		}
 		d = resolve(c, &n->dst);
+
+		/* Delivered rather than sampled: the texel of unit u is
+		 * already in pa[1 + u], one register, in the render target's
+		 * packed form. */
+		if (c->fragment && c->frag_tex_preiterated) {
+			struct opnd src[3];
+			struct usse_insn p2;
+
+			if (n->op != UIR_TEX) {
+				fail(c, "instruction %zu: only a plain sample "
+					"is delivered; a projected one would "
+					"need the coordinate", idx);
+				return;
+			}
+			if (n->src[0].cls != UIR_REG_IN &&
+			    n->src[0].cls != UIR_REG_TEXCOORD) {
+				fail(c, "instruction %zu: the coordinate is "
+					"the iterated one, so a computed "
+					"coordinate cannot be sampled", idx);
+				return;
+			}
+			memset(src, 0, sizeof src);
+			memset(&p2, 0, sizeof p2);
+			/* A move takes its source in slot 1. */
+			src[1].bank = USSE_PA;
+			src[1].base = (uint8_t)(c->frag_tex_pa_base +
+						n->src[1].index);
+			src[1].swz = UIR_SWZ_XYZW;
+			emit_vec(c, USSE_MOV, &d, 1, src, 0x2, &p2);
+			break;
+		}
 		if (n->op == UIR_TEXPROJ) {
 			struct usse_insn p2;
 			struct opnd ps[3], q = temp(c->scratch + QUAD);
@@ -1118,6 +1150,9 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.allow_unlowered = allow_unlowered;
 	c.fragment = s->stage == UIR_STAGE_FRAGMENT;
 	c.frag_out_packed = opts && opts->frag_out_packed;
+	c.frag_tex_preiterated = opts && opts->frag_tex_preiterated;
+	c.frag_tex_pa_base = (opts && opts->frag_tex_pa_base) ?
+			     opts->frag_tex_pa_base : 1;
 	c.moe_known = 1;	/* reset state is increment 1 on every slot */
 	if (err && errn) err[0] = 0;
 

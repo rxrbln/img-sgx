@@ -813,6 +813,7 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 {
 	struct drm_sgx_vm_bind *args = data;
 	struct sgx_file *sf = file->driver_priv;
+	struct sgx_device *sgx = psb_sgx_of(dev);
 	struct drm_gem_object *obj;
 	struct sgx_binding *b;
 	int ret = 0;
@@ -890,6 +891,15 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 				drm_gem_object_get(obj);
 		}
 	}
+	/* The BIF caches translations, and the invalidate was only being
+	 * pulsed when the directory is installed. Binding a different object
+	 * at an address something was already bound at then left the old
+	 * translation in place: the render target and the texture both live at
+	 * addresses the frame's relocations name, so rebinding at them is
+	 * ordinary rather than exceptional, and what came back was the object
+	 * that used to be there. */
+	if (!ret)
+		sgx_mmu_invalidate(sgx);
 	mutex_unlock(&sf->vm_lock);
 	drm_gem_object_put(obj);
 	return ret;

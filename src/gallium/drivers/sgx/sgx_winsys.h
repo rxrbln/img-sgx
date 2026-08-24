@@ -81,6 +81,13 @@ int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
  * object is at it changes as the bound framebuffer does. */
 int sgx_bo_unbind(struct sgx_winsys *ws, struct sgx_bo *bo);
 
+/* Keep the bump allocator off a range. Some objects have addresses the frame's
+ * relocations already name - the render target, the depth buffer and the
+ * frame's own texture all sit at fixed places in the surface window - so an
+ * allocation that started at the window's beginning would be handed one of
+ * them. Call it once, before anything is allocated in that window. */
+int sgx_winsys_reserve(struct sgx_winsys *ws, uint32_t window, uint64_t upto);
+
 int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 		   uint64_t gpu_va);
 

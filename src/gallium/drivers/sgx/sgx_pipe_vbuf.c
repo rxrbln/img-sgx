@@ -65,36 +65,55 @@ struct sgx_vbuf {
  * source, which leaves sgx_draw()'s defaults in place. */
 static void sgx_vbuf_layout(struct sgx_vbuf *v)
 {
+	static const struct { unsigned semantic; unsigned index; } order[] = {
+		{ TGSI_SEMANTIC_COLOR, 0 },
+		{ TGSI_SEMANTIC_GENERIC, 0 },
+		{ TGSI_SEMANTIC_TEXCOORD, 0 },
+		{ TGSI_SEMANTIC_GENERIC, 1 },
+		{ TGSI_SEMANTIC_TEXCOORD, 1 },
+	};
 	struct vertex_info *vi = &v->vinfo;
-	int pos, color, tex;
+	unsigned tex_mask = sgx_fs_tex_inputs(v->ctx);
+	int found[5], nfound = 0, colour = -1, tex = -1;
+	int pos, i;
 
 	pos = draw_find_shader_output(v->draw, TGSI_SEMANTIC_POSITION, 0);
 
-	/* The hardware record's second slot is the colour the fragment program
-	 * reads from its first primary attribute, so whatever the caller's
-	 * first varying is goes there - a GLSL varying is GENERIC, not COLOR,
-	 * and putting it in the coordinate slot instead leaves the colour at
-	 * its default and every fragment white. */
-	color = draw_find_shader_output(v->draw, TGSI_SEMANTIC_COLOR, 0);
-	if (color >= 0) {
-		tex = draw_find_shader_output(v->draw, TGSI_SEMANTIC_TEXCOORD, 0);
-		if (tex < 0)
-			tex = draw_find_shader_output(v->draw,
-						      TGSI_SEMANTIC_GENERIC, 0);
-	} else {
-		color = draw_find_shader_output(v->draw, TGSI_SEMANTIC_GENERIC, 0);
-		if (color < 0)
-			color = draw_find_shader_output(v->draw,
-							TGSI_SEMANTIC_TEXCOORD, 0);
-		tex = draw_find_shader_output(v->draw, TGSI_SEMANTIC_GENERIC, 1);
+	/* The varyings the vertex shader writes, in the order a fragment
+	 * program's inputs are declared, so that the n-th of them is the
+	 * program's input n. */
+	for (i = 0; i < (int)(sizeof(order) / sizeof(order[0])); i++) {
+		int at = draw_find_shader_output(v->draw, order[i].semantic,
+						 order[i].index);
+
+		if (at >= 0)
+			found[nfound++] = at;
 	}
 
-	v->have_color = color >= 0;
+	/* One of them is the colour the fragment program reads from pa0 and
+	 * one is the coordinate the texture unit iterates. The program says
+	 * which: a varying it samples with is a coordinate, and anything else
+	 * is the colour. Getting this the wrong way round leaves the colour at
+	 * its default and samples the texture at whatever the colour was. */
+	for (i = 0; i < nfound; i++) {
+		if (tex_mask & (1u << i)) {
+			if (tex < 0)
+				tex = found[i];
+		} else if (colour < 0) {
+			colour = found[i];
+		}
+	}
+	if (colour < 0 && tex < 0 && nfound)
+		colour = found[0];
+
+	v->have_color = colour >= 0;
 	v->have_tex = tex >= 0;
+	sgx_dbg("layout: %d varying(s), tex mask 0x%x -> colour %d, coord %d\n",
+		nfound, tex_mask, colour, tex);
 
 	vi->num_attribs = 0;
 	draw_emit_vertex_attr(vi, EMIT_4F, pos < 0 ? 0 : pos);
-	draw_emit_vertex_attr(vi, EMIT_4F, color < 0 ? 0 : color);
+	draw_emit_vertex_attr(vi, EMIT_4F, colour < 0 ? 0 : colour);
 	draw_emit_vertex_attr(vi, EMIT_3F, tex < 0 ? 0 : tex);
 	draw_compute_vertex_size(vi);
 	v->vertex_size = vi->size * 4;
@@ -174,7 +193,11 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 		ve[n].stride = v->vertex_size; ve[n].slot = 4; n++;
 	}
 	if (v->have_tex) {
-		ve[n].src_offset = 32; ve[n].vb_index = 0; ve[n].ncomp = 3;
+		/* Two components, not three: the record's third coordinate
+		 * float is the 1.0 xpsb_gen_quad_n() writes, and a
+		 * two-component varying's third channel is zero. Writing that
+		 * zero over it made every fragment sample the same texel. */
+		ve[n].src_offset = 32; ve[n].vb_index = 0; ve[n].ncomp = 2;
 		ve[n].stride = v->vertex_size; ve[n].slot = 8; n++;
 	}
 	if (sgx_set_vertex_buffers(v->ctx, &vb, 1) ||

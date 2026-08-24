@@ -12,6 +12,8 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <errno.h>
 
 /* SGX535 rev 1.2.1 enables neither workaround; see sgx_cookie.h. */
@@ -63,6 +65,14 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	ctx->isp_dirty = 1;
 	ctx->max_prims = SGX_DPM_DEFAULT_MAX_PRIMS;
 	ctx->clear_color = XPSB_CLEAR_DEFAULT;
+	/* The render target, the depth buffer and the frame's own texture have
+	 * fixed addresses in the surface window, and the frame's relocations
+	 * name them. Anything the caller allocates - a texture of its own -
+	 * has to come after them, or the first allocation is handed the render
+	 * target's address. */
+	sgx_winsys_reserve(ws, SGX_VM_SURFACE,
+			   sgx_ctx_va[SGX_CTX_BO_TEX] +
+			   sgx_ctx_size[SGX_CTX_BO_TEX] + 0xfffull);
 	return 0;
 }
 
@@ -173,9 +183,11 @@ static int ctx_build_frame(struct sgx_context *ctx)
 		return -EINVAL;
 	heap[XPSB_TEXCTL_OFF / 4] = w0;
 	heap[XPSB_TEXSTATE_OFF / 4] = w1;
-	for (i = 0; i < 64 * 64; i++)
-		((uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[i] =
-			(((i >> 3) ^ (i >> 9)) & 1) ? 0xffffffffu : 0xff2060c0u;
+	if (!ctx->tex_bo && ctx->bo[SGX_CTX_BO_TEX].map)
+		for (i = 0; i < 64 * 64; i++)
+			((uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[i] =
+				(((i >> 3) ^ (i >> 9)) & 1) ? 0xffffffffu :
+							      0xff2060c0u;
 
 	/* One triangle from the quad generator's four vertices, the index
 	 * count cut to three. Until set_vertex_buffers is wired this is the
@@ -232,9 +244,12 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	ret = ctx_alloc(ctx, SGX_CTX_BO_VTX, sgx_ctx_size[SGX_CTX_BO_VTX]);
 	if (ret)
 		return ret;
-	ret = ctx_alloc(ctx, SGX_CTX_BO_TEX, sgx_ctx_size[SGX_CTX_BO_TEX]);
-	if (ret)
-		return ret;
+	if (!ctx->tex_bo) {
+		ret = ctx_alloc(ctx, SGX_CTX_BO_TEX,
+				sgx_ctx_size[SGX_CTX_BO_TEX]);
+		if (ret)
+			return ret;
+	}
 
 	/* The raster pass writes a surface wider than the framebuffer, so the
 	 * target and the depth buffer carry the same padding sgxtri gives
@@ -296,6 +311,11 @@ static void ctx_update_sa(struct sgx_context *ctx)
 	unsigned f = ctx->fs ? ctx->fs->nsecattr : 0;
 
 	ctx->sa_dwords = v > f ? v : f;
+}
+
+unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx)
+{
+	return (ctx && ctx->fs) ? ctx->fs->tex_inputs : 0;
 }
 
 const struct sgx_shader *sgx_passthrough_vs(void)
@@ -403,6 +423,14 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 		heap[at + 1] = w1;
 		ctx->tex_emitted++;
 	}
+
+	/* The words above are not what the hardware reads. The primary PDS
+	 * program carries a copy of them, baked in when it is generated, and
+	 * the texture unit is fed from that - so a descriptor written into the
+	 * heap and left there is inert, which is exactly what it looked like:
+	 * the size, the wrap mode and the filter all changed and not one pixel
+	 * moved. Rebuilding the program is what makes them take. */
+	xpsb_heap_set_ntex(heap, ctx->nviews);
 	return 0;
 }
 
@@ -415,13 +443,23 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	if (ctx->target_bo == bo)
 		return 0;
 	/* Whatever holds the target address gives it up first: the context's
-	 * own allocation, or the object bound last time. */
+	 * own allocation, or the object bound last time. The one bound last
+	 * time goes back where it was, because a resource that was a render
+	 * target is usually about to be a texture - that is what rendering to
+	 * a texture means - and a sampler descriptor names its address. */
 	if (ctx->bound[SGX_CTX_BO_TARGET]) {
 		sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET]);
 		ctx->bound[SGX_CTX_BO_TARGET] = 0;
 	} else if (ctx->target_bo) {
 		sgx_bo_unbind(ctx->ws, ctx->target_bo);
+		if (ctx->target_prev_va)
+			sgx_bo_bind_at(ctx->ws, ctx->target_bo,
+				       sgx_ctx_window[SGX_CTX_BO_TARGET],
+				       ctx->target_prev_va);
 	}
+	ctx->target_prev_va = bo->gpu_va;
+	if (bo->gpu_va)
+		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
 			     sgx_ctx_va[SGX_CTX_BO_TARGET]);
 	if (ret)
@@ -431,6 +469,38 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	/* The relocations read the target's address out of the frame's own
 	 * object, so it carries the caller's. */
 	ctx->bo[SGX_CTX_BO_TARGET] = *bo;
+	return 0;
+}
+
+int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
+{
+	int ret;
+
+	if (!ctx || !bo)
+		return -EINVAL;
+	if (unit != 0)
+		return -ENOTSUP;
+	if (ctx->tex_bo == bo)
+		return 0;
+	if (ctx->bound[SGX_CTX_BO_TEX]) {
+		sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_TEX]);
+		ctx->bound[SGX_CTX_BO_TEX] = 0;
+	} else if (ctx->tex_bo) {
+		sgx_bo_unbind(ctx->ws, ctx->tex_bo);
+		if (ctx->tex_prev_va)
+			sgx_bo_bind_at(ctx->ws, ctx->tex_bo,
+				       sgx_ctx_window[SGX_CTX_BO_TEX],
+				       ctx->tex_prev_va);
+	}
+	ctx->tex_prev_va = bo->gpu_va;
+	if (bo->gpu_va)
+		sgx_bo_unbind(ctx->ws, bo);
+	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TEX],
+			     sgx_ctx_va[SGX_CTX_BO_TEX]);
+	if (ret)
+		return ret;
+	ctx->tex_bo = bo;
+	ctx->bo[SGX_CTX_BO_TEX] = *bo;
 	return 0;
 }
 

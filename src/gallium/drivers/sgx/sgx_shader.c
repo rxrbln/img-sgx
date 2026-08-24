@@ -9,6 +9,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 const char *sgx_shader_status_name(enum sgx_shader_status st)
 {
@@ -83,7 +84,33 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 	 * a primary attribute, and the pixel back end reads o0 as that same
 	 * dword, so ending a fragment program is a move. Packing it as four
 	 * floats produced a flat colour on hardware. */
+	/* Note the coordinate operands before translation: after it the sample
+	 * is a register read and the coordinate is gone. */
+	for (i = 0; i < n; i++) {
+		unsigned k;
+
+		/* TEX, TXP and TXL, in Mesa's opcode numbering. */
+		if (insns[i].opcode != 52 && insns[i].opcode != 54 &&
+		    insns[i].opcode != 72)
+			continue;
+		for (k = 0; k < insns[i].nsrc; k++)
+			if (insns[i].src[k].file == TGSI_F_INPUT) {
+				sh->tex_inputs |= 1u << insns[i].src[k].index;
+				break;
+			}
+	}
+
 	opts.frag_out_packed = 1;
+	/* And the texel is delivered the same way: this frame's texture unit
+	 * samples per fragment and hands the result over as a primary
+	 * attribute, so a sample is a read rather than an SMP. */
+	opts.frag_tex_preiterated = 1;
+	{
+		const char *e = getenv("SGX_TEX_PA");
+
+		if (e && *e)
+			opts.frag_tex_pa_base = atoi(e);
+	}
 	memset(&res, 0, sizeof(res));
 	/* uir_codegen() returns the instruction count; negative is failure. */
 	rc = uir_codegen(s, &opts, sh->code, SGX_SHADER_MAX_CODE, &res,
@@ -93,6 +120,21 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 		if (err)
 			snprintf(err, errn, "%s", cgerr);
 		return SGX_SHADER_CODEGEN_FAILED;
+	}
+	if (getenv("SGX_DEBUG")) {
+		unsigned k;
+
+		for (k = 0; k < res.ninsns && k < 16; k++) {
+			struct usse_insn in;
+			char text[256];
+
+			in.w0 = (uint32_t)(sh->code[k] & 0xffffffffu);
+			in.w1 = (uint32_t)(sh->code[k] >> 32);
+			text[0] = 0;
+			usse_disasm(&in, text, sizeof text);
+			fprintf(stderr, "sgx:   %2u  %016llx  %s\n", k,
+				(unsigned long long)sh->code[k], text);
+		}
 	}
 	if (res.ninsns > SGX_SHADER_MAX_CODE)
 		return SGX_SHADER_TOO_BIG;

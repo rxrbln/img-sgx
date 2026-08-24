@@ -125,12 +125,6 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 	ret = sgx_bo_new(ws, &r->bo, r->size, 0);
 	if (ret)
 		return SGX_RESOURCE_NOMEM;
-	if (bind & (SGX_BIND_RENDER_TARGET | SGX_BIND_DEPTH_STENCIL)) {
-		/* Its address is the one the frame's relocations use, and only
-		 * the bound framebuffer's colour buffer is at it, so it is
-		 * assigned when the resource becomes the target. */
-		return SGX_RESOURCE_OK;
-	}
 	ret = sgx_bo_bind(ws, &r->bo, (uint32_t)window);
 	if (ret) {
 		/* The object exists even though the bind failed, so it has to

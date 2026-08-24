@@ -176,6 +176,18 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	return 0;
 }
 
+int sgx_winsys_reserve(struct sgx_winsys *ws, uint32_t window, uint64_t upto)
+{
+	if (!ws || window >= SGX_VM_COUNT)
+		return -EINVAL;
+	if (upto < win[window].start ||
+	    upto > win[window].start + win[window].size)
+		return -EINVAL;
+	if (upto > ws->next[window])
+		ws->next[window] = upto;
+	return 0;
+}
+
 int sgx_bo_unbind(struct sgx_winsys *ws, struct sgx_bo *bo)
 {
 	struct drm_sgx_vm_bind a;

@@ -36,6 +36,13 @@ struct sgx_shader {
 	unsigned pool_dwords;
 	unsigned pool_base;		/* first sa register of the pool  */
 
+	/* Which of the program's inputs are texture coordinates - a bitmask of
+	 * TGSI input indices used as the coordinate of a sample. The frame's
+	 * texture unit iterates the coordinate itself, out of the vertex
+	 * record's coordinate slot, so the driver has to put the right varying
+	 * there and this is how it knows which one. */
+	unsigned tex_inputs;
+
 	int compiled;
 };
 

@@ -117,6 +117,9 @@ struct sgx_context {
 	unsigned vtx_uploaded;	/* vertices written for the last draw */
 	int target_is_scanout;	/* the display owns it; do not allocate */
 	struct sgx_bo *target_bo;	/* the caller's, if it owns the target */
+	uint64_t target_prev_va;	/* where it was before it became one   */
+	struct sgx_bo *tex_bo;		/* the caller's, if it owns unit 0     */
+	uint64_t tex_prev_va;
 	uint32_t clear_color;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
@@ -176,6 +179,13 @@ int sgx_use_scanout(struct sgx_context *ctx);
  * framebuffer is set, which is what allocates around it. */
 int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo);
 
+/* Sample from an object the caller owns. The frame relocates the texture
+ * address out of its own object, so a caller's texture has to be at that
+ * address to be the one sampled - writing the address into the descriptor is
+ * not enough, the relocation puts the frame's back. Only unit 0 has an address
+ * of its own so far; a second unit needs the two-unit frame's. */
+int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo);
+
 /* The colour the frame's clearing draws write. Only the low 21 bits of the
  * packed pixel reach the hardware: the clear is a USSE program whose immediate
  * is that wide, so the red channel keeps five of its eight bits. Black, and
@@ -196,6 +206,11 @@ int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs);
  * part sees is already in screen space and needs nothing but a pass-through.
  * A draw is refused without a vertex program bound, and this is the one. */
 const struct sgx_shader *sgx_passthrough_vs(void);
+
+/* Which of the bound fragment program's inputs are texture coordinates. The
+ * record has one coordinate slot and one colour slot, so whoever fills the
+ * record has to know which varying belongs in which. */
+unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);
 
 /* pipe_context::set_sampler_views and ::bind_sampler_states. A NULL view
