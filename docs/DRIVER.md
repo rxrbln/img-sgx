@@ -240,6 +240,50 @@ end of the heap object is refused rather than written; without that guard the
 test does not fail, it faults, which is the correct outcome for a memcpy past
 the end of a mapping and is how it was found.
 
+## `gallium/sgx_pipe.c` — the Gallium entry points
+
+This is the **only** file in the driver that includes a Mesa header, and that
+is the point. Everything it calls - state translation, the screen's limits,
+shader compilation, sampler views, resources, the context - was written and
+tested with no Mesa tree in the loop. This file fills in `pipe_screen` and
+converts between Mesa's enumerations and the hardware's.
+
+```
+$ make pipe-test MESA=/path/to/mesa
+ok: 41 checks, 0 failures - the Gallium adapter agrees with the layer below it
+```
+
+Keeping it thin is deliberate: a bug here is a wrong assignment, a bug below is
+a wrong frame.
+
+The conversions are still where it can be wrong invisibly, so each is asserted
+one at a time rather than assumed. Gallium's comparison functions and the
+hardware's happen to agree today; two enumerations that agree by coincidence
+are two that can stop agreeing. Six mutations were tried - swapping BGRA and
+RGBA, letting unknown formats fall through to 8888, accepting multisample,
+accepting cube and 3D targets, swapping two stencil ops, and dropping scanout
+from the render-target bindings - and all six fail.
+
+`is_format_supported` carries the same asymmetry the screen reports: YUYV is
+samplable and is not a render target. Multisample, cube and 3D targets are
+refused because there is no descriptor for them, not because they are
+unimplemented.
+
+### Building it
+
+`p_screen.h` needs `util/format/u_format_gen.h`, which Mesa generates rather
+than ships:
+
+```sh
+cd <mesa>/src/util/format
+python3 u_format_table.py u_format.yaml --enums > u_format_gen.h
+make -C driver pipe-test MESA=<mesa>
+```
+
+Without `MESA` set the suite **skips and says so in four lines**. A test that
+quietly does not run reads as one that passed, and that has already cost time
+here.
+
 ## `winsys/` — the userspace side
 
 A Gallium driver does not talk to ioctls directly; it sits on a winsys. That
