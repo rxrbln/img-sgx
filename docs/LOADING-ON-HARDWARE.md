@@ -91,6 +91,36 @@ So the recipe is: `linux-7.1` + `patch-7.1.6` + T2's `0000-dri1.patch`, with
 `FTRACE=n`, `DRM_LEGACY=y`, `TRANSPARENT_HUGEPAGE=y`, `LOCALVERSION="-t2"`,
 `M586`, `SMP`, `PREEMPT`, `MODULE_UNLOAD`, no `MODVERSIONS`, `ARCH=i386`.
 
+## Every config option that can break the ABI, and how to check it
+
+The `-22` above came from one config option moving one field. Rather than find
+the next one the same way, here is the complete set. Eighteen structs are
+reachable *by value* from `struct drm_device` - that is, their size affects its
+layout, and its layout affects `struct sgx_device`, which embeds it. Scanning
+all eighteen for `#ifdef`ed members gives exactly four options:
+
+| option | must be | how to verify on the target | status |
+| --- | --- | --- | --- |
+| `CONFIG_TRANSPARENT_HUGEPAGE` | `y` | `ls -d /sys/kernel/mm/transparent_hugepage` | **verified** |
+| `CONFIG_DRM_LEGACY` | `y` | it is what T2's `0000-dri1.patch` adds | inferred |
+| `CONFIG_LOCKDEP` | `n` | `ls /proc/lockdep` - absent means off | **unverified** |
+| `CONFIG_LOCK_STAT` | `n` | `ls /proc/lock_stat` - absent means off | **unverified** |
+
+Pointer members do not matter; only embedded ones do, which is why the list is
+this short. `drm_gem_object`, `drm_gem_shmem_object`, `auxiliary_device` and
+`dma_fence` have no config-gated members at all.
+
+So when the target is reachable again, the first two commands to run are
+
+```sh
+ls /proc/lockdep /proc/lock_stat     # both should be absent
+ls -d /sys/kernel/mm/transparent_hugepage
+```
+
+and if those agree with the table, the modules already built should load and
+bind. If `drm_dev_init` complains again, the fault is somewhere this audit did
+not reach and the audit is what should be widened - not the guessing.
+
 ## Status
 
 The module loads and registers. Whether it *binds* is not yet known: the
