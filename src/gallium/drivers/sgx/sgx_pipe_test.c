@@ -20,6 +20,7 @@
 
 #include "sgx_winsys.h"
 #include "sgx_drm.h"
+#include "sgx_check.h"
 
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
@@ -43,6 +44,23 @@ struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws);
 struct pipe_context *sgx_context_create(struct pipe_screen *, void *, unsigned);
 struct sgx_context *sgx_pipe_inner(struct pipe_context *);
 
+struct mockdev {
+	uint32_t next_handle;
+	unsigned submits, binds;
+	int refused;			/* the offset a stream was refused on */
+	uint32_t last_w, last_h, last_nbo, last_ta, last_ras;
+	unsigned char mem[0x40000];
+};
+
+static struct mockdev mdev;
+
+static void *mock_mmap(void *dev, uint64_t off, size_t len)
+{
+	struct mockdev *m = dev ? dev : &mdev;
+
+	return (off + len > sizeof m->mem) ? NULL : m->mem + off;
+}
+
 static int fails;
 static void ok(const char *what, long got, long want)
 {
@@ -60,7 +78,60 @@ static const struct { uint64_t start, size; } mwin[4] = {
 
 static int mock_ioctl(void *dev, unsigned long req, void *arg)
 {
-	(void)dev;
+	struct mockdev *m = dev ? dev : &mdev;
+
+	switch (req) {
+	case DRM_IOCTL_SGX_GEM_NEW: {
+		struct drm_sgx_gem_new *a = arg;
+
+		a->handle = ++m->next_handle;
+		return 0;
+	}
+	case DRM_IOCTL_SGX_GEM_MAP: {
+		struct drm_sgx_gem_map *a = arg;
+
+		a->offset = 0;
+		return 0;
+	}
+	case DRM_IOCTL_SGX_VM_BIND: {
+		struct drm_sgx_vm_bind *a = arg;
+
+		if (a->window >= 4)
+			return -EINVAL;
+		if (!sgx_in_window(a->gpu_va, a->size, mwin[a->window].start,
+				   mwin[a->window].size))
+			return -EINVAL;
+		m->binds++;
+		return 0;
+	}
+	case DRM_IOCTL_SGX_SUBMIT: {
+		struct drm_sgx_submit *a = arg;
+		const uint32_t *ta = (const uint32_t *)(uintptr_t)a->ta_stream;
+		const uint32_t *ra = (const uint32_t *)(uintptr_t)a->raster_stream;
+		unsigned int at = 0;
+
+		/* the module's own whitelist, from the shared header */
+		if (sgx_stream_bad_at(ta, a->ta_stream_count, &at)) {
+			m->refused = (int)ta[at];
+			return -EACCES;
+		}
+		if (sgx_stream_bad_at(ra, a->raster_stream_count, &at)) {
+			m->refused = (int)ra[at];
+			return -EACCES;
+		}
+		if (!a->width || !a->height)
+			return -EINVAL;
+		m->last_w = a->width;
+		m->last_h = a->height;
+		m->last_nbo = a->bo_count;
+		m->last_ta = a->ta_stream_count;
+		m->last_ras = a->raster_stream_count;
+		m->submits++;
+		return 0;
+	}
+	default:
+		break;
+	}
 	switch (req) {
 	case DRM_IOCTL_SGX_GET_PARAM: {
 		struct drm_sgx_get_param *p = arg;
@@ -199,6 +270,8 @@ int main(void)
 	/* The screen */
 	memset(&mock_ops, 0, sizeof(mock_ops));
 	mock_ops.ioctl = mock_ioctl;
+	mock_ops.mmap = mock_mmap;
+	mock_ops.dev = &mdev;
 	mock_ws = sgx_winsys_create(&mock_ops);
 	if (!mock_ws) { printf("FAIL: no mock winsys\n"); return 1; }
 
@@ -566,6 +639,91 @@ int main(void)
 			   (long)(pc->draw_vbo != NULL &&
 				  pc->buffer_map != NULL &&
 				  pc->buffer_unmap != NULL), 1); checks++;
+		}
+
+		/* --- a whole frame, through the vtable only ---
+		 *
+		 * Everything below goes through pipe_context's function
+		 * pointers, the way Mesa calls a driver, and lands at a mock
+		 * kernel running the module's own whitelist. It is the last
+		 * rung below real hardware: it does not prove a frame renders,
+		 * it proves the driver, called as Mesa calls it, produces a
+		 * submission the kernel accepts. */
+		{
+			struct pipe_framebuffer_state fb;
+			struct pipe_depth_stencil_alpha_state dsa2;
+			struct pipe_rasterizer_state rs2;
+			struct pipe_draw_info info;
+			struct pipe_draw_start_count_bias dr;
+			void *o_dsa, *o_rs;
+
+			memset(&mdev, 0, sizeof(mdev));
+			mdev.refused = -1;
+
+			memset(&dsa2, 0, sizeof(dsa2));
+			dsa2.depth_enabled = 1;
+			dsa2.depth_writemask = 1;
+			dsa2.depth_func = PIPE_FUNC_LESS;
+			o_dsa = pc->create_depth_stencil_alpha_state(pc, &dsa2);
+			pc->bind_depth_stencil_alpha_state(pc, o_dsa);
+
+			memset(&rs2, 0, sizeof(rs2));
+			rs2.cull_face = PIPE_FACE_BACK;
+			o_rs = pc->create_rasterizer_state(pc, &rs2);
+			pc->bind_rasterizer_state(pc, o_rs);
+
+			pc->bind_vs_state(pc, kept_vs);
+			pc->bind_fs_state(pc, kept_fs);
+
+			memset(&fb, 0, sizeof(fb));
+			fb.width = 640;
+			fb.height = 400;
+			pc->set_framebuffer_state(pc, &fb);
+
+			memset(&info, 0, sizeof(info));
+			memset(&dr, 0, sizeof(dr));
+			dr.count = 36;
+			pc->draw_vbo(pc, &info, 0, NULL, &dr, 1);
+			pc->flush(pc, NULL, 0);
+
+			ok("a frame through the vtable reaches the kernel",
+			   (long)mdev.submits, 1); checks++;
+			ok("  no stream dword was refused by the whitelist",
+			   (long)mdev.refused, -1); checks++;
+			ok("  the framebuffer size arrived",
+			   (long)mdev.last_w, 640); checks++;
+			ok("  and the height", (long)mdev.last_h, 400); checks++;
+			ok("  the TA stream is not empty",
+			   (long)(mdev.last_ta > 0), 1); checks++;
+			ok("  it is whole {offset,value} pairs",
+			   (long)(mdev.last_ta % 2), 0); checks++;
+			ok("  the raster stream is not empty",
+			   (long)(mdev.last_ras > 0), 1); checks++;
+			ok("  every object the frame needs was listed",
+			   (long)mdev.last_nbo, 4); checks++;
+			/* The objects were allocated and bound the first time a
+			 * framebuffer was set, earlier in this test, and they
+			 * persist. A frame that rebound them every time would
+			 * show up here, and would be wrong: binds are ioctls. */
+			ok("  no rebinding for a frame on existing objects",
+			   (long)mdev.binds, 0); checks++;
+
+			/* a second frame with the same state costs one more
+			 * submit and no more binds - the objects persist */
+			{
+				unsigned binds_before = mdev.binds;
+
+				pc->draw_vbo(pc, &info, 0, NULL, &dr, 1);
+				pc->flush(pc, NULL, 0);
+				ok("  a second frame submits again",
+				   (long)mdev.submits, 2); checks++;
+				ok("  without rebinding the objects",
+				   (long)mdev.binds, (long)binds_before);
+				checks++;
+			}
+
+			pc->delete_depth_stencil_alpha_state(pc, o_dsa);
+			pc->delete_rasterizer_state(pc, o_rs);
 		}
 
 		if (kept_fs) pc->delete_fs_state(pc, kept_fs);
