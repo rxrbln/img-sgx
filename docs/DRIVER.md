@@ -78,10 +78,17 @@ hardware logic looks like:
   cached mapping of the parameter heap is a correctness bug rather than a
   performance choice - the DPM reads it without snooping - so `SGX_BO_CPU_CACHED`
   has to be asked for.
-- **The address space**, as four separate windows in red-black trees, because
+- **The address space**, per *file* and as four separate windows in red-black
+  trees, because
   the SGX reaches them through different requestors with different base
   registers and they are not one flat space. Binds are range-checked against
-  their window and refused if they overlap.
+  their window and refused if they overlap. Per file matters: a render node is
+  opened by several unprivileged clients at once, and one shared address space
+  means one client can collide with another's bindings or name an address
+  another client bound. It was device-wide until an audit caught it, and no
+  host test could have - they open one file. A `postclose` handler drops
+  whatever a client left bound, which otherwise lives until the module unloads
+  and keeps its addresses occupied.
 - **The register whitelist.** A submitted stream is `{offset, value}` pairs,
   which is what the hardware consumes, but an unchecked one lets userspace write
   the MMU base or the reset. Three ranges are allowed - TA, ISP/3D, DPM - taken
