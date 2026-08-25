@@ -223,11 +223,18 @@ opposite corner of its texture. Three things were tried and none of them is it:
   record, so an eleven-float record should need eleven. Assembling `repeat11`
   (`28a1a001`) and `repeat12` and putting each in the slot changes nothing.
 
-That last one is the informative failure. The coordinate does not reach the
-texture unit through the vertex program's outputs at all - it is iterated, by a
-DOUTI the vertex PDS program configures, and on the transforming path that
-iterator has to read the program's outputs rather than the record. Which is the
-undecoded piece again, reached from the other side.
+- **The record's colour slot.** With the part transforming, the coordinate
+  reads as a constant `(1, 1)` - the sampled texel is the texture's last one
+  wherever you look - and the record's colour defaults to `(1, 1, 1, 1)` when
+  the shader has no colour varying, which would explain it. Setting that
+  default to 0, 0.25 and 0.75 changes nothing.
+
+So the coordinate the texture unit iterates, on the transforming path, is a
+constant that depends on nothing in the vertex record and nothing in the vertex
+program. It is not the program's outputs, not the coordinate slot, and not the
+colour slot. What is left is the DOUTI that the vertex PDS program configures -
+the undecoded piece, arrived at from the other side and with three of its
+alternatives ruled out by measurement rather than by argument.
 
 The older note about orientation: the captured viewport floats are
 `64, 64, 64, -64, 0.5, 0.5` for a 128x128 target - `x + W/2, W/2, H/2 - y,
