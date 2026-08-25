@@ -276,6 +276,12 @@ struct uir_codegen_result {
 	 * than assumed. */
 	struct uir_limm_ref limm[UIR_MAX_LIMM];
 	uint32_t nlimm;
+
+	/* The program discards, and ends by selecting between the pixel it
+	 * computed and o0's incoming value. The driver has to draw it with the
+	 * read-modify-write object type so that o0 arrives holding the
+	 * destination. */
+	uint32_t needs_dst;
 };
 
 int uir_codegen(const struct uir_shader *s,

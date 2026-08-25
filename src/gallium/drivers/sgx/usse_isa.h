@@ -52,8 +52,17 @@ enum usse_op {
 	USSE_EMIT,
 	USSE_NOP,
 	USSE_BA, USSE_BR,
+	USSE_TEST,	/* set a predicate from an ALU result       */
 	USSE_OP_COUNT
 };
+
+/* TEST condition, w1[11:7]: the sign term in [11:10] and the zero term in
+ * [9:7]. "poz" is positive or zero, which is the survive condition for a
+ * discard written as "kill where the value is negative". */
+#define USSE_TEST_POZ	18u
+
+/* TEST ALU sub-operation, w0[19:14]. */
+#define USSE_TEST_FADD	0u
 
 /* MOVC test on src0, float form. */
 enum usse_movc_test { USSE_MOVC_TZ = 0, USSE_MOVC_TNZ, USSE_MOVC_TN };
@@ -80,6 +89,10 @@ struct usse_insn {
 	uint8_t pred;		/* 0 none, 1..4 = p0..p3, 5..6 = !p0,!p1 */
 
 	uint8_t movc_test;
+	uint8_t test_type;	/* TEST: condition, w1[11:7]             */
+	uint8_t test_chan;	/* TEST: channel select, w1[6:4]         */
+	uint8_t test_alu;	/* TEST: ALU sub-operation, w0[19:14]    */
+	uint8_t test_pdst;	/* TEST: predicate written, p0..p3       */
 	uint8_t smp_dim;	/* 1,2,3 */
 	uint8_t smp_drc;
 	uint8_t bytemask;	/* PCK destination byte mask             */

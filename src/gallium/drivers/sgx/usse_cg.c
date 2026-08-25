@@ -62,6 +62,8 @@ struct cg {
 	uint32_t npool, pool_base;	/* literal pool, sa bank            */
 	uint32_t scratch;		/* two scratch quads               */
 	uint32_t fragout;		/* stand-in for the fragment output */
+	uint32_t killreg;		/* discard condition, kept until EMIT */
+	int uses_kill, killed;
 
 	uint16_t moe[4];
 	int moe_known;
@@ -670,6 +672,7 @@ static int alloc_regs(struct cg *c)
 	c->scratch = peak;
 	peak += 4 * QUAD;
 	if (c->fragment) { c->fragout = peak; peak += QUAD; }
+	if (c->uses_kill) { c->killreg = peak; peak += QUAD; }
 	if (peak > budget) {
 		fail(c, "out of temporary registers: %u needed, %u available "
 			"(raise uir_codegen_opts.max_temps)", peak, budget);
@@ -884,6 +887,42 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 			emit(c, &in);
 		}
 	}
+}
+
+/* Which predicate carries "this fragment survives", p0..p3 as 1..4. */
+#define SGX_PRED_SURVIVE	2u
+
+/* Ends a fragment program: the packed pixel moves into o0. A shader that
+ * discards selects between it and o0's incoming value first - the destination,
+ * which the read-modify-write object type preloads - so a discarded fragment
+ * leaves the pixel it found. */
+static void emit_frag_tail(struct cg *c)
+{
+	struct usse_insn proto;
+	struct opnd d, s[3];
+
+	/* Without .end the USSE runs on into whatever follows it in memory. */
+	memset(&proto, 0, sizeof proto);
+	proto.op = USSE_MOV;
+	proto.mask = 1;
+	proto.dst.bank = USSE_OUT;
+	proto.dst.num = 0;
+	proto.src[1].bank = USSE_TEMP;
+	proto.src[1].num = (uint8_t)c->fragout;
+	proto.skipinv = c->uses_kill;
+	proto.pred = c->uses_kill ? SGX_PRED_SURVIVE : 0;
+	proto.end = !c->uses_kill;
+	emit(c, &proto);
+	if (!c->uses_kill)
+		return;
+	/* The program ends on its own instruction rather than on the
+	 * predicated one: whether .end is honoured when the predicate is false
+	 * is not established, and a program that runs off its end stalls the
+	 * raster. */
+	memset(&proto, 0, sizeof proto);
+	proto.op = USSE_NOP;
+	proto.end = 1;
+	emit(c, &proto);
 }
 
 static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
@@ -1204,9 +1243,77 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		unlowered(c, "UIR_TEXLOD (SMPREPLACE LOD operand not decoded)");
 		break;
 
-	case UIR_KILL:
-		unlowered(c, "UIR_KILL (ATST8 not decoded)");
+	case UIR_KILL: {
+		struct opnd cv, lo;
+
+
+		/* The condition is kept in a register and applied at the end,
+		 * where a movc puts the destination back over any fragment
+		 * whose condition went negative. That needs the destination in
+		 * o0, which the read-modify-write object type provides - the
+		 * result reports it so the driver can select it.
+		 *
+		 * Depth is still written for a discarded fragment, which GLSL
+		 * forbids; a depth-correct discard needs ATST8. */
+		cv = flatten(c, resolve(c, &n->src[0]), 1, 0xF);
+
+		/* A discard happens when any channel goes negative, so the
+		 * four reduce to their minimum and one condition carries all
+		 * of them. */
+		memset(&proto, 0, sizeof proto);
+		lo = temp(c->scratch + QUAD * 2);
+		s[1] = cv;
+		s[2] = cv;
+		s[2].swz = UIR_SWZ(2, 3, 2, 3);
+		emit_vec(c, USSE_MIN, &lo, 0x3, s, 0x6, &proto);
+
+		memset(&proto, 0, sizeof proto);
+		d = temp(c->scratch + QUAD * 3);
+		s[1] = lo;
+		s[2] = lo;
+		s[2].swz = UIR_SWZ(1, 1, 1, 1);
+		emit_vec(c, USSE_MIN, &d, 0x1, s, 0x6, &proto);
+
+		/* The movc that applies this tests the sign bit, and a
+		 * comparison that came out false and was then negated is
+		 * -0.0 - which is not less than zero, but has the bit set.
+		 * Adding zero turns it back into +0.0 and leaves every other
+		 * value alone. */
+		memset(&proto, 0, sizeof proto);
+		memset(s, 0, sizeof s);
+		s[0] = d;
+		s[1] = konst(USSE_C_ONE, 0);
+		s[2] = konst(USSE_C_ZERO, 0);
+		d = temp(c->killreg);
+		emit_vec(c, USSE_MAD, &d, 0x1, s, 0x7, &proto);
+
+		/* The vendor's kill test: adding zero and asking whether the
+		 * result is positive or zero leaves "this fragment survives"
+		 * in p1, which the closing write is predicated on. The vector
+		 * write is suppressed, so the destination is a placeholder.
+		 * A second kill predicates its own test on p1. */
+		memset(&proto, 0, sizeof proto);
+		proto.op = USSE_TEST;
+		proto.skipinv = 1;
+		proto.mask = 1;
+		proto.test_type = USSE_TEST_POZ;
+		proto.test_alu = USSE_TEST_FADD;
+		proto.test_pdst = SGX_PRED_SURVIVE - 1;
+		proto.pred = c->killed ? SGX_PRED_SURVIVE : 0;
+		/* The vector write is suppressed, so the destination is a
+		 * placeholder - but aim it at the register the condition is
+		 * already in, so that a write which is not in fact suppressed
+		 * lands somewhere dead rather than on live state. */
+		proto.dst.bank = USSE_TEMP;
+		proto.dst.num = (uint8_t)c->killreg;
+		proto.src[1].bank = USSE_TEMP;
+		proto.src[1].num = (uint8_t)c->killreg;
+		proto.src[2].bank = USSE_CONST;
+		proto.src[2].num = USSE_C_ZERO;
+		emit(c, &proto);
+		c->killed = 1;
 		break;
+	}
 
 	case UIR_BRC:
 		unlowered(c, "UIR_BRC (predicate-setting TEST form not decoded)");
@@ -1232,15 +1339,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 
 	case UIR_EMIT:
 		if (c->fragment && c->frag_out_packed) {
-			memset(&proto, 0, sizeof proto);
-			proto.op = USSE_MOV;
-			proto.mask = 1;
-			proto.dst.bank = USSE_OUT;
-			proto.dst.num = 0;
-			proto.src[1].bank = USSE_TEMP;
-			proto.src[1].num = (uint8_t)c->fragout;
-			proto.end = 1;
-			emit(c, &proto);
+			emit_frag_tail(c);
 		} else if (c->fragment) {
 			static const struct { unsigned bm, s1, s2; } pk[2] = {
 				{ 0x6, 1, 0 }, { 0x9, 2, 3 }
@@ -1279,20 +1378,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 				proto.src[2].num = (uint8_t)(c->fragout + pk[k].s2);
 				emit(c, &proto);
 			}
-			/* And the move that ends it. Without .end the USSE runs
-			 * on into whatever follows it in memory; the vertex
-			 * path below has always set it and the fragment path
-			 * never did, leaving every fragment program to depend
-			 * on its caller noticing. */
-			memset(&proto, 0, sizeof proto);
-			proto.op = USSE_MOV;
-			proto.mask = 1;
-			proto.dst.bank = USSE_OUT;
-			proto.dst.num = 0;
-			proto.src[1].bank = USSE_TEMP;
-			proto.src[1].num = (uint8_t)c->fragout;
-			proto.end = 1;
-			emit(c, &proto);
+			emit_frag_tail(c);
 		} else {
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_EMIT;
@@ -1348,6 +1434,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.allow_unlowered = allow_unlowered;
 	c.fragment = s->stage == UIR_STAGE_FRAGMENT;
 	c.frag_out_packed = opts && opts->frag_out_packed;
+	c.uses_kill = c.fragment && s->uses_kill;
 	c.frag_tex_preiterated = opts && opts->frag_tex_preiterated;
 	c.frag_tex_pa_base = (opts && opts->frag_tex_pa_base) ?
 			     opts->frag_tex_pa_base : 1;
@@ -1420,6 +1507,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		res->pool_dwords = QUAD * c.npool;
 		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);
 		res->nlimm = c.nlimm;
+		res->needs_dst = (uint32_t)c.uses_kill;
 	}
 	if (lay) {
 		for (i = 0; i < c.npool; i++) {

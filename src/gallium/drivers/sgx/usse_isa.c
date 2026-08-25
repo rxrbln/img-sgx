@@ -36,7 +36,8 @@ static const uint8_t op_srcs[USSE_OP_COUNT] = {
 	0x2, 0x7,			/* MOV MOVC             */
 	0x6,				/* PCKU8F32             */
 	0x3,				/* SMP: src0 + src1     */
-	0x0, 0x0, 0x0, 0x0, 0x0, 0x0	/* LIMM SMLSI EMIT NOP BA BR */
+	0x0, 0x0, 0x0, 0x0, 0x0, 0x0,	/* LIMM SMLSI EMIT NOP BA BR */
+	0x6				/* TEST                 */
 };
 
 static const char *const op_names[USSE_OP_COUNT] = {
@@ -44,7 +45,7 @@ static const char *const op_names[USSE_OP_COUNT] = {
 	"frcp", "frsq", "flog", "fexp",
 	"fdp", "fmin", "fmax",
 	"mov", "movc", "pcku8f32", "smp", "mov", "smlsi", "emit", "nop",
-	"ba", "br"
+	"ba", "br", "fadd"
 };
 
 const char *usse_op_name(unsigned op)
@@ -105,7 +106,9 @@ static unsigned op_feat(unsigned op)
 	case USSE_EMIT:
 		return F_END;
 	case USSE_NOP:
-		return F_SYNCS;
+		return F_SYNCS | F_END;
+	case USSE_TEST:
+		return F_PRED;
 	case USSE_BA: case USSE_BR:
 		return F_PRED;
 	default:
@@ -363,6 +366,36 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		putf(&w1, 26, 24, in->pred);
 		break;
 
+	/* TEST: an ALU operation whose result sets a predicate. The vector
+	 * write is suppressed (w0[20] left at zero), so the destination is a
+	 * placeholder - what the instruction produces is the predicate.
+	 *
+	 * The operands go in first: a source's neg and abs bits land on the
+	 * channel-select and predicate-destination fields for this group, so
+	 * the TEST fields have to be written over them. A modifier on a source
+	 * therefore has nowhere to go and is refused. */
+	case USSE_TEST:
+		if (enc_dst(&w0, &w1, &in->dst, err))
+			return -1;
+		if (enc_src(&w0, &w1, 1, &in->src[1], err))
+			return -1;
+		if (enc_src(&w0, &w1, 2, &in->src[2], err))
+			return -1;
+		if (in->src[1].neg || in->src[1].abs ||
+		    in->src[2].neg || in->src[2].abs) {
+			*err = "test takes no source modifiers";
+			return -1;
+		}
+		putf(&w1, 31, 27, 0x09);
+		putf(&w1, 26, 24, in->pred);
+		putf(&w1, 23, 23, in->skipinv);
+		putf(&w1, 15, 12, in->mask);
+		putf(&w1, 11, 7, in->test_type);
+		putf(&w1, 6, 4, in->test_chan);
+		putf(&w1, 3, 2, in->test_pdst);
+		putf(&w0, 19, 14, in->test_alu);
+		break;
+
 	case USSE_LIMM:
 		putf(&w1, 31, 27, 0x1F);
 		putf(&w1, 26, 24, 4);
@@ -406,6 +439,7 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		putf(&w1, 31, 27, 0x1F);
 		putf(&w1, 8, 6, 5);
 		putf(&w1, 23, 23, in->syncstart);
+		putf(&w1, 18, 18, in->end);
 		break;
 
 	case USSE_BA:
@@ -467,6 +501,23 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 			return -1;
 		o->op = USSE_PCKU8F32;
 		break;
+	case 0x09:
+		o->op = USSE_TEST;
+		o->test_type = (uint8_t)getf(w1, 11, 7);
+		o->test_chan = (uint8_t)getf(w1, 6, 4);
+		o->test_pdst = (uint8_t)getf(w1, 3, 2);
+		o->test_alu = (uint8_t)getf(w0, 19, 14);
+		o->mask = (uint8_t)getf(w1, 15, 12);
+		o->skipinv = (uint8_t)getf(w1, 23, 23);
+		o->pred = (uint8_t)getf(w1, 26, 24);
+		dec_src(w0, w1, 1, &o->src[1]);
+		dec_src(w0, w1, 2, &o->src[2]);
+		o->src[1].neg = o->src[1].abs = 0;
+		o->src[2].neg = o->src[2].abs = 0;
+		o->dst.bank = dst_bank_from[getf(w1, 1, 0) |
+					    (getf(w1, 19, 19) << 2)];
+		o->dst.num = (uint8_t)getf(w0, 27, 21);
+		return 0;
 	case 0x1C:
 		if (getf(w1, 9, 8) != 0 || getf(w1, 11, 10) == 3)
 			return -1;
@@ -699,6 +750,10 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	if (in->repeat > 1 && op_has_repeat(in->op))
 		p = put(p, end, ".repeat%u", in->repeat);
 	if (in->op == USSE_MOVC) p = put(p, end, "%s", movc_sfx[in->movc_test % 3]);
+	if (in->op == USSE_TEST)
+		p = put(p, end, "%s.chan%u",
+			in->test_type == USSE_TEST_POZ ? ".testpoz" : ".test",
+			in->test_chan);
 
 	if (in->op == USSE_NOP)
 		return;
@@ -712,7 +767,14 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	}
 
 	p = put(p, end, " ");
+	/* The vector write is suppressed on a test, which the disassembly
+	 * marks by negating the destination; the predicate it does write
+	 * follows it. */
+	if (in->op == USSE_TEST)
+		p = put(p, end, "!");
 	p = put_dst(p, end, in);
+	if (in->op == USSE_TEST)
+		p = put(p, end, ", p%u", in->test_pdst);
 
 	if (in->op == USSE_LIMM) {
 		put(p, end, ", #0x%08X", in->imm);
