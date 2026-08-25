@@ -183,13 +183,44 @@ already at the data-segment indices the capture calls the hardware form, with
 different operands in different positions. They are not the same instructions,
 so the capture's before-and-after cannot be applied to them.
 
-That leaves the actual question - what makes the viewport group live - where
-that README leaves it, under "Not yet done": the hardware path's vertex PDS
-program, `upload_vs_pds_primary_hw` at `0x4252D`, and decoding the vertex PDS at
-all, which needs program boundaries out of the command stream because the heap
-interleaves PDS code with float data. Until that is decoded the transform cannot
-move off the CPU, and claiming otherwise would mean shipping a driver that draws
-one pixel.
+### What makes the viewport group live
+
+Found, and it is not the vertex PDS program. The per-draw state block is a
+bitmask followed by each present group's words in order; this frame's mask is
+`0x4f41` - groups 0, 6, 8, 9, 10, 11 and 14 - and **group 12 is not among
+them**. Bit 16 of group 12 is recorded in `GL-IMPLEMENTATION.md` as "set when
+vertices were transformed on the CPU, not a shading bit", and a frame that never
+emits the group cannot say otherwise.
+
+Adding it, with bit 16 clear, makes the part apply the viewport. Measured on
+one draw record with its own state block, the same quad handed to the hardware
+in NDC rather than screen space:
+
+| group 12 | result |
+| --- | --- |
+| absent | 1 pixel of 16384 - the coordinates are read as pixels |
+| present, bit 16 clear | correct, and the sampled colour matches softpipe |
+| present, bit 16 set | nothing drawn |
+
+So the transform hardware is reachable from this frame, and the group also
+carries the cull mode and the shade model that `sgx_raster_word()` has been
+computing with nowhere to put it.
+
+What is not yet right is the orientation: the captured viewport floats are
+`64, 64, 64, -64, 0.5, 0.5` for a 128x128 target - `x + W/2, W/2, H/2 - y,
+-H/2` - and that `-H/2` is a y-flip the CPU path does not apply, so switching
+the whole driver over renders every texture upside down. Writing the caller's
+own viewport into the group in place of the captured floats did not change it,
+which says the flip is not only in group 8. That is where this stands, and it
+is why the driver still hands the hardware screen space: a correct slow path in
+preference to a fast wrong one.
+
+The rest - a vertex program that transforms, and its matrix in the secondary
+attributes - is still where `work/tcl-capture/README.md` leaves it, under
+"Not yet done": the hardware path's vertex PDS program,
+`upload_vs_pds_primary_hw` at `0x4252D`, and decoding the vertex PDS at all,
+which needs program boundaries out of the command stream because the heap
+interleaves PDS code with float data.
 
 ## Textures
 
