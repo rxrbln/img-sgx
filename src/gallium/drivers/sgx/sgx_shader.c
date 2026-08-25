@@ -126,7 +126,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	char cgerr[256] = "";
 	unsigned at = 0, i, d = 0, has_tex = 0;
 	enum tgsi_xlat_status xs;
-	int rc;
+	int rc = -1;
 
 	if (!sh || !insns || !n)
 		return SGX_SHADER_TRANSLATE_FAILED;

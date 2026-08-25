@@ -1326,13 +1326,22 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 		if (!blended && (!fs || !fs->compiled))
 			return 0;
 		if (blended) {
-			uint64_t code[SGX_SHADER_MAX_CODE];
+			/* Heap, not stack: the code buffer grows with the
+			 * program now, and SGX_SHADER_MAX_CODE entries of
+			 * eight bytes is far past what a frame is worth
+			 * putting on the stack. */
+			uint64_t *code = malloc((size_t)fs->ninsns *
+						sizeof *code);
 			unsigned n = 0, i;
-			int r = ctx_blend_program(fs, op, code,
-						  SGX_SHADER_MAX_CODE, &n);
+			int r;
 
-			if (r)
+			if (!code)
+				return -ENOMEM;
+			r = ctx_blend_program(fs, op, code, fs->ninsns, &n);
+			if (r) {
+				free(code);
 				return r;
+			}
 			slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map +
 					    XPSB_USSE_FRAG_OFF);
 			memset(slot, 0, XPSB_USSE_SLOT_DW * 4);
@@ -1342,6 +1351,7 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 			}
 			ctx->fs_uploaded = n;
 			ctx->fs = fs;
+			free(code);
 			goto temps;
 		}
 		ctx->fs = fs;
@@ -1755,29 +1765,55 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 	memset(slot, 0, SGX_USSE_GROUP_STEP);
 
 	{
-		uint64_t code[SGX_SHADER_MAX_CODE];
+		/* Heap rather than stack, for the same reason as above. */
+		uint64_t *code = NULL;
 		const uint64_t *src = ctx->range[k].fs ? ctx->range[k].fs->code : NULL;
 		unsigned n = ctx->range[k].fs ? ctx->range[k].fs->ninsns : 0;
+		int rc = 0;
 
 		if (ctx->range[k].blend != SGX_BLEND_NONE &&
 		    ctx->range[k].blend != SGX_BLEND_SRC) {
-			int r = ctx_blend_program(ctx->range[k].fs,
-						  ctx->range[k].blend, code,
-						  SGX_SHADER_MAX_CODE, &n);
-
-			if (r)
-				return r;
-			src = code;
+			if (!n)
+				return -EINVAL;
+			code = malloc((size_t)n * sizeof *code);
+			if (!code)
+				return -ENOMEM;
+			rc = ctx_blend_program(ctx->range[k].fs,
+					       ctx->range[k].blend, code, n,
+					       &n);
+			if (rc) {
+				/* Only one operator is built this way so far.
+				 * An operator that is not draws unblended -
+				 * wrong, and visibly so - rather than failing
+				 * the frame, which would drop the geometry
+				 * entirely and show nothing at all. */
+				free(code);
+				code = NULL;
+				n = ctx->range[k].fs->ninsns;
+				src = ctx->range[k].fs->code;
+				if (getenv("SGX_DEBUG"))
+					fprintf(stderr, "sgx: blend operator %d "
+						"is not built; drawing "
+						"unblended\n",
+						(int)ctx->range[k].blend);
+			} else {
+				src = code;
+			}
 		}
-		if (!src || !n)
+		if (!src || !n) {
+			free(code);
 			return -EINVAL;
-		if (n * 8 > SGX_USSE_GROUP_STEP)
+		}
+		if (n * 8 > SGX_USSE_GROUP_STEP) {
+			free(code);
 			return -ENOSPC;
+		}
 		for (i = 0; i < n; i++) {
 			slot[i * 2]     = (uint32_t)(src[i] & 0xffffffffu);
 			slot[i * 2 + 1] = (uint32_t)(src[i] >> 32);
 		}
 		*ntemps = ctx->range[k].fs ? ctx->range[k].fs->ntemps : 0;
+		free(code);
 	}
 	return 0;
 }
