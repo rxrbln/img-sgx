@@ -726,6 +726,9 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		 * matters is what was bound when the group opened. */
 		ctx->range[ctx->nrange].isp = ctx->isp_word0 |
 			(ctx->blend_on ? XPSB_ISP_BLEND : 0u);
+		ctx->range[ctx->nrange].fs = ctx->fs;
+		ctx->range[ctx->nrange].blend = ctx->blend_on ? ctx->blend_op :
+							       SGX_BLEND_NONE;
 		ctx->range[ctx->nrange].has_tex = 0;
 		if (ctx->view_bound & 1u) {
 			uint32_t w0 = 0, w1 = 0;
@@ -780,6 +783,9 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
  * point. The captured frame carries its own program in that slot; sgxtri
  * replaces it the same way for its Gouraud path, so a compiled one that fits
  * the slot runs in its place. */
+static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
+			     uint64_t *out, unsigned cap, unsigned *n);
+
 static int ctx_upload_fs(struct sgx_context *ctx)
 {
 	uint32_t *slot;
@@ -788,10 +794,41 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 	if (!ctx->bo[SGX_CTX_BO_USSE].map)
 		return -EINVAL;
 
-	/* Blending is the last two instructions of the fragment program, not a
-	 * unit behind it, so a blended draw runs the operator's program in
-	 * place of the caller's. */
-	if (ctx->blend_on) {
+	/* The first group's, not the last state bound: the groups after it
+	 * carry their own program, and this one is theirs. */
+	{
+		const struct sgx_shader *fs = ctx->nrange ? ctx->range[0].fs :
+							   ctx->fs;
+		enum sgx_blend_op op = ctx->nrange ? ctx->range[0].blend :
+				       (ctx->blend_on ? ctx->blend_op :
+							SGX_BLEND_NONE);
+		int blended = op != SGX_BLEND_NONE && op != SGX_BLEND_SRC;
+
+		if (!blended && (!fs || !fs->compiled))
+			return 0;
+		if (blended) {
+			uint64_t code[SGX_SHADER_MAX_CODE];
+			unsigned n = 0, i;
+			int r = ctx_blend_program(fs, op, code,
+						  SGX_SHADER_MAX_CODE, &n);
+
+			if (r)
+				return r;
+			slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map +
+					    XPSB_USSE_FRAG_OFF);
+			memset(slot, 0, XPSB_USSE_SLOT_DW * 4);
+			for (i = 0; i < n; i++) {
+				slot[i * 2]     = (uint32_t)(code[i] & 0xffffffffu);
+				slot[i * 2 + 1] = (uint32_t)(code[i] >> 32);
+			}
+			ctx->fs_uploaded = n;
+			ctx->fs = fs;
+			goto temps;
+		}
+		ctx->fs = fs;
+	}
+
+	if (0) {
 		struct xpsb_shader_flags fl;
 		uint32_t w[4];
 
@@ -837,6 +874,18 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 				((uint32_t)n << 27);
 	}
 	ctx->fs_uploaded = ctx->fs->ninsns;
+temps:
+	{
+		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+		unsigned n = ctx->fs ? ctx->fs->ntemps : 0;
+
+		if (n > 31)
+			return -ENOSPC;
+		if (heap)
+			heap[XPSB_HEAP_USE_TEMPS] =
+				(heap[XPSB_HEAP_USE_TEMPS] & ~0xf8000000u) |
+				((uint32_t)n << 27);
+	}
 	return 0;
 }
 
@@ -965,6 +1014,16 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 #define SGX_PDS_TEX_FMT		3u
 #define SGX_PDS_TEX_ADDR	10u	/* ds bank 1, index 2 */
 #define SGX_PDS_COPY_OFF	0x140000u
+/* Where a group after the first puts its fragment program, and the three
+ * fields of the PDS data word that names it. The fields and their shifts are
+ * the relocation table's, for the record at heap dword 0xd0 with pre_add
+ * 0x100: the register in [3:0], then the offset twice, and each write after
+ * the first takes what the one before it left as its background. */
+#define SGX_USSE_GROUP_OFF	0x8000u
+#define SGX_USSE_GROUP_STEP	0x80u
+#define SGX_USE_REG_BG		0x180000u
+#define SGX_USE_SIZE		0x8u
+#define SGX_USE_DM		1u
 /* The copy has to carry the code as well as the data: the descriptor names the
  * data segment and the code begins at data + 4 * size, so a copy of the data
  * alone leaves the program running whatever follows it - which faulted the
@@ -982,6 +1041,101 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 #define SGX_STATE_WINDOW	0x100u
 #define SGX_STATE_IN_WINDOW	(0x4560u - SGX_STATE_WINDOW_OFF)
 #define SGX_STATE_COPY_OFF	0x100000u	/* well past the captured heap */
+
+/* The PDS data word that names a fragment program, built the way the frame's
+ * relocations build it. */
+static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *out)
+{
+	uint32_t reg = 0, off = 0, w;
+	int ret = sgx_use_base(ctx->ws,
+			       ctx->bo[SGX_CTX_BO_USSE].gpu_va + usse_off,
+			       SGX_USE_SIZE, SGX_USE_DM, &reg, &off);
+
+	if (ret)
+		return ret;
+	w = SGX_USE_REG_BG;
+	w = (w & ~0x0000000fu) | (reg & 0x0000000fu);
+	w = (w & ~0x000000f0u) | (((off >> 0xf) << 4) & 0x000000f0u);
+	w = (w & ~0x0007ff00u) | (((off >> 4) << 8) & 0x0007ff00u);
+	*out = w;
+	return 0;
+}
+
+/* Blending is the caller's own program with its last instruction replaced.
+ *
+ * The compositing shader's second instruction is the operator itself -
+ * "sop2.end o0, i0, o0, zero.comp, s1a.comp, add", which is o0 = src + o0 *
+ * (1 - src.alpha), reading the destination out of o0 - and its first source is
+ * whatever holds the source colour. In the X frame that is i0, the modulate of
+ * a source picture by a mask; here it is the register the caller's program
+ * wrote its result into, so the two fit together with one word changed.
+ *
+ * The register sits in bits [14:7] of the low word, the same field a move's
+ * source uses: assembling the instruction for r0, r1 and r16 gives 0x10000000,
+ * 0x10000080 and 0x10000800, and the compiled program's final "mov.end o0, rN"
+ * carries N in the same place.
+ */
+#define SGX_SOP2_OVER_HI	0x81848a1du
+#define SGX_SOP2_OVER_LO	0x10000000u
+#define SGX_SRC_REG(w0)		(((w0) >> 7) & 0xffu)
+#define SGX_SRC_FIELD(r)	(((uint32_t)(r) & 0xffu) << 7)
+
+static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
+			     uint64_t *out, unsigned cap, unsigned *n)
+{
+	unsigned i, reg;
+
+	if (op != SGX_BLEND_OVER)
+		return -ENOTSUP;	/* the only operator built this way yet */
+	if (!fs || !fs->compiled || !fs->ninsns || fs->ninsns > cap)
+		return -EINVAL;
+	for (i = 0; i < fs->ninsns; i++)
+		out[i] = fs->code[i];
+	reg = SGX_SRC_REG((uint32_t)(out[fs->ninsns - 1] & 0xffffffffu));
+	out[fs->ninsns - 1] = ((uint64_t)SGX_SOP2_OVER_HI << 32) |
+			      (SGX_SOP2_OVER_LO | SGX_SRC_FIELD(reg));
+	*n = fs->ninsns;
+	return 0;
+}
+
+/* Put one group's fragment program in the slot it will be named at. */
+static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
+			   unsigned *ntemps)
+{
+	uint32_t *slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map + off);
+	unsigned i;
+
+	if (off + SGX_USSE_GROUP_STEP > ctx->bo[SGX_CTX_BO_USSE].size)
+		return -ENOSPC;
+	memset(slot, 0, SGX_USSE_GROUP_STEP);
+
+	{
+		uint64_t code[SGX_SHADER_MAX_CODE];
+		const uint64_t *src = ctx->range[k].fs ? ctx->range[k].fs->code : NULL;
+		unsigned n = ctx->range[k].fs ? ctx->range[k].fs->ninsns : 0;
+
+		if (ctx->range[k].blend != SGX_BLEND_NONE &&
+		    ctx->range[k].blend != SGX_BLEND_SRC) {
+			int r = ctx_blend_program(ctx->range[k].fs,
+						  ctx->range[k].blend, code,
+						  SGX_SHADER_MAX_CODE, &n);
+
+			if (r)
+				return r;
+			src = code;
+		}
+		if (!src || !n)
+			return -EINVAL;
+		if (n * 8 > SGX_USSE_GROUP_STEP)
+			return -ENOSPC;
+		for (i = 0; i < n; i++) {
+			slot[i * 2]     = (uint32_t)(src[i] & 0xffffffffu);
+			slot[i * 2 + 1] = (uint32_t)(src[i] >> 32);
+		}
+		*ntemps = ctx->range[k].fs ? ctx->range[k].fs->ntemps : 0;
+	}
+	return 0;
+}
 
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
@@ -1047,9 +1201,9 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				ctx->range[k].isp;
 
 			/* And its own copy of the PDS data, so the texture the
-			 * unit samples is this record's rather than the
-			 * frame's. */
-			if (ctx->range[k].has_tex) {
+			 * unit samples and the program it runs are this
+			 * record's rather than the frame's. */
+			{
 				uint32_t pds = SGX_PDS_COPY_OFF +
 					       k * SGX_PDS_COPY_STEP;
 				uint32_t *d = (uint32_t *)((char *)heap + pds);
@@ -1060,9 +1214,27 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					return -ENOSPC;
 				memcpy(d, (char *)heap + SGX_PDS_DATA_OFF,
 				       SGX_PDS_COPY_BYTES);
-				d[SGX_PDS_TEX_CTL] = ctx->range[k].tex_w0;
-				d[SGX_PDS_TEX_FMT] = ctx->range[k].tex_w1;
-				d[SGX_PDS_TEX_ADDR] = ctx->range[k].tex_va;
+				if (ctx->range[k].has_tex) {
+					d[SGX_PDS_TEX_CTL] = ctx->range[k].tex_w0;
+					d[SGX_PDS_TEX_FMT] = ctx->range[k].tex_w1;
+					d[SGX_PDS_TEX_ADDR] = ctx->range[k].tex_va;
+				}
+				{
+					uint32_t uo = SGX_USSE_GROUP_OFF +
+						      k * SGX_USSE_GROUP_STEP;
+					uint32_t uw = 0;
+					unsigned nt = 0;
+					int r2 = ctx_put_program(ctx, k, uo, &nt);
+
+					if (r2)
+						return r2;
+					r2 = ctx_use_word(ctx, uo, &uw);
+					if (r2)
+						return r2;
+					d[0] = uw;
+					d[1] = (d[1] & ~0xf8000000u) |
+					       ((nt & 0x1fu) << 27);
+				}
 
 				w = (uint32_t *)((char *)heap + off +
 						 SGX_STATE_PDS_PRI);

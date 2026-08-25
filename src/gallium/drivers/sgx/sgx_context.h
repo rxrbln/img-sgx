@@ -124,6 +124,10 @@ struct sgx_context {
 		 * go into it. */
 		uint32_t tex_w0, tex_w1, tex_va;
 		int has_tex;
+		/* The program this group runs, and whether it is the blend
+		 * operator's rather than the caller's. */
+		const struct sgx_shader *fs;
+		enum sgx_blend_op blend;
 	} range[SGX_MAX_DRAWS];
 	unsigned nrange;
 	int range_open;		/* the current record is still taking draws */
