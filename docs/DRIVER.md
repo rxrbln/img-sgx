@@ -635,3 +635,24 @@ descriptions of the part.
 Both remaining truncations - the fragment uniform block and the vertex uniform
 clamp - now say so under `SGX_DEBUG` rather than rendering with values the
 caller never set.
+
+
+## Several clients at once
+
+Measured, one boot, no reboots and no new faults: two `sgx-egl-gears` at 54 and
+55 fps concurrently, plus `sgx-egl-tex` alongside them, all three correct - 606
+and 581 distinct colours in the two gears frames, and the texture test's own
+texel check exact.
+
+That works because the parameter heap is the device's rather than each
+context's (see above). It did not work before: the DPM takes one heap load per
+boot, so the second client had different pages behind the same address and a
+page table the single load never filled.
+
+What this is *not* yet is concurrency in the hardware. Submits are serialised
+device-wide by `sgx->fire_lock`, held for the whole frame while the driver
+polls for completion, and the page directory is re-armed per submit. Clients
+interleave at frame granularity, one frame in the part at a time. The vendor
+stack multiplexes scenes over two hardware scene contexts and completes from
+the interrupt handler; what of that is worth adopting without a microkernel is
+a separate question.
