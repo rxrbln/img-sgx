@@ -1299,6 +1299,30 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * anything and gave it back, which is the flaw in the first pass of
 	 * this measurement: what a frame costs is only visible once its own
 	 * tiling is done. */
+	/* And the DPM's page table, which is a buffer object this driver owns
+	 * rather than a register it cannot see. If a frame with two draw
+	 * records leaves more of it written than one with a single record,
+	 * that is the per-block cost the failure has the shape of. */
+	if (sgx_dpm_watch && !ret && sf->dpm_pt_obj) {
+		struct iosys_map m;
+
+		if (!drm_gem_shmem_vmap_locked(
+			    to_drm_gem_shmem_obj(sf->dpm_pt_obj), &m)) {
+			const u32 *p = m.vaddr;
+			size_t i, nz = 0, dw = sf->dpm_pt_size / 4;
+			u32 hi = 0;
+
+			for (i = 0; i < dw; i++)
+				if (p[i]) {
+					nz++;
+					hi = (u32)i;
+				}
+			drm_info(dev, "DPM pt: %zu of %zu dwords set, highest %u\n",
+				 nz, dw, hi);
+			drm_gem_shmem_vunmap_locked(
+				to_drm_gem_shmem_obj(sf->dpm_pt_obj), &m);
+		}
+	}
 	if (sgx_dpm_watch && !ret)
 		drm_info(dev,
 			 "after TA: tail 0x%08x global 0x%08x A 0x%08x B 0x%08x C 0x%08x tailreg 0x%08x\n",

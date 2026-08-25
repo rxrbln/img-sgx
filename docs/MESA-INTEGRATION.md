@@ -457,6 +457,19 @@ group entirely.
   unmeasured, which is a different thing, and the next attempt should treat it
   that way.
 
+  So the page table was read too, since it is a buffer object this driver owns
+  rather than a register it cannot see: **2656 of 23552 dwords set, highest at
+  2911, identical for one record and for two, every frame.** It is the mapping
+  the driver installed, not a record of what the tiler took.
+
+  That closes the measurement. Between a one-record frame that renders and a
+  two-record frame that stalls, **nothing this driver can read differs at all**
+  - not the six DPM registers, not the DPM page table, not the scene's live
+  dwords, before the submit or after the tiler. The difference has to be in the
+  parameter stream itself, which is to say in the draw records, and the failure
+  arriving on the third frame rather than the first is not explained by
+  anything visible from here.
+
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
   per-object uniforms on the hardware path straight away, because the
