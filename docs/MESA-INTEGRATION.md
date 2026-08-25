@@ -436,11 +436,26 @@ group entirely.
   Splitting gears anywhere fails - after draw 2, 4, 8, 16, 31, 46, 64 or 88 -
   so it is neither the first record's size nor the second's. One block binning
   1200 indices is fine and two blocks binning 1200 between them are not, which
-  is the shape of a per-block cost rather than a per-index one. That is not the
-  DPM's page accounting, which does not move, and not the parameter heap's
-  size, which was swept on both sides; the region array in the scene is the
-  remaining per-block structure and clearing all of it did not help either.
-  Which of those readings is wrong is the question.
+  is the shape of a per-block cost rather than a per-index one. What it is not, as far as anything here can see: the parameter heap's
+  size, swept on both the driver's and the kernel's side; the scene's region
+  array, cleared in full to no effect; and the scene being reused rather than
+  rotated, implemented correctly and disproved.
+
+  **And a correction to how the DPM was ruled out.** These notes said its page
+  accounting does not move. That reading was taken before each submit, which
+  would look identical whether or not the frame before had consumed pages and
+  given them back - so it was re-taken immediately after the tiler finishes,
+  where a frame's own cost has to be visible. Same answer: `tail 0x0b5e0000
+  global 0 A/B/C 0x460 tailreg 0x420`, unchanged across four one-record frames
+  and across the two-record frames that succeed.
+
+  The obvious inference from that is too strong. It does not establish that no
+  pages are allocated; it establishes that **these six registers are static and
+  therefore say nothing either way**. They do not move even for a frame that
+  bins twelve hundred indices successfully, so whatever tracks the allocation
+  is somewhere this driver is not reading. The DPM is not eliminated - it is
+  unmeasured, which is a different thing, and the next attempt should treat it
+  that way.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts

@@ -1294,6 +1294,20 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		goto unlock;
 	ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_TA_FINISHED,
 			     SGX_FIRE_TIMEOUT_US);
+	/* After the tiler, not before it. Reading these at the top of a submit
+	 * shows the same values whether or not the frame before consumed
+	 * anything and gave it back, which is the flaw in the first pass of
+	 * this measurement: what a frame costs is only visible once its own
+	 * tiling is done. */
+	if (sgx_dpm_watch && !ret)
+		drm_info(dev,
+			 "after TA: tail 0x%08x global 0x%08x A 0x%08x B 0x%08x C 0x%08x tailreg 0x%08x\n",
+			 readl(sgx->regs + SGX_H_DPM_TA_TAIL_2),
+			 readl(sgx->regs + SGX_H_DPM_TA_GLOBAL),
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_A),
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_B),
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_C),
+			 readl(sgx->regs + SGX_H_DPM_TA_TAIL));
 	if (ret) {
 		u32 ev = readl(sgx->regs + SGX_K_EVENT_STATUS);
 
