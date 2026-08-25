@@ -167,52 +167,35 @@ to a read of that register, and the coordinate is the iterated one, out of the
 vertex record's coordinate slot. A computed coordinate has no path and is
 refused rather than sampled somewhere else.
 
-### Nothing in the descriptor is read
+### What it took, and one wrong turn
 
-Not the size, and not the rest of it either. Every bit of both texture-state
-words was flipped on hardware, one at a time, and not one of them moved a
-pixel: bits 16 to 31 of word 0 and bits 3 to 13 - the wrap modes and the
-filters - and the format bits of word 1. The size fields are covered below
-because they are the ones a driver notices first.
+The descriptor **is** read, and textures work from 8x8 to 256x256, power of two
+or not. An earlier version of this document said the opposite - that not one
+bit of either texture-state word reached the hardware - on the strength of a
+bit sweep that found nothing. The sweep was right and the conclusion was wrong:
+`sgx_set_sampler_view()` had been written as an argument to the driver's debug
+macro, so with `SGX_DEBUG` unset it was never called and no descriptor was ever
+written. Every measurement in that sweep ran with it unset.
 
-The only thing a driver can currently change about a texture is **which memory
-is sampled**, and that works because the address is a relocation rather than a
-descriptor field. Everything else - size, pitch, wrap, filter, format - is the
-captured frame's, which is why 64x64 nearest-filtered RGBA is exactly right and
-nothing else is.
+The same mistake had already cost a framebuffer bind. A call that has to happen
+is not a debug argument, and the macro now says so where it is defined.
 
-That is the single gap that blocks a general driver: Quake 3, Qt and any
-compositor need textures of arbitrary size, and none of them are 64x64.
+Checked against softpipe rendering the same program on the same machine, a
+128x128 readback:
 
-### The size is not in the descriptor
-
-`xpsb_tex_state_mode()` builds a word whose bits [23:12] and [11:0] are
-transcribed as width - 1 and height - 1. **They are inert.** Rendering a 64x64
-texture three times, with the descriptor claiming 16, 32 and 64, produces
-byte-identical frames.
-
-What the sampler actually uses is 64x64 - the size the captured frame's texture
-had - whatever the driver asks for, so a texture of another size is sampled
-over a sub-rectangle of itself. Measured, against a full quad of 13456 pixels:
-
-| texture | pixels covered |
+| texture | difference |
 | --- | --- |
-| 16x16 | 435 |
-| 32x32 | 1682 |
-| 64x64 | 13456 |
+| 8x8 through 256x256, power of two | none, byte-identical |
+| 48x48 and 100x100, not powers of two | none, byte-identical |
+| 64x64 with GL_LINEAR | 3296 pixels, worst channel 5/255 - filter rounding |
+| 64x64 with GL_REPEAT, coordinates x3 | none, byte-identical |
+| 37x37 | 230 pixels at full contrast - a real defect, see below |
+| 512x512 | 1526 pixels - a real defect, see below |
 
-Halving the coordinates a 32x32 texture is sampled with doubles the covered
-extent in each axis, as it should, but only reaches half the quad - so the row
-pitch is coming from the same fixed 64 as the extent.
-
-The size and the pitch are therefore carried somewhere other than the word the
-generator places at heap `0x34c`. Where is the open question: writing arbitrary
-values over heap dwords in and around the primary PDS region - `0x340` to
-`0x3a0`, and `0x0`, `0x10`, `0x40`, `0x148` and `0x1000` as controls - changed
-nothing either, so those offsets are not what the hardware reads for this frame
-and the sweep has to start from the stream the kernel is given rather than from
-the heap. Until then a texture is correct at 64x64 and wrong at any other
-size.
+Two sizes are wrong and both are bounded: 37x37, where the width is not a
+multiple of four and the padded pitch is not what the sampler reads it as, and
+512x512, which is past whatever limit the descriptor's size field encodes.
+Neither blocks an application that uses ordinary texture sizes.
 
 ## What is still fixed
 

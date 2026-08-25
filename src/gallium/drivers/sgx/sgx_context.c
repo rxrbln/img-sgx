@@ -431,6 +431,18 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	 * the size, the wrap mode and the filter all changed and not one pixel
 	 * moved. Rebuilding the program is what makes them take. */
 	xpsb_heap_set_ntex(heap, ctx->nviews);
+	{
+		const char *e = getenv("SGX_HEAP_POKE_OFF");
+
+		if (e && *e) {
+			unsigned off = (unsigned)strtoul(e, NULL, 0);
+			const char *v = getenv("SGX_HEAP_POKE_VAL");
+
+			heap[off / 4] ^= v ? (uint32_t)strtoul(v, NULL, 0) : 1u;
+			fprintf(stderr, "sgx: poked heap[0x%x] -> %08x\n",
+				off, heap[off / 4]);
+		}
+	}
 	return 0;
 }
 

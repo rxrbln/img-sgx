@@ -101,6 +101,11 @@ static int sgx_debug(void)
 	return on;
 }
 
+/* Arguments are evaluated only when debugging is on, so nothing that has to
+ * happen may be written as one. That is not a style note: a call passed to
+ * this as an argument stops happening the moment SGX_DEBUG is unset, and this
+ * driver has lost a framebuffer bind and a sampler view to exactly that, each
+ * time appearing as a feature that worked under debugging and not otherwise. */
 #define sgx_dbg(...) do { if (sgx_debug()) fprintf(stderr, "sgx: " __VA_ARGS__); } while (0)
 
 struct sgx_pipe_rast {
@@ -879,10 +884,15 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			v.width = r->r.width;
 			v.height = r->r.height;
 			v.stride = r->r.stride;
-			sgx_dbg("view %u: va 0x%08x fmt %d %ux%u stride %u -> %d\n",
-				start + i, v.gpu_va, (int)v.format, v.width,
-				v.height, v.stride,
-				sgx_set_sampler_view(&c->ctx, start + i, &v));
+			{
+				int ret = sgx_set_sampler_view(&c->ctx,
+							       start + i, &v);
+
+				sgx_dbg("view %u: va 0x%08x fmt %d %ux%u "
+					"stride %u -> %d\n", start + i,
+					v.gpu_va, (int)v.format, v.width,
+					v.height, v.stride, ret);
+			}
 		}
 	}
 	for (i = 0; i < unbind; i++)
