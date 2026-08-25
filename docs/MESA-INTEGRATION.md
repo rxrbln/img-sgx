@@ -307,6 +307,33 @@ loss at this size and the lighting is the better half of the trade. Worth
 knowing before treating this as a performance change rather than a
 correctness-of-architecture one.
 
+### How far the port got
+
+Four of the five pieces are written and none of them is the hard part:
+
+1. the record widened to fourteen dwords through
+   `xpsb_heap_set_ntex(heap, 2)`, rather than by patching the stride;
+2. the vertex program moved to `USSE+0x280`, with the three
+   `USE_REG`/`USE_OFFSET` records whose `pre_add` is `XPSB_USSE_VTX_OFF`
+   retargeted in the flush, the way `frame_relocate()` does it;
+3. the secondary null program's `HALT` moved to `heap+0x400` and
+   `XPSB_HEAP_PDS_SEC` repointed at it after the relocations - at two units the
+   primary PDS code reaches `heap+0x380` and would land on it;
+4. the second unit given the first's descriptor, so the PDS generator does not
+   bake in a half-built one.
+
+With all four, the frame is refused: **"the DPM did not take the heap"**,
+consistently, on a freshly loaded module, while the eleven-dword path beside it
+renders correctly. So two sampled units want a parameter heap this driver is not
+sizing for them - `sgx_dpm_param_bytes()` and the scene cookie both take the
+render size and the primitive count and neither takes the record width or the
+unit count. That is the next thing to look at, and `sgxtri` sizes its own heap
+independently, so its numbers are the ones to compare against.
+
+The fifth piece, the one none of this reaches yet, is the uniform `DOUTD`:
+`0x07040223` spliced into the vertex PDS code with heap dwords `0xea` and `0xeb`
+holding the block's address and `hwtcl_dma_ctl()`'s control word.
+
 ### The viewport, computed on the part
 
 Done, and byte-identical to softpipe. The vertex program
