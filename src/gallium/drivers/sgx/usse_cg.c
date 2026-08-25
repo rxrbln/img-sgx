@@ -426,7 +426,11 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		 * actually needs - the 1.0 a position's w is set to and the
 		 * 0.0 a multiply is lowered against - and anything else has
 		 * to be refused rather than read as whatever the bank held. */
-		if (!c->fragment) {
+		/* Gated on the uniforms being primary attributes, which is
+		 * what says this is a vertex program with no secondary PDS
+		 * program behind it. Without that the pool is as reachable
+		 * here as anywhere. */
+		if (!c->fragment && c->vtx_uniform_pa_base) {
 			int all_one = 1, all_zero = 1;
 			unsigned k;
 
