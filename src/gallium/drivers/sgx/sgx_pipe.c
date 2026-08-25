@@ -136,6 +136,7 @@ static int sgx_debug(void)
 struct sgx_pipe_rast {
 	struct pipe_rasterizer_state pipe;
 	struct sgx_rasterizer_state hw;
+	int scissor;		/* pipe_rasterizer_state::scissor */
 };
 
 struct sgx_pipe_velems {
@@ -908,6 +909,7 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 	if (c->frame_fs == state)
 		c->frame_fs = NULL;
 	sgx_forget_fs(&c->ctx, state);
+	sgx_shader_fini((struct sgx_shader *)state);
 	free(state);
 }
 
@@ -929,6 +931,7 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 			  (in->cull_face == PIPE_FACE_NONE) ? 0u : 2u;
 	r->hw.front_ccw = in->front_ccw;
 	r->hw.flatshade = in->flatshade;
+	r->scissor = in->scissor;
 	/* The flip predicate, which decides which device-space winding the
 	 * part throws away. gl-re/state-model.md:852 ties it to whether the
 	 * viewport transform flips y, and this frame's always does - but with
@@ -948,6 +951,7 @@ static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 	draw_set_rasterizer_state(c->draw, r ? &r->pipe : NULL, state);
 	if (r)
 		sgx_bind_rasterizer(&c->ctx, &r->hw);
+		c->ctx.scissor_enable = r->scissor;
 }
 
 static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
@@ -1127,11 +1131,29 @@ static void sgx_pipe_set_sample_mask(struct pipe_context *pc, unsigned mask)
 	(void)pc; (void)mask;
 }
 
+/* The scissor rectangle, kept in the screen space the vertex records use.
+ *
+ * Gallium gives it in framebuffer coordinates with y upward; this frame's
+ * viewport transform flips y, so the rows are mirrored here once rather than
+ * per triangle. Nothing in the reverse-engineered register set is a scissor,
+ * so it is applied by clipping the geometry - see sgx_vbuf_scissor_tris(). */
 static void sgx_pipe_set_scissor_states(struct pipe_context *pc,
 					unsigned start, unsigned n,
 					const struct pipe_scissor_state *sc)
 {
-	(void)pc; (void)start; (void)n; (void)sc;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned fbh = c->ctx.fb.height;
+
+	(void)start;
+	if (!n || !sc) {
+		c->ctx.scissor_on = 0;
+		return;
+	}
+	c->ctx.scissor_x0 = (float)sc[0].minx;
+	c->ctx.scissor_x1 = (float)sc[0].maxx;
+	c->ctx.scissor_y0 = (float)fbh - (float)sc[0].maxy;
+	c->ctx.scissor_y1 = (float)fbh - (float)sc[0].miny;
+	c->ctx.scissor_on = 1;
 }
 
 static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
@@ -1829,7 +1851,12 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    int stage)
 {
 	struct sgx_shader *sh;
-	struct tgsi_insn insns[256];
+	/* Grown to fit the program rather than fixed at 256: a shader with
+	 * more instructions than that was refused outright, and lighting or
+	 * bump-mapping shaders go well past it. The epilogue needs room on top
+	 * of what was parsed, which is what the slack below is for. */
+	struct tgsi_insn *insns = NULL;
+	unsigned insn_cap = 0;
 	struct tgsi_io io;
 	unsigned n = 0;
 	int tstage = 0;
@@ -1885,13 +1912,22 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				stage, ntok);
 			return NULL;
 		}
+		/* One token cannot become more than one instruction, so the
+		 * token count bounds what the parse can produce; the slack is
+		 * the viewport epilogue's. */
+		insn_cap = ntok + 8 + TGSI_PARSE_MAX_IO;
+		insns = calloc(insn_cap, sizeof *insns);
+		if (!insns)
+			return NULL;
 		{
-			int pr = tgsi_parse_tokens_io(tok, ntok, insns, 256,
-						      &n, &tstage, &io);
+			int pr = tgsi_parse_tokens_io(tok, ntok, insns,
+						      insn_cap, &n, &tstage,
+						      &io);
 
 			if (pr != TGSI_PARSE_OK) {
 				sgx_dbg("stage %d: %u tokens did not parse: %s\n",
 					stage, ntok, tgsi_parse_status_name(pr));
+				free(insns);
 				return NULL;
 			}
 		}
@@ -1911,15 +1947,18 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    insns[k].src[s].index + 1 > ntemp)
 					ntemp = insns[k].src[s].index + 1;
 		}
-		if (!sgx_vs_add_epilogue(insns, &n, 256, ntemp)) {
+		if (!sgx_vs_add_epilogue(insns, &n, insn_cap, ntemp)) {
 			sgx_dbg("stage 0: no room for the viewport epilogue\n");
+			free(insns);
 			return NULL;
 		}
 	}
 
 	sh = calloc(1, sizeof(*sh));
-	if (!sh)
+	if (!sh) {
+		free(insns);
 		return NULL;
+	}
 	{
 		char cerr[256] = "";
 		enum sgx_shader_status st =
@@ -1931,10 +1970,13 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				"compile: %s%s%s\n", stage, n,
 				sgx_shader_status_name(st),
 				cerr[0] ? " - " : "", cerr);
+			sgx_shader_fini(sh);
 			free(sh);
+			free(insns);
 			return NULL;
 		}
 	}
+	free(insns);
 	sgx_dbg("stage %d: %u TGSI in, %u USSE out, %u temps\n", stage, n,
 		sh->ninsns, sh->ntemps);
 	return sh;
@@ -2110,6 +2152,7 @@ static struct sgx_shader *sgx_pipe_compile_vs(struct pipe_context *pc,
 	if (sh->nprimattr > SGX_HWTCL_PA_DEPTH) {
 		sgx_dbg("vs: %u primary attributes is past the bank\n",
 			sh->nprimattr);
+		sgx_shader_fini(sh);
 		free(sh);
 		return NULL;
 	}
@@ -2194,6 +2237,7 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 	 * the upload path would still read the freed hardware shader. */
 	sgx_forget_vs(&c->ctx, v->hw);
 	draw_delete_vertex_shader(c->draw, v->draw_vs);
+	sgx_shader_fini(v->hw);
 	free(v->hw);
 	free(v);
 }

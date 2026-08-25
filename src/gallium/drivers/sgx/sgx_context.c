@@ -128,6 +128,7 @@ void sgx_context_fini(struct sgx_context *ctx)
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
 		if (ctx->bound[i])
 			sgx_bo_free(ctx->ws, &ctx->bo[i]);
+	free(ctx->range);
 	memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -618,7 +619,7 @@ static int ctx_emit_state(struct sgx_context *ctx)
 		return -ENOSPC;
 	/* The frame's own, which the first record uses; the rest carry theirs
 	 * in a block of their own. */
-	heap[XPSB_HEAP_ISP] = ctx->nrange ? ctx->range[0].isp :
+	heap[XPSB_HEAP_ISP] = (ctx->nrange && ctx->range) ? ctx->range[0].isp :
 			      (ctx->isp_word0 |
 			       (ctx->blend_on ? XPSB_ISP_BLEND : 0u));
 	/* The cull and shade-model word was being computed and then dropped,
@@ -793,16 +794,53 @@ void sgx_request_clear(struct sgx_context *ctx)
 		ctx->clear_pending = 1;
 }
 
+/* Copy the caller's fragment uniforms into the heap block the secondary PDS
+ * program DMAs into the sa bank. Bounded by what the program actually declares
+ * and by what the caller supplied, exactly as ctx_sec_pds() does when it
+ * builds the block in the first place. */
+static void ctx_refresh_fs_constants(struct sgx_context *ctx)
+{
+	uint32_t *heap;
+	unsigned nuni;
+
+	if (!ctx || !ctx->fs || !ctx->fs_const_dwords)
+		return;
+	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	if (!heap)
+		return;
+	if (SGX_FS_CONST_OFF + ctx->fs_const_dwords * 4u >
+	    ctx->bo[SGX_CTX_BO_HEAP].size)
+		return;
+	nuni = ctx->fs->nuniform * 4u;
+	if (nuni > ctx->fs_const_dwords)
+		nuni = ctx->fs_const_dwords;
+	if (nuni)
+		memcpy(heap + SGX_FS_CONST_OFF / 4, ctx->fs_const,
+		       nuni * sizeof(uint32_t));
+}
+
 int sgx_set_fs_constants(struct sgx_context *ctx, const uint32_t *v,
 			 unsigned n)
 {
 	if (!ctx)
 		return -EINVAL;
-	if (n > SGX_MAX_FS_CONST_DW)
+	if (n > SGX_MAX_FS_CONST_DW) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: fragment uniforms: %u dwords "
+				"truncated to %u\n", n, SGX_MAX_FS_CONST_DW);
 		n = SGX_MAX_FS_CONST_DW;
+	}
 	if (n && v)
 		memcpy(ctx->fs_const, v, n * sizeof(*v));
 	ctx->fs_const_dwords = (n && v) ? n : 0;
+	/* And put them where the secondary PDS program reads them. The block
+	 * was only ever filled while the frame was being built - which happens
+	 * on a framebuffer or clear-colour change, not on a uniform change -
+	 * so every later glUniform call was kept in this struct and never
+	 * reached the hardware. The shader went on using whatever the frame
+	 * was built with, which is why a sequence of draws all came out the
+	 * colour of the first one. */
+	ctx_refresh_fs_constants(ctx);
 	return 0;
 }
 
@@ -991,6 +1029,29 @@ int sgx_set_vertex_elements(struct sgx_context *ctx,
  * the draw record already points, exactly as sgxtri's frame_set_mesh() does.
  * Positions are taken as they arrive: the frame's vertex program is a
  * pass-through, so they are screen space, not clip space. */
+/* Room for one more draw record, grown as needed. Returns non-zero when there
+ * is none - which is a refusal, not a silent drop: the vertices are already
+ * written by the time this is asked. */
+static int ctx_range_room(struct sgx_context *ctx)
+{
+	unsigned want;
+	void *p;
+
+	if (ctx->nrange < ctx->range_cap)
+		return 0;
+	want = ctx->range_cap ? ctx->range_cap * 2u : SGX_DRAWS_INITIAL;
+	if (want > SGX_MAX_DRAWS)
+		want = SGX_MAX_DRAWS;
+	if (want <= ctx->nrange)
+		return -ENOSPC;
+	p = realloc(ctx->range, (size_t)want * sizeof *ctx->range);
+	if (!p)
+		return -ENOMEM;
+	ctx->range = p;
+	ctx->range_cap = want;
+	return 0;
+}
+
 static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 {
 	char *b = ctx->bo[SGX_CTX_BO_VTX].map;
@@ -1064,7 +1125,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * their state share a primitive block. */
 	if (ctx->range_open && ctx->nrange)
 		ctx->range[ctx->nrange - 1].count += count;
-	else if (ctx->nrange >= SGX_MAX_DRAWS) {
+	else if (ctx_range_room(ctx)) {
 		/* The vertices are already written and the frame's records
 		 * cannot describe them, so the frame is wrong whatever
 		 * happens next. Saying so beats submitting it and losing the
@@ -1072,7 +1133,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range_dropped++;
 		return -ENOSPC;
 	}
-	else if (ctx->nrange < SGX_MAX_DRAWS) {
+	else {
 		ctx->range[ctx->nrange].first = base;
 		ctx->range[ctx->nrange].count = count;
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;

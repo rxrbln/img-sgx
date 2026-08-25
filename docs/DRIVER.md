@@ -599,3 +599,39 @@ a texel read back. None of them passes on frame rate or on an absent fault
 count, because a driver that submits nothing runs at vsync and reports no
 faults while drawing an entirely black frame. This project has twice drawn
 conclusions from exactly that, and the checks are shaped to make it impossible.
+
+## Fixed-size allocations, and which of them were real limits
+
+A sweep over the driver's fixed arrays, separating the ones that were an
+arbitrary software ceiling from the ones that describe the hardware. Only the
+first kind should grow; making the second kind dynamic moves a clean refusal
+into a malformed frame.
+
+**Now grown on demand:**
+
+| was | now | why it mattered |
+| --- | --- | --- |
+| `ctx->range[64]` | `SGX_DRAWS_INITIAL` doubling to `SGX_MAX_DRAWS` | glxgears issues eighty-six draws a frame; records past the limit were dropped and the geometry went missing silently |
+| `sgx_shader.code[512]` | doubling to `SGX_SHADER_MAX_CODE` | a program that did not fit was refused, and lighting or bump-mapping shaders run well past five hundred instructions |
+| `tgsi_insn insns[256]` in `sgx_pipe_create_shader()` | sized from the token count | the same refusal one stage earlier, before codegen ever ran |
+
+What still bounds the first two is not the array: draw records have to fit the
+room `ctx_emit_draw_records()` checks against `XPSB_VTX_OFF`, and both checks
+stayed. The ceilings above are backstops against a runaway compile, not
+descriptions of the part.
+
+**Left fixed, because the hardware is the limit:**
+
+* `fs_const[256]` dwords - the secondary attribute bank the PDS DMAs into.
+  `ctx_sec_pds()` refuses a block bigger than that, so a larger array would
+  only defer the refusal.
+* `vs_const[UIR_MAX_LIMM]` and `uni_set[16][...]` - how many immediates a
+  vertex program can carry, and how many uniform sets a frame's format has.
+* `cookie[16]`, `scene_cookie[]`, the out-of-memory `save[16]` - hardware
+  structures with a defined dword count.
+* `views`/`samplers[SGX_MAX_SAMPLERS]` and `bo[SGX_CTX_BO_COUNT]` - the frame
+  has two texture units and a fixed set of buffers.
+
+Both remaining truncations - the fragment uniform block and the vertex uniform
+clamp - now say so under `SGX_DEBUG` rather than rendering with values the
+caller never set.

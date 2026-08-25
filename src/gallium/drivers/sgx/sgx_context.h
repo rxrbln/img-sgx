@@ -84,7 +84,11 @@ struct sgx_framebuffer {
 /* Draw records per frame. Each is a primitive block and the tiler allocates
  * parameter memory per block, so these are groups of draws that share their
  * state rather than one per draw. */
-#define SGX_MAX_DRAWS		64
+/* Where the record array starts and how far it may grow. The ceiling is not
+ * the hardware's - that is the room the records take in the vertex buffer,
+ * checked when they are emitted - it is a bound on runaway growth. */
+#define SGX_DRAWS_INITIAL	64
+#define SGX_MAX_DRAWS		4096
 #define SGX_VTX_FLOATS		11
 /* With the vertex program on the USSE the record grows to fourteen: the
  * program names pa14 upwards for its uniforms, so everything below has to be
@@ -140,6 +144,12 @@ struct sgx_context {
 	 * once one frame has been refused the context stops offering more
 	 * rather than resubmitting into it every frame. */
 	int submits_off;
+	/* The scissor rectangle, already in the screen space the vertex
+	 * records use - y downward, pixels. Applied by clipping geometry,
+	 * because this part has no scissor register anyone has found. */
+	int scissor_on;		/* a rectangle has been set */
+	int scissor_enable;	/* and the rasterizer asks for it */
+	float scissor_x0, scissor_y0, scissor_x1, scissor_y1;
 	/* Set when a draw this frame was refused. The frame no longer matches
 	 * what the caller asked for, so it is not submitted. */
 	int frame_invalid;
@@ -166,8 +176,15 @@ struct sgx_context {
 		 * operator's rather than the caller's. */
 		const struct sgx_shader *fs;
 		enum sgx_blend_op blend;
-	} range[SGX_MAX_DRAWS];
+	} *range;
 	unsigned nrange;
+	/* Grown on demand rather than fixed. Sixty-four records was below what
+	 * real content asks for - glxgears alone issues eighty-six draws a
+	 * frame - and the ones past the limit were dropped, so geometry went
+	 * missing with nothing said. What still bounds this is the room the
+	 * records occupy in the vertex buffer, which ctx_emit_draw_records()
+	 * checks against XPSB_VTX_OFF. */
+	unsigned range_cap;
 	int range_open;		/* the current record is still taking draws */
 	unsigned fs_uploaded;	/* instructions written to the USSE slot */
 	struct sgx_vertex_buffer vb[SGX_MAX_VERTEX_ELEMENTS];

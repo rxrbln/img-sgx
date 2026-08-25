@@ -56,6 +56,8 @@ struct sgx_vbuf {
 	enum mesa_prim prim;
 	float *gather;			/* indexed draws, expanded */
 	unsigned gather_cap;
+	float *clip;			/* scissor-clipped triangles */
+	unsigned clip_cap;		/* in vertices */
 };
 
 /* Three attributes, always, whether the shader produces them or not: the
@@ -169,13 +171,146 @@ static void sgx_vbuf_destroy(struct vbuf_render *r)
 
 	FREE(v->verts);
 	FREE(v->gather);
+	free(v->clip);
 	FREE(v);
+}
+
+
+/* Clip a triangle list to the scissor rectangle.
+ *
+ * Nothing in the reverse-engineered register set is a scissor, so it is done
+ * to the geometry instead: each triangle is cut against the four edges by
+ * Sutherland-Hodgman and the polygon that comes out is fanned back into
+ * triangles. The vertices reaching this backend are already in screen space -
+ * the draw module has transformed, divided and viewport-mapped them - so the
+ * rectangle is in the same units and clipping is a straight interpolation of
+ * every float in the record.
+ *
+ * Returns the number of vertices written to `out`, which the caller sizes at
+ * six triangles per input triangle: each of the four edges can add at most one
+ * vertex, so a triangle becomes at most a heptagon, which fans into five.
+ */
+#define SGX_CLIP_MAX_VERTS	8
+
+static void clip_lerp(float *d, const float *a, const float *b, float t,
+		      unsigned floats)
+{
+	unsigned i;
+
+	for (i = 0; i < floats; i++)
+		d[i] = a[i] + (b[i] - a[i]) * t;
+}
+
+/* Inside test and parameter for one edge. axis 0 is x, 1 is y; `keep_ge` says
+ * the inside is the side above the limit. */
+static float clip_dist(const float *v, int axis, float lim, int keep_ge)
+{
+	return keep_ge ? v[axis] - lim : lim - v[axis];
+}
+
+static unsigned clip_poly_edge(const float *in, unsigned n, float *out,
+			       unsigned floats, int axis, float lim,
+			       int keep_ge)
+{
+	unsigned i, m = 0;
+
+	for (i = 0; i < n; i++) {
+		const float *a = in + (size_t)i * floats;
+		const float *b = in + (size_t)((i + 1) % n) * floats;
+		float da = clip_dist(a, axis, lim, keep_ge);
+		float db = clip_dist(b, axis, lim, keep_ge);
+
+		if (da >= 0.0f) {
+			memcpy(out + (size_t)m * floats, a, floats * 4);
+			m++;
+		}
+		if ((da >= 0.0f) != (db >= 0.0f)) {
+			float t = da / (da - db);
+
+			clip_lerp(out + (size_t)m * floats, a, b, t, floats);
+			m++;
+		}
+		if (m + 2 > SGX_CLIP_MAX_VERTS)
+			break;
+	}
+	return m;
+}
+
+static unsigned sgx_vbuf_scissor_tris(struct sgx_vbuf *v, const float *in,
+				      unsigned nverts, float *out)
+{
+	unsigned floats = v->vertex_size / 4;
+	float a[SGX_CLIP_MAX_VERTS * 16], b[SGX_CLIP_MAX_VERTS * 16];
+	unsigned t, n, k, m = 0;
+
+	if (floats > 16)
+		return 0;
+	for (t = 0; t + 2 < nverts; t += 3) {
+		memcpy(a, in + (size_t)t * floats, floats * 4 * 3);
+		n = 3;
+		n = clip_poly_edge(a, n, b, floats, 0, v->ctx->scissor_x0, 1);
+		if (!n) continue;
+		n = clip_poly_edge(b, n, a, floats, 0, v->ctx->scissor_x1, 0);
+		if (!n) continue;
+		n = clip_poly_edge(a, n, b, floats, 1, v->ctx->scissor_y0, 1);
+		if (!n) continue;
+		n = clip_poly_edge(b, n, a, floats, 1, v->ctx->scissor_y1, 0);
+		if (n < 3) continue;
+		/* Fan the polygon back into triangles. */
+		for (k = 1; k + 1 < n; k++) {
+			memcpy(out + (size_t)m * floats, a, floats * 4);
+			m++;
+			memcpy(out + (size_t)m * floats,
+			       a + (size_t)k * floats, floats * 4);
+			m++;
+			memcpy(out + (size_t)m * floats,
+			       a + (size_t)(k + 1) * floats, floats * 4);
+			m++;
+		}
+	}
+	return m;
+}
+
+static int sgx_vbuf_scissoring(const struct sgx_vbuf *v)
+{
+	return v->ctx->scissor_on && v->ctx->scissor_enable;
 }
 
 /* Point the context at a run of hardware vertices and draw them. The elements
  * name where each piece sits in the record the draw module just wrote; the
  * ones with no source are left out, so the record's defaults stand. */
+static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
+			      unsigned count);
+
+/* Emit, clipping to the scissor rectangle first when one is in force. The
+ * clip can turn one triangle into five, so the scratch is sized for that. */
 static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
+{
+	unsigned n;
+
+	if (!sgx_vbuf_scissoring(v) || !count) {
+		sgx_vbuf_emit_raw(v, data, count);
+		return;
+	}
+	if (count / 3u > v->clip_cap / 15u) {
+		unsigned want = (count / 3u + 1u) * 15u;
+		float *p = realloc(v->clip, (size_t)want * v->vertex_size);
+
+		if (!p) {
+			sgx_vbuf_emit_raw(v, data, count);
+			return;
+		}
+		v->clip = p;
+		v->clip_cap = want;
+	}
+	n = sgx_vbuf_scissor_tris(v, data, count, v->clip);
+	sgx_dbg("scissor: %u vertices in, %u out\n", count, n);
+	if (n)
+		sgx_vbuf_emit_raw(v, v->clip, n);
+}
+
+static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
+			      unsigned count)
 {
 	struct sgx_vertex_element ve[6];
 	struct sgx_vertex_buffer vb;

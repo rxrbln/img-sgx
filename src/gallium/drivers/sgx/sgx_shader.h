@@ -27,11 +27,17 @@
 #include "tgsi_to_uir.h"
 #include "tgsi_parse.h"
 
-#define SGX_SHADER_MAX_CODE	512
+/* Where the code buffer starts and how far it may grow. It grows because a
+ * program that did not fit was refused outright, and real shaders - lighting,
+ * bump mapping - go past a few hundred instructions. The ceiling bounds a
+ * runaway compile rather than describing the hardware. */
+#define SGX_SHADER_CODE_INITIAL	512
+#define SGX_SHADER_MAX_CODE	8192
 
 struct sgx_shader {
 	int stage;			/* UIR_STAGE_VERTEX or _FRAGMENT */
-	uint64_t code[SGX_SHADER_MAX_CODE];
+	uint64_t *code;			/* code_cap entries, grown on demand */
+	unsigned code_cap;
 	unsigned ninsns;
 
 	/* What the driver must provide before the program runs. */
@@ -62,6 +68,10 @@ struct sgx_shader {
 
 	int compiled;
 };
+
+/* Releases what the shader allocated. Safe on a zeroed or failed shader, and
+ * required before the struct itself is freed. */
+void sgx_shader_fini(struct sgx_shader *sh);
 
 enum sgx_shader_status {
 	SGX_SHADER_OK = 0,

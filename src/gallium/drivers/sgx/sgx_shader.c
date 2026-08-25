@@ -90,6 +90,30 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 				       nbindings, NULL, err, errn);
 }
 
+/* Does this fragment program do nothing but move an input to the output?
+ * Such a program's colour arrives from the iterator already packed, so the
+ * whole program is a move; anything that computes needs its four floats
+ * packed instead. Written out rather than assumed, because getting it the
+ * wrong way round is a rendering fault that looks like a hardware one. */
+static int frag_is_passthrough(const struct tgsi_insn *insns, unsigned n)
+{
+	unsigned i;
+	int moved_in = 0;
+
+	for (i = 0; i < n; i++) {
+		const struct tgsi_insn *in = &insns[i];
+
+		if (in->dst.file != TGSI_F_OUTPUT)
+			continue;
+		/* TGSI_OPCODE_MOV, in Mesa's numbering. */
+		if (in->opcode != 1 || in->nsrc != 1 ||
+		    in->src[0].file != TGSI_F_INPUT)
+			return 0;
+		moved_in = 1;
+	}
+	return moved_in;
+}
+
 enum sgx_shader_status
 sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			const struct tgsi_insn *insns, unsigned n,
@@ -106,6 +130,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 	if (!sh || !insns || !n)
 		return SGX_SHADER_TRANSLATE_FAILED;
+	/* Recompiling into the same object must not leak the last buffer. */
+	sgx_shader_fini(sh);
 	memset(sh, 0, sizeof(*sh));
 	sh->stage = stage;
 
@@ -177,17 +203,24 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * properly, which is what a constant-coloured program does - and what
 	 * it used to get wrong, writing the bit pattern of a float into the
 	 * pixel. */
-	/* The colour arrives packed whether or not the program samples: the
-	 * frame's iterator hands it over as one 8888 dword in pa0, so a
-	 * program that treats pa0..pa3 as four floats reads the bit pattern of
-	 * that dword as a float and saturates - which is why gears came out
-	 * fully saturated or black per fragment rather than shaded.
-	 * SGX_FRAG_PACKED=0 restores the old keying to re-run the comparison. */
-	{
-		const char *e = getenv("SGX_FRAG_PACKED");
-
-		opts.frag_out_packed = (e && *e == '0') ? has_tex : 1;
-	}
+	/* Whether the output is already a packed 8888 dword, or four floats
+	 * that still have to be packed.
+	 *
+	 * The frame's iterator hands the interpolated colour over as one
+	 * packed dword in pa0, and the texture unit delivers a texel the same
+	 * way. So a program that only moves one of those to its output is
+	 * already packed - treating it as four floats reads the bit pattern of
+	 * the dword as a float and saturates, which is what made lit geometry
+	 * come out per-fragment black or fully saturated instead of shaded.
+	 *
+	 * A program that *computes* its colour - from a uniform, a constant,
+	 * arithmetic - holds four real floats and must be packed properly.
+	 * Claiming it was already packed sent the bit pattern of a float to
+	 * the pixel back end, which is how a red uniform arrived as 0x80.
+	 *
+	 * So: packed if the program samples, or if it is a pass-through of an
+	 * input to the output. Anything else packs. */
+	opts.frag_out_packed = has_tex || frag_is_passthrough(insns, n);
 	/* The register allocator's budget, not the hardware's. Sixty-four was
 	 * enough while a program had to fit eight instructions; a real one
 	 * needs more, and what the hardware can be told about is a separate
@@ -203,10 +236,36 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		if (e && *e)
 			opts.frag_tex_pa_base = atoi(e);
 	}
-	memset(&res, 0, sizeof(res));
-	/* uir_codegen() returns the instruction count; negative is failure. */
-	rc = uir_codegen(s, &opts, sh->code, SGX_SHADER_MAX_CODE, &res,
-			 cgerr, sizeof cgerr);
+	/* Grown rather than fixed: a program that did not fit the buffer was
+	 * refused, and how long a shader may be is not something the caller
+	 * can be expected to know. Each attempt is a fresh codegen because the
+	 * backend writes as it goes and cannot be resumed. */
+	for (;;) {
+		unsigned cap = sh->code_cap ? sh->code_cap * 2u :
+					      SGX_SHADER_CODE_INITIAL;
+		uint64_t *code;
+
+		if (cap > SGX_SHADER_MAX_CODE)
+			break;
+		code = realloc(sh->code, (size_t)cap * sizeof *sh->code);
+		if (!code) {
+			uir_shader_free(s);
+			return SGX_SHADER_TOO_BIG;
+		}
+		sh->code = code;
+		sh->code_cap = cap;
+
+		memset(&res, 0, sizeof(res));
+		cgerr[0] = 0;
+		/* uir_codegen() returns the instruction count; negative is
+		 * failure. */
+		rc = uir_codegen(s, &opts, sh->code, cap, &res, cgerr,
+				 sizeof cgerr);
+		/* Filling the buffer exactly is indistinguishable from running
+		 * out of it, so that is grown into as well. */
+		if (rc >= 0 && res.ninsns < cap)
+			break;
+	}
 	uir_shader_free(s);
 	if (rc < 0) {
 		if (err)
@@ -228,7 +287,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				(unsigned long long)sh->code[k], text);
 		}
 	}
-	if (res.ninsns > SGX_SHADER_MAX_CODE)
+	if (res.ninsns > sh->code_cap)
 		return SGX_SHADER_TOO_BIG;
 
 	sh->ninsns = res.ninsns;
@@ -265,4 +324,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->nlimm = res.nlimm;
 	sh->compiled = 1;
 	return SGX_SHADER_OK;
+}
+
+void sgx_shader_fini(struct sgx_shader *sh)
+{
+	if (!sh)
+		return;
+	free(sh->code);
+	sh->code = NULL;
+	sh->code_cap = 0;
+	sh->ninsns = 0;
+	sh->compiled = 0;
 }
