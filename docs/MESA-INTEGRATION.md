@@ -268,17 +268,27 @@ group entirely.
   one thing between this and a matrix per object, and it is a smaller question
   than the one it replaced: the copy machinery is already proven.
 
-  It is not that several records are wrong in themselves. `sgx-egl-blend` draws
-  two of them through the draw module and renders correctly, so the record
-  emission, the state-block copies and the per-record fragment PDS copies all
-  work - what has never worked is several of them in a frame the *part*
-  transformed. Two ways in were tried and both come out wrong rather than
-  merely slow: splitting gears' records hangs the tiler, and letting a shader
-  with no uniforms through - which puts `sgx-egl-blend`'s two records on the
-  hardware path - renders a wrong picture with no error reported. The next step
-  is to find what a second record needs that a hardware-transform frame does
-  not give it; `SGX_VTX_LIMM` with a two-record test is the shortest way to it,
-  and blend is that test as soon as the uniform requirement is relaxed.
+  **And it is not the transform path's fault.** `SGX_SPLIT_EVERY=N` starts a
+  new draw record every N draws with nothing else changing between them, which
+  makes the record count the only variable. Measured on `sgx-egl-gears`:
+
+  | records | draw module | on the part |
+  | --- | --- | --- |
+  | 1 | renders | renders |
+  | 2 or more | tiler does not finish | tiler does not finish |
+
+  So a frame of gears' geometry with more than one draw record fails **on
+  either path**, and the hardware transform only ever inherited it. That is
+  code older than any of this: `sgx-egl-blend`'s two records render correctly
+  through the draw module, so the record emission, the state-block copies and
+  the per-record fragment PDS copies are all sound for small geometry and give
+  out on real geometry. It is not the parameter heap either - `SGX_MAX_PRIMS`
+  at 4096, 8192 and 16384 changes nothing.
+
+  This is the whole blocker for a matrix per object, and it is a bug in the
+  shared record path rather than anything the vertex stage needs. Fixing it
+  puts per-object uniforms on the hardware path straight away, because the
+  program-copy machinery they ride on is already proven.
 
   Compiled and measured all the same: with its uniforms in the code
   `sgx-egl-gears` compiles to 113 USSE instructions and runs its vertex shader

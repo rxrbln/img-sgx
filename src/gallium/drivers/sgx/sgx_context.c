@@ -68,7 +68,17 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->ws = ws;
 	ctx->isp_dirty = 1;
-	ctx->max_prims = SGX_DPM_DEFAULT_MAX_PRIMS;
+	{
+		/* A diagnostic knob: each draw record is a primitive block and
+		 * the DPM allocates parameter memory per block, so a frame
+		 * with several may need a bigger heap than one with one. */
+		const char *e = getenv("SGX_MAX_PRIMS");
+
+		ctx->max_prims = (e && *e) ? (uint32_t)strtoul(e, NULL, 0) :
+				 SGX_DPM_DEFAULT_MAX_PRIMS;
+		if (!ctx->max_prims)
+			ctx->max_prims = SGX_DPM_DEFAULT_MAX_PRIMS;
+	}
 	ctx->clear_color = XPSB_CLEAR_DEFAULT;
 	ctx->blend_op = SGX_BLEND_NONE;
 	ctx->clear_on = 1;

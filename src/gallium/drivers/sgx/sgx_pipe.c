@@ -80,6 +80,7 @@ struct sgx_pipe_context {
 	/* Hardware transform. Off unless the caller's vertex shader compiled
 	 * and its uniforms fit the primary attribute bank; see sgx_hwtcl.h. */
 	int hwtcl;
+	unsigned split_every, draws_seen;
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];
 	unsigned vs_const_n;
 
@@ -2118,6 +2119,13 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	sgx_dbg("draw_vbo: mode %u, %u range(s), %u instance(s), %u buffer(s)\n",
 		info->mode, num_draws, info->instance_count, c->nvb);
 
+	/* SGX_SPLIT_EVERY starts a new draw record every N draws, with nothing
+	 * else changing between them, so that the record count is the only
+	 * variable. It is the reproducer for the multi-record failure recorded
+	 * in driver/mesa/README.md, on either transform path. */
+	if (c->split_every && ++c->draws_seen % c->split_every == 0)
+		sgx_next_draw_record(&c->ctx);
+
 	/* The part runs the vertex program when it can. What it cannot do -
 	 * a shader whose uniforms outgrow the primary attribute bank, a
 	 * primitive the draw record cannot express - goes back through the
@@ -2205,6 +2213,8 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 		const char *e = getenv("SGX_HWTCL");
 
 		c->hwtcl = e && *e && *e != '0';
+		e = getenv("SGX_SPLIT_EVERY");
+		c->split_every = (e && *e) ? (unsigned)atoi(e) : 0;
 	}
 	c->draw = draw_create(&c->base);
 	if (!c->draw) {
