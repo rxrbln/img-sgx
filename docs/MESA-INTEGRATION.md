@@ -527,20 +527,36 @@ two   rec 2: 42001456 0c02a204 814000cc 40300000 00000000 0200103a 06000303
   six viewport floats, then `0.725046 0.338095` for a rotation of 25 degrees
   scaled by 0.8, exactly as the caller set it - and the picture is still wrong.
 
-  What separates it from every arrangement that works is the width. Thirty
-  dwords cannot be fetched in one line: `BSIZE` is four bits, so the DMA
-  becomes two lines of fifteen. **Every transfer that has worked here is one
-  line** - the fourteen-dword record, the sixteen-dword uniform load - **and
-  every one that has failed is two**: twenty uniform dwords, thirty-two, and
-  now this. That sits alongside the 32-register bank rather than replacing it,
-  since a sixteen-dword load at attribute offset 18 is one line and fails on
-  the bank alone.
+  The width looked like the answer and is not. A thirty-dword record cannot be
+  fetched in one line - `BSIZE` is four bits, so it becomes two lines of
+  fifteen - and every transfer that had worked until then was one line. That
+  reading was tested and is wrong.
 
-  Telling the two apart wants a shader with seventeen or eighteen uniform
-  dwords - past the one-line limit, still inside the bank - and none of the
-  test shaders has that shape. If multi-line is the real limit then this route
-  caps a record at sixteen dwords and is not useful; if it is not, per-object
-  uniforms follow from what is already written. Off by default either way.
+  `SGX_VTX_UNI_PAD=n` widens the uniform transfer without changing the shader,
+  which separates the DMA's shape from everything else: a `mat4` reads
+  `pa14..29` whatever the transfer's size is.
+
+  | dwords transferred | lines | result |
+  | --- | --- | --- |
+  | 16 | one | renders |
+  | 17 | - | fails |
+  | 18, 20, 24, 32 | two | renders |
+
+  So a multi-line DMA is fine, and writing past the end of the bank is
+  harmless as long as the program does not *read* past it - twenty dwords at
+  offset 14 reaches `pa33` and still renders, because the shader only reads to
+  `pa29`. The earlier failures at twenty and thirty-two uniform dwords were the
+  shader reading past `pa31`, not the transfer.
+
+  Seventeen fails for its own reason, and it is worth writing down: it is
+  prime, so `sgx_hwtcl_dma_ctl()`'s divisor search finds no legal
+  `BSIZE`/`BLINES` pair and returns zero, and the caller refuses the frame.
+  `work/vertex-pds/` section 3.3 has the closed driver's answer - when no
+  divisor is found it emits **two descriptors**, sixteen dwords and the
+  remainder - and this driver has never implemented that branch.
+
+  Which leaves the in-record route's failure unexplained again. It is not the
+  line count and not the bank. Off by default until it is.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts

@@ -259,6 +259,20 @@ int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va, const float *v,
 		return -EINVAL;
 	if (ndwords > SGX_HWTCL_MAX_UNI)
 		return -EINVAL;
+	/* SGX_VTX_UNI_PAD widens the transfer without changing the shader,
+	 * which is what tells a two-line DMA apart from the bank's depth: a
+	 * mat4 reads pa14..29 either way, and eighteen dwords is two lines and
+	 * still ends inside the bank at pa31. */
+	{
+		const char *e = getenv("SGX_VTX_UNI_PAD");
+		unsigned pad = e && *e ? (unsigned)strtoul(e, NULL, 0) : 0;
+
+		if (pad && ndwords + pad <= SGX_HWTCL_MAX_UNI) {
+			memset(heap + SGX_HWTCL_MAT_OFF / 4 + ndwords, 0,
+			       pad * 4);
+			ndwords += pad;
+		}
+	}
 	ctl = sgx_hwtcl_dma_ctl(ndwords, SGX_HWTCL_MAT_AO);
 	if (!ctl)
 		return -EINVAL;
