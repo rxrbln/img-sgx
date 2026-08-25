@@ -222,13 +222,58 @@ group entirely.
 
 Both of the first two lift the same way: put the constants in the *secondary*
 attribute bank, as the closed driver does, and leave the primary bank to the
-record. `work/tcl-capture/` has the descriptors from a real capture and
-`work/vertex-pds/` section 7 the chunking rule - the constant load is a 17-dword
-`DOUTD` split as `01e0000f` (16 dwords at attribute offset 0, not last) plus
-`80001000` (1 dword at offset 16, last). What is missing is the binding word
-that points at a vertex secondary PDS program; this frame's `XPSB_HEAP_PDS_SEC`
-is the fragment task's, and `work/vertex-pds/` section 6 finds the vertex one is
-a bare HALT on the software path.
+record. That was taken as far as a hardware measurement and stopped short; what
+follows is what it established, so the next attempt starts from it rather than
+from the beginning.
+
+**The binding is found, and it is not in the draw record.** `psb_ta_input_state`
+(`psb_dri.so` `0x3b606`) emits a two-dword record into the parameter stream, and
+its only call site in the whole binary is the tail of `emit_input_const_state`
+at `0x29d59` - the function that builds the vertex constants program. Decoded
+from the instructions at `0x3b6bf`-`0x3b6e5`:
+
+```
+w0 = reloc(program, rshift 4, mask 0x0fffffff, background 0x40000000)
+w1 = ((data_dwords << 24) & 0xfc000000) | 0x0001e100
+   | (((code_dwords * 4 + 15) >> 4) & 0xff)
+assert((data_dwords * 4) % 16 == 0)
+```
+
+There is no attribute-count field in it. The parameter stream is a sequence of
+self-describing records and word 1's constant is the kind: `0x0002a200` opens a
+draw block (`gl-re/vertex-pipeline.md` section 6.1), `0x0001e100` is this one.
+
+**The record is accepted by the hardware.** Prepending it to the parameter
+stream - which means shifting every draw record by two dwords and every
+relocation's `where` with them - and pointing it at a bare `HALT` leaves the
+frame rendering byte-identically. So the form, the placement and the shift are
+right.
+
+**What is not yet right is the program it names.** Pointing the record at a
+`DOUTD`+`HALT` that DMAs the uniforms leaves the tiler unfinished - `events2
+0x00000048`, no MMU fault - and so does pointing it at the frame's own vertex
+PDS program at heap `+0x3a0`. The reason is visible in the emitter at
+`0x29d06`-`0x29d26`: the program it builds is not a constants DMA, it is the
+*whole* vertex PDS program -
+
+```
+07030223   movs doutd, ds0[0], ds0[1], ..     constants
+[07601763  movs doutd, ds1[0], ds1[1], ..]    the split second half, if any
+07042345   movs doutu, ds0[2], ds0[3], ds1[2] launches the USE program
+af000000   halt
+```
+
+- so this binding *replaces* what draw-record word 5 binds rather than adding to
+it. The next attempt has to build that whole program, data segment included, and
+drop the word-5 binding; the two cannot both be present.
+
+Two things were also ruled out along the way. Draw-record word 4, zero in every
+captured record and sitting right in front of word 5, is not a spare binding:
+`gl-re/vertex-pipeline.md` section 6.2 has it as the base-index field, and
+writing a program address there shifts every index by that address. And the
+secondary attribute bank's block count in the bit-6 group's middle word
+(`gl-re/state-model.md` section 7.0.2, bits [24:18]) is not what is missing -
+setting it changes nothing on its own.
 
 ### The measurements this replaced
 
