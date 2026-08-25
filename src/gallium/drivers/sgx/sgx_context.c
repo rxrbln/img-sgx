@@ -1467,26 +1467,24 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 				"0x%08x\n", heap ? heap[XPSB_PRI_PDS_DW] : 0,
 				XPSB_USSE_FRAG_OFF, w0, SGX_USSE_FRAG_LONG, w1);
 		}
-		/* Rewriting the word with what ctx_use_word() computes for the
-		 * offset the program is already at must change nothing. If it
-		 * does, the word does not mean what this code thinks. */
-		if (uo == XPSB_USSE_FRAG_OFF && getenv("SGX_FS_REWRITE")) {
-			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-			uint32_t uw = 0;
-
-			if (!ctx_use_word(ctx, uo, &uw) && heap)
-				heap[XPSB_PRI_PDS_DW] = uw;
-		}
-		if (uo != XPSB_USSE_FRAG_OFF) {
-			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-			uint32_t uw = 0;
-			int r2 = ctx_use_word(ctx, uo, &uw);
-
-			if (r2)
-				return r2;
-			if (heap)
-				heap[XPSB_PRI_PDS_DW] = uw;
-		}
+		/* Where the program ended up, for the relocation to name it by.
+		 *
+		 * Writing the word here achieved nothing: ctx_apply_relocs()
+		 * runs after this and rebuilds the same dword unconditionally
+		 * for offset 0x100, so the patch was always discarded and the
+		 * frame went on executing the captured program - which is why
+		 * a shader too long for the inline slot came back as a texel
+		 * of the default texture. The frame generator already relocates
+		 * the fragment program from frag_use_off, exactly as it does the
+		 * vertex program; it was simply never given a value.
+		 *
+		 * No invariant is asserted against the word the frame carries
+		 * either: that is the unrelocated template, holding the capture
+		 * host's base register and window offset, so a word computed
+		 * here can never equal it. */
+		ctx->fs_use_off = (uo != XPSB_USSE_FRAG_OFF) ? uo : 0u;
+		ctx->fs_use_size = ctx->fs_use_off ?
+				   ctx->fs->ninsns * 8u : 0u;
 	}
 	/* The task's temporary-register count: heap dword 0xd1, bits [31:27]
 	 * of the primary PDS DOUTU payload. The captured program used none, so
@@ -1755,6 +1753,7 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
  * relocations build it. */
 static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *out)
 {
+	const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	uint32_t reg = 0, off = 0, w;
 	int ret = sgx_use_base(ctx->ws,
 			       ctx->bo[SGX_CTX_BO_USSE].gpu_va + usse_off,
@@ -1762,21 +1761,16 @@ static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *ou
 
 	if (ret)
 		return ret;
+	/* The word names the program by USE base register and offset:
+	 * [3:0] the CR_USE_CODE_BASE register the kernel handed out, [7:4] the
+	 * offset's bits 18:15 and [18:8] its bits 14:4 - one rotated 19-bit
+	 * byte offset, sixteen-byte granular, inside that register's 512 KiB
+	 * window. The high bits are the iterator, texture and DMA dependency
+	 * flags. All three address fields are recomputed together, because
+	 * they describe one address. */
 	w = SGX_USE_REG_BG;
 	w = (w & ~0x0000000fu) | (reg & 0x0000000fu);
 	w = (w & ~0x000000f0u) | (((off >> 0xf) << 4) & 0x000000f0u);
-	/* Bits 7:4 are the offset's high bits in this encoding, but the frame
-	 * carries 2 there for a program at offset 0x100, where the offset's
-	 * high bits are zero - so the field is something else as well, and
-	 * emit-pixel-shader.md calls it a leftover size. SGX_USE_SIZE_FIELD
-	 * forces it, to find out whether it is what truncates a long program. */
-	{
-		const char *e = getenv("SGX_USE_SIZE_FIELD");
-
-		if (e && *e)
-			w = (w & ~0x000000f0u) |
-			    ((uint32_t)(atoi(e) << 4) & 0x000000f0u);
-	}
 	w = (w & ~0x0007ff00u) | (((off >> 4) << 8) & 0x0007ff00u);
 	*out = w;
 	return 0;
@@ -2244,6 +2238,11 @@ int sgx_flush(struct sgx_context *ctx)
 		 * tiler did not bin load back instead of clearing. */
 		cfg.bg_load = !ctx->clear_on;
 		cfg.ntex = ctx->hwtcl ? 2u : 1u;
+		/* Where the fragment program is, so the relocation names it by
+		 * the right base register and offset rather than by the
+		 * captured 0x100. */
+		cfg.frag_use_off = ctx->fs_use_off;
+		cfg.frag_use_size = ctx->fs_use_size;
 		cfg.sec_pds_dwords = ctx_sec_pds(ctx);
 		if (cfg.sec_pds_dwords) {
 			cfg.sec_pds_off = XPSB_SEC_PDS_OFF;

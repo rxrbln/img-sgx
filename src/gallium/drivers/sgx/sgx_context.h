@@ -195,6 +195,11 @@ struct sgx_context {
 	unsigned range_cap;
 	int range_open;		/* the current record is still taking draws */
 	unsigned fs_uploaded;	/* instructions written to the USSE slot */
+	/* Where the fragment program was put when it did not fit the inline
+	 * slot, and how long it is - what the relocation names it by. Zero
+	 * means it is at the captured offset and the frame's own relocation
+	 * is right as it stands. */
+	uint32_t fs_use_off, fs_use_size;
 	struct sgx_vertex_buffer vb[SGX_MAX_VERTEX_ELEMENTS];
 	unsigned nvb;
 	struct sgx_vertex_element ve[SGX_MAX_VERTEX_ELEMENTS];
