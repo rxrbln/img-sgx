@@ -322,13 +322,27 @@ Four of the five pieces are written and none of them is the hard part:
 4. the second unit given the first's descriptor, so the PDS generator does not
    bake in a half-built one.
 
-With all four, the frame is refused: **"the DPM did not take the heap"**,
-consistently, on a freshly loaded module, while the eleven-dword path beside it
-renders correctly. So two sampled units want a parameter heap this driver is not
-sizing for them - `sgx_dpm_param_bytes()` and the scene cookie both take the
-render size and the primitive count and neither takes the record width or the
-unit count. That is the next thing to look at, and `sgxtri` sizes its own heap
-independently, so its numbers are the ones to compare against.
+With all four, on a **cold-booted** machine, the frame faults:
+
+```
+tiler did not finish (events 0x00000000)
+tiler: MMU fault at 0x40ccc000, requestors: PBE
+```
+
+`0x40ccc000` is inside the scene window and past the scene's end, so what is
+short is the scene rather than the parameter heap. That matters, because the
+first time this was run - on a machine left locked up by an earlier attempt -
+it reported "the DPM did not take the heap" instead, which is the lock-up's
+symptom and not this. Any measurement of this path has to start from a cold
+boot.
+
+`sgx_scene_info()` sizes the scene from the render size alone. Two sampled units
+mean fourteen dwords a vertex rather than eleven and the tiler writes
+proportionally more, so the scene has to grow with the record - and the cookie
+is not one number but a set of offsets, `cookie[7]` through `cookie[11]`, so
+scaling it is not a multiply. That is the next piece, and `sgxtri` computes its
+own, so its cookie for `SGXTRI_NTEX=2` at the same render size is what to hold
+this against.
 
 The fifth piece, the one none of this reaches yet, is the uniform `DOUTD`:
 `0x07040223` spliced into the vertex PDS code with heap dwords `0xea` and `0xeb`
