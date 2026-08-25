@@ -869,16 +869,10 @@ int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
 {
 	if (!ctx)
 		return -EINVAL;
-	/* Twenty-one bits is the immediate field of the mov that carries the
-	 * colour in the clear's USSE program, so the channel stored at <<16 -
-	 * blue, once the byte order is accounted for - only keeps five bits.
-	 * The captured default 0x1a1a26 fits, which is why this went unseen.
-	 * Say so rather than quietly clearing to a different colour. */
-	if (getenv("SGX_DEBUG") && (packed & ~0x1fffffu))
-		fprintf(stderr, "sgx: clear colour %06x does not fit the "
-			"21-bit immediate; storing %06x\n",
-			packed & 0xffffffu, packed & 0x1fffffu);
-	packed &= 0x1fffffu;
+	/* All twenty-four bits are carried now: the immediate is spread over
+	 * three fields of the instruction and xpsb_gen_usse() writes all of
+	 * them, where it used to write only the low twenty-one. */
+	packed &= 0x00ffffffu;
 	if (ctx->clear_color == packed)
 		return 0;
 	ctx->clear_color = packed;

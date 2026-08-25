@@ -1033,14 +1033,18 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 		color ? "given" : "none");
 	if (!(buffers & PIPE_CLEAR_COLOR) || !color)
 		return;
-	/* Blue high, red low. The colour is an immediate in the clear's USSE
-	 * program and the part stores it byte-reversed into an A8R8G8B8
-	 * target, so the channel written at <<16 is the one that lands in
-	 * byte 0 - blue. Built the other way round, a blue clear came out red
-	 * on the panel, which is what this looked like from the outside. */
-	packed = (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
+	/* Red high, blue low - the same order the fragment path packs in.
+	 *
+	 * This was the other way round for a while, on the strength of a blue
+	 * clear looking red on the panel. That observation came through the
+	 * framebuffer blit, which has a channel order of its own; read back
+	 * through glReadPixels, which is defined by GL rather than by how a
+	 * tool happens to interpret the bytes, the reversed order put red and
+	 * blue in each other's channels. Two observers with different
+	 * conventions is what made this take three attempts. */
+	packed = (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
 		 (uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
-		 (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+		 (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
 	sgx_set_clear_enable(&c->ctx, 1);
 	sgx_set_clear_color(&c->ctx, packed);
 	sgx_request_clear(&c->ctx);
@@ -2916,6 +2920,11 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * is torn down - which is every context glamor opens, since it makes
 	 * a desktop GL one first and drops it - jumps through a null pointer. */
 	c->base.sampler_view_release = u_default_sampler_view_release;
+	/* Mesa calls this through the context with no NULL check
+	 * (pipe_resource_release(), u_inlines.h), so leaving it unset is a
+	 * jump to zero the moment a client deletes a buffer - glDeleteBuffers
+	 * segfaulted every time. The default just drops the reference. */
+	c->base.resource_release = u_default_resource_release;
 	c->base.create_sampler_state = sgx_pipe_create_sampler_state;
 	c->base.bind_sampler_states = sgx_pipe_bind_sampler_states;
 	c->base.delete_sampler_state = sgx_pipe_delete_state;

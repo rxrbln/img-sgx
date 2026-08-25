@@ -858,20 +858,22 @@ unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 		uint32_t *w = u + slots[k].off / 4;
 		uint64_t i0 = slots[k].insn[0];
 
-		/* The clear colour is an immediate inside this instruction, so
-		 * how wide the field is bounds what a clear can express. The
-		 * captured default is 0x1a1a26, whose top byte is 0x1a - small
-		 * enough that a 21-bit field carried it, which is why the
-		 * truncation went unnoticed: any clear whose top channel goes
-		 * over 0x1f came out quantised to five bits.
-		 * XPSB_CLEAR_MASK re-runs that on hardware. */
+		/* The clear colour is a full 32-bit immediate inside this
+		 * instruction, and it is spread across three fields: bits
+		 * 20:0 in the low word, 25:21 at w1[8:4] and 31:26 at
+		 * w1[17:12]. Only the first was ever written, so the top three
+		 * bits of the channel that lands at <<16 were dropped - a
+		 * clear of 0xff there stored as 0x1f. The captured default
+		 * 0x1a1a26 hid it, its top byte being under 0x20, and the
+		 * instruction's own high fields already carry the 0xff alpha,
+		 * which is what identified them. */
 		if (slots[k].off == 0x0040) {
-			uint32_t mask = 0x1fffffu;
-			const char *e = getenv("XPSB_CLEAR_MASK");
+			uint32_t imm = 0xff000000u | (clear & 0x00ffffffu);
+			uint32_t w1 = (uint32_t)(i0 >> 32) & ~0x0003f1f0u;
 
-			if (e && *e)
-				mask = (uint32_t)strtoul(e, NULL, 0);
-			i0 |= clear & mask;
+			w1 |= ((imm >> 21) & 0x1fu) << 4;
+			w1 |= ((imm >> 26) & 0x3fu) << 12;
+			i0 = ((uint64_t)w1 << 32) | (imm & 0x001fffffu);
 		}
 		w[0] = (uint32_t)i0;
 		w[1] = (uint32_t)(i0 >> 32);
