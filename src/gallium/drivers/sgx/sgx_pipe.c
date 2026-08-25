@@ -1308,6 +1308,7 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
 	(void)flags;
+	c->draws_seen = 0;
 	if (c->ctx.draws) {
 		int ret = sgx_flush(&c->ctx);
 
@@ -2123,7 +2124,10 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	 * else changing between them, so that the record count is the only
 	 * variable. It is the reproducer for the multi-record failure recorded
 	 * in driver/mesa/README.md, on either transform path. */
-	if (c->split_every && ++c->draws_seen % c->split_every == 0)
+	/* The counter restarts with each frame, so the split lands on the same
+	 * draw every time and the position is a variable rather than something
+	 * that walks. */
+	if (c->split_every && ++c->draws_seen == c->split_every)
 		sgx_next_draw_record(&c->ctx);
 
 	/* The part runs the vertex program when it can. What it cannot do -

@@ -346,10 +346,22 @@ group entirely.
   That kills the model these notes were building towards, which is worth
   saying plainly: "a multi-record frame leaks parameter pages" was inference
   from the shape of the failure - clean twice, then not - and the registers do
-  not support it. What is true is only the shape itself, and the cause is still
-  open. The two facts to reconcile are that the failure is reproducible at the
-  third frame whether the split falls in frame 1 or frame 3, and that no DPM
-  counter moves. The knob stays in the tree behind `sgx_dpm_watch`.
+  not support it.
+
+  Two further things the measurements settle. The failure rate looked like
+  every other frame; it is not a second pattern, it is the recovery -
+  "recovering the core after a tiler that did not finish" sits between the
+  failures, and a recovered frame renders. And it does not depend on where the
+  record boundary falls: `SGX_SPLIT_EVERY` now restarts its count with each
+  frame, so the split lands on the same draw every time, and splitting after
+  draw 2, 4, 8, 16, 31, 46, 64 or 88 of every frame all fail the same way.
+
+  So the shape is exactly this, and nothing more: **a frame with two draw
+  records renders correctly twice, and the third fails, wherever the boundary
+  is put and with no DPM counter moving.** One record runs for a hundred and
+  fifty frames. Something has room for two and not three, it is not the DPM's
+  page accounting, and that is where the next attempt starts. The knobs are in
+  the tree behind `sgx_dpm_watch` and `SGX_SPLIT_EVERY`.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
