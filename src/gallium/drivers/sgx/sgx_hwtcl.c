@@ -83,13 +83,9 @@ uint32_t sgx_hwtcl_vpds_copy(uint32_t *heap, uint64_t heap_va, uint64_t use_va,
 
 	memcpy(dst, heap + SGX_HWTCL_VPDS_DATA_OFF / 4,
 	       SGX_HWTCL_VPDS_COPY_DW * 4);
-	/* ds0[4] is the DOUTU's first word: data dword 4 of the copy.
-	 * SGX_VTX_COPY_SAME leaves it alone, so the copy runs the very same
-	 * program as the original - which separates "copying the program is
-	 * wrong" from "aiming it somewhere else is wrong". */
-	if (!getenv("SGX_VTX_COPY_SAME"))
-		dst[4] = (dst[4] & ~0x0007ff00u) |
-			 (uint32_t)(((exe >> 4) << 8) & 0x0007ff00u);
+	/* ds0[4] is the DOUTU's first word: data dword 4 of the copy. */
+	dst[4] = (dst[4] & ~0x0007ff00u) |
+		 (uint32_t)(((exe >> 4) << 8) & 0x0007ff00u);
 	return (uint32_t)(((heap_va + off) >> 4) & 0x0fffffffu);
 }
 

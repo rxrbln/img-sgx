@@ -1870,6 +1870,21 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	if (c->vs_const_n > (sgx_hwtcl_limm_uniforms() ?
 			     SGX_HWTCL_MAX_UNI_LIMM : SGX_HWTCL_MAX_UNI))
 		return 0;
+	/* A frame is built for one record width, so it is all hardware or all
+	 * draw module - a draw that falls back into a frame the part shaped
+	 * writes eleven-float records where fourteen are read. A caller that
+	 * changes its uniforms between draws therefore turns the hardware
+	 * path off for good, and the draw module takes every draw from here.
+	 * What would lift that is a record per uniform set, and a frame with
+	 * more than one draw record does not survive on this path yet - see
+	 * driver/mesa/. */
+	if (sgx_vs_constants_changed(&c->ctx)) {
+		sgx_dbg("hwtcl: the uniforms changed inside a frame; the draw "
+			"module takes it from here\n");
+		c->hwtcl = 0;
+		sgx_set_hwtcl(&c->ctx, 0);
+		return 0;
+	}
 	/* One vertex program per frame means one set of uniform values, and a
 	 * frame cannot mix records the part transformed with records the draw
 	 * module did - they are not the same width. So a caller that changes
@@ -1877,13 +1892,7 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	 * the draw module takes every draw from here, including this one.
 	 * Giving each record its own copy of the program is what would lift
 	 * this; see driver/mesa/ for why a copy does not run yet. */
-	if (sgx_vs_constants_changed(&c->ctx)) {
-		sgx_dbg("hwtcl: the uniforms changed inside a frame, so the "
-			"draw module takes it from here\n");
-		((struct sgx_pipe_context *)c)->hwtcl = 0;
-		sgx_set_hwtcl(&((struct sgx_pipe_context *)c)->ctx, 0);
-		return 0;
-	}
+
 	for (i = 0; i < c->velems->n; i++) {
 		const struct pipe_vertex_element *e = &c->velems->el[i];
 
@@ -2019,6 +2028,11 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 		sgx_set_vs_fixed(&c->ctx, 1);
 		sgx_set_vs_constants(&c->ctx, r, 16);
 	}
+	/* A draw whose uniforms differ from the open record's opens its own:
+	 * a record names the copy of the program those values were compiled
+	 * into. */
+
+
 	ret = sgx_set_vertex_buffers(&c->ctx, &sv, 1);
 	if (!ret)
 		ret = sgx_set_vertex_elements(&c->ctx, se,
@@ -2115,9 +2129,17 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		sgx_dbg("draw_vbo: the hardware path returned %d\n", ret);
 		return;
 	}
-	if (c->hwtcl)
-		sgx_dbg("draw_vbo: mode %u falls back to the draw module\n",
-			info->mode);
+	/* A frame is built for one vertex record width, so it is all hardware
+	 * or all draw module: a draw that falls back into a frame the part
+	 * shaped writes eleven-float records where fourteen are read, and what
+	 * comes out is neither path's picture. So the first draw that cannot
+	 * go to the part takes the whole context back to the draw module. */
+	if (c->hwtcl) {
+		sgx_dbg("draw_vbo: mode %u cannot go to the part, so the draw "
+			"module takes the context from here\n", info->mode);
+		c->hwtcl = 0;
+		sgx_set_hwtcl(&c->ctx, 0);
+	}
 	draw_vbo(c->draw, info, drawid_offset, indirect, draws, num_draws, 0);
 	draw_flush(c->draw);
 }

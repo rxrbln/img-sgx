@@ -1282,7 +1282,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	uint32_t idx_base;
 	unsigned k;
 
-	if (!v || ctx->nrange < 2)
+	/* One record still needs writing when it is bound to a copy of the
+	 * vertex PDS program rather than to the frame's own. */
+	if (!v || !ctx->nrange)
+		return 0;
+	if (ctx->nrange < 2 && !(ctx->hwtcl && ctx->vs && ctx->vs->nlimm))
 		return 0;		/* the frame already holds the one */
 	if ((ctx_ta_prefix(ctx) + (at + ctx->nrange + 1) * XPSB_DRAW_STRIDE) * 4 >
 	    XPSB_VTX_OFF)
@@ -1299,6 +1303,21 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		memcpy(r, tmpl, sizeof tmpl);
 		r[2] = XPSB_DRAW_CMD_TAG | ctx->range[k].count;
 		r[3] = idx_base + ctx->range[k].first * 2u;
+
+		/* SGX_VTX_COPY0 binds every record, the first included, to a
+		 * copy of the vertex PDS program rather than to the frame's
+		 * own. On a frame with one record that is the narrowest test
+		 * of whether a copy runs at all. */
+		if (ctx->hwtcl && ctx->vs && ctx->vs->nlimm) {
+			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+			if (!heap)
+				return -EINVAL;
+			r[5] = sgx_hwtcl_vpds_copy(heap,
+						   sgx_ctx_va[SGX_CTX_BO_HEAP],
+						   sgx_ctx_va[SGX_CTX_BO_USSE],
+						   ctx->range[k].uni);
+		}
 
 		/* A record after the first gets a copy of the state block, so
 		 * that what it says about itself is its own. The block is
@@ -1417,26 +1436,30 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 		if (ctx->vs->nlimm) {
 			unsigned k, nset = ctx->nuni_set ? ctx->nuni_set : 1;
 
-			/* One program, so one set of values. A frame whose
-			 * draws wanted several is refused rather than drawn
-			 * with the last one everywhere: giving each record
-			 * its own copy of the program needs a copy of the
-			 * vertex PDS program to point at it, and a copy of
-			 * that program does not run - see driver/mesa/. */
-			if (nset > 1)
-				return -ENOTSUP;
-			ret = sgx_hwtcl_patch_uniforms(use,
-						       sgx_hwtcl_prog_off(0),
-						       ctx->vs->limm,
-						       ctx->vs->nlimm,
-						       ctx->nuni_set ?
-						       ctx->uni_set[0] :
-						       ctx->vs_const,
-						       ctx->nuni_set ?
-						       ctx->uni_set_dwords[0] :
-						       ctx->vs_const_dwords);
-			if (ret)
-				return ret;
+			/* One copy of the program per uniform set the frame
+			 * asked for, each with those values compiled in, and
+			 * each record bound to its own through a copy of the
+			 * vertex PDS program. */
+			for (k = 0; k < nset; k++) {
+				unsigned off = sgx_hwtcl_prog_off(k);
+				const float *v = ctx->nuni_set ?
+						 ctx->uni_set[k] : ctx->vs_const;
+				unsigned n = ctx->nuni_set ?
+					     ctx->uni_set_dwords[k] :
+					     ctx->vs_const_dwords;
+
+				ret = sgx_hwtcl_set_program_at(
+					use, ctx->bo[SGX_CTX_BO_USSE].size,
+					off, ctx->vs->code, ctx->vs->ninsns);
+				if (ret)
+					return ret;
+				ret = sgx_hwtcl_patch_uniforms(use, off,
+							       ctx->vs->limm,
+							       ctx->vs->nlimm,
+							       v, n);
+				if (ret)
+					return ret;
+			}
 		}
 	} else {
 		sgx_hwtcl_default_program(use);

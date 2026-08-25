@@ -236,23 +236,37 @@ group entirely.
   nothing found so far raises it.
 - **At most two vertex attributes**, because the viewport rides in record
   dwords 8..13.
-- **One set of uniform values per frame.** A frame carries one vertex program,
-  so it carries one set of values, and a frame cannot mix records the part
-  transformed with records the draw module did - they are not the same width.
-  A caller that changes its uniforms between draws therefore turns the hardware
-  path off for the rest of the context and the draw module takes every draw.
-  `sgx-egl-gears` does exactly that, once per gear.
+- **A frame is all hardware or all draw module.** Its vertex record width is
+  built in, so a draw that falls back into a frame the part shaped writes
+  eleven-float records where fourteen are read, and what comes out is neither
+  path's picture. The first draw that cannot go to the part therefore takes the
+  whole context back to the draw module. That is what makes the fallbacks safe
+  rather than merely present, and it is worth stating because getting it wrong
+  is silent: `sgx-egl-blend` rendered a wrong picture with no error anywhere
+  until the rule was put in.
+- **One set of uniform values per frame**, for the same reason: a frame carries
+  one vertex program, so it carries one set of values. A caller that changes
+  its uniforms between draws turns the hardware path off for the rest of the
+  context. `sgx-egl-gears` does exactly that, once per gear.
 
   What would lift it is a copy of the vertex program per record, each with its
   own values, bound through that record's own copy of the vertex PDS program -
-  draw-record word 5 is per record, so the binding is there. Built and measured:
-  **a copy of that PDS program does not run.** A verbatim copy at a free heap
-  address, with its DOUTU left pointing at the original program, leaves the
-  tiler unfinished exactly as a retargeted one does, and extending the copy to
-  take in the bare HALT that follows every program in the template does not
-  change it. So what a PDS program needs beyond its own dwords to be runnable
-  somewhere else is not yet known, and that is the one thing between this and a
-  matrix per object.
+  draw-record word 5 is per record, so the binding is there. Both halves were
+  built and measured, and the result is narrower than it first looked:
+
+  **The copy works.** A frame whose single record is bound to a copy of the
+  vertex PDS program at a free heap address, its DOUTU retargeted to a copy of
+  the vertex program, renders identically to one bound to the frame's own. So
+  copying a PDS program, moving its execution address, and binding a record to
+  it are all sound.
+
+  **What does not work is a hardware-transform frame with more than one draw
+  record.** With the records split so each uniform set gets its own,
+  `sgx-egl-gears` leaves the tiler unfinished - and it does so with the copies
+  disabled, with a single program, and with every record bound to the frame's
+  own PDS program. One record and it runs; several and it does not. That is the
+  one thing between this and a matrix per object, and it is a smaller question
+  than the one it replaced: the copy machinery is already proven.
 
   Compiled and measured all the same: with its uniforms in the code
   `sgx-egl-gears` compiles to 113 USSE instructions and runs its vertex shader
