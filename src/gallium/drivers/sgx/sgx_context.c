@@ -1658,6 +1658,27 @@ int sgx_flush(struct sgx_context *ctx)
 	}
 
 	ret = ctx_emit_draw_records(ctx);
+	if (!ret && getenv("SGX_DUMP_STATE") && ctx->nrange > 1) {
+		const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+		const uint32_t *a = heap + SGX_STATE_WINDOW_OFF / 4;
+		const uint32_t *b = heap + (SGX_STATE_COPY_OFF +
+					    SGX_STATE_WINDOW) / 4;
+		unsigned w, n = SGX_STATE_WINDOW / 4, diff = 0;
+
+		/* The records point at the right addresses; this is whether
+		 * what is at them is right. Record 1's window against the
+		 * frame's own, dword for dword. */
+		for (w = 0; w < n; w++)
+			if (a[w] != b[w]) {
+				if (diff < 12)
+					fprintf(stderr,
+						"sgx: state[%03x] %08x -> %08x\n",
+						w * 4, a[w], b[w]);
+				diff++;
+			}
+		fprintf(stderr, "sgx: state window: %u of %u dwords differ\n",
+			diff, n);
+	}
 	if (!ret && getenv("SGX_DUMP_RECORDS")) {
 		const uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 		unsigned r, w;

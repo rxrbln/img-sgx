@@ -490,11 +490,25 @@ two   rec 2: 42001456 0c02a204 814000cc 40300000 00000000 0200103a 06000303
   frame's own. Both name the same vertex PDS program at `0x0200103a`, both
   carry the same kind word, and the terminator moved down one slot intact.
 
-  So the records are as they should be, the state they point at is where it
-  should be, and every dword this driver writes into the parameter stream is
-  accounted for. The third frame failing where the first two do not is not
-  explained by anything visible from here, and there is nothing left to find
-  by reading.
+  So the records are as they should be. `SGX_DUMP_STATE=1` then checks what
+  they point at, dword for dword, the copy against the frame's own:
+
+  | | dwords differing | which |
+  | --- | --- | --- |
+  | `sgx-egl-blend`, two records, renders | 3 | ISP word, PDS_PRI, block pointer |
+  | `sgx-egl-gears`, two records, stalls | 2 | PDS_PRI, block pointer |
+
+  The failing case differs in *fewer* dwords than the working one, and
+  correctly so: blend's records carry different depth state and gears' share
+  it. Both repoints decode: PDS_PRI `0x0c001034` to `0x0c015008` is heap
+  `+0x340` to `+0x140080`, that record's own copy of the primary PDS program,
+  with the same twelve-dword data size in `[31:24]`.
+
+  So the third frame failing where the first two do not is not explained by
+  anything visible from here. Registers, DPM page table, scene contents, draw
+  records and the state blocks they point at have all been read, and every one
+  of them is either correct or identical between the frame that renders and the
+  frame that stalls. There is nothing left to find by reading from this side.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
