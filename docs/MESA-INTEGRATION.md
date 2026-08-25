@@ -285,12 +285,18 @@ group entirely.
   out on real geometry. It is not the parameter heap either - `SGX_MAX_PRIMS`
   at 4096, 8192 and 16384 changes nothing.
 
-  It is also not multi-record in general. `sgx-egl-blend` renders correctly
-  with its records forced apart one draw at a time, textured, blended and
-  unblended alike - two and three records, byte-identical every time. So the
-  shared path handles several records; it is `sgx-egl-gears` that it will not
-  handle, and gears differs in being untextured, unblended, depth-tested and
-  about a hundred times the geometry.
+  It is also not `sgx-egl-gears` in particular, which is what it looked like
+  for a while. `sgx-egl-blend` renders correctly with its records forced apart
+  one draw at a time, textured, blended and unblended alike, and it does so
+  twelve runs in a row - but every one of those runs is a fresh process, and
+  the DPM's state is per *file*: `sgx_ta_mem_load()` runs once, behind
+  `sf->dpm_loaded`. Blend never renders a second frame through one file, so it
+  cannot show a leak that is per frame. Gears renders a hundred and fifty.
+
+  So the statement is simpler than it first looked: **any frame with more than
+  one draw record leaks DPM pages, and the third such frame in a file fails.**
+  Nothing about the geometry, the textures or the transform path enters into
+  it.
 
   And it is not parameter memory, which is the obvious suspect because each
   record is a primitive block the DPM allocates for. The driver's own
