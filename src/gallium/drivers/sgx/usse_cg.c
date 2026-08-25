@@ -1351,7 +1351,19 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			static const struct { unsigned bm, s1, s2; } pk[2] = {
 				{ 0x6, 1, 0 }, { 0x9, 2, 3 }
 			};
+			static const uint16_t reset[4] = {
+				MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+			};
 			unsigned k;
+
+			/* The pair below is emitted straight, so it runs under
+			 * whatever the last vector instruction left in the
+			 * MOE. A source swizzle there is applied to the pack's
+			 * own operands: with the colour's yxyy still in force
+			 * the second pack read one register past the one it
+			 * was given, and the pixel came out white or black
+			 * rather than the colour. */
+			set_moe(c, reset);
 
 			/* The pair packs into a register, and one move puts it
 			 * in the pixel.
