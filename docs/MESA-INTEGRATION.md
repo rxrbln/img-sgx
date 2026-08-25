@@ -270,6 +270,45 @@ caller's raw attributes rather than the draw module's transformed ones, and
 append the viewport to the program. `sgx_context` had the vertex fetch for
 exactly that before the draw module was wired in front of it.
 
+### The viewport, computed on the part
+
+Done, and byte-identical to softpipe. The vertex program
+
+```
+mov.repeat11 o0, pa0        everything through
+fmad o0, pa0, pa4, pa6      x * sx + tx
+fmad o1, pa1, pa5, pa7      y * sy + ty
+emitvtx.end.freep
+```
+
+with the viewport's scale and translate carried in the record's four colour
+floats and the draw module given an identity viewport, renders a textured quad
+that matches softpipe exactly. The part does the transform; nothing on the CPU
+touches the coordinates.
+
+Two things had to be right, and both cost a while:
+
+- **The frame's vertex program is `mov.repeat11 o0, pa0`, not `repeat8`.** The
+  slot table in `xpsb_frame.c` says so - `0x28a1a001a0000000` at `0x0140` - and
+  eleven is the record's float count. Every earlier experiment here used
+  `repeat8`, taken from `work/tcl-capture`'s software-path listing, which is a
+  *different frame's* program. That is why the texture coordinate kept
+  disappearing: eight registers copied out of eleven, and the coordinate is the
+  last three.
+- **The record's dword count less one is bits [47:44] of the *first*
+  instruction**, which `xpsb_frame.h` states outright. So the counting move has
+  to come first and the arithmetic after it, overwriting what it copied. A
+  program that opens with the `fmad` declares two dwords and loses everything
+  past them.
+
+What is not solved is where to put the viewport for a shader that uses its
+colour. Growing the record to fifteen floats - the stride and DMA-count dwords
+at `0x3a4` and `0x3c0`, plus state group 10's output count in bits [28:24] -
+draws 1970 pixels of 16384, so something else is sized by that record and has
+not been found. For a compiled vertex shader the constants belong in the
+secondary attribute bank anyway, which is the vertex PDS's constants DMA, so
+that is the thing to build rather than a bigger record.
+
 ### The vertex task, mapped
 
 The vertex program's data segment is based at the vertex-fetch descriptor,
