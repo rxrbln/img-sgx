@@ -56,6 +56,65 @@ static const uint32_t hwtcl_vp[] = {
  * described as several lines. This is the divisor search the stock driver
  * runs at psb_dri.so:0x381c5: the largest burst below sixteen that divides
  * the transfer. */
+int sgx_hwtcl_limm_uniforms(void)
+{
+	const char *e = getenv("SGX_VTX_LIMM");
+
+	return e && *e && *e != '0';
+}
+
+/* LIMM splits its 32 bits across word0[20:0], word1[8:4] and word1[17:12] -
+ * usse_isa.c's encoder - so patching one is three fields, not a store. */
+unsigned sgx_hwtcl_prog_off(unsigned slot)
+{
+	return SGX_HWTCL_USSE_OFF + slot * SGX_HWTCL_PROG_STRIDE;
+}
+
+/* The DOUTU's first word is dep | (2 << 4) | ((exe >> 4) << 8) | low, and the
+ * kernel writes the execution address into bits [18:8] through the relocation
+ * whose mask is 0x0007ff00. Recomputing that one field is all a copy needs. */
+uint32_t sgx_hwtcl_vpds_copy(uint32_t *heap, uint64_t heap_va, uint64_t use_va,
+			     unsigned slot)
+{
+	uint32_t off = SGX_HWTCL_VPDS_COPY_OFF +
+		       slot * SGX_HWTCL_VPDS_COPY_STRIDE;
+	uint32_t *dst = heap + off / 4;
+	uint64_t exe = use_va + sgx_hwtcl_prog_off(slot);
+
+	memcpy(dst, heap + SGX_HWTCL_VPDS_DATA_OFF / 4,
+	       SGX_HWTCL_VPDS_COPY_DW * 4);
+	/* ds0[4] is the DOUTU's first word: data dword 4 of the copy.
+	 * SGX_VTX_COPY_SAME leaves it alone, so the copy runs the very same
+	 * program as the original - which separates "copying the program is
+	 * wrong" from "aiming it somewhere else is wrong". */
+	if (!getenv("SGX_VTX_COPY_SAME"))
+		dst[4] = (dst[4] & ~0x0007ff00u) |
+			 (uint32_t)(((exe >> 4) << 8) & 0x0007ff00u);
+	return (uint32_t)(((heap_va + off) >> 4) & 0x0fffffffu);
+}
+
+int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
+			     const struct uir_limm_ref *limm,
+			     unsigned nlimm, const float *v, unsigned n)
+{
+	unsigned k;
+
+	if (!use || (nlimm && !limm))
+		return -EINVAL;
+	for (k = 0; k < nlimm; k++) {
+		uint32_t *w = use + off / 4 + limm[k].insn * 2;
+		uint32_t bits = 0;
+
+		if (limm[k].dword < n)
+			memcpy(&bits, &v[limm[k].dword], 4);
+		w[0] = (w[0] & ~0x001fffffu) | (bits & 0x001fffffu);
+		w[1] = (w[1] & ~0x0003f1f0u) |
+		       (((bits >> 21) & 0x1fu) << 4) |
+		       (((bits >> 26) & 0x3fu) << 12);
+	}
+	return 0;
+}
+
 int sgx_hwtcl_sa_uniforms(void)
 {
 	const char *e = getenv("SGX_VTX_SA");
@@ -107,10 +166,12 @@ int sgx_hwtcl_install(uint32_t *heap, uint32_t *use, uint64_t heap_va,
 		return -EINVAL;
 
 	memcpy(use + SGX_HWTCL_USSE_OFF / 4, hwtcl_vp, sizeof hwtcl_vp);
-	/* With the uniforms in the secondary bank this program carries no
-	 * uniform DMA at all - the input-const-state program does it - and
-	 * issuing one here would wait on a transfer never set up. */
-	if (sgx_hwtcl_sa_uniforms())
+	/* No uniform DMA when the values do not come from memory: with them
+	 * compiled into the program there is nothing to fetch, and issuing a
+	 * transfer whose source was never written hangs the task. The code
+	 * then stays four dwords, which is what the per-record copies expect.
+	 */
+	if (sgx_hwtcl_sa_uniforms() || sgx_hwtcl_limm_uniforms())
 		return 0;
 	heap[VPDS_SRC_DW] = (uint32_t)(heap_va + SGX_HWTCL_MAT_OFF);
 	heap[VPDS_CTL_DW] = ctl;
@@ -133,19 +194,26 @@ void sgx_hwtcl_default_program(uint32_t *use)
 int sgx_hwtcl_set_program(uint32_t *use, uint64_t use_size,
 			  const uint64_t *code, unsigned ninsns)
 {
+	return sgx_hwtcl_set_program_at(use, use_size, SGX_HWTCL_USSE_OFF,
+					code, ninsns);
+}
+
+int sgx_hwtcl_set_program_at(uint32_t *use, uint64_t use_size, unsigned off,
+			     const uint64_t *code, unsigned ninsns)
+{
 	unsigned i;
 
 	if (!use || !code || !ninsns)
 		return -EINVAL;
 	/* The hole runs to the end of the object; a program past it would
 	 * overwrite whatever the frame keeps there. */
-	if ((uint64_t)SGX_HWTCL_USSE_OFF + (uint64_t)ninsns * 8 > use_size)
+	if ((uint64_t)off + (uint64_t)ninsns * 8 > use_size)
 		return -ENOSPC;
+	if (ninsns * 8 > SGX_HWTCL_PROG_STRIDE)
+		return -ENOSPC;		/* it would run into the next copy */
 	for (i = 0; i < ninsns; i++) {
-		use[SGX_HWTCL_USSE_OFF / 4 + i * 2] =
-			(uint32_t)(code[i] & 0xffffffffu);
-		use[SGX_HWTCL_USSE_OFF / 4 + i * 2 + 1] =
-			(uint32_t)(code[i] >> 32);
+		use[off / 4 + i * 2] = (uint32_t)(code[i] & 0xffffffffu);
+		use[off / 4 + i * 2 + 1] = (uint32_t)(code[i] >> 32);
 	}
 	return 0;
 }

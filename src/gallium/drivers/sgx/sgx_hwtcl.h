@@ -9,6 +9,8 @@
 
 #include <stdint.h>
 
+#include "usse_ir.h"
+
 /* Where the vertex program and its uniforms live. Both are holes in the
  * captured heap and USSE templates that no relocation touches, which is why
  * they can be written after generation. Same values as
@@ -64,6 +66,10 @@ void sgx_hwtcl_set_matrix(uint32_t *heap, const float *m, unsigned n);
 int sgx_hwtcl_set_program(uint32_t *use, uint64_t use_size,
 			  const uint64_t *code, unsigned ninsns);
 
+/* The same at a chosen offset, for the per-record copies. */
+int sgx_hwtcl_set_program_at(uint32_t *use, uint64_t use_size, unsigned off,
+			     const uint64_t *code, unsigned ninsns);
+
 /* How many temporaries the vertex task may use. */
 int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n);
 
@@ -71,6 +77,55 @@ int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n);
  * is what lifts the eighteen-dword ceiling the primary bank imposes.
  * SGX_VTX_SA turns it on. */
 int sgx_hwtcl_sa_uniforms(void);
+
+/* Uniforms materialised as LIMM immediates in the vertex program instead of
+ * read from an attribute bank. The primary bank is 32 registers with the
+ * vertex record in front of it, which caps a program at eighteen uniform
+ * dwords, and the secondary bank is not reachable on this stage - an
+ * immediate needs no register at all. The driver rewrites the program every
+ * flush anyway, so the values are patched in rather than recompiled.
+ * SGX_VTX_LIMM. */
+int sgx_hwtcl_limm_uniforms(void);
+
+/* How many uniform dwords a program can carry in its code. */
+#define SGX_HWTCL_MAX_UNI_LIMM	UIR_MAX_LIMM
+
+/* Distinct uniform sets one frame may hold. A draw whose uniforms differ from
+ * the open record's starts a new record, and each record's vertex program is
+ * its own copy with its own values compiled in - which is what lets a frame
+ * carry several, as a scene with a matrix per object does. */
+#define SGX_HWTCL_MAX_UNI_SETS	16u
+
+/* Bytes between the per-record vertex program copies in the USSE object, and
+ * where they start. The first copy is the program itself. */
+#define SGX_HWTCL_PROG_STRIDE	0x400u
+
+/* Where the per-record vertex PDS program copies go. Each is the frame's own
+ * program - twelve data dwords at heap +0x3a0 and its code - copied verbatim
+ * so its vertex fetch stays intact, with only the DOUTU's execution address
+ * moved to that record's program copy. */
+/* The frame's own vertex PDS program: data segment and its dword count. */
+#define SGX_HWTCL_VPDS_DATA_OFF	0x03a0u
+#define SGX_HWTCL_VPDS_COPY_OFF	0x0600u
+/* Twenty, not sixteen: every PDS program in the heap template is followed by
+ * a bare HALT four dwords past its code - heap 0xf4 is the vertex program and
+ * 0xf8 the HALT behind it - and a copy that stops before it does not run. So
+ * a copy is the twelve data dwords, the four code dwords and that HALT. */
+#define SGX_HWTCL_VPDS_COPY_DW	20u
+#define SGX_HWTCL_VPDS_COPY_STRIDE	(32u * 4u)
+
+/* Copy the vertex PDS program for record `slot`, aiming its DOUTU at that
+ * record's program copy, and return the draw-record word 5 that binds it. */
+uint32_t sgx_hwtcl_vpds_copy(uint32_t *heap, uint64_t heap_va,
+			     uint64_t use_va, unsigned slot);
+
+/* Where record `slot`'s vertex program copy sits in the USSE object. */
+unsigned sgx_hwtcl_prog_off(unsigned slot);
+
+/* Patch the materialised uniforms of a program already written to the USSE. */
+int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
+			     const struct uir_limm_ref *limm,
+			     unsigned nlimm, const float *v, unsigned n);
 int sgx_hwtcl_ta_record(void);
 
 /* The parameter stream is a sequence of self-describing records and word 1's

@@ -684,11 +684,47 @@ int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n)
 {
 	if (!ctx || !v || !n)
 		return -EINVAL;
-	if (n > SGX_HWTCL_MAX_UNI)
+	if (n > SGX_HWTCL_MAX_UNI_LIMM)
+		return -EINVAL;
+	if (!sgx_hwtcl_limm_uniforms() && n > SGX_HWTCL_MAX_UNI)
 		return -EINVAL;
 	memcpy(ctx->vs_const, v, n * sizeof *v);
 	ctx->vs_const_dwords = n;
 	return 0;
+}
+
+/* The set index for what is bound now, adding it if the frame has not seen it.
+ * Returns SGX_HWTCL_MAX_UNI_SETS when the frame is full of them. */
+static unsigned ctx_uni_set(struct sgx_context *ctx)
+{
+	unsigned i;
+
+	for (i = 0; i < ctx->nuni_set; i++)
+		if (ctx->uni_set_dwords[i] == ctx->vs_const_dwords &&
+		    !memcmp(ctx->uni_set[i], ctx->vs_const,
+			    ctx->vs_const_dwords * sizeof ctx->vs_const[0]))
+			return i;
+	if (ctx->nuni_set >= SGX_HWTCL_MAX_UNI_SETS)
+		return SGX_HWTCL_MAX_UNI_SETS;
+	memcpy(ctx->uni_set[ctx->nuni_set], ctx->vs_const,
+	       ctx->vs_const_dwords * sizeof ctx->vs_const[0]);
+	ctx->uni_set_dwords[ctx->nuni_set] = ctx->vs_const_dwords;
+	return ctx->nuni_set++;
+}
+
+/* Whether a draw with the uniforms bound now can join the open record. */
+int sgx_vs_constants_changed(const struct sgx_context *ctx)
+{
+	unsigned k;
+
+	if (!ctx || !ctx->hwtcl || !ctx->nrange)
+		return 0;
+	k = ctx->range[ctx->nrange - 1].uni;
+	if (k >= ctx->nuni_set)
+		return 1;
+	return ctx->uni_set_dwords[k] != ctx->vs_const_dwords ||
+	       memcmp(ctx->uni_set[k], ctx->vs_const,
+		      ctx->vs_const_dwords * sizeof ctx->vs_const[0]) != 0;
 }
 
 int sgx_set_vs_matrix(struct sgx_context *ctx, const float *m)
@@ -804,9 +840,14 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * their state share a primitive block. */
 	if (ctx->range_open && ctx->nrange)
 		ctx->range[ctx->nrange - 1].count += count;
+	else if (ctx->nrange >= SGX_MAX_DRAWS)
+		ctx->range_dropped++;
 	else if (ctx->nrange < SGX_MAX_DRAWS) {
 		ctx->range[ctx->nrange].first = base;
 		ctx->range[ctx->nrange].count = count;
+		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
+		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS)
+			return -ENOSPC;
 		/* The state as it is now: a record carries its own, so what
 		 * matters is what was bound when the group opened. */
 		ctx->range[ctx->nrange].isp = ctx->isp_word0 |
@@ -859,6 +900,16 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	}
 	ctx->draws++;
 	return 0;
+}
+
+unsigned sgx_context_ranges(const struct sgx_context *ctx)
+{
+	return ctx ? ctx->nrange : 0;
+}
+
+unsigned sgx_context_dropped(const struct sgx_context *ctx)
+{
+	return ctx ? ctx->range_dropped : 0;
 }
 
 /* Copy each bound program's literal pool into the heap object, at the offset
@@ -1360,12 +1411,41 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 		ret = sgx_hwtcl_set_temps(heap, ctx->vs->ntemps);
 		if (ret)
 			return ret;
+		/* One copy of the program per uniform set the frame asked
+		 * for, each with those values compiled into it. The records
+		 * are pointed at their own copy in ctx_emit_draw_records(). */
+		if (ctx->vs->nlimm) {
+			unsigned k, nset = ctx->nuni_set ? ctx->nuni_set : 1;
+
+			/* One program, so one set of values. A frame whose
+			 * draws wanted several is refused rather than drawn
+			 * with the last one everywhere: giving each record
+			 * its own copy of the program needs a copy of the
+			 * vertex PDS program to point at it, and a copy of
+			 * that program does not run - see driver/mesa/. */
+			if (nset > 1)
+				return -ENOTSUP;
+			ret = sgx_hwtcl_patch_uniforms(use,
+						       sgx_hwtcl_prog_off(0),
+						       ctx->vs->limm,
+						       ctx->vs->nlimm,
+						       ctx->nuni_set ?
+						       ctx->uni_set[0] :
+						       ctx->vs_const,
+						       ctx->nuni_set ?
+						       ctx->uni_set_dwords[0] :
+						       ctx->vs_const_dwords);
+			if (ret)
+				return ret;
+		}
 	} else {
 		sgx_hwtcl_default_program(use);
 		sgx_hwtcl_set_temps(heap, 0);
 	}
 	if (!ctx->vs_const_dwords)
 		return -EINVAL;
+	if (sgx_hwtcl_limm_uniforms())
+		return 0;		/* the values are in the code */
 	return sgx_hwtcl_set_uniforms(heap, sgx_ctx_va[SGX_CTX_BO_HEAP],
 				      ctx->vs_const, ctx->vs_const_dwords);
 }
@@ -1563,6 +1643,8 @@ int sgx_flush(struct sgx_context *ctx)
 	ctx->last_fence = fence;
 	ctx->draws = 0;
 	ctx->nrange = 0;
+	ctx->nuni_set = 0;
+	ctx->range_dropped = 0;
 	ctx->range_open = 0;
 	ctx->vtx_uploaded = 0;	/* the next frame starts its own vertices */
 	ctx->flushes++;

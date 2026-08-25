@@ -23,6 +23,7 @@
 #include "sgx_shader.h"
 #include "sgx_sampler.h"
 #include "sgx_winsys.h"
+#include "sgx_hwtcl.h"
 #include "xpsb_frame.h"
 
 /* The objects a frame needs, one per address window. The SGX reaches these
@@ -118,10 +119,19 @@ struct sgx_context {
 	uint32_t max_prims;	/* the largest scene a frame may bin */
 	uint32_t stride;	/* render target stride in pixels */
 	unsigned ndraw, draw_cmd_off, nidx;
+	unsigned range_dropped;
+
+	/* One uniform set per distinct value the frame's draws asked for.
+	 * A record names the set it was opened with, and each set gets its own
+	 * copy of the vertex program with those values compiled into it. */
+	float uni_set[SGX_HWTCL_MAX_UNI_SETS][SGX_HWTCL_MAX_UNI_LIMM];
+	unsigned uni_set_dwords[SGX_HWTCL_MAX_UNI_SETS];
+	unsigned nuni_set;
 	/* One entry per group of draws that share their state: where its
 	 * indices start and how many there are. */
 	struct {
 		unsigned first, count;
+		unsigned uni;		/* which uniform set it was opened with */
 		uint32_t isp;
 		/* The texture this group samples, as the PDS data needs it:
 		 * the two descriptor words and the address. A record after the
@@ -143,7 +153,7 @@ struct sgx_context {
 	unsigned nve;
 	int hwtcl;		/* the transform runs on the USSE */
 	unsigned vtx_floats;	/* the record's stride, 11 or 14 */
-	float vs_const[32];	/* its uniforms, as the program reads them */
+	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];	/* its uniforms, as the program reads them */
 	unsigned vs_const_dwords;
 	int vs_fixed;		/* run the built-in transform, not the caller's */
 	unsigned vtx_uploaded;	/* vertices written for the last draw */
@@ -298,6 +308,17 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
 
 /* pipe_context::draw_vbo, reduced to what the hardware needs to know */
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count);
+
+/* How many draw records the pending frame holds. */
+unsigned sgx_context_ranges(const struct sgx_context *ctx);
+
+/* Draws that found no free record. A draw whose state matches the open record
+ * joins it, so this counts only genuinely distinct ones past the limit. */
+unsigned sgx_context_dropped(const struct sgx_context *ctx);
+
+/* Whether the uniforms bound now differ from what the open draw record was
+ * opened with, so that the caller can start a new one. */
+int sgx_vs_constants_changed(const struct sgx_context *ctx);
 
 /* End the draw record the next draw would have joined. Consecutive draws share
  * one record - a record is a primitive block and the tiler allocates parameter

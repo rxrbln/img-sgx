@@ -40,7 +40,14 @@ struct cg {
 	size_t errn;
 	int failed, allow_unlowered, fragment, frag_out_packed;
 	int frag_tex_preiterated, frag_tex_pa_base;
-	int vtx_uniform_pa_base, vtx_no_pool;
+	int vtx_uniform_pa_base, vtx_no_pool, vtx_limm;
+	uint32_t uni_temp;		/* scratch quads the uniforms land in */
+	uint32_t uni_live[UIR_MAX_UNIFORM];	/* where uniform i is, this insn */
+	uint32_t imm_live[UIR_MAX_SRC];	/* where source k's immediate is */
+	const struct uir_ref *cur_src;	/* this instruction's source array */
+	unsigned uni_used;		/* scratch quads taken, this insn */
+	struct uir_limm_ref limm[UIR_MAX_LIMM];
+	uint32_t nlimm;
 	const unsigned char *vtx_out_slot;
 
 	uint32_t *vbase, *vfirst, *vlast;
@@ -396,7 +403,23 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		o.base = (uint8_t)(c->tc_base + QUAD * r->index);
 		return o;
 	case UIR_REG_UNIFORM:
-		if (!c->fragment && c->vtx_no_pool) {
+		/* Materialised into temporaries by LIMM, so they cost no
+		 * attribute register at all. */
+		if (!c->fragment && c->vtx_limm) {
+			if (r->index >= UIR_MAX_UNIFORM ||
+			    c->uni_live[r->index] == NOREG) {
+				fail(c, "uniform %u was not materialised",
+				     r->index);
+				o.bank = USSE_TEMP;
+				return o;
+			}
+			o.bank = USSE_TEMP;
+			o.base = (uint8_t)c->uni_live[r->index];
+			return o;
+		}
+		/* Non-zero says the uniforms were placed in the primary bank
+		 * at that offset; zero leaves them in the secondary one. */
+		if (!c->fragment && c->vtx_uniform_pa_base) {
 			o.bank = USSE_PA;
 			o.base = (uint8_t)(c->vtx_uniform_pa_base +
 					   QUAD * r->index);
@@ -426,11 +449,20 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		 * actually needs - the 1.0 a position's w is set to and the
 		 * 0.0 a multiply is lowered against - and anything else has
 		 * to be refused rather than read as whatever the bank held. */
-		/* Gated on the uniforms being primary attributes, which is
-		 * what says this is a vertex program with no secondary PDS
-		 * program behind it. Without that the pool is as reachable
-		 * here as anywhere. */
-		if (!c->fragment && c->vtx_uniform_pa_base) {
+		/* Materialised in front of the instruction that reads it,
+		 * which resolve() finds by where the operand sits in that
+		 * instruction's source array. */
+		if (!c->fragment && c->vtx_limm && c->cur_src &&
+		    r >= c->cur_src && r < c->cur_src + UIR_MAX_SRC) {
+			size_t k = (size_t)(r - c->cur_src);
+
+			if (c->imm_live[k] != NOREG) {
+				o.bank = USSE_TEMP;
+				o.base = (uint8_t)c->imm_live[k];
+				return o;
+			}
+		}
+		if (!c->fragment && c->vtx_no_pool) {
 			int all_one = 1, all_zero = 1;
 			unsigned k;
 
@@ -627,6 +659,14 @@ static int alloc_regs(struct cg *c)
 
 	/* Scratch and the fragment output stand-in sit above the allocated
 	 * values, so a shader that needs neither pays for neither. */
+	/* Three scratch quads, not one per uniform: an instruction reads at
+	 * most three of them, so this is what a program of any uniform count
+	 * costs. Holding them all at once needed four temporaries each, and
+	 * the task's temporary count is five bits. */
+	if (!c->fragment && c->vtx_limm) {
+		c->uni_temp = peak;
+		peak += QUAD * UIR_MAX_SRC;
+	}
 	c->scratch = peak;
 	peak += 4 * QUAD;
 	if (c->fragment) { c->fragout = peak; peak += QUAD; }
@@ -769,8 +809,87 @@ static void lower_cmpset(struct cg *c, const struct uir_insn *n, unsigned test,
 	emit_vec(c, USSE_MOVC, &d, n->writemask, s, 0x7, &proto);
 }
 
+/* Put the uniforms one instruction reads into scratch quads with LIMM, right
+ * in front of it. The values are left at zero: the driver patches them in as
+ * they change, which is why the map of instruction to uniform dword is
+ * reported rather than assumed. */
+static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
+{
+	struct usse_insn in;
+	unsigned s, k;
+
+	if (c->fragment || !c->vtx_limm)
+		return;
+	for (s = 0; s < UIR_MAX_UNIFORM; s++)
+		c->uni_live[s] = NOREG;
+	for (s = 0; s < UIR_MAX_SRC; s++)
+		c->imm_live[s] = NOREG;
+	c->uni_used = 0;
+	c->cur_src = n->src;
+
+	for (s = 0; s < n->nsrc; s++) {
+		unsigned u = n->src[s].index;
+
+		if (n->src[s].cls != UIR_REG_UNIFORM)
+			continue;
+		if (u >= UIR_MAX_UNIFORM) {
+			fail(c, "uniform %u is past the %u this handles", u,
+			     UIR_MAX_UNIFORM);
+			return;
+		}
+		if (c->uni_live[u] != NOREG)
+			continue;	/* already in a scratch quad */
+		if (c->uni_used >= UIR_MAX_SRC) {
+			fail(c, "more than %u distinct uniforms in one "
+				"instruction", UIR_MAX_SRC);
+			return;
+		}
+		c->uni_live[u] = c->uni_temp + QUAD * c->uni_used++;
+		for (k = 0; k < QUAD; k++) {
+			if (c->nlimm >= UIR_MAX_LIMM) {
+				fail(c, "more than %u materialised uniform "
+					"dwords", UIR_MAX_LIMM);
+				return;
+			}
+			memset(&in, 0, sizeof in);
+			in.op = USSE_LIMM;
+			in.dst.bank = USSE_TEMP;
+			in.dst.num = (uint8_t)(c->uni_live[u] + k);
+			in.imm = 0;
+			c->limm[c->nlimm].insn = (uint32_t)c->n;
+			c->limm[c->nlimm].dword = QUAD * u + k;
+			c->nlimm++;
+			emit(c, &in);
+		}
+	}
+
+	/* An immediate goes the same way, and needs no patching later: its
+	 * value is known here. This is what lets a vertex program use a
+	 * constant other than the hardware's own 0.0 and 1.0. */
+	for (s = 0; s < n->nsrc; s++) {
+		if (n->src[s].cls != UIR_REG_IMM)
+			continue;
+		if (c->uni_used >= UIR_MAX_SRC) {
+			fail(c, "more than %u materialised operands in one "
+				"instruction", UIR_MAX_SRC);
+			return;
+		}
+		c->imm_live[s] = c->uni_temp + QUAD * c->uni_used++;
+		for (k = 0; k < QUAD; k++) {
+			memset(&in, 0, sizeof in);
+			in.op = USSE_LIMM;
+			in.dst.bank = USSE_TEMP;
+			in.dst.num = (uint8_t)(c->imm_live[s] + k);
+			memcpy(&in.imm, &n->src[s].imm[k], 4);
+			emit(c, &in);
+		}
+	}
+}
+
 static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 {
+	materialise_uniforms(c, n);
+
 	struct usse_insn proto;
 	struct opnd s[3], d, t;
 	unsigned mask = n->writemask;
@@ -1171,6 +1290,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 	}
 }
 
+
 /* --- entry points ------------------------------------------------------ */
 
 int usse_codegen_ex(const struct uir_shader *s,
@@ -1208,6 +1328,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 			     opts->frag_tex_pa_base : 1;
 	c.vtx_uniform_pa_base = opts ? opts->vtx_uniform_pa_base : 0;
 	c.vtx_no_pool = opts ? opts->vtx_no_literal_pool : 0;
+	c.vtx_limm = opts ? opts->vtx_uniform_limm : 0;
 	c.vtx_out_slot = (opts && opts->vtx_out_slots) ? opts->vtx_out_slot :
 							 NULL;
 	c.moe_known = 1;	/* reset state is increment 1 on every slot */
@@ -1265,6 +1386,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 		res->npool = c.npool;
 		res->pool_base = c.pool_base;
 		res->pool_dwords = QUAD * c.npool;
+		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);
+		res->nlimm = c.nlimm;
 	}
 	if (lay) {
 		for (i = 0; i < c.npool; i++) {

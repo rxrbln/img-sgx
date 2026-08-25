@@ -44,6 +44,14 @@ struct sgx_shader {
 	 * there and this is how it knows which one. */
 	unsigned tex_inputs;
 
+	/* Uniforms materialised as immediates in the code. limm[k] says
+	 * instruction limm[k].insn carries uniform dword limm[k].dword, and
+	 * the driver patches each one as the values change - which is what
+	 * lets a vertex program have more uniforms than an attribute bank
+	 * holds. */
+	struct uir_limm_ref limm[UIR_MAX_LIMM];
+	unsigned nlimm;
+
 	int compiled;
 };
 

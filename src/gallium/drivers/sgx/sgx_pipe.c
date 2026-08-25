@@ -80,7 +80,7 @@ struct sgx_pipe_context {
 	/* Hardware transform. Off unless the caller's vertex shader compiled
 	 * and its uniforms fit the primary attribute bank; see sgx_hwtcl.h. */
 	int hwtcl;
-	float vs_const[SGX_HWTCL_MAX_UNI];
+	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];
 	unsigned vs_const_n;
 
 	/* What a frame can hold one of. A frame is a whole render with one
@@ -922,8 +922,10 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 	if (stage == MESA_SHADER_VERTEX && index == 0 && p && size) {
 		unsigned n = size / 4;
 
-		if (n > SGX_HWTCL_MAX_UNI)
+		if (!sgx_hwtcl_limm_uniforms() && n > SGX_HWTCL_MAX_UNI)
 			n = SGX_HWTCL_MAX_UNI;
+		if (n > SGX_HWTCL_MAX_UNI_LIMM)
+			n = SGX_HWTCL_MAX_UNI_LIMM;
 		memcpy(c->vs_const, p, n * 4);
 		c->vs_const_n = n;
 		sgx_set_vs_constants(&c->ctx, c->vs_const, n);
@@ -1308,7 +1310,8 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 	if (c->ctx.draws) {
 		int ret = sgx_flush(&c->ctx);
 
-		sgx_dbg("flush: %u draw(s), %d\n", c->ctx.draws, ret);
+		sgx_dbg("flush: %u draw(s), %u dropped, %d\n",
+			c->ctx.draws, sgx_context_dropped(&c->ctx), ret);
 	} else {
 		sgx_dbg("flush: nothing to submit\n");
 	}
@@ -1423,12 +1426,20 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	sh = calloc(1, sizeof(*sh));
 	if (!sh)
 		return NULL;
-	if (sgx_shader_from_tgsi_io(sh, stage, insns, n, NULL, 0, &io, NULL,
-				    0) != SGX_SHADER_OK) {
-		sgx_dbg("stage %d: %u TGSI instructions did not compile\n",
-			stage, n);
-		free(sh);
-		return NULL;
+	{
+		char cerr[256] = "";
+		enum sgx_shader_status st =
+			sgx_shader_from_tgsi_io(sh, stage, insns, n, NULL, 0,
+						&io, cerr, sizeof cerr);
+
+		if (st != SGX_SHADER_OK) {
+			sgx_dbg("stage %d: %u TGSI instructions did not "
+				"compile: %s%s%s\n", stage, n,
+				sgx_shader_status_name(st),
+				cerr[0] ? " - " : "", cerr);
+			free(sh);
+			return NULL;
+		}
 	}
 	sgx_dbg("stage %d: %u TGSI in, %u USSE out, %u temps\n", stage, n,
 		sh->ninsns, sh->ntemps);
@@ -1856,6 +1867,23 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	 * rides in. See sgx_vs_add_epilogue(). */
 	if (c->velems->n > SGX_HWTCL_MAX_IN)
 		return 0;
+	if (c->vs_const_n > (sgx_hwtcl_limm_uniforms() ?
+			     SGX_HWTCL_MAX_UNI_LIMM : SGX_HWTCL_MAX_UNI))
+		return 0;
+	/* One vertex program per frame means one set of uniform values, and a
+	 * frame cannot mix records the part transformed with records the draw
+	 * module did - they are not the same width. So a caller that changes
+	 * its uniforms between draws turns the hardware path off for good and
+	 * the draw module takes every draw from here, including this one.
+	 * Giving each record its own copy of the program is what would lift
+	 * this; see driver/mesa/ for why a copy does not run yet. */
+	if (sgx_vs_constants_changed(&c->ctx)) {
+		sgx_dbg("hwtcl: the uniforms changed inside a frame, so the "
+			"draw module takes it from here\n");
+		((struct sgx_pipe_context *)c)->hwtcl = 0;
+		sgx_set_hwtcl(&((struct sgx_pipe_context *)c)->ctx, 0);
+		return 0;
+	}
 	for (i = 0; i < c->velems->n; i++) {
 		const struct pipe_vertex_element *e = &c->velems->el[i];
 
@@ -2009,7 +2037,8 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			fprintf(stderr, "\n");
 		}
 	}
-	sgx_dbg("hwtcl: %u element(s), draw returned %d\n", c->velems->n, ret);
+	sgx_dbg("hwtcl: the part ran the vertex program, %u element(s), %d\n",
+		c->velems->n, ret);
 	free(rec);
 	return ret;
 }

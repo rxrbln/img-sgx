@@ -26,6 +26,8 @@
 #include <stddef.h>
 
 #define UIR_MAX_SRC 4
+/* Uniform vec4s a program may name. */
+#define UIR_MAX_UNIFORM 64
 
 /* Register classes. The backend maps UIR_REG_VIRT onto real banks; the other
  * classes are fixed by the hardware ABI and must not be reallocated. */
@@ -209,8 +211,26 @@ struct uir_codegen_opts {
 	 * or refused - never placed in a pool the driver would then have to
 	 * upload somewhere. */
 	int vtx_no_literal_pool;
+	/* Materialise a vertex program's uniforms as LIMM immediates in the
+	 * instruction stream rather than reading them from an attribute bank.
+	 * The primary bank is 32 registers deep and the vertex record is in
+	 * front of them, which caps a program at eighteen uniform dwords; the
+	 * secondary bank is not reachable on this stage. An immediate needs no
+	 * register at all, and the driver rewrites the program every flush
+	 * anyway, so it can patch the values in without recompiling - the
+	 * result reports where they sit. */
+	int vtx_uniform_limm;
 	unsigned char vtx_out_slot[16];
 	int vtx_out_slots;
+};
+
+#define UIR_MAX_LIMM	128u
+
+/* Where a uniform's four LIMM instructions sit, when they were materialised
+ * into the instruction stream: instruction `insn` carries uniform dword
+ * `dword`. The driver patches each one's immediate as the values change. */
+struct uir_limm_ref {
+	uint32_t insn, dword;
 };
 
 /* Literal pool. A compiled shader does not carry its constants inline: it
@@ -245,6 +265,13 @@ struct uir_codegen_result {
 	uint32_t npool;		/* entries in pool[]                      */
 	uint32_t pool_base;	/* sa register of pool[0]                 */
 	uint32_t pool_dwords;	/* dwords to upload, 4 * npool            */
+
+	/* Uniforms materialised as immediates, when vtx_uniform_limm was on.
+	 * They are emitted first and in order, so instruction 4 * i + c
+	 * carries uniform dword 4 * i + c, but the map is reported rather
+	 * than assumed. */
+	struct uir_limm_ref limm[UIR_MAX_LIMM];
+	uint32_t nlimm;
 };
 
 int uir_codegen(const struct uir_shader *s,

@@ -201,10 +201,29 @@ group entirely.
 
 ### What it does not do yet
 
-- **At most eighteen dwords of vertex uniforms.** The primary attribute bank is
-  32 registers, the record takes fourteen, and the uniform DMA lands at 14. A
-  4x4 matrix fits; a 4x4 matrix and a normal matrix do not, which is why
-  `sgx-egl-gears` still falls back.
+- **At most eighteen dwords of vertex uniforms** when they are read from the
+  primary attribute bank. The bank is 32 registers, the record takes fourteen,
+  and the uniform DMA lands at 14.
+
+  `SGX_VTX_LIMM=1` removes that limit, and is the answer the attribute banks
+  never gave. The USSE has `LIMM`, a full 32-bit load-immediate, so a uniform
+  needs no register at all: the compiler materialises the ones an instruction
+  reads into scratch temporaries right in front of it, and the driver patches
+  the values into the instruction stream at upload - it rewrites the vertex
+  program every flush anyway, so nothing is recompiled. `uir_codegen_result`
+  reports which instruction carries which uniform dword.
+
+  Per use rather than all at once, because the temporaries are the next limit:
+  the vertex task's count is five bits, and a quad per uniform reached it at
+  twenty dwords. Three scratch quads serve any program, since an instruction
+  reads at most three. Measured on hardware: sixteen, twenty and thirty-two
+  uniform dwords all render identically to the CPU transform, at sixteen
+  temporaries throughout.
+
+  The same mechanism gives a vertex program the arbitrary constants it never
+  had. An immediate that is not the hardware's own 0.0 or 1.0 used to be
+  refused; now it is materialised the same way, with its value known at compile
+  time and no patching needed.
 
   Thirty-two is measured, not assumed. `sgx-egl-hwtcl` with one `mat4` -
   uniforms at `pa14..29` - renders correctly; with a `mat4` and a `vec4`, at
@@ -217,6 +236,29 @@ group entirely.
   nothing found so far raises it.
 - **At most two vertex attributes**, because the viewport rides in record
   dwords 8..13.
+- **One set of uniform values per frame.** A frame carries one vertex program,
+  so it carries one set of values, and a frame cannot mix records the part
+  transformed with records the draw module did - they are not the same width.
+  A caller that changes its uniforms between draws therefore turns the hardware
+  path off for the rest of the context and the draw module takes every draw.
+  `sgx-egl-gears` does exactly that, once per gear.
+
+  What would lift it is a copy of the vertex program per record, each with its
+  own values, bound through that record's own copy of the vertex PDS program -
+  draw-record word 5 is per record, so the binding is there. Built and measured:
+  **a copy of that PDS program does not run.** A verbatim copy at a free heap
+  address, with its DOUTU left pointing at the original program, leaves the
+  tiler unfinished exactly as a retargeted one does, and extending the copy to
+  take in the bare HALT that follows every program in the template does not
+  change it. So what a PDS program needs beyond its own dwords to be runnable
+  somewhere else is not yet known, and that is the one thing between this and a
+  matrix per object.
+
+  Compiled and measured all the same: with its uniforms in the code
+  `sgx-egl-gears` compiles to 113 USSE instructions and runs its vertex shader
+  on the part at **163.6 frames per second against 78.4 through the draw
+  module**, 2.1 times - with the wrong matrix on two of the three gears, which
+  is why it is not the shipped path.
 - **Triangles only** - lists, strips, fans, quads and quad strips are expanded
   here; points and lines go back to the draw module.
 
