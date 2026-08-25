@@ -229,6 +229,22 @@ opposite corner of its texture. Three things were tried and none of them is it:
   the shader has no colour varying, which would explain it. Setting that
   default to 0, 0.25 and 0.75 changes nothing.
 
+- **The entire captured delta.** `work/tcl-capture/heap-sw-4400.bin` against
+  `heap-hw-4400.bin` is the complete before-and-after of this region of heap
+  between the two paths - 22 dwords - and this frame holds the software value at
+  every one of them. Applied whole: the state group mask `0x4f41` to `0x5f41`
+  with group 14 sliding down, the block's word 1 `81c0000e` to `81e0000f`, the
+  4x4 identity matrix and its descriptors at `+0x459c`, the four PDS words at
+  `+0x4610`, the vertex format, and the three `movs` whose operand selection
+  changes. With the vertex format included, 521 pixels of 16384. Without it,
+  the coverage is right and the coordinate is the same constant as before.
+
+  The three `movs` are why. In the capture they are `00201629`, `00201829` and
+  `00201a29`; in this frame they are `00201604`, `00201804` and `00201a04` -
+  same instruction, different destination, which is to say a different program.
+  Patching the field that moves in the capture patches a different instruction
+  here.
+
 So the coordinate the texture unit iterates, on the transforming path, is a
 constant that depends on nothing in the vertex record and nothing in the vertex
 program. It is not the program's outputs, not the coordinate slot, and not the
