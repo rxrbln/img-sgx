@@ -44,6 +44,7 @@
 #include "sgx_context.h"
 #include "sgx_screen.h"
 #include "sgx_resource.h"
+#include "xpsb_frame.h"
 #include "sgx_sampler.h"
 #include "tgsi_parse.h"
 
@@ -422,6 +423,10 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->npot_textures = sgx_screen_cap(SGX_CAP_NPOT_TEXTURES) != 0;
 	c->occlusion_query = sgx_screen_cap(SGX_CAP_OCCLUSION_QUERY) != 0;
 	c->texture_swizzle = false;
+	/* Without this Mesa never calls the driver's own reduction and falls
+	 * back to rendering into each level, which a twiddled surface cannot
+	 * be a render target for. */
+	c->generate_mipmap = true;
 	c->max_texture_2d_size =
 		(unsigned)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE);
 	c->max_texture_3d_levels = 0;
@@ -531,10 +536,30 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 			return NULL;
 		}
 	}
-	if (sgx_resource_create(&r->r, s->ws, fmt, w, h, bind) !=
-	    SGX_RESOURCE_OK) {
-		FREE(r);
-		return NULL;
+	{
+		uint32_t nl = templ->last_level + 1u;
+		int tw = 0;
+
+		/* Only a chain needs the twiddled layout, and only a power of
+		 * two can take it. Everything else stays linear, which is the
+		 * form every size from 1 to 2048 is known to sample correctly. */
+		if (nl > 1 && templ->target != PIPE_BUFFER &&
+		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h))
+			tw = 1;
+		if (getenv("SGX_NO_TWIDDLE"))
+			tw = 0;
+		if (nl > 1 || tw) {
+			if (sgx_resource_create_tex(&r->r, s->ws, fmt, w, h,
+						    bind, nl, tw) !=
+			    SGX_RESOURCE_OK) {
+				FREE(r);
+				return NULL;
+			}
+		} else if (sgx_resource_create(&r->r, s->ws, fmt, w, h,
+					       bind) != SGX_RESOURCE_OK) {
+			FREE(r);
+			return NULL;
+		}
 	}
 	return &r->base;
 }
@@ -976,14 +1001,34 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			v.width = r->r.width;
 			v.height = r->r.height;
 			v.stride = r->r.stride;
+			v.twiddled = r->r.twiddled;
+			/* The hardware has no first-level field, so a view
+			 * that starts above level 0 is described by pointing
+			 * at that level and shortening the chain. */
+			if (r->r.nlevels > 1 &&
+			    pv->u.tex.first_level < r->r.nlevels) {
+				unsigned f = pv->u.tex.first_level;
+				unsigned l = pv->u.tex.last_level < r->r.nlevels
+					   ? pv->u.tex.last_level
+					   : r->r.nlevels - 1u;
+
+				if (l < f)
+					l = f;
+				v.gpu_va += r->r.level[f].offset;
+				v.width = r->r.level[f].width;
+				v.height = r->r.level[f].height;
+				v.stride = r->r.level[f].stride;
+				v.nlevels = l - f + 1u;
+			}
 			{
 				int ret = sgx_set_sampler_view(&c->ctx,
 							       start + i, &v);
 
 				sgx_dbg("view %u: va 0x%08x fmt %d %ux%u "
-					"stride %u -> %d\n", start + i,
-					v.gpu_va, (int)v.format, v.width,
-					v.height, v.stride, ret);
+					"stride %u levels %u tw %u -> %d\n",
+					start + i, v.gpu_va, (int)v.format,
+					v.width, v.height, v.stride,
+					v.nlevels, v.twiddled, ret);
 			}
 		}
 	}
@@ -1038,6 +1083,10 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 			SGX_FILTER_LINEAR : SGX_FILTER_NEAREST;
 	s->mag_filter = st->mag_img_filter == PIPE_TEX_FILTER_LINEAR ?
 			SGX_FILTER_LINEAR : SGX_FILTER_NEAREST;
+	s->mip_filter = st->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR ?
+			SGX_MIPFILTER_LINEAR :
+			st->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST ?
+			SGX_MIPFILTER_NEAREST : SGX_MIPFILTER_NONE;
 	/* Gallium's numbering is not the hardware's, and casting one to the
 	 * other made CLAMP_TO_EDGE into MIRROR_REPEAT. The part has three
 	 * modes; the ones it does not have are refused by taking the nearest
@@ -1072,14 +1121,17 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
 	struct pipe_transfer *t;
+	uint32_t lstride = 0;
 	void *p = NULL;
 
-	(void)level;
-	if (!r || sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+	if (!r || sgx_resource_map_level(&r->r, c->ctx.ws, level, &p,
+					 &lstride) != SGX_RESOURCE_OK)
 		return NULL;
+	sgx_dbg("texmap: level %u of %u, stride %u, twiddled %u\n", level,
+		r->r.nlevels, lstride, r->r.twiddled);
 	t = CALLOC_STRUCT(pipe_transfer);
 	if (!t) {
-		sgx_resource_unmap(&r->r);
+		sgx_resource_unmap_level(&r->r);
 		return NULL;
 	}
 	t->resource = NULL;
@@ -1087,12 +1139,18 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	t->level = level;
 	t->usage = usage;
 	t->box = *box;
-	t->stride = r->r.stride ? r->r.stride : pres->width0;
+	if (!lstride)
+		lstride = r->r.stride ? r->r.stride : pres->width0;
+	t->stride = lstride;
 	t->layer_stride = t->stride * pres->height0;
 	*out = t;
-	return (char *)p + (size_t)box->y * t->stride +
-	       (size_t)box->x * (r->r.stride && pres->height0 ?
-				 r->r.stride / ((r->r.width + 31u) & ~31u) : 1);
+	{
+		unsigned bpp = r->r.format != SGX_FMT_NONE ?
+			       xpsb_format_bpp((uint32_t)r->r.format) : 1;
+
+		return (char *)p + (size_t)box->y * t->stride +
+		       (size_t)box->x * (bpp ? bpp : 1);
+	}
 }
 
 static void sgx_pipe_texture_unmap(struct pipe_context *pc,
@@ -1102,7 +1160,7 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 
 	(void)pc;
 	if (r)
-		sgx_resource_unmap(&r->r);
+		sgx_resource_unmap_level(&r->r);
 	pipe_resource_reference(&t->resource, NULL);
 	FREE(t);
 }
@@ -1133,19 +1191,26 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
 	unsigned bpp = sgx_format_bytes(r ? r->r.format : SGX_FMT_NONE);
+	uint32_t dstride = 0;
 	void *p = NULL;
 	int y;
 
-	(void)level; (void)usage; (void)layer_stride;
+	(void)usage; (void)layer_stride;
 	if (!r || !bpp ||
-	    sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+	    sgx_resource_map_level(&r->r, c->ctx.ws, level, &p,
+				   &dstride) != SGX_RESOURCE_OK)
 		return;
+	if (!dstride)
+		dstride = r->r.stride;
+	sgx_dbg("subdata: level %u box %d,%d %dx%d stride %u -> off %u\n",
+		level, box->x, box->y, box->width, box->height, dstride,
+		r->r.nlevels > level ? r->r.level[level].offset : 0);
 	for (y = 0; y < (int)box->depth * (int)box->height; y++)
-		memcpy((char *)p + (size_t)(box->y + y) * r->r.stride +
+		memcpy((char *)p + (size_t)(box->y + y) * dstride +
 		       (size_t)box->x * bpp,
 		       (const char *)data + (size_t)y * stride,
 		       (size_t)box->width * bpp);
-	sgx_resource_unmap(&r->r);
+	sgx_resource_unmap_level(&r->r);
 }
 
 /* Called on every draw whether the state means anything to the hardware or
@@ -1193,18 +1258,35 @@ static void sgx_pipe_set_debug_callback(struct pipe_context *pc,
  * glTexImage2D - but a copy the hardware could do is a copy this driver has no
  * frame for yet, and doing it slowly is better than not at all.
  */
+/* Levels matter here because Mesa uploads a mip chain one level at a time
+ * into a staging resource of its own and then copies it across - so a copy
+ * that ignored the level would stack every level on top of level 0, which is
+ * exactly what it used to do. */
+static void *sgx_pipe_map_res_level(struct sgx_pipe_context *c,
+				    struct pipe_resource *pres, unsigned level,
+				    unsigned *stride, enum pipe_format *fmt)
+{
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	uint32_t ls = 0;
+	void *p = NULL;
+
+	if (!r)
+		return NULL;
+	if (level >= (r->r.nlevels ? r->r.nlevels : 1u))
+		level = 0;
+	if (sgx_resource_map_level(&r->r, c->ctx.ws, level, &p, &ls) !=
+	    SGX_RESOURCE_OK)
+		return NULL;
+	*stride = ls ? ls : r->r.stride;
+	*fmt = pres->format;
+	return p;
+}
+
 static void *sgx_pipe_map_res(struct sgx_pipe_context *c,
 			      struct pipe_resource *pres, unsigned *stride,
 			      enum pipe_format *fmt)
 {
-	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
-	void *p = NULL;
-
-	if (!r || sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
-		return NULL;
-	*stride = r->r.stride;
-	*fmt = pres->format;
-	return p;
+	return sgx_pipe_map_res_level(c, pres, 0, stride, fmt);
 }
 
 static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
@@ -1220,9 +1302,12 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	enum pipe_format df = PIPE_FORMAT_NONE, sf = PIPE_FORMAT_NONE;
 	void *dp, *sp;
 
-	(void)dst_level; (void)src_level; (void)dstz;
-	dp = sgx_pipe_map_res(c, dst, &ds, &df);
-	sp = sgx_pipe_map_res(c, src, &ss, &sf);
+	(void)dstz;
+	dp = sgx_pipe_map_res_level(c, dst, dst_level, &ds, &df);
+	sp = sgx_pipe_map_res_level(c, src, src_level, &ss, &sf);
+	sgx_dbg("copy: level %u->%u, %dx%d at %u,%u, stride %u->%u\n",
+		src_level, dst_level, box->width, box->height, dstx, dsty,
+		ss, ds);
 	if (!dp || !sp) {
 		sgx_dbg("copy: a resource would not map\n");
 		goto out;
@@ -1239,10 +1324,12 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 		sgx_dbg("copy: %s to %s is not a conversion util_format has\n",
 			util_format_short_name(sf), util_format_short_name(df));
 out:
+	/* The twiddle happens on unmap, so the destination has to be released
+	 * through the level-aware path or the copy never reaches the object. */
 	if (sp)
-		sgx_resource_unmap(&((struct sgx_pipe_resource *)src)->r);
+		sgx_resource_unmap_level(&((struct sgx_pipe_resource *)src)->r);
 	if (dp)
-		sgx_resource_unmap(&((struct sgx_pipe_resource *)dst)->r);
+		sgx_resource_unmap_level(&((struct sgx_pipe_resource *)dst)->r);
 }
 
 static void sgx_pipe_blit(struct pipe_context *pc,
@@ -1264,10 +1351,13 @@ static void sgx_pipe_blit(struct pipe_context *pc,
 		return;
 	}
 	/* Scaled, so each destination pixel is sampled rather than copied.
-	 * Nearest only: the state tracker asks for a filtered blit when it is
-	 * scaling an image down for a mipmap, and this driver has no mipmaps. */
-	dp = sgx_pipe_map_res(c, info->dst.resource, &ds, &df);
-	sp = sgx_pipe_map_res(c, info->src.resource, &ss, &sf);
+	 * Nearest only, which is what glGenerateMipmap gets: a box filter
+	 * would be the better reduction, but the state tracker only asks for
+	 * this when the caller declined to supply the level itself. */
+	dp = sgx_pipe_map_res_level(c, info->dst.resource, info->dst.level,
+				    &ds, &df);
+	sp = sgx_pipe_map_res_level(c, info->src.resource, info->src.level,
+				    &ss, &sf);
 	if (!dp || !sp) {
 		sgx_dbg("blit: a resource would not map\n");
 		goto out;
@@ -1287,9 +1377,100 @@ static void sgx_pipe_blit(struct pipe_context *pc,
 	}
 out:
 	if (sp)
-		sgx_resource_unmap(&((struct sgx_pipe_resource *)info->src.resource)->r);
+		sgx_resource_unmap_level(&((struct sgx_pipe_resource *)info->src.resource)->r);
 	if (dp)
-		sgx_resource_unmap(&((struct sgx_pipe_resource *)info->dst.resource)->r);
+		sgx_resource_unmap_level(&((struct sgx_pipe_resource *)info->dst.resource)->r);
+}
+
+/* Mesa asks the driver first and only falls back to its own path if this
+ * returns false - and its fallback wants to render into each level, which this
+ * driver cannot do for a twiddled surface. A box filter on the CPU is both
+ * simpler and what glGenerateMipmap is specified to produce. */
+static bool sgx_pipe_generate_mipmap(struct pipe_context *pc,
+				     struct pipe_resource *pres,
+				     enum pipe_format format,
+				     unsigned base_level, unsigned last_level,
+				     unsigned first_layer, unsigned last_layer)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	unsigned bpp = sgx_format_bytes(r ? r->r.format : SGX_FMT_NONE);
+	unsigned l;
+
+	(void)format; (void)first_layer; (void)last_layer;
+	/* Four eight-bit channels is the only arrangement this averages
+	 * correctly; anything else has to be refused so Mesa can do it. */
+	if (!r || bpp != 4 || !r->r.nlevels || last_level >= r->r.nlevels)
+		return false;
+
+	for (l = base_level + 1; l <= last_level; l++) {
+		unsigned char *src = NULL, *dst = NULL;
+		uint32_t sstride = 0, dstride = 0;
+		unsigned x, y, dw, dh, sw, sh;
+
+		/* One level at a time, and the source unmapped before the
+		 * destination is mapped: a twiddled resource has one staging
+		 * buffer, so holding both at once would alias them. */
+		if (sgx_resource_map_level(&r->r, c->ctx.ws, l - 1u,
+					   (void **)&src, &sstride) !=
+		    SGX_RESOURCE_OK)
+			return false;
+		sw = r->r.level[l - 1u].width;
+		sh = r->r.level[l - 1u].height;
+		if (!sstride)
+			sstride = bpp * sw;
+		{
+			unsigned char *keep = malloc((size_t)sstride * sh);
+
+			if (!keep) {
+				sgx_resource_unmap_level(&r->r);
+				return false;
+			}
+			memcpy(keep, src, (size_t)sstride * sh);
+			sgx_resource_unmap_level(&r->r);
+			src = keep;
+		}
+		if (sgx_resource_map_level(&r->r, c->ctx.ws, l,
+					   (void **)&dst, &dstride) !=
+		    SGX_RESOURCE_OK) {
+			free(src);
+			return false;
+		}
+		dw = r->r.level[l].width;
+		dh = r->r.level[l].height;
+		if (!dstride)
+			dstride = bpp * dw;
+		for (y = 0; y < dh; y++) {
+			for (x = 0; x < dw; x++) {
+				unsigned x0 = x * 2 < sw ? x * 2 : sw - 1;
+				unsigned y0 = y * 2 < sh ? y * 2 : sh - 1;
+				unsigned x1 = x0 + 1 < sw ? x0 + 1 : x0;
+				unsigned y1 = y0 + 1 < sh ? y0 + 1 : y0;
+				unsigned char *o = dst + (size_t)y * dstride +
+						   (size_t)x * 4;
+				unsigned k;
+
+				for (k = 0; k < 4; k++) {
+					unsigned v =
+					  src[(size_t)y0 * sstride + x0 * 4 + k] +
+					  src[(size_t)y0 * sstride + x1 * 4 + k] +
+					  src[(size_t)y1 * sstride + x0 * 4 + k] +
+					  src[(size_t)y1 * sstride + x1 * 4 + k];
+
+					/* The 2x2 box average GL specifies,
+					 * rounded to nearest. Truncating
+					 * instead loses a level of brightness
+					 * at every step of the chain. */
+					o[k] = (unsigned char)((v + 2u) / 4u);
+				}
+			}
+		}
+		sgx_resource_unmap_level(&r->r);
+		free(src);
+	}
+	sgx_dbg("genmip: levels %u..%u of %ux%u\n", base_level + 1u,
+		last_level, r->r.width, r->r.height);
+	return true;
 }
 
 static void sgx_pipe_texture_barrier(struct pipe_context *pc, unsigned flags)
@@ -2303,6 +2484,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.set_stencil_ref = sgx_pipe_set_stencil_ref;
 	c->base.set_sample_mask = sgx_pipe_set_sample_mask;
 	c->base.set_constant_buffer = sgx_pipe_set_constant_buffer;
+	c->base.generate_mipmap = sgx_pipe_generate_mipmap;
 	c->base.set_sampler_views = sgx_pipe_set_sampler_views;
 	c->base.create_sampler_view = sgx_pipe_create_sampler_view;
 	c->base.sampler_view_destroy = sgx_pipe_sampler_view_destroy;

@@ -36,9 +36,19 @@ enum sgx_filter {
 	SGX_FILTER_LINEAR
 };
 
+/* How the two levels either side of the computed LOD are combined. NONE is
+ * not a filter but the absence of a chain: it makes the descriptor say "not
+ * mipmapped" however many levels the texture happens to carry. */
+enum sgx_mipfilter {
+	SGX_MIPFILTER_NONE = 0,
+	SGX_MIPFILTER_NEAREST,
+	SGX_MIPFILTER_LINEAR
+};
+
 struct sgx_sampler_state {
 	enum sgx_wrap wrap_s, wrap_t;
 	enum sgx_filter min_filter, mag_filter;
+	enum sgx_mipfilter mip_filter;
 };
 
 /* pipe_sampler_view: the texture itself. */
@@ -46,6 +56,11 @@ struct sgx_sampler_view {
 	uint32_t gpu_va;
 	uint32_t width, height, stride;
 	enum sgx_format format;
+	/* The chain the view exposes. The hardware has no first-level field -
+	 * gl-re/textures.md section 3.1 - so a view that does not start at
+	 * level 0 has to point gpu_va at its own base level instead. */
+	uint32_t nlevels;
+	uint32_t twiddled;
 };
 
 enum sgx_sampler_status {

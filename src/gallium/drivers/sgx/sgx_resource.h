@@ -36,12 +36,32 @@
  * that a size computation cannot wrap. */
 #define SGX_RESOURCE_MAX_BYTES	0x08000000u
 
+/* 2048 is the largest texture, so twelve levels reach 1x1; one more so a
+ * loop that writes level nlevels has somewhere to stop. */
+#define SGX_MAX_LEVELS		13
+
+struct sgx_resource_level {
+	uint32_t offset;		/* bytes from the start of the object */
+	uint32_t width, height;
+	uint32_t stride;		/* 0 for a twiddled level, which has no
+					 * pitch at all */
+};
+
 struct sgx_resource {
 	struct sgx_bo bo;
 	enum sgx_format format;		/* SGX_FMT_NONE for a plain buffer */
 	uint32_t width, height;
 	uint32_t stride;		/* bytes per row, as the hardware reads */
 	uint32_t size;
+	uint32_t nlevels;		/* 1 unless there is a mip chain */
+	uint32_t twiddled;
+	struct sgx_resource_level level[SGX_MAX_LEVELS];
+	/* A twiddled level cannot be written a row at a time, so the CPU gets
+	 * a linear staging copy and the swizzle happens on unmap. */
+	void *stage;
+	uint32_t stage_size;
+	uint32_t stage_level;
+	int stage_dirty;
 	unsigned bind;
 	int bound;			/* it has a GPU address */
 	void *map;
@@ -68,6 +88,26 @@ uint32_t sgx_resource_stride(enum sgx_format fmt, uint32_t width);
 enum sgx_resource_status
 sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 		    enum sgx_format fmt, uint32_t w, uint32_t h, unsigned bind);
+
+/* A texture with a mip chain, and optionally in the twiddled layout. The
+ * hardware derives every level's address from the base address and the level
+ * count alone, so the layout here is not a free choice - see
+ * gl-re/textures.md section 3.2. nlevels 0 or 1 is a single level. */
+enum sgx_resource_status
+sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
+			enum sgx_format fmt, uint32_t w, uint32_t h,
+			unsigned bind, uint32_t nlevels, int twiddled);
+
+/* Map one level. For a twiddled resource this hands back linear staging that
+ * sgx_resource_unmap_level() swizzles into place. */
+enum sgx_resource_status
+sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
+		       uint32_t level, void **out, uint32_t *stride);
+enum sgx_resource_status
+sgx_resource_unmap_level(struct sgx_resource *r);
+
+/* Whether a size can be twiddled at all: both dimensions a power of two. */
+int sgx_resource_can_twiddle(uint32_t w, uint32_t h);
 
 void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws);
 

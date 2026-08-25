@@ -9,6 +9,14 @@
 #include "xpsb_frame.h"
 
 #include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+/* A refused allocation reaches the caller as GL_OUT_OF_MEMORY and nothing
+ * else, so the size that was refused has to be reportable. */
+#define sgx_dbg(...) \
+	do { if (getenv("SGX_DEBUG")) fprintf(stderr, "sgx: " __VA_ARGS__); } \
+	while (0)
 
 const char *sgx_resource_status_name(enum sgx_resource_status st)
 {
@@ -45,6 +53,181 @@ int sgx_resource_window(unsigned bind)
 	if (bind & (SGX_BIND_VERTEX_BUFFER | SGX_BIND_INDEX_BUFFER))
 		return SGX_VM_RASTGEOM;
 	return -1;
+}
+
+int sgx_resource_can_twiddle(uint32_t w, uint32_t h)
+{
+	return w && h && !(w & (w - 1u)) && !(h & (h - 1u));
+}
+
+static uint32_t next_pow2(uint32_t v)
+{
+	uint32_t n = 1;
+
+	while (n < v) n <<= 1;
+	return n;
+}
+
+/* Both chains come from gl-re/textures.md section 3.2. The twiddled one is
+ * packed tight; the linear one pads each level to a power of two in both axes,
+ * which is only meaningful because the hardware walks it that way. */
+static void layout_levels(struct sgx_resource *r, unsigned bpp)
+{
+	uint32_t w = r->width, h = r->height, off = 0, i;
+
+	for (i = 0; i < r->nlevels; i++) {
+		r->level[i].width = w;
+		r->level[i].height = h;
+		r->level[i].offset = off;
+		if (r->twiddled) {
+			r->level[i].stride = 0;
+			off += bpp * w * h;
+		} else {
+			r->level[i].stride = bpp * ((w + 31u) & ~31u);
+			off += bpp * ((next_pow2(w) + 31u) & ~31u) *
+			       next_pow2(h);
+		}
+		w = w > 1u ? w >> 1 : 1u;
+		h = h > 1u ? h >> 1 : 1u;
+	}
+	r->size = off;
+}
+
+enum sgx_resource_status
+sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
+			enum sgx_format fmt, uint32_t w, uint32_t h,
+			unsigned bind, uint32_t nlevels, int twiddled)
+{
+	int window;
+	unsigned bpp, need = 0;
+	uint32_t max;
+
+	if (!nlevels)
+		nlevels = 1;
+	if (!r || !ws || !w || !h)
+		return SGX_RESOURCE_BAD_SIZE;
+	if (nlevels == 1 && !twiddled)
+		return sgx_resource_create(r, ws, fmt, w, h, bind);
+	if (twiddled && !sgx_resource_can_twiddle(w, h))
+		return SGX_RESOURCE_BAD_SIZE;
+
+	window = sgx_resource_window(bind);
+	if (window < 0)
+		return SGX_RESOURCE_BAD_BIND;
+	if (bind & SGX_BIND_SAMPLER_VIEW)
+		need |= SGX_FMT_BIND_SAMPLER;
+	if (bind & SGX_BIND_RENDER_TARGET)
+		need |= SGX_FMT_BIND_RENDER;
+	if (!need || !sgx_format_supported(fmt, need))
+		return SGX_RESOURCE_BAD_BIND;
+	bpp = xpsb_format_bpp((uint32_t)fmt);
+	if (!bpp)
+		return SGX_RESOURCE_BAD_FORMAT;
+	if (w > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE) ||
+	    h > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE))
+		return SGX_RESOURCE_BAD_SIZE;
+	/* A chain longer than the size allows would place levels the hardware
+	 * never reads, and the top level index has only four bits. */
+	for (max = 1; (w >> max) || (h >> max); max++)
+		;
+	if (nlevels > max || nlevels > SGX_MAX_LEVELS || nlevels > 15u)
+		return SGX_RESOURCE_BAD_SIZE;
+
+	memset(r, 0, sizeof(*r));
+	r->format = fmt;
+	r->width = w;
+	r->height = h;
+	r->bind = bind;
+	r->stride = sgx_resource_stride(fmt, w);
+	r->nlevels = nlevels;
+	r->twiddled = twiddled ? 1u : 0u;
+	/* Laid out before anything is allocated, so the chain is allocated
+	 * once at its real extent rather than allocated flat and grown. */
+	layout_levels(r, bpp);
+	if (!r->size || r->size > SGX_RESOURCE_MAX_BYTES)
+		return SGX_RESOURCE_BAD_SIZE;
+
+	if (sgx_bo_new(ws, &r->bo, r->size, 0)) {
+		sgx_dbg("tex: %u levels of %ux%u wants %u bytes, refused\n",
+			nlevels, w, h, r->size);
+		memset(r, 0, sizeof(*r));
+		return SGX_RESOURCE_NOMEM;
+	}
+	if (sgx_bo_bind(ws, &r->bo, (uint32_t)window)) {
+		sgx_dbg("tex: %u bytes allocated but would not bind\n",
+			r->size);
+		sgx_bo_free(ws, &r->bo);
+		memset(r, 0, sizeof(*r));
+		return SGX_RESOURCE_NOMEM;
+	}
+	r->bound = 1;
+	return SGX_RESOURCE_OK;
+}
+
+enum sgx_resource_status
+sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
+		       uint32_t level, void **out, uint32_t *stride)
+{
+	enum sgx_resource_status st;
+	unsigned bpp;
+	void *p = NULL;
+
+	if (!r || !out || level >= (r->nlevels ? r->nlevels : 1u))
+		return SGX_RESOURCE_NOT_MAPPED;
+	st = sgx_resource_map(r, ws, &p);
+	if (st != SGX_RESOURCE_OK)
+		return st;
+	if (!r->nlevels) {
+		if (stride) *stride = r->stride;
+		*out = p;
+		return SGX_RESOURCE_OK;
+	}
+	if (!r->twiddled) {
+		if (stride) *stride = r->level[level].stride;
+		*out = (char *)p + r->level[level].offset;
+		return SGX_RESOURCE_OK;
+	}
+
+	bpp = xpsb_format_bpp((uint32_t)r->format);
+	if (r->stage_size < bpp * r->width * r->height) {
+		free(r->stage);
+		r->stage_size = bpp * r->width * r->height;
+		r->stage = malloc(r->stage_size);
+		if (!r->stage) {
+			r->stage_size = 0;
+			sgx_resource_unmap(r);
+			return SGX_RESOURCE_NOMEM;
+		}
+	}
+	/* The staging copy starts out as what is already there. Without this a
+	 * caller that writes part of a level would twiddle undefined bytes
+	 * over the rest of it, and one that only reads would see nothing. */
+	xpsb_untwiddle_level(r->stage,
+			     (char *)p + r->level[level].offset,
+			     r->level[level].width, r->level[level].height,
+			     bpp * r->level[level].width, bpp);
+	r->stage_level = level;
+	r->stage_dirty = 1;
+	if (stride) *stride = bpp * r->level[level].width;
+	*out = r->stage;
+	return SGX_RESOURCE_OK;
+}
+
+enum sgx_resource_status sgx_resource_unmap_level(struct sgx_resource *r)
+{
+	if (!r)
+		return SGX_RESOURCE_NOT_MAPPED;
+	if (r->twiddled && r->stage_dirty && r->map) {
+		unsigned bpp = xpsb_format_bpp((uint32_t)r->format);
+		uint32_t l = r->stage_level;
+
+		xpsb_twiddle_level((char *)r->map + r->level[l].offset,
+				   r->stage, r->level[l].width,
+				   r->level[l].height,
+				   bpp * r->level[l].width, bpp);
+		r->stage_dirty = 0;
+	}
+	return sgx_resource_unmap(r);
 }
 
 enum sgx_resource_status
@@ -146,6 +329,7 @@ void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
 	 * reference that nothing else will ever drop. */
 	if (r->bo.handle)
 		sgx_bo_free(ws, &r->bo);
+	free(r->stage);
 	memset(r, 0, sizeof(*r));
 }
 

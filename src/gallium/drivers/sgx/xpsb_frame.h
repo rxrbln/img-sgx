@@ -211,6 +211,15 @@
 #define XPSB_FILTER_NEAREST 0
 #define XPSB_FILTER_LINEAR  1
 
+/* Between levels, word 0 bit 9: nearest picks one level, linear blends two.
+ * Orthogonal to the within-level and magnification filters. */
+#define XPSB_MIPFILTER_NEAREST 0
+#define XPSB_MIPFILTER_LINEAR  1
+
+/* hwtextype, word 1 bits 31:29 - the target class and the layout. */
+#define XPSB_SURF_2D_TWIDDLED 0x00000000u
+#define XPSB_SURF_2D_LINEAR   0x60000000u
+
 /* Sampler word 0 base. The two drivers disagree on bits 25:21 and bit 1; see
  * xpsb_tex_state_mode() for which one is the default and why. */
 #define XPSB_TEXCTL_CAPTURE 0
@@ -250,6 +259,10 @@
 struct xpsb_surface_desc {
 	uint32_t handle, offset, w, h, stride, format;
 	uint32_t umode, vmode, minfilter, magfilter;
+	/* Mipmapping. nlevels 0 and 1 both mean a single level, so a
+	 * zero-initialised descriptor keeps the non-mipmapped encoding.
+	 * A twiddled surface has no pitch and must be power of two. */
+	uint32_t nlevels, mipfilter, twiddled;
 };
 
 struct xpsb_reloc {
@@ -500,6 +513,20 @@ unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
  * check returns -1 unless stride == bpp * ALIGN(w,32). */
 unsigned xpsb_format_bpp(uint32_t format);
 int xpsb_surface_check(const struct xpsb_surface_desc *s);
+/* Twiddled-surface address arithmetic. The hardware reads a twiddled level as
+ * Morton order over the low min(log2w,log2h) bits - Y in the even bit of each
+ * pair, X in the odd - with the longer axis' remaining bits above. Levels are
+ * packed contiguously, offset(n) = cpp * sum of w*h below n, with no alignment
+ * between them. Both are gl-re/textures.md section 3.2 and 5.1. */
+uint32_t xpsb_twiddle_index(uint32_t x, uint32_t y,
+			    uint32_t log2w, uint32_t log2h);
+uint32_t xpsb_twiddle_level_offset(uint32_t w, uint32_t h, uint32_t level);
+/* Twiddle one level from a linear source. Returns -1 on a bad size. */
+int xpsb_twiddle_level(void *dst, const void *src, uint32_t w, uint32_t h,
+		       uint32_t src_stride, unsigned bpp);
+int xpsb_untwiddle_level(void *dst, const void *src, uint32_t w, uint32_t h,
+			 uint32_t dst_stride, unsigned bpp);
+
 int xpsb_tex_state(uint32_t *w0, uint32_t *w1,
 		   const struct xpsb_surface_desc *s);
 int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,

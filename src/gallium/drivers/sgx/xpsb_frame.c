@@ -422,19 +422,125 @@ unsigned xpsb_format_bpp(uint32_t format)
 /* There is no pitch field anywhere in the texture state, so the hardware reads
  * a surface at exactly this stride. A caller whose surface differs has to be
  * refused rather than sampled wrongly. */
+static int exact_log2(uint32_t v)
+{
+	int n = 0;
+
+	if (!v || (v & (v - 1u)))
+		return -1;
+	while (v > 1u) { v >>= 1; n++; }
+	return n;
+}
+
 int xpsb_surface_check(const struct xpsb_surface_desc *s)
 {
 	unsigned bpp = xpsb_format_bpp(s->format);
+	int lw, lh;
 
 	if (!bpp || !s->w || !s->h || s->w > 4096 || s->h > 4096) {
 		errno = EINVAL;
 		return -1;
 	}
-	if (s->stride != bpp * ((s->w + 31u) & ~31u)) {
+	/* A twiddled surface is addressed by log2 of its dimensions and holds
+	 * no pitch at all, so the stride rule below does not apply to it and
+	 * a non-power-of-two size has no encoding. */
+	if (s->twiddled) {
+		lw = exact_log2(s->w);
+		lh = exact_log2(s->h);
+		if (lw < 0 || lh < 0) {
+			errno = EINVAL;
+			return -1;
+		}
+	} else if (s->stride != bpp * ((s->w + 31u) & ~31u)) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (s->nlevels > 1) {
+		uint32_t d = s->w > s->h ? s->w : s->h, n = 1;
+
+		while (d > 1u) { d >>= 1; n++; }
+		if (s->nlevels > n || s->nlevels > 15u) {
+			errno = EINVAL;
+			return -1;
+		}
+	}
+	if (s->mipfilter > 1 || s->twiddled > 1) {
 		errno = EINVAL;
 		return -1;
 	}
 	return 0;
+}
+
+uint32_t xpsb_twiddle_index(uint32_t x, uint32_t y,
+			    uint32_t log2w, uint32_t log2h)
+{
+	uint32_t n = log2w < log2h ? log2w : log2h;
+	uint32_t idx = 0, c;
+
+	for (c = 0; c < n; c++) {
+		idx |= ((y >> c) & 1u) << (2u * c);
+		idx |= ((x >> c) & 1u) << (2u * c + 1u);
+	}
+	/* Past the square part only one axis still has bits, and they sit
+	 * above the interleaved block in their original order. */
+	if (log2w > n)
+		idx |= (x >> n) << (2u * n);
+	else if (log2h > n)
+		idx |= (y >> n) << (2u * n);
+	return idx;
+}
+
+uint32_t xpsb_twiddle_level_offset(uint32_t w, uint32_t h, uint32_t level)
+{
+	uint32_t off = 0, i;
+
+	for (i = 0; i < level; i++) {
+		off += w * h;
+		w = w > 1u ? w >> 1 : 1u;
+		h = h > 1u ? h >> 1 : 1u;
+	}
+	return off;
+}
+
+static int twiddle_both(void *tw, void *lin, uint32_t w, uint32_t h,
+			uint32_t lin_stride, unsigned bpp, int to_twiddled)
+{
+	int lw = exact_log2(w), lh = exact_log2(h);
+	unsigned char *t8 = tw, *l8 = lin;
+	uint32_t x, y;
+
+	if (lw < 0 || lh < 0 || !bpp || !tw || !lin) {
+		errno = EINVAL;
+		return -1;
+	}
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			uint32_t i = xpsb_twiddle_index(x, y,
+							(uint32_t)lw,
+							(uint32_t)lh);
+			unsigned char *a = t8 + (size_t)i * bpp;
+			unsigned char *b = l8 + (size_t)y * lin_stride +
+					   (size_t)x * bpp;
+
+			if (to_twiddled) memcpy(a, b, bpp);
+			else		 memcpy(b, a, bpp);
+		}
+	}
+	return 0;
+}
+
+int xpsb_twiddle_level(void *dst, const void *src, uint32_t w, uint32_t h,
+		       uint32_t src_stride, unsigned bpp)
+{
+	return twiddle_both(dst, (void *)(uintptr_t)src, w, h, src_stride,
+			    bpp, 1);
+}
+
+int xpsb_untwiddle_level(void *dst, const void *src, uint32_t w, uint32_t h,
+			 uint32_t dst_stride, unsigned bpp)
+{
+	return twiddle_both((void *)(uintptr_t)src, dst, w, h, dst_stride,
+			    bpp, 0);
 }
 
 /* Word 1 agrees with both decodes bit for bit. Word 0 differs: a clamp/nearest
@@ -477,9 +583,23 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	    | ((filter_code[s->minfilter] << 10) & 0x00000c00u)
 	    | ((filter_code[s->magfilter] << 12) & 0x00003000u)
 	    | (xpsb_format_bpp(s->format) == 1 ? 0x40000000u : 0u);
-	*w1 = XPSB_SURF_FMT(s->format)
-	    | (((s->w - 1u) << 12) & 0x00fff000u)
-	    | ((s->h - 1u) & 0x00000fffu);
+	/* Bits 20:17 are the top level index, and the 0xF both bases carry is
+	 * that field saturated - which is how the blob spells "not mipmapped".
+	 * A real chain replaces it with its own last level. */
+	if (s->nlevels > 1) {
+		*w0 = (*w0 & ~0x001e0000u)
+		    | (((s->nlevels - 1u) & 0xfu) << 17);
+		if (s->mipfilter)
+			*w0 |= 0x00000200u;
+	}
+	if (s->twiddled)
+		*w1 = ((uint32_t)s->format << 24)
+		    | ((uint32_t)exact_log2(s->w) << 16)
+		    | ((uint32_t)exact_log2(s->h));
+	else
+		*w1 = XPSB_SURF_FMT(s->format)
+		    | (((s->w - 1u) << 12) & 0x00fff000u)
+		    | ((s->h - 1u) & 0x00000fffu);
 	return 0;
 }
 

@@ -12,12 +12,18 @@
 /* Mirrors the table the kernel enforces. Keeping a copy here rather than
  * asking every time is only safe because GET_PARAM reports the same values and
  * sgx_winsys_create() checks them - a driver that assumed would drift. */
-static struct { uint64_t start, size, next; } win[SGX_VM_COUNT] = {
-	{ 0x30100000ull, 0x0fe00000ull, 0 },
-	{ 0x20010000ull, 0x00ff0000ull, 0 },
-	{ 0x80000000ull, 0x08000000ull, 0 },
-	{ 0x30000000ull, 0x00100000ull, 0 },
-	{ 0x40000000ull, 0x02000000ull, 0 },
+/* dyn is where bump allocation starts, which is the window start everywhere
+ * except the surface window: the frame binds its render target, depth buffer
+ * and two texture units at fixed addresses there, and a bump allocator running
+ * from the window start would hand those same addresses out to somebody else.
+ * The reserved region is the low 96 MiB, four 24 MiB slots; see sgx_ctx_va in
+ * the Gallium context, which has to agree with it. */
+static struct { uint64_t start, size, next, dyn; } win[SGX_VM_COUNT] = {
+	{ 0x30100000ull, 0x0fe00000ull, 0, 0x30100000ull },
+	{ 0x20010000ull, 0x00ff0000ull, 0, 0x20010000ull },
+	{ 0x80000000ull, 0x08000000ull, 0, 0x86000000ull },
+	{ 0x30000000ull, 0x00100000ull, 0, 0x30000000ull },
+	{ 0x40000000ull, 0x02000000ull, 0, 0x40000000ull },
 };
 
 struct sgx_winsys {
@@ -227,7 +233,7 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 
 	if (!ws || !bo || window >= SGX_VM_COUNT)
 		return -EINVAL;
-	va = ws->next[window] ? ws->next[window] : win[window].start;
+	va = ws->next[window] ? ws->next[window] : win[window].dyn;
 	va = (va + 0xfff) & ~0xfffull;
 	ret = bind_at(ws, bo, window, va);
 	if (ret)

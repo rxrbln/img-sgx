@@ -45,10 +45,21 @@ static const uint64_t sgx_ctx_va[SGX_CTX_BO_COUNT] = {
 	[SGX_CTX_BO_RASTGEOM] = 0x30000000ull,
 	[SGX_CTX_BO_USSE]     = 0x20800000ull,
 	[SGX_CTX_BO_VTX]      = 0x40000000ull,
-	[SGX_CTX_BO_DEPTH]    = 0x80800000ull,
-	[SGX_CTX_BO_TEX]      = 0x81000000ull,
-	[SGX_CTX_BO_TEX2]     = 0x81800000ull,
+	[SGX_CTX_BO_DEPTH]    = 0x81800000ull,
+	[SGX_CTX_BO_TEX]      = 0x83000000ull,
+	[SGX_CTX_BO_TEX2]     = 0x84800000ull,
 };
+
+/* The four surface slots above are 24 MiB apart and occupy the low 96 MiB of
+ * the 128 MiB surface window; the winsys bump-allocates above them, from
+ * 0x86000000, and the two tables have to agree.
+ *
+ * They used to be 8 MiB apart, and that was the real ceiling on a texture or a
+ * render target however large the advertised cap was: a 2048x2048 target is
+ * 16 MiB and its mip chain is 21, so both ran into the next slot and the
+ * hardware faulted on an address the object no longer owned. 24 MiB is what
+ * the largest chain the caps allow actually needs. Nothing else names these
+ * addresses - every descriptor is relocated from whatever the bind returned. */
 
 /* The sizes the captured frame's buffers had; xpsb_frame_bufs carries the
  * same figures for the buffers that are not sized by the framebuffer. */

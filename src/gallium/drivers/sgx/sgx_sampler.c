@@ -64,8 +64,18 @@ enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v)
 	bpp = xpsb_format_bpp((uint32_t)v->format);
 	if (!bpp)
 		return SGX_SAMPLER_BAD_FORMAT;
-	if (v->stride != bpp * ((v->width + 31u) & ~31u))
+	/* A twiddled surface is addressed by log2 of its size and carries no
+	 * pitch, so the rule above is not merely satisfied differently, it
+	 * does not exist. Power of two is required instead. */
+	if (v->twiddled) {
+		if ((v->width & (v->width - 1u)) ||
+		    (v->height & (v->height - 1u)))
+			return SGX_SAMPLER_BAD_SIZE;
+	} else if (v->stride != bpp * ((v->width + 31u) & ~31u)) {
 		return SGX_SAMPLER_BAD_STRIDE;
+	}
+	if (v->nlevels > 15u)
+		return SGX_SAMPLER_BAD_SIZE;
 	return SGX_SAMPLER_OK;
 }
 
@@ -92,6 +102,14 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 	d.vmode = wrap_hw(st->wrap_t);
 	d.minfilter = filter_hw(st->min_filter);
 	d.magfilter = filter_hw(st->mag_filter);
+	d.twiddled = v->twiddled;
+	/* A chain is only described when the sampler asks for one: a texture
+	 * with levels but a non-mipmapping filter must still read as level 0
+	 * only, which is what the saturated field means. */
+	if (st->mip_filter != SGX_MIPFILTER_NONE && v->nlevels > 1) {
+		d.nlevels = v->nlevels;
+		d.mipfilter = st->mip_filter == SGX_MIPFILTER_LINEAR ? 1u : 0u;
+	}
 
 	/* The captured mode, not the blob's: it is the word the working stream
 	 * carries. */
