@@ -285,10 +285,25 @@ group entirely.
   out on real geometry. It is not the parameter heap either - `SGX_MAX_PRIMS`
   at 4096, 8192 and 16384 changes nothing.
 
+  It is also not multi-record in general. `sgx-egl-blend` renders correctly
+  with its records forced apart one draw at a time, textured, blended and
+  unblended alike - two and three records, byte-identical every time. So the
+  shared path handles several records; it is `sgx-egl-gears` that it will not
+  handle, and gears differs in being untextured, unblended, depth-tested and
+  about a hundred times the geometry.
+
+  And it is not parameter memory, which is the obvious suspect because each
+  record is a primitive block the DPM allocates for. The driver's own
+  `SGX_MAX_PRIMS` and the kernel's `sgx_dpm_prims` were both swept from 4096 to
+  32768 - the second is the one that actually reaches the DPM, the first only
+  enlarges the binding - and neither changes anything.
+
   This is the whole blocker for a matrix per object, and it is a bug in the
   shared record path rather than anything the vertex stage needs. Fixing it
   puts per-object uniforms on the hardware path straight away, because the
-  program-copy machinery they ride on is already proven.
+  program-copy machinery they ride on is already proven. `SGX_SPLIT_EVERY=64`
+  on `sgx-egl-gears` is the reproducer, and it needs no hardware transform at
+  all.
 
   Compiled and measured all the same: with its uniforms in the code
   `sgx-egl-gears` compiles to 113 USSE instructions and runs its vertex shader
