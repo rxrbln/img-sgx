@@ -642,10 +642,12 @@ static int ctx_emit_state(struct sgx_context *ctx)
 	 * caller asked for. */
 	if ((XPSB_HEAP_STATE_G14 + 2) * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
 		return -ENOSPC;
-	/* Off by default: growing the state block stops the frame rendering
-	 * altogether, so the group's position in the block is not yet right.
-	 * SGX_CULL=1 turns it on to work on that without losing the driver. */
-	if (getenv("SGX_CULL"))
+	/* On by default now. The group's position in the block was right all
+	 * along; what was missing was bit 16 of the word - the vertices
+	 * arrived already transformed - without which every triangle was
+	 * discarded whichever winding was selected. SGX_NO_CULL puts it back
+	 * to ignoring glCullFace, which is what this did before. */
+	if (!getenv("SGX_NO_CULL"))
 		xpsb_heap_set_cull(heap, ctx->raster_word,
 				   ctx->raster_word != 0);
 	return 0;
@@ -2041,7 +2043,16 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			 * a copy of both. Sharing one block made every record
 			 * of a frame render with the values the last draw
 			 * happened to leave. */
-			{
+			/* Only for a record that has fragment uniforms at all.
+			 * A program with none - gears computes its colour in
+			 * the vertex stage and passes it as a varying - must
+			 * keep the frame's own secondary program: repointing
+			 * it at a copy naming an empty block cost two of the
+			 * three gears. */
+			if (ctx->range[k].fs_uni < ctx->nfs_uni_set &&
+			    ctx->fs_uni_set &&
+			    ctx->fs_uni_set_dwords[ctx->range[k].fs_uni] &&
+			    !getenv("SGX_NO_PER_RECORD_UNI")) {
 				unsigned set = ctx->range[k].fs_uni;
 				uint32_t cb = SGX_FS_CONST_COPY_OFF +
 					      k * SGX_FS_CONST_COPY_STEP;
@@ -2054,12 +2065,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				    sp + SGX_SEC_PDS_COPY_STEP >
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
-				if (ctx->fs_uni_set &&
-				    set < ctx->nfs_uni_set &&
-				    ctx->fs_uni_set_dwords[set])
-					memcpy((char *)heap + cb,
-					       ctx->fs_uni_set[set],
-					       ctx->fs_uni_set_dwords[set] * 4u);
+				memcpy((char *)heap + cb, ctx->fs_uni_set[set],
+				       ctx->fs_uni_set_dwords[set] * 4u);
 				d = (uint32_t *)((char *)heap + sp);
 				memcpy(d, heap + XPSB_SEC_PDS_OFF / 4,
 				       SGX_SEC_PDS_COPY_STEP);
@@ -2067,9 +2074,19 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * heap address, so the copy is built the same
 				 * way rather than shifted. */
 				d[0] = (uint32_t)(va + cb);
+				/* The size field comes from what ctx_sec_pds()
+				 * laid out, not from the block being copied:
+				 * these copies are made before the frame's
+				 * relocations run, so the descriptor still
+				 * holds the captured template - which names a
+				 * secondary program of size zero. Preserving
+				 * that gave every copied record a zero-length
+				 * secondary program, so its uniforms were
+				 * never fetched and two of the three gears
+				 * stopped rendering. */
 				ws = (uint32_t *)((char *)heap + off +
 						  SGX_STATE_PDS_SEC);
-				*ws = (*ws & 0xff000000u) |
+				*ws = ((ctx->sec_pds_dwords & 0xffu) << 24) |
 				      (uint32_t)(((va + sp) >> 4) & 0x00ffffffu);
 			}
 			r[0] = (tmpl[0] & ~0x0fffffffu) |
@@ -2244,6 +2261,7 @@ int sgx_flush(struct sgx_context *ctx)
 		cfg.frag_use_off = ctx->fs_use_off;
 		cfg.frag_use_size = ctx->fs_use_size;
 		cfg.sec_pds_dwords = ctx_sec_pds(ctx);
+		ctx->sec_pds_dwords = cfg.sec_pds_dwords;
 		if (cfg.sec_pds_dwords) {
 			cfg.sec_pds_off = XPSB_SEC_PDS_OFF;
 			cfg.sec_const_off = SGX_FS_CONST_OFF;

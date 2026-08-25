@@ -200,6 +200,9 @@ struct sgx_context {
 	 * means it is at the captured offset and the frame's own relocation
 	 * is right as it stands. */
 	uint32_t fs_use_off, fs_use_size;
+	/* The data-segment size ctx_sec_pds() laid out for the secondary
+	 * program, which a per-record copy of that program has to carry. */
+	unsigned sec_pds_dwords;
 	struct sgx_vertex_buffer vb[SGX_MAX_VERTEX_ELEMENTS];
 	unsigned nvb;
 	struct sgx_vertex_element ve[SGX_MAX_VERTEX_ELEMENTS];

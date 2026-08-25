@@ -942,6 +942,9 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 	 * it clear, culling removed every triangle rather than half of them,
 	 * so the sense is being established on hardware rather than assumed. */
 	r->hw.target_y_flipped = getenv("SGX_YFLIP") ? 1 : 0;
+	/* Set when the draw actually runs on the part; the rasterizer state is
+	 * bound before that is known, so the context corrects it per draw. */
+	r->hw.hw_transform = 0;
 	return r;
 }
 

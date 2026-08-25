@@ -55,6 +55,10 @@ struct sgx_rasterizer_state {
 	unsigned front_ccw;
 	unsigned flatshade;
 	unsigned target_y_flipped;
+	/* Whether the part ran the vertex transform. Clear on the ordinary
+	 * path, where the draw module transformed on the CPU - which is what
+	 * bit 16 of the cull word reports. */
+	unsigned hw_transform;
 };
 
 /* The two ISP words. Word 0 is always present; word 2 only when the stencil

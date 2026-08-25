@@ -76,6 +76,19 @@ uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 		unsigned v = 1u + ((r->front_ccw ^ back ^ r->target_y_flipped) & 1u);
 
 		w |= v & 3u;
+		/* Bit 16 says the vertices arrived already transformed, which
+		 * on this driver's ordinary path they did: the draw module
+		 * transforms on the CPU and the frame's vertex program is a
+		 * pass-through. The only capture of an enabled cull in the
+		 * tree carries 0x00010001 - cull value 1 with this bit set -
+		 * and emitting the value without it culled every triangle
+		 * whichever winding was selected. gl-re/state-model.md has it
+		 * as a separate flag rather than part of the shade model. It
+		 * sits inside this branch so that no culling still means a
+		 * word of zero, which is what decides whether the group is
+		 * emitted at all. */
+		if (!r->hw_transform)
+			w |= 1u << 16;
 	}
 	if (r->flatshade)
 		w |= 3u << 17;
