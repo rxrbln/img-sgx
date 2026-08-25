@@ -787,16 +787,61 @@ static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
  * stops the driver being usable at all. These are the second kind: they are
  * accepted, and what they would have changed is listed in the driver's
  * README rather than left to be discovered. */
+/* Gallium's factors onto the Render operators the hardware's compositing
+ * shader can carry out. Only the combinations that are one of those operators
+ * exactly are taken; anything else would have to be approximated, and a
+ * compositor drawing with the wrong blend is worse off than one told it cannot
+ * have the blend it asked for. */
+static enum sgx_blend_op sgx_blend_op_of(const struct pipe_blend_state *b)
+{
+	const struct pipe_rt_blend_state *rt = &b->rt[0];
+
+	if (!rt->blend_enable)
+		return SGX_BLEND_NONE;
+	if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD)
+		return SGX_BLEND_NONE;
+
+	/* Premultiplied over: what every compositor and every Qt scene graph
+	 * asks for. */
+	if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
+	    rt->rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA)
+		return SGX_BLEND_OVER;
+	if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
+	    rt->rgb_dst_factor == PIPE_BLENDFACTOR_ONE)
+		return SGX_BLEND_ADD;
+	if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
+	    rt->rgb_dst_factor == PIPE_BLENDFACTOR_ZERO)
+		return SGX_BLEND_SRC;
+	if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ZERO &&
+	    rt->rgb_dst_factor == PIPE_BLENDFACTOR_ONE)
+		return SGX_BLEND_DST;
+	if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ZERO &&
+	    rt->rgb_dst_factor == PIPE_BLENDFACTOR_ZERO)
+		return SGX_BLEND_CLEAR;
+	return SGX_BLEND_NONE;
+}
+
 static void *sgx_pipe_create_blend(struct pipe_context *pc,
 				   const struct pipe_blend_state *b)
 {
+	struct sgx_blend_state *s = CALLOC_STRUCT(sgx_blend_state);
+
 	(void)pc;
-	return mem_dup(b, sizeof(*b));
+	if (!s)
+		return NULL;
+	s->op = sgx_blend_op_of(b);
+	if (b->rt[0].blend_enable && s->op == SGX_BLEND_NONE)
+		sgx_dbg("blend: %u/%u is not one of the operators this part "
+			"has, so the draw is unblended\n",
+			b->rt[0].rgb_src_factor, b->rt[0].rgb_dst_factor);
+	return s;
 }
 
 static void sgx_pipe_bind_blend(struct pipe_context *pc, void *state)
 {
-	(void)pc; (void)state;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	sgx_bind_blend(&c->ctx, state);
 }
 
 static void sgx_pipe_set_blend_color(struct pipe_context *pc,

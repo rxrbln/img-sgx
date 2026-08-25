@@ -121,6 +121,7 @@ struct sgx_context {
 	struct sgx_bo *tex_bo;		/* the caller's, if it owns unit 0     */
 	uint64_t tex_prev_va;
 	uint32_t clear_color;
+	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
 	int blend_on;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
@@ -161,6 +162,13 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa);
 void sgx_bind_rasterizer(struct sgx_context *ctx,
 			 const struct sgx_rasterizer_state *r);
+
+/* pipe_context::bind_blend_state. The operator replaces the fragment program
+ * with the two SOP2 instructions that carry it out, so a blended draw runs the
+ * hardware's compositing shader rather than the caller's - which is right for
+ * a compositor drawing a texture over what is there, and is why anything else
+ * is refused at translation rather than blended wrongly. */
+void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b);
 
 /* pipe_context::bind_vs_state and ::bind_fs_state. A shader that did not
  * compile is refused here rather than at draw time, because by draw time the

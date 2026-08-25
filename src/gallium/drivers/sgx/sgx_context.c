@@ -8,6 +8,7 @@
 #include "sgx_cookie.h"
 #include "sgx_drm.h"
 #include "xpsb_frame.h"
+#include "xpsb_shader.h"
 #include "sgx_sampler.h"
 
 #include <stdlib.h>
@@ -65,6 +66,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	ctx->isp_dirty = 1;
 	ctx->max_prims = SGX_DPM_DEFAULT_MAX_PRIMS;
 	ctx->clear_color = XPSB_CLEAR_DEFAULT;
+	ctx->blend_op = SGX_BLEND_NONE;
 	/* The render target, the depth buffer and the frame's own texture have
 	 * fixed addresses in the surface window, and the frame's relocations
 	 * name them. Anything the caller allocates - a texture of its own -
@@ -269,6 +271,15 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 }
 
 static void ctx_update_state(struct sgx_context *ctx);
+
+void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
+{
+	if (!ctx)
+		return;
+	ctx->blend_op = b ? b->op : SGX_BLEND_NONE;
+	ctx->blend_on = ctx->blend_op != SGX_BLEND_NONE &&
+			ctx->blend_op != SGX_BLEND_SRC;
+}
 
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa)
 {
@@ -719,10 +730,30 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 	uint32_t *slot;
 	unsigned i;
 
-	if (!ctx->fs || !ctx->fs->compiled)
-		return 0;
 	if (!ctx->bo[SGX_CTX_BO_USSE].map)
 		return -EINVAL;
+
+	/* Blending is the last two instructions of the fragment program, not a
+	 * unit behind it, so a blended draw runs the operator's program in
+	 * place of the caller's. */
+	if (ctx->blend_on) {
+		struct xpsb_shader_flags fl;
+		uint32_t w[4];
+
+		memset(&fl, 0, sizeof fl);
+		fl.scalar_mask = 1;	/* no mask picture: the source alone */
+		if (xpsb_composite_shader((int)ctx->blend_op, &fl, w))
+			return -EINVAL;
+		slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map +
+				    XPSB_USSE_FRAG_OFF);
+		memset(slot, 0, XPSB_USSE_SLOT_DW * 4);
+		memcpy(slot, w, sizeof w);
+		ctx->fs_uploaded = 2;
+		return 0;
+	}
+
+	if (!ctx->fs || !ctx->fs->compiled)
+		return 0;
 	/* Two dwords per instruction, and the slot ends where the vertex
 	 * program's begins. A longer program would run into it. */
 	if (ctx->fs->ninsns * 2 > (XPSB_USSE_VTX_OFF - XPSB_USSE_FRAG_OFF) / 4)

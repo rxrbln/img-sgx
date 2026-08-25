@@ -59,6 +59,25 @@ struct sgx_rasterizer_state {
 
 /* The two ISP words. Word 0 is always present; word 2 only when the stencil
  * test is on, which is what bit 8 of word 0 announces. */
+/* Blending, as the hardware does it: not a fixed-function unit but a pair of
+ * SOP2 instructions at the end of the fragment program, with bit 25 of the ISP
+ * word telling the pixel back end to read the destination. What can be
+ * expressed is the set of Render operators the shader generator emits, so a
+ * Gallium blend state maps onto one of those or onto none. */
+enum sgx_blend_op {
+	SGX_BLEND_NONE = -1,	/* the caller's program writes the pixel */
+	SGX_BLEND_CLEAR = 0,
+	SGX_BLEND_SRC = 1,
+	SGX_BLEND_DST = 2,
+	SGX_BLEND_OVER = 3,	/* src + dst * (1 - src alpha), premultiplied */
+	SGX_BLEND_ADD = 12,
+	SGX_BLEND_SATURATE = 13
+};
+
+struct sgx_blend_state {
+	enum sgx_blend_op op;
+};
+
 uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa);
 uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);
 uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r);
