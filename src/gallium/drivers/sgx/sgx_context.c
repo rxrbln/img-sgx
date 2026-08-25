@@ -1658,6 +1658,21 @@ int sgx_flush(struct sgx_context *ctx)
 	}
 
 	ret = ctx_emit_draw_records(ctx);
+	if (!ret && getenv("SGX_DUMP_RECORDS")) {
+		const uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
+		unsigned r, w;
+
+		/* The parameter stream is the only thing left that differs
+		 * between a frame that renders and one that stalls, so this
+		 * prints it rather than reasoning about it. */
+		for (r = 0; v && r < 6; r++) {
+			fprintf(stderr, "sgx: rec %u:", r);
+			for (w = 0; w < XPSB_DRAW_STRIDE; w++)
+				fprintf(stderr, " %08x",
+					v[r * XPSB_DRAW_STRIDE + w]);
+			fprintf(stderr, "\n");
+		}
+	}
 	if (ret)
 		return ret;
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)

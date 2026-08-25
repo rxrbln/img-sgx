@@ -466,9 +466,35 @@ group entirely.
   two-record frame that stalls, **nothing this driver can read differs at all**
   - not the six DPM registers, not the DPM page table, not the scene's live
   dwords, before the submit or after the tiler. The difference has to be in the
-  parameter stream itself, which is to say in the draw records, and the failure
-  arriving on the third frame rather than the first is not explained by
-  anything visible from here.
+  parameter stream itself, which is to say in the draw records.
+
+  ### And the draw records are right
+
+  `SGX_DUMP_RECORDS=1` prints the array. One record against two, on the same
+  frame of `sgx-egl-gears`:
+
+```
+one   rec 2: 42001456 0c02a204 81400885 40300000 00000000 0200103a 06000303
+      rec 3: 62001018 0c02a201 c0000000 ...                   (terminator)
+
+two   rec 2: 42001456 0c02a204 814000cc 40300000 00000000 0200103a 06000303
+      rec 3: 42011016 0c02a204 814007b9 40300198 00000000 0200103a 06000303
+      rec 4: 62001018 0c02a201 c0000000 ...                   (terminator)
+```
+
+  Every field checks out. `0xcc` plus `0x7b9` is `0x885`, the single record's
+  index count exactly. The second record's index pointer is `0x40300198`, the
+  first's plus `204 * 2` bytes. Its state block is `0x20110160` - the copy at
+  heap `+0x100100` plus the in-window offset, which is where
+  `ctx_emit_draw_records()` puts it - against `0x20014560` for the first, the
+  frame's own. Both name the same vertex PDS program at `0x0200103a`, both
+  carry the same kind word, and the terminator moved down one slot intact.
+
+  So the records are as they should be, the state they point at is where it
+  should be, and every dword this driver writes into the parameter stream is
+  accounted for. The third frame failing where the first two do not is not
+  explained by anything visible from here, and there is nothing left to find
+  by reading.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
