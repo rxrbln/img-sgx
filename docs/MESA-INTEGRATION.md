@@ -320,11 +320,19 @@ group entirely.
   the third frame, and the failure rate goes up rather than down, so clearing
   past the tile array is if anything harmful. Reverted.
 
-  What that leaves is the DPM's own allocation state. `sgx_ta_mem_info()` sets
-  its free list up once per file, not per frame, and the pages a frame takes
-  come off that list; one block per frame gives them back and two do not. Where
-  that state lives - the parameter heap, the DPM page table the out-of-memory
-  path redirects, or a register - is the question to answer next.
+  Nor is it the DPM's free list not being re-initialised. `sgx_ta_mem_load()`
+  runs once per file behind `sf->dpm_loaded` and carries
+  `SGX_H_MEM_FLAG_INIT`, so repeating it on every submit is the most direct way
+  to ask. Built as a module parameter and measured: at three, ten and thirty
+  frames the failure count is the same with it on as with it off. Reverted.
+
+  So three reclamation mechanisms are ruled out - the scene clear's range, the
+  parameter heap's size, and the DPM heap load - and what is left is where the
+  pages a *second* primitive block takes are actually recorded. The render pass
+  is the other half of the cycle and has not been looked at: the ISP consumes
+  the parameter buffer and that is what should give the pages back, so a raster
+  stream built around the captured frame's single user draw is the next thing
+  to read.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
