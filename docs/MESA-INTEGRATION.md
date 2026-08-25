@@ -304,15 +304,21 @@ group entirely.
   about a single multi-record frame is wrong - something it allocates is not
   given back, and the third frame runs out.
 
-  That fits one thing in particular. The scene clear the kernel does on every
-  submit takes its range from `sgx_scene_info()`, which is a function of the
-  framebuffer size and *not* of how many primitive blocks the frame used. Each
-  draw record is a primitive block and the DPM allocates parameter pages per
-  block, so a second block's pages plausibly sit outside the range that gets
-  zeroed, are never reclaimed, and after two frames there is nothing left to
-  bin into - which is exactly the "tiler did not finish, events 0" that comes
-  out. The same shape of bug is already recorded in this file for the case
-  where the scene was not cleared at all: an ISP page fault after 235 frames.
+  The obvious suspect was the scene clear, and it is **not** it. The clear the
+  kernel does on every submit takes its range from `sgx_scene_info()`, which is
+  a function of the framebuffer size and not of how many primitive blocks the
+  frame used - it runs to `cookie[7]`, the end of the tile array, and stops
+  before the region array that starts there. `psb_clear_scene()` zeroes both,
+  so that looked like the leak. Extending the range to the whole scene, and
+  rebuilding the module with it, changes nothing: two records still fail from
+  the third frame, and the failure rate goes up rather than down, so clearing
+  past the tile array is if anything harmful. Reverted.
+
+  What that leaves is the DPM's own allocation state. `sgx_ta_mem_info()` sets
+  its free list up once per file, not per frame, and the pages a frame takes
+  come off that list; one block per frame gives them back and two do not. Where
+  that state lives - the parameter heap, the DPM page table the out-of-memory
+  path redirects, or a register - is the question to answer next.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
