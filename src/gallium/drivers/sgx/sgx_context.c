@@ -427,8 +427,11 @@ static int ctx_emit_state(struct sgx_context *ctx)
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	if ((XPSB_HEAP_ISP + 1) * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
 		return -ENOSPC;
-	heap[XPSB_HEAP_ISP] = ctx->isp_word0 |
-			      (ctx->blend_on ? XPSB_ISP_BLEND : 0u);
+	/* The frame's own, which the first record uses; the rest carry theirs
+	 * in a block of their own. */
+	heap[XPSB_HEAP_ISP] = ctx->nrange ? ctx->range[0].isp :
+			      (ctx->isp_word0 |
+			       (ctx->blend_on ? XPSB_ISP_BLEND : 0u));
 	return 0;
 }
 
@@ -719,6 +722,10 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	else if (ctx->nrange < SGX_MAX_DRAWS) {
 		ctx->range[ctx->nrange].first = base;
 		ctx->range[ctx->nrange].count = count;
+		/* The state as it is now: a record carries its own, so what
+		 * matters is what was bound when the group opened. */
+		ctx->range[ctx->nrange].isp = ctx->isp_word0 |
+			(ctx->blend_on ? XPSB_ISP_BLEND : 0u);
 		ctx->nrange++;
 		ctx->range_open = 1;
 	}
@@ -935,6 +942,14 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
  * single user record and the relocations have just filled in its addresses, so
  * it is the template: what differs between records is the index count and
  * where the indices start, and both are in the record. */
+/* The window of heap a draw's state block lives in, and where in it the record
+ * points. The captured user draw's block is at 0x4560 and the ISP word it uses
+ * is at 0x4520, so the window is taken from below the one to above the other. */
+#define SGX_STATE_WINDOW_OFF	0x4500u
+#define SGX_STATE_WINDOW	0x100u
+#define SGX_STATE_IN_WINDOW	(0x4560u - SGX_STATE_WINDOW_OFF)
+#define SGX_STATE_COPY_OFF	0x100000u	/* well past the captured heap */
+
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
@@ -959,6 +974,48 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		memcpy(r, tmpl, sizeof tmpl);
 		r[2] = XPSB_DRAW_CMD_TAG | ctx->range[k].count;
 		r[3] = idx_base + ctx->range[k].first * 2u;
+
+		/* A record after the first gets a copy of the state block, so
+		 * that what it says about itself is its own. The block is
+		 * copied whole, window and all, and the record points at the
+		 * same place inside the copy that it pointed at inside the
+		 * original. The first keeps the frame's, which ctx_emit_state()
+		 * has already written. */
+		if (k) {
+			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+			uint32_t off = SGX_STATE_COPY_OFF + k * SGX_STATE_WINDOW;
+			uint64_t va = ctx->bo[SGX_CTX_BO_HEAP].gpu_va;
+
+			if (!heap || off + SGX_STATE_WINDOW >
+			    ctx->bo[SGX_CTX_BO_HEAP].size)
+				return -ENOSPC;
+			memcpy((char *)heap + off,
+			       (char *)heap + SGX_STATE_WINDOW_OFF,
+			       SGX_STATE_WINDOW);
+			/* The block's first dword points at a second one that
+			 * holds the ISP word, and the copy inherited a pointer
+			 * to the original - so the copy has to be told where
+			 * its own is. */
+			{
+				uint32_t *blk = (uint32_t *)((char *)heap + off +
+							     SGX_STATE_IN_WINDOW);
+				uint32_t sub = blk[0] - (uint32_t)va -
+					       SGX_STATE_WINDOW_OFF;
+
+				if (sub < SGX_STATE_WINDOW)
+					blk[0] = (uint32_t)(va + off + sub);
+			}
+			/* A probe: give the copy a depth test nothing passes.
+			 * If this record's geometry disappears and the first
+			 * record's stays, the block is the record's own. */
+			*(uint32_t *)((char *)heap + off +
+				      (XPSB_HEAP_ISP * 4 -
+				       SGX_STATE_WINDOW_OFF)) =
+				ctx->range[k].isp;
+			r[0] = (tmpl[0] & ~0x0fffffffu) |
+			       (uint32_t)(((va + off + SGX_STATE_IN_WINDOW) >> 4) &
+					  0x0fffffffu);
+		}
 	}
 	memcpy(v + (at + ctx->nrange) * XPSB_DRAW_STRIDE, term, sizeof term);
 	ctx->ndraw = at + ctx->nrange + 1;
@@ -1076,6 +1133,20 @@ int sgx_flush(struct sgx_context *ctx)
 	ret = ctx_emit_draw_records(ctx);
 	if (ret)
 		return ret;
+	if (getenv("SGX_DUMP_STATE")) {
+		const uint32_t *h = ctx->bo[SGX_CTX_BO_HEAP].map;
+		static const uint32_t at[3] = { 0x300, 0x44e0, 0x4560 };
+		unsigned b, k;
+
+		for (b = 0; b < 3 && h; b++) {
+			fprintf(stderr, "state block 0x%04x:", at[b]);
+			for (k = 0; k < 24; k++)
+				fprintf(stderr, "%s%08x",
+					(k % 8) ? " " : "\n  ",
+					h[at[b] / 4 + k]);
+			fprintf(stderr, "\n");
+		}
+	}
 
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
 		if (ctx->bound[i])

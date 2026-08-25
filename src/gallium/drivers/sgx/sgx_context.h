@@ -115,7 +115,7 @@ struct sgx_context {
 	unsigned ndraw, draw_cmd_off, nidx;
 	/* One entry per group of draws that share their state: where its
 	 * indices start and how many there are. */
-	struct { unsigned first, count; } range[SGX_MAX_DRAWS];
+	struct { unsigned first, count; uint32_t isp; } range[SGX_MAX_DRAWS];
 	unsigned nrange;
 	int range_open;		/* the current record is still taking draws */
 	unsigned fs_uploaded;	/* instructions written to the USSE slot */
