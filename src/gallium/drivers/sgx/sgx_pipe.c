@@ -1543,9 +1543,11 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	 * state wins, which is reported rather than hidden. */
 	if (c->ctx.draws &&
 	    (c->cur_fs != c->frame_fs || c->cur_blend != c->frame_blend ||
-	     c->cur_tex != c->frame_tex))
-		sgx_dbg("draw: the state changed inside a frame; this draw and "
-			"the ones before it will share the newer state\n");
+	     c->cur_tex != c->frame_tex)) {
+		sgx_dbg("draw: the state changed, so this draw gets its own "
+			"record\n");
+		sgx_next_draw_record(&c->ctx);
+	}
 	c->frame_fs = c->cur_fs;
 	c->frame_blend = c->cur_blend;
 	c->frame_tex = c->cur_tex;

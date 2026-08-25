@@ -73,6 +73,10 @@ struct sgx_framebuffer {
  * record is a fixed 11 floats - position, colour, one coordinate set - so an
  * element is described by where its floats are and how many there are. */
 #define SGX_MAX_VERTEX_ELEMENTS	8
+/* Draw records per frame. Each is a primitive block and the tiler allocates
+ * parameter memory per block, so these are groups of draws that share their
+ * state rather than one per draw. */
+#define SGX_MAX_DRAWS		64
 #define SGX_VTX_FLOATS		11
 
 struct sgx_vertex_element {
@@ -109,6 +113,11 @@ struct sgx_context {
 	uint32_t max_prims;	/* the largest scene a frame may bin */
 	uint32_t stride;	/* render target stride in pixels */
 	unsigned ndraw, draw_cmd_off, nidx;
+	/* One entry per group of draws that share their state: where its
+	 * indices start and how many there are. */
+	struct { unsigned first, count; } range[SGX_MAX_DRAWS];
+	unsigned nrange;
+	int range_open;		/* the current record is still taking draws */
 	unsigned fs_uploaded;	/* instructions written to the USSE slot */
 	struct sgx_vertex_buffer vb[SGX_MAX_VERTEX_ELEMENTS];
 	unsigned nvb;
@@ -246,6 +255,13 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
 
 /* pipe_context::draw_vbo, reduced to what the hardware needs to know */
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count);
+
+/* End the draw record the next draw would have joined. Consecutive draws share
+ * one record - a record is a primitive block and the tiler allocates parameter
+ * memory per block, so one per draw is both slower and far hungrier: ninety-two
+ * of them, one per strip of the three gears, exhausted the heap outright - and
+ * this is how the layer above says the next draw needs its own. */
+void sgx_next_draw_record(struct sgx_context *ctx);
 
 /* pipe_context::flush. Builds the streams and submits them. */
 int sgx_flush(struct sgx_context *ctx);

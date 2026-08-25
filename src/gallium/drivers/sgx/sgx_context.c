@@ -712,8 +712,24 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 
 	ctx->vtx_uploaded = base + count;
 	ctx->nidx = ctx->vtx_uploaded;
+	/* Extend the open record rather than opening another: draws that share
+	 * their state share a primitive block. */
+	if (ctx->range_open && ctx->nrange)
+		ctx->range[ctx->nrange - 1].count += count;
+	else if (ctx->nrange < SGX_MAX_DRAWS) {
+		ctx->range[ctx->nrange].first = base;
+		ctx->range[ctx->nrange].count = count;
+		ctx->nrange++;
+		ctx->range_open = 1;
+	}
 	*(uint32_t *)(b + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | ctx->nidx;
 	return 0;
+}
+
+void sgx_next_draw_record(struct sgx_context *ctx)
+{
+	if (ctx)
+		ctx->range_open = 0;
 }
 
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
@@ -914,6 +930,41 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 	SGX_CTX_BO_TARGET, SGX_CTX_BO_RASTGEOM, SGX_CTX_BO_HEAP
 };
 
+/* Copy the template user record once per group, patch the index range into
+ * each, and put the terminator after the last. The frame is generated with a
+ * single user record and the relocations have just filled in its addresses, so
+ * it is the template: what differs between records is the index count and
+ * where the indices start, and both are in the record. */
+static int ctx_emit_draw_records(struct sgx_context *ctx)
+{
+	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
+	unsigned first = ctx->clear_on ? 0u : XPSB_USER_DRAW;
+	unsigned at = XPSB_USER_DRAW - first;	/* the template's index */
+	uint32_t tmpl[XPSB_DRAW_STRIDE], term[XPSB_DRAW_STRIDE];
+	uint32_t idx_base;
+	unsigned k;
+
+	if (!v || ctx->nrange < 2)
+		return 0;		/* the frame already holds the one */
+	if ((at + ctx->nrange + 1) * XPSB_DRAW_STRIDE * 4 > XPSB_VTX_OFF)
+		return -ENOSPC;
+
+	memcpy(tmpl, v + at * XPSB_DRAW_STRIDE, sizeof tmpl);
+	memcpy(term, v + (at + 1) * XPSB_DRAW_STRIDE, sizeof term);
+	idx_base = tmpl[3];
+
+	for (k = 0; k < ctx->nrange; k++) {
+		uint32_t *r = v + (at + k) * XPSB_DRAW_STRIDE;
+
+		memcpy(r, tmpl, sizeof tmpl);
+		r[2] = XPSB_DRAW_CMD_TAG | ctx->range[k].count;
+		r[3] = idx_base + ctx->range[k].first * 2u;
+	}
+	memcpy(v + (at + ctx->nrange) * XPSB_DRAW_STRIDE, term, sizeof term);
+	ctx->ndraw = at + ctx->nrange + 1;
+	return 0;
+}
+
 int sgx_flush(struct sgx_context *ctx)
 {
 	uint32_t *cmd;
@@ -1022,6 +1073,10 @@ int sgx_flush(struct sgx_context *ctx)
 			return ret;
 	}
 
+	ret = ctx_emit_draw_records(ctx);
+	if (ret)
+		return ret;
+
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
 		if (ctx->bound[i])
 			bos[nh++] = &ctx->bo[i];
@@ -1037,6 +1092,8 @@ int sgx_flush(struct sgx_context *ctx)
 
 	ctx->last_fence = fence;
 	ctx->draws = 0;
+	ctx->nrange = 0;
+	ctx->range_open = 0;
 	ctx->vtx_uploaded = 0;	/* the next frame starts its own vertices */
 	ctx->flushes++;
 	return 0;
