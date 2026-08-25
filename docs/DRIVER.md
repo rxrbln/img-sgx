@@ -572,6 +572,14 @@ pristine `HEAD` build drew nothing either, which is what finally identified it.
 reason, and is the only way to get a per-feature verdict that is not
 contaminated by whatever ran before it.
 
+**A crash leaves nothing in the log.** When this target goes down hard it does
+so before journald can write, so the last lines on disk are from before the
+crash rather than from it - a normal-looking init followed by silence, or by
+the shutdown of the reboot that followed. Absence of an oops, an MMU fault or
+a "did not finish" is therefore **not** evidence that the GPU survived, and a
+cause must not be constructed from it. If the machine went away, treat it as a
+GPU crash unless there is positive evidence otherwise.
+
 ## `driver/test/fbcheck.sh` - the framebuffer feature checks
 
 Runs the 3D feature tests against the render node with no X server involved,
