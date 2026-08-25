@@ -99,6 +99,15 @@ struct sgx_vertex_buffer {
 	uint64_t size;
 };
 
+/* Where a fragment program's constants sit in the heap before the secondary
+ * PDS program moves them into the secondary attribute bank. Nothing else in
+ * the heap or the relocations names this block. */
+#define SGX_FS_CONST_OFF	0x600u
+
+/* How much of that block the driver will fill: the uniforms, the sampler
+ * state blocks between them and the literal pool, and the pool itself. */
+#define SGX_MAX_FS_CONST_DW	256u
+
 struct sgx_context {
 	struct sgx_winsys *ws;
 	struct sgx_bo bo[SGX_CTX_BO_COUNT];
@@ -170,6 +179,12 @@ struct sgx_context {
 	 * the hardware. Without this a glClear that nothing follows is simply
 	 * lost, which is most of what a display server asks for. */
 	int clear_pending;
+	/* The fragment stage's uniforms. They live at sa[0] upward, below the
+	 * sampler blocks and the literal pool, and nothing uploaded them - so
+	 * a shader whose colour is a uniform painted with whatever the bank
+	 * happened to hold. */
+	uint32_t fs_const[SGX_MAX_FS_CONST_DW];
+	unsigned fs_const_dwords;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
 	int cookie_valid;
@@ -254,9 +269,14 @@ unsigned sgx_temp_field(unsigned ntemps);
 /* Where a fragment program's constants sit in the heap before the secondary
  * PDS program moves them into the secondary attribute bank. Nothing else in
  * the heap or the relocations names this block. */
-#define SGX_FS_CONST_OFF	0x600u
+
 /* Ask for the frame's clear to be submitted even if no draw joins it. */
 void sgx_request_clear(struct sgx_context *ctx);
+/* The fragment stage's uniform block, as the caller set it. */
+int sgx_set_fs_constants(struct sgx_context *ctx, const uint32_t *v,
+			 unsigned n);
+/* Whether a clear is waiting for a frame to carry it. */
+int sgx_clear_pending(const struct sgx_context *ctx);
 
 /* Whether the frame clears before it draws.
  *

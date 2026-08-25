@@ -149,10 +149,19 @@ static const struct {
 	u64 start, size;
 	const char *name;
 } sgx_windows[] = {
-	[SGX_VM_PARAM]    = { 0x30100000ull, 0x0fe00000ull, "parameter heap" },
+	/* Moved up to make room below it. Nothing programs this window's start
+	 * into a base register - the parameter heap's address is handed to the
+	 * DPM explicitly - so it is free to sit anywhere the page tables cover. */
+	[SGX_VM_PARAM]    = { 0x31000000ull, 0x0ee00000ull, "parameter heap" },
 	[SGX_VM_PDS]      = { 0x20010000ull, 0x00ff0000ull, "heap, USSE, PDS" },
 	[SGX_VM_SURFACE]  = { 0x80000000ull, 0x08000000ull, "render targets" },
-	[SGX_VM_RASTGEOM] = { 0x30000000ull, 0x00100000ull, "raster geometry" },
+	/* Sixteen megabytes, which is what the 24-bit offset fields the
+	 * relocations write can reach from BIF_3D_REQ_BASE. It was one, and a
+	 * megabyte is also the size of a single display-list buffer, so a GL
+	 * client's first allocation was refused and it could not draw. The
+	 * start must not move: the hardware subtracts the base register from
+	 * those offsets. */
+	[SGX_VM_RASTGEOM] = { 0x30000000ull, 0x01000000ull, "raster geometry" },
 	/* The scene is not in the parameter window. sgxtri puts the scene at
 	 * 0x40800000, the DPM's page table at 0x41000000 and the out-of-memory
 	 * resume's private table at 0x40700000, all separate from the

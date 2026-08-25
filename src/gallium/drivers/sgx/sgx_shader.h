@@ -38,6 +38,7 @@ struct sgx_shader {
 	unsigned ntemps;		/* r registers it uses            */
 	unsigned nprimattr;		/* pa registers it reads          */
 	unsigned nsecattr;		/* sa registers it expects filled */
+	unsigned nuniform;		/* uniform quads, at sa[0] upward */
 
 	/* The literal pool, in the dword order the driver uploads. */
 	uint32_t pool[UIR_MAX_POOL * 4];

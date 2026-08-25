@@ -569,10 +569,19 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 				FREE(r);
 				return NULL;
 			}
-		} else if (sgx_resource_create(&r->r, s->ws, fmt, w, h,
-					       bind) != SGX_RESOURCE_OK) {
-			FREE(r);
-			return NULL;
+		} else {
+			enum sgx_resource_status st =
+				sgx_resource_create(&r->r, s->ws, fmt, w, h,
+						    bind);
+
+			if (st != SGX_RESOURCE_OK) {
+				sgx_dbg("resource: %ux%u fmt %d pipe bind "
+					"0x%x -> 0x%x refused: %s\n", w, h,
+					(int)fmt, templ->bind, bind,
+					sgx_resource_status_name(st));
+				FREE(r);
+				return NULL;
+			}
 		}
 	}
 	return &r->base;
@@ -964,6 +973,8 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 	uint32_t packed;
 
 	(void)scissor; (void)depth; (void)stencil;
+	sgx_dbg("clear: buffers 0x%x, colour %s\n", buffers,
+		color ? "given" : "none");
 	if (!(buffers & PIPE_CLEAR_COLOR) || !color)
 		return;
 	packed = (uint32_t)(CLAMP(color->f[3], 0.0f, 1.0f) * 255.0f + 0.5f) << 24 |
@@ -1106,6 +1117,12 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 		c->vs_const_n = n;
 		sgx_set_vs_constants(&c->ctx, c->vs_const, n);
 	}
+	/* The fragment stage's uniforms live in the secondary attribute bank,
+	 * which the secondary PDS program loads; nothing carried them before
+	 * and a shader whose colour is a uniform painted with whatever was
+	 * there. */
+	if (stage == MESA_SHADER_FRAGMENT && index == 0)
+		sgx_set_fs_constants(&c->ctx, p, p ? size / 4 : 0);
 	/* The draw module runs the vertex stage and the stages that feed it,
 	 * and asserts on anything else - the fragment stage's constants are
 	 * the frame's business, not its. */
@@ -1669,11 +1686,18 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 
 	(void)flags;
 	c->draws_seen = 0;
-	if (c->ctx.draws) {
+	/* A clear with no draw behind it is still work. Testing only for
+	 * draws here is what made glClear do nothing at all: the frame's
+	 * first record is the clear itself, and sgx_flush() knows that, but
+	 * it was never reached. */
+	if (c->ctx.draws || sgx_clear_pending(&c->ctx)) {
+		/* Read before the flush: it zeroes the counter on success, so
+		 * reporting afterwards always said none. */
+		unsigned n = c->ctx.draws;
 		int ret = sgx_flush(&c->ctx);
 
-		sgx_dbg("flush: %u draw(s), %u dropped, %d\n",
-			c->ctx.draws, sgx_context_dropped(&c->ctx), ret);
+		sgx_dbg("flush: %u draw(s), %u dropped, %d\n", n,
+			sgx_context_dropped(&c->ctx), ret);
 	} else {
 		sgx_dbg("flush: nothing to submit\n");
 	}
@@ -2698,7 +2722,17 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 		draw_set_render(c->draw, c->vbuf);
 	}
 
-	c->base.stream_uploader = u_upload_create_default(&c->base);
+	/* Not u_upload_create_default(): its megabyte is the whole raster
+	 * geometry window, which also holds the frame's own vertex and index
+	 * block, so the very first upload a GL client needed was refused and
+	 * nothing could draw. A quarter of that leaves room for several live
+	 * at once. */
+	c->base.stream_uploader =
+		u_upload_create(&c->base, 256 * 1024,
+				PIPE_BIND_VERTEX_BUFFER |
+				PIPE_BIND_INDEX_BUFFER |
+				PIPE_BIND_CONSTANT_BUFFER,
+				PIPE_USAGE_STREAM, 0);
 	c->base.const_uploader = c->base.stream_uploader;
 
 	c->base.create_depth_stencil_alpha_state = sgx_pipe_create_dsa;

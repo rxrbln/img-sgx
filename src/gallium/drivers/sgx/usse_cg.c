@@ -1385,6 +1385,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		memcpy(res->pool, c.pool, c.npool * sizeof c.pool[0]);
 		res->npool = c.npool;
 		res->pool_base = c.pool_base;
+		res->nuniform = c.nuni;
 		res->pool_dwords = QUAD * c.npool;
 		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);
 		res->nlimm = c.nlimm;

@@ -265,6 +265,10 @@ struct uir_codegen_result {
 	uint32_t npool;		/* entries in pool[]                      */
 	uint32_t pool_base;	/* sa register of pool[0]                 */
 	uint32_t pool_dwords;	/* dwords to upload, 4 * npool            */
+	/* Uniforms the program reads, in quads. A fragment program's uniform
+	 * i is sa[4 * i], below the sampler blocks and the pool, so the driver
+	 * has to upload this much before them. */
+	uint32_t nuniform;
 
 	/* Uniforms materialised as immediates, when vtx_uniform_limm was on.
 	 * They are emitted first and in order, so instruction 4 * i + c

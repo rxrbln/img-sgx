@@ -39,7 +39,9 @@ static const uint32_t sgx_ctx_window[SGX_CTX_BO_COUNT] = {
  * but not an address, and the frame's relocations are generated against these
  * exact addresses, so they are fixed rather than allocated. */
 static const uint64_t sgx_ctx_va[SGX_CTX_BO_COUNT] = {
-	[SGX_CTX_BO_PARAM]    = 0x30100000ull,
+	/* Moved with its window, which moved to make room for the raster
+	 * geometry one below it. */
+	[SGX_CTX_BO_PARAM]    = 0x31000000ull,
 	[SGX_CTX_BO_HEAP]     = 0x20010000ull,
 	[SGX_CTX_BO_TARGET]   = 0x80000000ull,
 	[SGX_CTX_BO_RASTGEOM] = 0x30000000ull,
@@ -689,6 +691,24 @@ void sgx_request_clear(struct sgx_context *ctx)
 		ctx->clear_pending = 1;
 }
 
+int sgx_set_fs_constants(struct sgx_context *ctx, const uint32_t *v,
+			 unsigned n)
+{
+	if (!ctx)
+		return -EINVAL;
+	if (n > SGX_MAX_FS_CONST_DW)
+		n = SGX_MAX_FS_CONST_DW;
+	if (n && v)
+		memcpy(ctx->fs_const, v, n * sizeof(*v));
+	ctx->fs_const_dwords = (n && v) ? n : 0;
+	return 0;
+}
+
+int sgx_clear_pending(const struct sgx_context *ctx)
+{
+	return ctx && ctx->clear_pending;
+}
+
 int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
 {
 	if (!ctx)
@@ -1176,10 +1196,28 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	const struct sgx_shader *fs = ctx->fs;
 	uint32_t ctl;
+	unsigned n;
 
-	if (!heap || !fs || !fs->pool_dwords)
+	if (!heap || !fs || (!fs->pool_dwords && !fs->nuniform))
 		return 0;
-	ctl = sgx_hwtcl_dma_ctl(fs->pool_dwords, fs->pool_base);
+	/* One transfer for the whole block, from sa0: the uniforms the caller
+	 * set, whatever the frame writes over the sampler slots, and the
+	 * pool. Rounded to a quad so the descriptor's block count has a
+	 * divisor - a prime dword count has none. */
+	{
+		unsigned nuni = fs->nuniform * 4u;
+		uint32_t *heap2 = heap + SGX_FS_CONST_OFF / 4;
+
+		if (nuni > ctx->fs_const_dwords)
+			nuni = ctx->fs_const_dwords;
+		if (nuni)
+			memcpy(heap2, ctx->fs_const, nuni * sizeof(uint32_t));
+		n = fs->pool_base + fs->pool_dwords;
+		n = (n + 3u) & ~3u;
+		if (n > SGX_MAX_FS_CONST_DW)
+			return 0;
+	}
+	ctl = sgx_hwtcl_dma_ctl(n, 0);
 	if (!ctl)
 		return 0;
 	/* Two data dwords, then the code: the binding says the code segment
@@ -1190,19 +1228,14 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	heap[XPSB_SEC_PDS_OFF / 4 + 2] = SGX_PDS_DOUTD_0;
 	heap[XPSB_SEC_PDS_OFF / 4 + 3] = XPSB_PDS_HALT;
 	if (getenv("SGX_DEBUG"))
-		fprintf(stderr, "sgx: sec pds: %u dwords -> sa%u, ctl 0x%08x, "
-			"pool[0..3] %08x %08x %08x %08x\n", fs->pool_dwords,
-			fs->pool_base, ctl, fs->pool[0], fs->pool[1],
-			fs->pool[2], fs->pool[3]);
+		fprintf(stderr, "sgx: sec pds: %u dwords from sa0 (%u uniform "
+			"quads, pool at sa%u, %u dwords), ctl 0x%08x\n", n,
+			fs->nuniform, fs->pool_base, fs->pool_dwords, ctl);
 	/* The bank allocation is in blocks of 128 and has to cover what the
 	 * program reads, not what the captured one did. */
-	{
-		unsigned n = fs->pool_base + fs->pool_dwords;
-
-		heap[XPSB_HEAP_PDS_CTL] =
-			(heap[XPSB_HEAP_PDS_CTL] & ~XPSB_SA_BLOCK_MASK) |
-			((((n + 0x7fu) >> 7) << 18) & XPSB_SA_BLOCK_MASK);
-	}
+	heap[XPSB_HEAP_PDS_CTL] =
+		(heap[XPSB_HEAP_PDS_CTL] & ~XPSB_SA_BLOCK_MASK) |
+		((((n + 0x7fu) >> 7) << 18) & XPSB_SA_BLOCK_MASK);
 	return 2;
 }
 
@@ -1229,10 +1262,14 @@ static int ctx_upload_pools(struct sgx_context *ctx)
 
 		if (!sh[i] || !sh[i]->pool_dwords)
 			continue;
-		/* The fragment program's pool goes to the block the secondary
-		 * PDS program reads; the vertex stage keeps the placement it
-		 * already had. */
+		/* The fragment program's block mirrors the secondary attribute
+		 * bank: its uniforms at offset zero, the sampler state blocks
+		 * after them - left alone, the frame's own PDS writes those -
+		 * and the literal pool at the offset the compiler chose. The
+		 * vertex stage keeps the placement it already had. */
 		base = (i == 1) ? SGX_FS_CONST_OFF / 4 : sh[i]->pool_base;
+		if (i == 1)
+			base += sh[i]->pool_base;
 		end = (uint64_t)(base + sh[i]->pool_dwords) * 4;
 		if (end > ctx->bo[SGX_CTX_BO_HEAP].size)
 			return -ENOSPC;

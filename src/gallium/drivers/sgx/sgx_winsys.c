@@ -27,10 +27,10 @@
  * nothing rendered at all. sgx_ctx_va and sgx_ctx_size in the Gallium context
  * are the other half of this and have to agree with it. */
 static struct { uint64_t start, size, next, dyn; } win[SGX_VM_COUNT] = {
-	{ 0x30100000ull, 0x0fe00000ull, 0, 0x30100000ull },
+	{ 0x31000000ull, 0x0ee00000ull, 0, 0x31000000ull },
 	{ 0x20010000ull, 0x00ff0000ull, 0, 0x20010000ull },
 	{ 0x80000000ull, 0x08000000ull, 0, 0x85000000ull },
-	{ 0x30000000ull, 0x00100000ull, 0, 0x30020000ull },
+	{ 0x30000000ull, 0x01000000ull, 0, 0x30020000ull },
 	{ 0x40000000ull, 0x02000000ull, 0, 0x40000000ull },
 };
 

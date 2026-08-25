@@ -181,6 +181,20 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 	struct sgx_vertex_buffer vb;
 	unsigned n = 0;
 
+	if (sgx_vbuf_debug() && count) {
+		const float *f = data;
+		unsigned k;
+
+		fprintf(stderr, "sgx: verts %u x %u bytes:", count,
+			v->vertex_size);
+		for (k = 0; k < count && k < 3; k++)
+			fprintf(stderr, "  (%.1f %.1f %.1f %.1f)",
+				f[k * v->vertex_size / 4 + 0],
+				f[k * v->vertex_size / 4 + 1],
+				f[k * v->vertex_size / 4 + 2],
+				f[k * v->vertex_size / 4 + 3]);
+		fputc('\n', stderr);
+	}
 	vb.data = data;
 	vb.offset = 0;
 	vb.stride = v->vertex_size;
