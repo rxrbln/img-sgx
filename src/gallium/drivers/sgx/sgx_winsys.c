@@ -65,6 +65,8 @@ uint64_t sgx_window_start(uint32_t w) { return w < 4 ? win[w].start : 0; }
 uint64_t sgx_window_size(uint32_t w)  { return w < 4 ? win[w].size  : 0; }
 
 static void range_drop(struct sgx_winsys *ws, uint32_t window, uint64_t va);
+static int range_add(struct sgx_winsys *ws, uint32_t window, uint64_t va,
+		     uint64_t size);
 
 struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
 {
@@ -220,6 +222,15 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 			ret);
 	if (ret)
 		return ret;
+	/* Every binding is recorded, the ones at a caller-chosen address
+	 * included: the frame's fixed slots sit in the same windows the
+	 * allocator hands out from, and an unrecorded range is one it will
+	 * hand out twice. */
+	if (range_add(ws, window, va, bo->size)) {
+		a.flags = SGX_BIND_UNBIND;
+		(void)ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
+		return -ENOMEM;
+	}
 	bo->gpu_va = va;
 	bo->window = window;
 	return 0;
@@ -336,10 +347,6 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 	ret = bind_at(ws, bo, window, va);
 	if (ret)
 		return ret;
-	if (range_add(ws, window, va, bo->size)) {
-		sgx_bo_unbind(ws, bo);
-		return -ENOMEM;
-	}
 	if (va + bo->size > ws->next[window])
 		ws->next[window] = va + bo->size;
 	return 0;

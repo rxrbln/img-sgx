@@ -927,6 +927,18 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_framebuffer f;
 
+	/* A frame renders into one target. Draws already accumulated belong to
+	 * the old one, so they have to go before the new one takes its place -
+	 * otherwise they land in whatever is bound when the frame is finally
+	 * submitted. A display server hits this the moment it fills a pixmap
+	 * and copies it to a window. */
+	if (c->ctx.draws || sgx_clear_pending(&c->ctx)) {
+		unsigned n = c->ctx.draws;
+		int ret = sgx_flush(&c->ctx);
+
+		sgx_dbg("framebuffer: flushed %u draw(s) for the old target: "
+			"%d\n", n, ret);
+	}
 	memset(&f, 0, sizeof(f));
 	f.width = fb->width;
 	f.height = fb->height;
@@ -981,6 +993,7 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 		 (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
 		 (uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
 		 (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+	sgx_set_clear_enable(&c->ctx, 1);
 	sgx_set_clear_color(&c->ctx, packed);
 	sgx_request_clear(&c->ctx);
 }
@@ -1698,6 +1711,9 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 
 		sgx_dbg("flush: %u draw(s), %u dropped, %d\n", n,
 			sgx_context_dropped(&c->ctx), ret);
+		/* The next frame keeps what this one drew unless its caller
+		 * asks for a clear of its own. */
+		sgx_set_clear_enable(&c->ctx, 0);
 	} else {
 		sgx_dbg("flush: nothing to submit\n");
 	}

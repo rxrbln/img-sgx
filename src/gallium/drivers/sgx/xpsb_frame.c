@@ -660,6 +660,18 @@ void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 	b[0x405] = 0x3f800000; b[0x408] = 0x3f800000;
 }
 
+void xpsb_rastgeom_clear_none(uint32_t *b)
+{
+	unsigned r;
+
+	for (r = 0; r < 2; r++) {
+		uint32_t *p = b + rast_rec[r].vtx;
+		uint32_t at = XY(0.0f, 0.0f);
+
+		p[0] = at; p[2] = at; p[4] = at;
+	}
+}
+
 void xpsb_gen_rastgeom(uint32_t *b, int w, int h)
 {
 	xpsb_gen_rastgeom_from(b, w, h, 0);

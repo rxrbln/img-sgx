@@ -98,7 +98,12 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	}
 	ctx->clear_color = XPSB_CLEAR_DEFAULT;
 	ctx->blend_op = SGX_BLEND_NONE;
-	ctx->clear_on = 1;
+	/* Off until a caller asks. Every frame used to begin by clearing the
+	 * target, which is right for something that redraws the whole picture
+	 * every time and wrong for everything else: a display server draws
+	 * one rectangle and expects the rest of the screen to still be there,
+	 * and instead each frame wiped the one before it. */
+	ctx->clear_on = 0;
 	ctx->vtx_floats = SGX_VTX_FLOATS;
 	/* The render target, the depth buffer and the frame's own texture have
 	 * fixed addresses in the surface window, and the frame's relocations
@@ -221,11 +226,18 @@ static int ctx_build_frame(struct sgx_context *ctx)
 			return ret;
 	}
 	{
-		unsigned first = ctx->clear_on ? 0u : XPSB_USER_DRAW;
+		/* The records are always all there: the user draw needs the
+		 * state the earlier blocks carry, and a stream without them
+		 * leaves the tiler unfinished. What changes is whether the
+		 * clearing ones cover anything. */
+		unsigned first = 0u;
 
 		xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
 				       (int)ctx->fb.width, (int)ctx->fb.height,
 				       first);
+		if (!ctx->clear_on)
+			xpsb_rastgeom_clear_none(
+				ctx->bo[SGX_CTX_BO_RASTGEOM].map);
 		unsigned pre = ctx_ta_prefix(ctx);
 
 		ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v + pre,
@@ -620,10 +632,16 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 		ctx->bound[SGX_CTX_BO_TARGET] = 0;
 	} else if (ctx->target_bo) {
 		sgx_bo_unbind(ctx->ws, ctx->target_bo);
-		if (ctx->target_prev_va)
-			sgx_bo_bind_at(ctx->ws, ctx->target_bo,
-				       sgx_ctx_window[SGX_CTX_BO_TARGET],
-				       ctx->target_prev_va);
+		/* Back where it was if that address is still free, and
+		 * anywhere if it is not. Ignoring the failure left the object
+		 * with no address at all, and the next draw that named it
+		 * faulted the vertex fetch at zero. */
+		if (!ctx->target_prev_va ||
+		    sgx_bo_bind_at(ctx->ws, ctx->target_bo,
+				   sgx_ctx_window[SGX_CTX_BO_TARGET],
+				   ctx->target_prev_va))
+			sgx_bo_bind(ctx->ws, ctx->target_bo,
+				    sgx_ctx_window[SGX_CTX_BO_TARGET]);
 	}
 	ctx->target_prev_va = bo->gpu_va;
 	if (bo->gpu_va)
@@ -655,10 +673,12 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 		ctx->bound[SGX_CTX_BO_TEX] = 0;
 	} else if (ctx->tex_bo) {
 		sgx_bo_unbind(ctx->ws, ctx->tex_bo);
-		if (ctx->tex_prev_va)
-			sgx_bo_bind_at(ctx->ws, ctx->tex_bo,
-				       sgx_ctx_window[SGX_CTX_BO_TEX],
-				       ctx->tex_prev_va);
+		if (!ctx->tex_prev_va ||
+		    sgx_bo_bind_at(ctx->ws, ctx->tex_bo,
+				   sgx_ctx_window[SGX_CTX_BO_TEX],
+				   ctx->tex_prev_va))
+			sgx_bo_bind(ctx->ws, ctx->tex_bo,
+				    sgx_ctx_window[SGX_CTX_BO_TEX]);
 	}
 	ctx->tex_prev_va = bo->gpu_va;
 	if (bo->gpu_va)
@@ -1229,8 +1249,13 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	heap[XPSB_SEC_PDS_OFF / 4 + 3] = XPSB_PDS_HALT;
 	if (getenv("SGX_DEBUG"))
 		fprintf(stderr, "sgx: sec pds: %u dwords from sa0 (%u uniform "
-			"quads, pool at sa%u, %u dwords), ctl 0x%08x\n", n,
-			fs->nuniform, fs->pool_base, fs->pool_dwords, ctl);
+			"quads, pool at sa%u, %u dwords), ctl 0x%08x, "
+			"uni %g %g %g %g\n", n, fs->nuniform, fs->pool_base,
+			fs->pool_dwords, ctl,
+			ctx->fs_const_dwords > 0 ? *(float *)&ctx->fs_const[0] : 0.0,
+			ctx->fs_const_dwords > 1 ? *(float *)&ctx->fs_const[1] : 0.0,
+			ctx->fs_const_dwords > 2 ? *(float *)&ctx->fs_const[2] : 0.0,
+			ctx->fs_const_dwords > 3 ? *(float *)&ctx->fs_const[3] : 0.0);
 	/* The bank allocation is in blocks of 128 and has to cover what the
 	 * program reads, not what the captured one did. */
 	heap[XPSB_HEAP_PDS_CTL] =
@@ -1510,7 +1535,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
-	unsigned first = ctx->clear_on ? 0u : XPSB_USER_DRAW;
+	unsigned first = 0u;
 	unsigned at = XPSB_USER_DRAW - first;	/* the template's index */
 	uint32_t tmpl[XPSB_DRAW_STRIDE], term[XPSB_DRAW_STRIDE];
 	uint32_t idx_base;
@@ -1785,7 +1810,7 @@ int sgx_flush(struct sgx_context *ctx)
 		unsigned nrel, nrasrel;
 
 		memset(&cfg, 0, sizeof cfg);
-		cfg.first_draw = ctx->clear_on ? 0u : XPSB_USER_DRAW;
+		cfg.first_draw = 0u;
 		cfg.ntex = ctx->hwtcl ? 2u : 1u;
 		cfg.sec_pds_dwords = ctx_sec_pds(ctx);
 		if (cfg.sec_pds_dwords) {
@@ -1892,6 +1917,21 @@ int sgx_flush(struct sgx_context *ctx)
 	}
 
 	ret = ctx_emit_draw_records(ctx);
+	if (!ret && getenv("SGX_DUMP_DRAW")) {
+		const uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
+		unsigned pre = ctx_ta_prefix(ctx), r, w;
+
+		fprintf(stderr, "sgx: clear_on %d, prefix %u, ndraw %u, "
+			"cmd_off 0x%x, ranges %u\n", ctx->clear_on, pre,
+			ctx->ndraw, ctx->draw_cmd_off, ctx->nrange);
+		for (r = 0; v && r < ctx->ndraw && r < 5; r++) {
+			fprintf(stderr, "sgx:  rec %u:", r);
+			for (w = 0; w < XPSB_DRAW_STRIDE; w++)
+				fprintf(stderr, " %08x",
+					v[pre + r * XPSB_DRAW_STRIDE + w]);
+			fputc('\n', stderr);
+		}
+	}
 	if (!ret && getenv("SGX_DUMP_STATE") && ctx->nrange > 1) {
 		const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 		const uint32_t *a = heap + SGX_STATE_WINDOW_OFF / 4;

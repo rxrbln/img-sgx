@@ -418,6 +418,12 @@ int xpsb_frame_readback(struct xpsb_frame *f, void *dst, uint32_t dst_stride);
  * drmcube's originals without a device. Counts are returned in dwords. */
 void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test);
 void xpsb_gen_rastgeom(uint32_t *b, int w, int h);
+/* Collapse the two clearing records to zero area. The frame keeps its shape -
+ * the state blocks the records carry are still walked, which the user draw
+ * turns out to need - but they cover no pixel, so what is already in the
+ * target survives. It is what a caller drawing over an existing picture
+ * needs, and dropping the records instead leaves the tiler unfinished. */
+void xpsb_rastgeom_clear_none(uint32_t *b);
 void xpsb_gen_draw_records(uint32_t *b);
 unsigned xpsb_gen_ta_stream(uint32_t *p);
 unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
