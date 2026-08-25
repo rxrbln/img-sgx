@@ -275,6 +275,65 @@ secondary attribute bank's block count in the bit-6 group's middle word
 (`gl-re/state-model.md` section 7.0.2, bits [24:18]) is not what is missing -
 setting it changes nothing on its own.
 
+**What the two programs actually are**, decoded with `tools/isa-pds/pds-dis`.
+This frame's vertex PDS program, at heap `+0x3a0` (data) and `+0x3d0` (code):
+
+```
+67800070  mul ds1[48], ir0.l, ds1[0].l               index times stride
+2f030343  movsa doutd, ds0[0], ds0[1], ds1[48]       fetch the record
+030803e5  (if0) movs doutu, ds0[4], ds0[5], ds1[1]   launch the USE program
+af000000  halt
+```
+
+and the capture's constants program, which `emit_input_const_state` builds:
+
+```
+07030223  movs doutd, ds0[0], ds0[1]                 the constants
+07601763  movs doutd, ds1[0], ds1[1]                 its split half, if any
+07042345  movs doutu, ds0[2], ds0[3], ds1[2]         launch the USE program
+af000000  halt
+```
+
+Both carry a `DOUTU`. The one in this frame's program is predicated on `if0`,
+which `tools/isa-pds/README.md` records as *the vertex task launch predicate* -
+so the two are not simply alternatives, and which of them launches the shader
+depends on a condition the hardware supplies.
+
+The capture's data segment resolves too: at `+0x459c` the block is
+`{const_addr, 01e0000f, 00202229, 04000000}` and at `+0x4600`
+`{200145dc, 80001000}`, so `ds0[k]` is data dword `k` and `ds1[k]` is data
+dword `8 + k`. `00202229` decodes through `xpsb_heap.c`'s `DOUTU_W` as
+execution address `0x220` with the wait-on-DMA dependency.
+
+**Three more things measured and ruled out.**
+
+* *The bank is not selectable in the DMA control word.* Bits 19, 20 and 30 are
+  the only ones the decoded field list leaves unaccounted for, and a capture's
+  constants DMA reaches the secondary bank with the same attribute offset 0
+  that the record's DMA uses to reach the primary one. All eight combinations
+  of those three bits, with the shader compiled to read `sa`, fail.
+* *The input-state record does not rebind this frame's vertex PDS program.*
+  Pointing it at heap `+0x3a0` with the right data and code sizes fails, and
+  still fails with draw-record word 5 cleared so that only one binding is live.
+  So it names a different program slot, not an alternative route to the same
+  one.
+* *The MTE will apply the viewport, but the texture coordinate does not
+  survive it.* Adding state group 12 - mask `0x4f41` to `0x5f41`, group 14
+  sliding down, the block's DMA control `0x81c0000e` to `0x81e0000f`, the new
+  word zero - makes the part transform and divide: coverage comes out within
+  nineteen pixels of correct with the program emitting clip space and no
+  epilogue at all. The colours do not: 9063 pixels of 16384 differ. This
+  repeats the earlier result in this section, now with a *compiled* vertex
+  program rather than the pass-through, and two further explanations were
+  tested and are wrong - moving the coordinate to output slot 1, 2 or 3 changes
+  nothing, and neither does writing the real coordinate into the record's
+  coordinate slot in case the texture unit iterates from the record.
+
+  This route is worth finishing even so: it frees the six record dwords the
+  viewport occupies, which would take the uniform ceiling from eighteen dwords
+  to twenty-four. That still does not reach a shader like `sgx-egl-gears`,
+  which needs forty.
+
 ### The measurements this replaced
 
 Two, on this driver's own frame, from before any of it ran:
