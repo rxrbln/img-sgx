@@ -268,6 +268,18 @@ group entirely.
   one thing between this and a matrix per object, and it is a smaller question
   than the one it replaced: the copy machinery is already proven.
 
+  It is not that several records are wrong in themselves. `sgx-egl-blend` draws
+  two of them through the draw module and renders correctly, so the record
+  emission, the state-block copies and the per-record fragment PDS copies all
+  work - what has never worked is several of them in a frame the *part*
+  transformed. Two ways in were tried and both come out wrong rather than
+  merely slow: splitting gears' records hangs the tiler, and letting a shader
+  with no uniforms through - which puts `sgx-egl-blend`'s two records on the
+  hardware path - renders a wrong picture with no error reported. The next step
+  is to find what a second record needs that a hardware-transform frame does
+  not give it; `SGX_VTX_LIMM` with a two-record test is the shortest way to it,
+  and blend is that test as soon as the uniform requirement is relaxed.
+
   Compiled and measured all the same: with its uniforms in the code
   `sgx-egl-gears` compiles to 113 USSE instructions and runs its vertex shader
   on the part at **163.6 frames per second against 78.4 through the draw

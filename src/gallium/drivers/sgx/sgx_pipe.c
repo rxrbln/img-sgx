@@ -1901,6 +1901,9 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 		if (e->instance_divisor || e->vertex_buffer_index >= c->nvb)
 			return 0;
 	}
+	/* A shader with no uniforms would need nothing bound, but letting it
+	 * through would put frames with several draw records on the hardware
+	 * path, and those do not come out right yet - see driver/mesa/. */
 	if (!c->vs_const_n)
 		return 0;
 	return 1;
