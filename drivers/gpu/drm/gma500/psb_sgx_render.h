@@ -70,6 +70,21 @@ struct sgx_device {
 	bool dpm_loaded;
 	u32 dpm_pages;
 	u32 dpm_cookie[16];
+
+	/* The parameter heap and the DPM's page table, owned by the device
+	 * rather than by a client.
+	 *
+	 * They have to be: the load is one handshake per boot, and what it
+	 * hands the DPM is one heap described by one table. A per-client heap
+	 * meant the second client had different pages behind the same address
+	 * and a page table the load never filled, so its tiler walked into
+	 * nothing - which is why a run only ever meant anything on a freshly
+	 * booted machine. One heap, bound into every client's address space at
+	 * the same place, is what makes the single load serve them all. */
+	struct drm_gem_object *param_obj;
+	u64 param_va, param_size;
+	struct drm_gem_object *dpm_pt_obj;
+	u64 dpm_pt_va, dpm_pt_size;
 };
 
 int psb_sgx_init(struct drm_device *dev);

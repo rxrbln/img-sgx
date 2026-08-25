@@ -161,8 +161,14 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 	return 0;
 }
 
-/* The heap the DPM bins a scene into, sized as sgxtri sizes it. */
-static uint64_t sgx_dpm_param_bytes(const struct sgx_context *ctx)
+/* The heap the DPM bins a scene into, sized as sgxtri sizes it.
+ *
+ * The kernel owns the heap now - it has to, because the hardware takes one
+ * heap load per boot and every client must share the memory that load
+ * describes. This is kept because it is the reasoning about how big the heap
+ * has to be, and the kernel's fixed size is checked against it. */
+static uint64_t __attribute__((unused))
+sgx_dpm_param_bytes(const struct sgx_context *ctx)
 {
 	uint64_t work = (uint64_t)ctx->cookie[1] * SGX_DPM_BYTES_PER_MTILE +
 			(uint64_t)ctx->max_prims * SGX_DPM_BYTES_PER_PRIM *
@@ -377,16 +383,11 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	/* The parameter heap is what the DPM bins into, and it is not the
 	 * scene: sizing it to scene_size gave two pages, which
 	 * sgx_ta_mem_info() refuses outright. */
-	{
-		uint64_t pb = sgx_dpm_param_bytes(ctx);
-
-		if (getenv("SGX_DEBUG"))
-			fprintf(stderr, "sgx: parameter heap %llu KiB for "
-				"%u prims, %u macro tiles\n",
-				(unsigned long long)(pb >> 10), ctx->max_prims,
-				ctx->cookie[1]);
-		ret = ctx_alloc(ctx, SGX_CTX_BO_PARAM, pb);
-	}
+	/* The parameter heap is the kernel's, not this context's. The DPM takes
+	 * one heap load per boot, so the heap it describes has to be the same
+	 * memory for every client - a per-context heap gave the second client
+	 * different pages behind the same address and a page table the load
+	 * never filled. The kernel binds its own into this address space. */
 	if (ret)
 		return ret;
 	ret = ctx_alloc(ctx, SGX_CTX_BO_HEAP, sgx_ctx_size[SGX_CTX_BO_HEAP]);

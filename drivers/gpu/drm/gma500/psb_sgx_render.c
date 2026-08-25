@@ -71,6 +71,14 @@
  * both the scene and the DPM's. sgxtri puts it at the same address
  * (GPU_OOM_PT, sgxtri.c:2690) and gives it one page; the DPM writes 17
  * eight-byte region records into it. */
+/* The parameter heap, owned by the device. Sixty-four megabytes mapped, of
+ * which the DPM is told a quarter - the same ratio the heap was allocated at
+ * when userspace still owned it, which leaves the tiler headroom to overrun
+ * into. The start must not move: the DPM indexes pages from the base of the
+ * 256 MiB region. */
+#define SGX_PARAM_VA		0x31000000ull
+#define SGX_PARAM_BYTES		(64ull << 20)
+
 #define SGX_OOM_PT_VA		0x40700000ull
 #define SGX_OOM_PT_BYTES	0x88u
 
@@ -220,14 +228,15 @@ struct sgx_file {
 	 * has to trust. */
 	struct drm_gem_object *scene_obj;
 	u64 scene_va, scene_size;
-	struct drm_gem_object *dpm_pt_obj;
-	u64 dpm_pt_va, dpm_pt_size;
-
 	/* The private table the out-of-memory resume swaps the DPM onto, and
 	 * its mapping. Both were left unset, so the resume programmed a page
 	 * table at address zero - which is the fault the recovery used to end
 	 * in (sgxtri.c:3980-3985 records the same bug on the bare-metal
 	 * side). */
+	/* Whether the device's shared parameter heap and DPM page table have
+	 * been bound into this client's address space yet. */
+	bool shared_bound;
+
 	struct drm_gem_object *oom_pt_obj;
 	u64 oom_pt_va;
 	void *oom_pt_cpu;
@@ -793,6 +802,61 @@ static void sgx_scene_unmap(struct sgx_file *sf)
 	sf->scene_cpu = NULL;
 }
 
+/* Create the device's parameter heap and DPM page table if they do not exist,
+ * and bind them into this client's address space.
+ *
+ * Every client sees them at the same addresses, so the one heap load the
+ * hardware accepts per boot describes memory that every later client can
+ * reach. The objects belong to the device and outlive any file. */
+static int sgx_shared_bind(struct drm_device *dev, struct sgx_device *sgx,
+			   struct sgx_file *sf)
+{
+	struct drm_gem_shmem_object *shmem;
+	u64 pt_size;
+	int ret;
+
+	if (!sgx->param_obj) {
+		shmem = drm_gem_shmem_create(dev, SGX_PARAM_BYTES);
+		if (IS_ERR(shmem))
+			return PTR_ERR(shmem);
+		ret = drm_gem_shmem_pin(shmem);
+		if (ret) {
+			drm_gem_object_put(&shmem->base);
+			return ret;
+		}
+		sgx->param_obj = &shmem->base;
+		sgx->param_va = SGX_PARAM_VA;
+		sgx->param_size = SGX_PARAM_BYTES;
+	}
+	pt_size = sgx_dpm_pt_bytes(SGX_PARAM_VA,
+				   (u32)(SGX_PARAM_BYTES >> 12));
+	if (!sgx->dpm_pt_obj) {
+		shmem = drm_gem_shmem_create(dev, pt_size);
+		if (IS_ERR(shmem))
+			return PTR_ERR(shmem);
+		ret = drm_gem_shmem_pin(shmem);
+		if (ret) {
+			drm_gem_object_put(&shmem->base);
+			return ret;
+		}
+		sgx->dpm_pt_obj = &shmem->base;
+		sgx->dpm_pt_va = SGX_DPM_PT_VA;
+		sgx->dpm_pt_size = pt_size;
+	}
+	if (sf->shared_bound)
+		return 0;
+	ret = sgx_mmu_bind(&sf->mmu, sgx->param_obj, SGX_PARAM_VA, 0,
+			   sgx->param_size, false);
+	if (ret)
+		return ret;
+	ret = sgx_mmu_bind(&sf->mmu, sgx->dpm_pt_obj, SGX_DPM_PT_VA, 0,
+			   sgx->dpm_pt_size, false);
+	if (ret)
+		return ret;
+	sf->shared_bound = true;
+	return 0;
+}
+
 static void sgx_oom_pt_unmap(struct sgx_file *sf)
 {
 	struct iosys_map map;
@@ -805,9 +869,8 @@ static void sgx_oom_pt_unmap(struct sgx_file *sf)
 }
 
 static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
-			    u32 scene_size, u64 param_va, u32 dpm_pages)
+			    u32 scene_size)
 {
-	u64 pt_size = sgx_dpm_pt_bytes(param_va, dpm_pages);
 	int ret = 0;
 
 	if (!sf->scene_obj || sf->scene_size < scene_size) {
@@ -823,16 +886,6 @@ static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
 		sf->scene_cpu = NULL;
 	}
 
-	if (sf->dpm_pt_obj && sf->dpm_pt_size != pt_size)
-		sgx_drop_object(sf, &sf->dpm_pt_obj, sf->dpm_pt_va,
-				sf->dpm_pt_size);
-	if (!sf->dpm_pt_obj) {
-		ret = sgx_own_object(dev, sf, SGX_DPM_PT_VA, pt_size,
-				     &sf->dpm_pt_obj, &sf->dpm_pt_va);
-		if (ret)
-			return ret;
-		sf->dpm_pt_size = pt_size;
-	}
 	return ret;
 }
 
@@ -916,7 +969,6 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 	sgx_oom_pt_unmap(sf);
 	sgx_drop_object(sf, &sf->scene_obj, sf->scene_va, sf->scene_size);
 	sgx_drop_object(sf, &sf->oom_pt_obj, sf->oom_pt_va, PAGE_SIZE);
-	sgx_drop_object(sf, &sf->dpm_pt_obj, sf->dpm_pt_va, sf->dpm_pt_size);
 	sgx_mmu_fini(&sf->mmu);
 	mutex_destroy(&sf->vm_lock);
 	kfree(sf);
@@ -1041,7 +1093,8 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
  * tables past the end of the object, which faults rather than renders. */
 /* The first binding in a window, and its size. Used to find the scene and the
  * parameter heap without userspace naming them again in the submit. */
-static u64 sgx_window_va(struct sgx_file *sf, unsigned int window, u64 *size)
+static u64 __maybe_unused sgx_window_va(struct sgx_file *sf,
+					unsigned int window, u64 *size)
 {
 	struct rb_node *n;
 	u64 va = 0;
@@ -1324,25 +1377,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	/* The fire path's offset is the *scene*, not the parameter heap:
 	 * cookie[7] through cookie[11] are offsets into the scene, and on this
 	 * hardware the two live in different windows. */
-	{
-		u64 param_sz = 0;
-		u64 param_va = sgx_window_va(sf, SGX_VM_PARAM, &param_sz);
-
-		/* The page table is sized from the heap, so the heap has to be
-		 * bound before the scene is made ready. */
-		if (!param_va) {
-			ret = -ENOSPC;
-			goto out;
-		}
-		/* Sized from the heap that is mapped, not from the page count
-		 * the DPM is told about. The table is indexed by page index
-		 * and the DPM reaches past its own limit at the wrap; a table
-		 * that stops at the limit is read off the end there, and the
-		 * index it comes back with is nowhere. sgxtri sizes it from
-		 * ta_mem_cap for the same reason. */
-		ret = sgx_scene_ensure(dev, sf, scene_size, param_va,
-				       (u32)(param_sz >> 12));
-	}
+	ret = sgx_scene_ensure(dev, sf, scene_size);
 	if (ret)
 		goto out;
 	heap_va = sf->scene_va;
@@ -1432,18 +1467,28 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	/* Point the hardware at this file's address space. Every submit does
 	 * it: another file may have run in between, and its directory is not
 	 * this one. */
+	/* The device's parameter heap and DPM page table go into this client's
+	 * address space before its directory is armed, so the addresses the
+	 * single heap load named resolve for every client that submits. */
+	ret = sgx_shared_bind(dev, sgx, sf);
+	if (ret) {
+		drm_err(dev, "cannot bind the shared parameter heap: %d\n",
+			ret);
+		goto unlock;
+	}
 	sgx_mmu_arm(sgx, &sf->mmu);
 	/* and this file's USE base registers, for the same reason */
 	sgx_use_arm(&sgx->scene.k, &sf->use);
 
 
 	/* The DPM has to know where the parameter heap is before a scene can
-	 * be tiled into it. Once per file: the load is a handshake, and the
-	 * heap does not move between frames. */
+	 * be tiled into it. Once per *device*, not per file: the hardware
+	 * takes the handshake a single time per boot, and the heap it is given
+	 * is the device's, bound into every client at the same address. */
 	if (!sgx->dpm_loaded) {
-		u64 param_sz = 0;
-		u64 param_va = sgx_window_va(sf, SGX_VM_PARAM, &param_sz);
-		u64 pt_va = sf->dpm_pt_va;
+		u64 param_sz = sgx->param_size;
+		u64 param_va = sgx->param_va;
+		u64 pt_va = sgx->dpm_pt_va;
 		u32 sz;
 
 		if (!param_va || !pt_va) {
@@ -1492,7 +1537,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			drm_dbg(dev,
 				"DPM: heap 0x%08llx %llu pages mapped, %u given; pt 0x%08llx %llu bytes\n",
 				 param_va, param_sz >> 12, dp, pt_va,
-				 sf->dpm_pt_size);
+				 sgx->dpm_pt_size);
 			drm_dbg(dev,
 				"DPM cookie: pages %u avail %u tail %u, mtiles %u\n",
 				 sgx->dpm_cookie[2], sgx->dpm_cookie[3],
@@ -1597,13 +1642,13 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * rather than a register it cannot see. If a frame with two draw
 	 * records leaves more of it written than one with a single record,
 	 * that is the per-block cost the failure has the shape of. */
-	if (sgx_dpm_watch && !ret && sf->dpm_pt_obj) {
+	if (sgx_dpm_watch && !ret && sgx->dpm_pt_obj) {
 		struct iosys_map m;
 
 		if (!drm_gem_shmem_vmap_locked(
-			    to_drm_gem_shmem_obj(sf->dpm_pt_obj), &m)) {
+			    to_drm_gem_shmem_obj(sgx->dpm_pt_obj), &m)) {
 			const u32 *p = m.vaddr;
-			size_t i, nz = 0, dw = sf->dpm_pt_size / 4;
+			size_t i, nz = 0, dw = sgx->dpm_pt_size / 4;
 			u32 hi = 0;
 
 			for (i = 0; i < dw; i++)
@@ -1614,7 +1659,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			drm_info(dev, "DPM pt: %zu of %zu dwords set, highest %u\n",
 				 nz, dw, hi);
 			drm_gem_shmem_vunmap_locked(
-				to_drm_gem_shmem_obj(sf->dpm_pt_obj), &m);
+				to_drm_gem_shmem_obj(sgx->dpm_pt_obj), &m);
 		}
 	}
 	if (sgx_dpm_watch && !ret)
@@ -2130,6 +2175,19 @@ void psb_sgx_fini(struct drm_device *dev)
 		sgx_spank(sgx);
 	sgx->hw_up = false;
 	sgx->regs = NULL;
+	/* The parameter heap and the DPM's page table belong to the device and
+	 * outlive every client, so this is where they go. */
+	if (sgx->dpm_pt_obj) {
+		drm_gem_shmem_unpin(to_drm_gem_shmem_obj(sgx->dpm_pt_obj));
+		drm_gem_object_put(sgx->dpm_pt_obj);
+		sgx->dpm_pt_obj = NULL;
+	}
+	if (sgx->param_obj) {
+		drm_gem_shmem_unpin(to_drm_gem_shmem_obj(sgx->param_obj));
+		drm_gem_object_put(sgx->param_obj);
+		sgx->param_obj = NULL;
+	}
+	sgx->dpm_loaded = false;
 }
 
 
