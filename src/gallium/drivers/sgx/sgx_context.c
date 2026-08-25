@@ -2272,6 +2272,14 @@ int sgx_flush(struct sgx_context *ctx)
 		/* Without a clear the target has to survive, so the tiles the
 		 * tiler did not bin load back instead of clearing. */
 		cfg.bg_load = !ctx->clear_on;
+		/* One unit unless the part runs the transform.
+		 *
+		 * The heap's own count follows nviews, but this one cannot yet:
+		 * a second texture needs the wider vertex record - fourteen
+		 * floats carrying a second coordinate set - and the software
+		 * transform path emits eleven. Raising it alone makes the
+		 * frame refuse to build. That record width is what a second
+		 * texture unit is really waiting on. */
 		cfg.ntex = ctx->hwtcl ? 2u : 1u;
 		/* Where the fragment program is, so the relocation names it by
 		 * the right base register and offset rather than by the
