@@ -45,6 +45,9 @@ struct sgx_shader {
 	unsigned nprimattr;		/* pa registers it reads          */
 	unsigned nsecattr;		/* sa registers it expects filled */
 	unsigned nuniform;		/* uniform quads, at sa[0] upward */
+	/* Ends by selecting against o0's incoming value (it discards), so the
+	 * draw needs the read-modify-write object type. */
+	unsigned needs_dst;
 
 	/* The literal pool, in the dword order the driver uploads. */
 	uint32_t pool[UIR_MAX_POOL * 4];

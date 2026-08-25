@@ -119,9 +119,13 @@ struct sgx_vertex_buffer {
 #define SGX_MAX_FS_CONST_DW	256u
 /* Distinct fragment-uniform sets one frame may carry. The uniforms live in a
  * block the secondary PDS reads, and a record that renders with different ones
- * needs its own block - so a frame with more sets than this has to be split
- * into two frames rather than rendered with the wrong values. */
-#define SGX_FS_MAX_UNI_SETS	32u
+ * needs its own block. The store grows as a frame asks for more: a fixed
+ * thirty-two refused the draw that went past it, and a refused draw drops the
+ * whole frame. A set cannot outnumber the records that name them, so that is
+ * the ceiling. */
+#define SGX_FS_MAX_UNI_SETS	((unsigned)SGX_MAX_DRAWS)
+/* What the two uniform-set stores start at before a frame asks for more. */
+#define SGX_UNI_SETS_INITIAL	16u
 
 struct sgx_context {
 	struct sgx_winsys *ws;
@@ -162,9 +166,9 @@ struct sgx_context {
 	/* One uniform set per distinct value the frame's draws asked for.
 	 * A record names the set it was opened with, and each set gets its own
 	 * copy of the vertex program with those values compiled into it. */
-	float uni_set[SGX_HWTCL_MAX_UNI_SETS][SGX_HWTCL_MAX_UNI_LIMM];
-	unsigned uni_set_dwords[SGX_HWTCL_MAX_UNI_SETS];
-	unsigned nuni_set;
+	float (*uni_set)[SGX_HWTCL_MAX_UNI_LIMM];
+	unsigned *uni_set_dwords;
+	unsigned nuni_set, uni_set_cap;
 	/* One entry per group of draws that share their state: where its
 	 * indices start and how many there are. */
 	struct {
@@ -242,8 +246,8 @@ struct sgx_context {
 	 * with the uniforms that were bound when it opened rather than with
 	 * whatever the last draw of the frame left behind. */
 	uint32_t (*fs_uni_set)[SGX_MAX_FS_CONST_DW];
-	unsigned fs_uni_set_dwords[SGX_FS_MAX_UNI_SETS];
-	unsigned nfs_uni_set;
+	unsigned *fs_uni_set_dwords;
+	unsigned nfs_uni_set, fs_uni_set_cap;
 	unsigned fs_const_dwords;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */

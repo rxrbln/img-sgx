@@ -310,6 +310,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->pool_dwords = d;
 	sh->pool_base = res.pool_base;
 	sh->nuniform = res.nuniform;
+	sh->needs_dst = res.needs_dst;
 
 	if (!ends(sh->code, sh->ninsns)) {
 		if (err)

@@ -113,8 +113,14 @@ int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords);
 /* Distinct uniform sets one frame may hold. A draw whose uniforms differ from
  * the open record's starts a new record, and each record's vertex program is
  * its own copy with its own values compiled in - which is what lets a frame
- * carry several, as a scene with a matrix per object does. */
-#define SGX_HWTCL_MAX_UNI_SETS	16u
+ * carry several, as a scene with a matrix per object does.
+ *
+ * Thirty-one is what the USSE object's layout allows, not a chosen number:
+ * the copies start at SGX_HWTCL_USSE_OFF and are SGX_HWTCL_PROG_STRIDE apart,
+ * and the per-record fragment programs start at 0x8000, so the last copy that
+ * fits below them is the thirty-first. Going past it is a refused draw, and a
+ * refused draw drops the whole frame. */
+#define SGX_HWTCL_MAX_UNI_SETS	31u
 
 /* Bytes between the per-record vertex program copies in the USSE object, and
  * where they start. The first copy is the program itself. */
@@ -126,7 +132,12 @@ int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords);
  * moved to that record's program copy. */
 /* The frame's own vertex PDS program: data segment and its dword count. */
 #define SGX_HWTCL_VPDS_DATA_OFF	0x03a0u
-#define SGX_HWTCL_VPDS_COPY_OFF	0x0600u
+/* Well above the captured heap, alongside the other per-record copy regions.
+ * This sat at 0x600, which is where a fragment program's constant block sits
+ * (SGX_FS_CONST_OFF) - a frame with hardware transform and a fragment shader
+ * that has constants wrote both into the same bytes. Above every per-record
+ * region; sgx_context.c checks that it still is. */
+#define SGX_HWTCL_VPDS_COPY_OFF	0x6a0000u
 /* Twenty, not sixteen: every PDS program in the heap template is followed by
  * a bare HALT four dwords past its code - heap 0xf4 is the vertex program and
  * 0xf8 the HALT behind it - and a copy that stops before it does not run. So

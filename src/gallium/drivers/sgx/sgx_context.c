@@ -129,7 +129,10 @@ void sgx_context_fini(struct sgx_context *ctx)
 		if (ctx->bound[i])
 			sgx_bo_free(ctx->ws, &ctx->bo[i]);
 	free(ctx->range);
+	free(ctx->uni_set);
+	free(ctx->uni_set_dwords);
 	free(ctx->fs_uni_set);
+	free(ctx->fs_uni_set_dwords);
 	memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -627,6 +630,19 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
  * being computed on every bind and then not written anywhere, so the depth
  * test was whatever the captured frame had - on, with LESS - however the
  * caller had set it. */
+/* ISP word A [27:25] is a three-bit object type, not a flag: 0 opaque, 1
+ * read-modify-write, and the vendor uses 4 for punch-through. XPSB_ISP_BLEND
+ * is that field's low bit, so it has to be written as a field - or-ing a
+ * constant in is only correct while the value cannot exceed one. */
+#define XPSB_ISP_OBJTYPE_MASK	(7u << 25)
+#define SGX_ISP_OBJ_OPAQUE	0u
+#define SGX_ISP_OBJ_RMW		1u
+
+static uint32_t sgx_isp_objtype(uint32_t w, unsigned type)
+{
+	return (w & ~XPSB_ISP_OBJTYPE_MASK) | ((type & 7u) << 25);
+}
+
 static int ctx_emit_state(struct sgx_context *ctx)
 {
 	uint32_t *heap;
@@ -639,8 +655,11 @@ static int ctx_emit_state(struct sgx_context *ctx)
 	/* The frame's own, which the first record uses; the rest carry theirs
 	 * in a block of their own. */
 	heap[XPSB_HEAP_ISP] = (ctx->nrange && ctx->range) ? ctx->range[0].isp :
-			      (ctx->isp_word0 |
-			       (ctx->blend_on ? XPSB_ISP_BLEND : 0u));
+			      sgx_isp_objtype(ctx->isp_word0,
+					      (ctx->blend_on ||
+					       (ctx->fs && ctx->fs->needs_dst)) ?
+					      SGX_ISP_OBJ_RMW :
+					      SGX_ISP_OBJ_OPAQUE);
 	/* The cull and shade-model word was being computed and then dropped,
 	 * so the frame rasterised with whatever the captured block held -
 	 * which carries no cull group at all, meaning no culling whatever the
@@ -964,6 +983,32 @@ int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n)
 
 /* The set index for what is bound now, adding it if the frame has not seen it.
  * Returns SGX_HWTCL_MAX_UNI_SETS when the frame is full of them. */
+/* Room for one more set in either store, growing it if there is not. The two
+ * differ only in how wide an entry is, so the sizes come in as arguments. */
+static int ctx_uni_grow(void **set, unsigned **dwords, unsigned *cap,
+			unsigned n, unsigned entry, unsigned max)
+{
+	unsigned nc = *cap ? *cap * 2u : SGX_UNI_SETS_INITIAL;
+	void *p, *q;
+
+	if (n < *cap)
+		return 0;
+	if (n >= max)
+		return -ENOSPC;
+	if (nc > max)
+		nc = max;
+	p = realloc(*set, (size_t)nc * entry);
+	if (!p)
+		return -ENOMEM;
+	*set = p;
+	q = realloc(*dwords, (size_t)nc * sizeof **dwords);
+	if (!q)
+		return -ENOMEM;
+	*dwords = q;
+	*cap = nc;
+	return 0;
+}
+
 static unsigned ctx_uni_set(struct sgx_context *ctx)
 {
 	unsigned i;
@@ -973,7 +1018,9 @@ static unsigned ctx_uni_set(struct sgx_context *ctx)
 		    !memcmp(ctx->uni_set[i], ctx->vs_const,
 			    ctx->vs_const_dwords * sizeof ctx->vs_const[0]))
 			return i;
-	if (ctx->nuni_set >= SGX_HWTCL_MAX_UNI_SETS)
+	if (ctx_uni_grow((void **)&ctx->uni_set, &ctx->uni_set_dwords,
+			 &ctx->uni_set_cap, ctx->nuni_set,
+			 sizeof *ctx->uni_set, SGX_HWTCL_MAX_UNI_SETS))
 		return SGX_HWTCL_MAX_UNI_SETS;
 	memcpy(ctx->uni_set[ctx->nuni_set], ctx->vs_const,
 	       ctx->vs_const_dwords * sizeof ctx->vs_const[0]);
@@ -997,14 +1044,10 @@ static unsigned ctx_fs_uni_set(struct sgx_context *ctx)
 		    !memcmp(ctx->fs_uni_set[i], ctx->fs_const,
 			    ctx->fs_const_dwords * sizeof ctx->fs_const[0]))
 			return i;
-	if (ctx->nfs_uni_set >= SGX_FS_MAX_UNI_SETS)
+	if (ctx_uni_grow((void **)&ctx->fs_uni_set, &ctx->fs_uni_set_dwords,
+			 &ctx->fs_uni_set_cap, ctx->nfs_uni_set,
+			 sizeof *ctx->fs_uni_set, SGX_FS_MAX_UNI_SETS))
 		return SGX_FS_MAX_UNI_SETS;
-	if (!ctx->fs_uni_set) {
-		ctx->fs_uni_set = calloc(SGX_FS_MAX_UNI_SETS,
-					 sizeof *ctx->fs_uni_set);
-		if (!ctx->fs_uni_set)
-			return SGX_FS_MAX_UNI_SETS;
-	}
 	memcpy(ctx->fs_uni_set[ctx->nfs_uni_set], ctx->fs_const,
 	       ctx->fs_const_dwords * sizeof ctx->fs_const[0]);
 	ctx->fs_uni_set_dwords[ctx->nfs_uni_set] = ctx->fs_const_dwords;
@@ -1189,8 +1232,18 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			return -ENOSPC;
 		/* The state as it is now: a record carries its own, so what
 		 * matters is what was bound when the group opened. */
-		ctx->range[ctx->nrange].isp = ctx->isp_word0 |
-			(ctx->blend_on ? XPSB_ISP_BLEND : 0u);
+		/* A discarding program ends by selecting against o0, so it
+		 * needs the destination there even with blending off. */
+		ctx->range[ctx->nrange].isp =
+			sgx_isp_objtype(ctx->isp_word0,
+					(ctx->blend_on ||
+					 (ctx->fs && ctx->fs->needs_dst)) ?
+					SGX_ISP_OBJ_RMW : SGX_ISP_OBJ_OPAQUE);
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: range %u isp %08x (blend %d, "
+				"needs_dst %d)\n", ctx->nrange,
+				ctx->range[ctx->nrange].isp, ctx->blend_on,
+				ctx->fs ? (int)ctx->fs->needs_dst : -1);
 		ctx->range[ctx->nrange].fs = ctx->fs;
 		ctx->range[ctx->nrange].blend = ctx->blend_on ? ctx->blend_op :
 							       SGX_BLEND_NONE;
@@ -1513,6 +1566,8 @@ temps:
 
 		if (!n && t)
 			return -ENOSPC;
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: fs temps %u -> field %u\n", t, n);
 		if (heap)
 			heap[XPSB_HEAP_USE_TEMPS] =
 				(heap[XPSB_HEAP_USE_TEMPS] & ~0xf8000000u) |
@@ -1712,7 +1767,8 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 #define SGX_PDS_TEX_CTL		2u	/* ds bank 0, index 2 */
 #define SGX_PDS_TEX_FMT		3u
 #define SGX_PDS_TEX_ADDR	10u	/* ds bank 1, index 2 */
-#define SGX_PDS_COPY_OFF	0x140000u
+#define SGX_PDS_COPY_OFF	(SGX_STATE_COPY_OFF + \
+				 SGX_MAX_DRAWS * SGX_STATE_WINDOW)
 /* Where a group after the first puts its fragment program, and the three
  * fields of the PDS data word that names it. The fields and their shifts are
  * the relocation table's, for the record at heap dword 0xd0 with pre_add
@@ -1739,6 +1795,12 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 #define SGX_STATE_WINDOW_OFF	0x4500u
 #define SGX_STATE_WINDOW	0x100u
 #define SGX_STATE_IN_WINDOW	(0x4560u - SGX_STATE_WINDOW_OFF)
+/* The per-record copy regions, laid out one after another from the record
+ * count rather than at round offsets. Each is indexed by record, so a region
+ * is SGX_MAX_DRAWS entries wide; spacing them 0x20000 apart put every one of
+ * them inside the next once a frame carried more than a few hundred records,
+ * and a record's state block was then overwritten by another record's
+ * constants. Derived so they cannot overlap, and checked below. */
 #define SGX_STATE_COPY_OFF	0x100000u	/* well past the captured heap */
 /* Where in the state block the secondary PDS descriptor sits - heap dword
  * 0x1149, one before the control word and two before the primary. A record
@@ -1747,10 +1809,21 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 #define SGX_STATE_PDS_SEC	(0x4524u - SGX_STATE_WINDOW_OFF)
 /* Per-record copies of the secondary program and of the uniform block it
  * reads. Four dwords of program, and one block of constants each. */
-#define SGX_SEC_PDS_COPY_OFF	0x160000u
 #define SGX_SEC_PDS_COPY_STEP	0x20u
-#define SGX_FS_CONST_COPY_OFF	0x180000u
+#define SGX_SEC_PDS_COPY_OFF	(SGX_PDS_COPY_OFF + \
+				 SGX_MAX_DRAWS * SGX_PDS_COPY_STEP)
 #define SGX_FS_CONST_COPY_STEP	(SGX_MAX_FS_CONST_DW * 4u)
+#define SGX_FS_CONST_COPY_OFF	(SGX_SEC_PDS_COPY_OFF + \
+				 SGX_MAX_DRAWS * SGX_SEC_PDS_COPY_STEP)
+/* The end of the last per-record region: everything the heap keeps above the
+ * captured template has to fit below the object's size. */
+#define SGX_COPY_REGIONS_END	(SGX_FS_CONST_COPY_OFF + \
+				 SGX_MAX_DRAWS * SGX_FS_CONST_COPY_STEP)
+_Static_assert(SGX_HWTCL_VPDS_COPY_OFF >= SGX_COPY_REGIONS_END,
+	       "the vertex PDS copies sit inside a per-record copy region");
+_Static_assert(SGX_HWTCL_VPDS_COPY_OFF +
+	       SGX_HWTCL_MAX_UNI_SETS * SGX_HWTCL_VPDS_COPY_STRIDE <= 7864320u,
+	       "the per-record copy regions do not fit the heap object");
 
 /* The PDS data word that names a fragment program, built the way the frame's
  * relocations build it. */
@@ -1978,8 +2051,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		 * of whether a copy runs at all. */
 		if (ctx->hwtcl && ctx->vs && ctx->vs->nlimm) {
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+			uint64_t end = (uint64_t)SGX_HWTCL_VPDS_COPY_OFF +
+				(uint64_t)(ctx->range[k].uni + 1) *
+				SGX_HWTCL_VPDS_COPY_STRIDE;
 
-			if (!heap)
+			if (!heap || end > ctx->bo[SGX_CTX_BO_HEAP].size)
 				return -EINVAL;
 			r[5] = sgx_hwtcl_vpds_copy(heap,
 						   sgx_ctx_va[SGX_CTX_BO_HEAP],
@@ -2095,6 +2171,16 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				    sp + SGX_SEC_PDS_COPY_STEP >
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
+				/* The whole block first, then this record's
+				 * uniforms over the front of it. Copying only
+				 * the uniforms left the rest of the block -
+				 * the sampler slots and the literal pool -
+				 * zero, so a program that had both a uniform
+				 * and a constant read its constants as zero
+				 * and drew black. */
+				memcpy((char *)heap + cb,
+				       (const char *)heap + SGX_FS_CONST_OFF,
+				       SGX_FS_CONST_COPY_STEP);
 				memcpy((char *)heap + cb, ctx->fs_uni_set[set],
 				       ctx->fs_uni_set_dwords[set] * 4u);
 				d = (uint32_t *)((char *)heap + sp);
