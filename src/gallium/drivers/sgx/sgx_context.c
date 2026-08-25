@@ -415,6 +415,15 @@ unsigned sgx_temp_field(unsigned ntemps)
 	return ntemps <= 31u ? ntemps : 0u;
 }
 
+/* Where a fragment program too long for the captured slot goes: above the
+ * captured USSE image, which ends near 0x2060, and below the per-record group
+ * region at 0x8000. Sixteen kilobytes is two thousand instructions. */
+#define SGX_USSE_FRAG_LONG	0x4000u
+#define SGX_USSE_FRAG_LONG_END	0x8000u
+
+static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off,
+			uint32_t *out);
+
 /* What the bound programs need in the sa bank. Each program's nsecattr is its
  * own requirement counted from sa0, so the bank has to satisfy the larger of
  * the two rather than their sum - they are not concatenated, they overlap. */
@@ -1058,17 +1067,49 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 
 	if (!ctx->fs || !ctx->fs->compiled)
 		return 0;
-	/* Two dwords per instruction, and the slot ends where the vertex
-	 * program's begins. A longer program would run into it. */
-	if (ctx->fs->ninsns * 2 > (XPSB_USSE_VTX_OFF - XPSB_USSE_FRAG_OFF) / 4)
-		return -ENOSPC;
+	/* The captured frame's fragment slot ends where the vertex program
+	 * begins, which leaves room for eight instructions. That is enough for
+	 * the programs this driver started with and nowhere near enough for a
+	 * real one, so a longer program goes into the space above the captured
+	 * image instead and the PDS word that names it is rewritten to point
+	 * there. The short case keeps the captured layout untouched. */
+	{
+		unsigned small = (XPSB_USSE_VTX_OFF - XPSB_USSE_FRAG_OFF) / 4;
+		uint32_t uo = XPSB_USSE_FRAG_OFF;
+		unsigned room = small;
 
-	slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map +
-			    XPSB_USSE_FRAG_OFF);
-	memset(slot, 0, XPSB_USSE_SLOT_DW * 4);
-	for (i = 0; i < ctx->fs->ninsns; i++) {
-		slot[i * 2]     = (uint32_t)(ctx->fs->code[i] & 0xffffffffu);
-		slot[i * 2 + 1] = (uint32_t)(ctx->fs->code[i] >> 32);
+		if (ctx->fs->ninsns * 2 > small) {
+			/* Off by default. Placing the program here and
+			 * rewriting the PDS word that names it is not enough
+			 * on its own - the hardware runs the frame and never
+			 * finishes, so the USE base the address resolves
+			 * through is not the one the frame has programmed.
+			 * Until that is understood a long program is refused,
+			 * which is a clean failure rather than a stalled GPU. */
+			if (!getenv("SGX_LONG_FS"))
+				return -ENOSPC;
+			uo = SGX_USSE_FRAG_LONG;
+			room = (SGX_USSE_FRAG_LONG_END -
+				SGX_USSE_FRAG_LONG) / 4;
+			if (ctx->fs->ninsns * 2 > room)
+				return -ENOSPC;
+		}
+		slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map + uo);
+		memset(slot, 0, room * 4);
+		for (i = 0; i < ctx->fs->ninsns; i++) {
+			slot[i * 2]     = (uint32_t)(ctx->fs->code[i] & 0xffffffffu);
+			slot[i * 2 + 1] = (uint32_t)(ctx->fs->code[i] >> 32);
+		}
+		if (uo != XPSB_USSE_FRAG_OFF) {
+			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+			uint32_t uw = 0;
+			int r2 = ctx_use_word(ctx, uo, &uw);
+
+			if (r2)
+				return r2;
+			if (heap)
+				heap[XPSB_PRI_PDS_DW] = uw;
+		}
 	}
 	/* The task's temporary-register count: heap dword 0xd1, bits [31:27]
 	 * of the primary PDS DOUTU payload. The captured program used none, so
