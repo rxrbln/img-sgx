@@ -411,6 +411,37 @@ group entirely.
   so there is no reason to carry it. Reverted. The knobs are in the tree behind
   `sgx_dpm_watch` and `SGX_SPLIT_EVERY`.
 
+  ### What the reference kernel does for several records: nothing
+
+  `upstream/src/psb-kernel-source_*/psb_scene.c` and `psb_schedule.c` are in
+  the tree and were read against this. The scene path knows nothing about draw
+  records at all - it clears a scene, validates it and the TA memory, reloads
+  the TA memory only if an offset moved, and advances `cur_scene`. Section 10
+  of `gl-re/scene-management.md` says the same from the other side: records
+  accumulate in the TA stream and the count is bounded only by that stream
+  growing. So the kernel has no per-record handling to be missing, and the
+  divergence is in the frame this driver builds rather than in how it is
+  submitted.
+
+  ### The sharpest form of the failure
+
+  Putting the measurements together, and this is the statement to start from:
+
+  | frame | result |
+  | --- | --- |
+  | one record, ~1200 indices (`sgx-egl-gears`) | 150 frames, clean |
+  | two records, 6 indices each (`sgx-egl-blend`) | clean, repeatedly |
+  | two records, ~1200 indices between them | third frame stalls |
+
+  Splitting gears anywhere fails - after draw 2, 4, 8, 16, 31, 46, 64 or 88 -
+  so it is neither the first record's size nor the second's. One block binning
+  1200 indices is fine and two blocks binning 1200 between them are not, which
+  is the shape of a per-block cost rather than a per-index one. That is not the
+  DPM's page accounting, which does not move, and not the parameter heap's
+  size, which was swept on both sides; the region array in the scene is the
+  remaining per-block structure and clearing all of it did not help either.
+  Which of those readings is wrong is the question.
+
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
   per-object uniforms on the hardware path straight away, because the
