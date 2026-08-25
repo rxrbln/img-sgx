@@ -270,6 +270,43 @@ caller's raw attributes rather than the draw module's transformed ones, and
 append the viewport to the program. `sgx_context` had the vertex fetch for
 exactly that before the draw module was wired in front of it.
 
+### The recipe exists, in this repository
+
+`sgxtri --hwtcl` already runs the per-vertex transform as a USSE program, and
+`--hwlight` the directional light with it. Both are diffed against the CPU path
+on hardware and both are **pixel-identical** - the worst disagreement is six
+pixels in 256000, edge ties, with identical coverage. So hardware vertex
+processing on this part is not an open question; it is a port. From
+`tools/baremetal/README.md`, three things change against the software-TNL frame:
+
+- **The vertex program does not fit at `XPSB_USSE_VTX_OFF`.** That is a 32-byte
+  slot - four instructions - and a transform is nineteen. It goes to
+  `USSE+0x280`, and the three `USE_REG`/`USE_OFFSET` relocations that build the
+  vertex `DOUTU` are retargeted there. This is why every four-instruction
+  program tried in this driver misbehaved: the slot was full.
+- **One more `DOUTD` in the vertex PDS.** `0x07040223`, `movs doutd, ds0[2],
+  ds0[3], ..`, inserted between the indexed vertex fetch and the `DOUTU`, with
+  `ds0[2]`/`ds0[3]` - heap dwords `0xea` and `0xeb`, the second-descriptor
+  slots, unused at eleven dwords - holding the uniform block's address and its
+  DMA control word. The extra instruction pushes the program's `HALT` onto the
+  identical `HALT` of the vertex secondary program at `heap+0x3e0`, so nothing
+  moves. That is the constants path this driver does not have.
+- **A fourteen-dword record**, which is what `ntex = 2` gives, so that `pa14`
+  onwards is free for the uniform block. Reached through
+  `xpsb_heap_set_ntex()` rather than by patching the stride dwords by hand -
+  which is why patching them by hand here produced 521 and 1970 pixels.
+
+The uniform DMA control word is `hwtcl_dma_ctl()` in `sgxtri.c`: burst in
+[24:21], line count in [7:4], attribute offset in [18:8], and a divisor search
+for transfers above sixteen dwords, settled on hardware.
+
+Speed, three gears at 1200 triangles: 169.5 fps on the CPU path against 161.6
+with `--hwtcl` and 164.5 with `--hwlight`. Host geometry halves and the
+fourteen-dword record costs more upload, so the transform alone is a small net
+loss at this size and the lighting is the better half of the trade. Worth
+knowing before treating this as a performance change rather than a
+correctness-of-architecture one.
+
 ### The viewport, computed on the part
 
 Done, and byte-identical to softpipe. The vertex program
