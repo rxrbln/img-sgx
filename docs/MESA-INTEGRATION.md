@@ -359,9 +359,24 @@ group entirely.
   So the shape is exactly this, and nothing more: **a frame with two draw
   records renders correctly twice, and the third fails, wherever the boundary
   is put and with no DPM counter moving.** One record runs for a hundred and
-  fifty frames. Something has room for two and not three, it is not the DPM's
-  page accounting, and that is where the next attempt starts. The knobs are in
-  the tree behind `sgx_dpm_watch` and `SGX_SPLIT_EVERY`.
+  fifty frames.
+
+  Two further channels were opened and both say the same thing. `sgx_dpm_watch`
+  also logs how many dwords of the scene the frame before left live, read just
+  before the clear zeroes them: one record and two records both leave 84 of
+  1024, at the same highest offset, every frame. The scene is not filling up,
+  and a second primitive block does not add to it - which is itself worth
+  noticing. And the wait is not marginal: `SGX_FIRE_TIMEOUT_US` is two seconds
+  against a twelve-millisecond frame, so the tiler is not running slow, it is
+  stopped.
+
+  What is left is a core that stops with no event, no fault, no counter moved
+  and no scene growth, only when a frame carries a second draw record, and only
+  from the third such frame. Nothing further can be read from the registers
+  this driver knows about. The knobs are in the tree behind `sgx_dpm_watch` and
+  `SGX_SPLIT_EVERY`; what the next attempt wants is a register reference or a
+  capture of the closed driver drawing more than one object, not another
+  hypothesis.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts

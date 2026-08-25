@@ -111,7 +111,8 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 
 static bool sgx_dpm_watch;
 module_param_named(sgx_dpm_watch, sgx_dpm_watch, bool, 0644);
-MODULE_PARM_DESC(sgx_dpm_watch, "log the DPM's counters on every submit");
+MODULE_PARM_DESC(sgx_dpm_watch,
+	"log the DPM's counters and what the frame before left in the scene");
 
 static unsigned int sgx_dpm_prims = SGX_DPM_MAX_PRIMS;
 module_param_named(sgx_dpm_prims, sgx_dpm_prims, uint, 0644);
@@ -1147,6 +1148,27 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 					at, n, sf->scene_size);
 				ret = -EINVAL;
 				goto unlock;
+			}
+			/* What the frame before left in the range about to be
+			 * cleared. If a frame with two draw records leaves
+			 * more behind than one with a single record, and it
+			 * grows, that is the accumulation the failure looks
+			 * like - and if it does not, the scene is not where
+			 * whatever runs out is kept. */
+			if (sgx_dpm_watch) {
+				const u32 *p = (const u32 *)
+					((char *)sf->scene_cpu + at);
+				size_t i, nz = 0, dw = n / 4;
+				u32 last = 0;
+
+				for (i = 0; i < dw; i++)
+					if (p[i]) {
+						nz++;
+						last = (u32)i;
+					}
+				drm_info(dev,
+					 "scene: %zu of %zu dwords live, highest at %u\n",
+					 nz, dw, last);
 			}
 			memset((char *)sf->scene_cpu + at, 0, n);
 			/* The scene is ordinary cached memory and the GPU
