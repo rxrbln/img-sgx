@@ -452,9 +452,12 @@ void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
 	ctx->blend_insn = b ? b->have_insn : 0;
 	/* SRC is the identity - source straight through - so it is no blend at
 	 * all whichever way it was expressed. */
-	ctx->blend_on = (ctx->blend_insn ||
-			 ctx->blend_op != SGX_BLEND_NONE) &&
-			ctx->blend_op != SGX_BLEND_SRC;
+	/* A built instruction is enough on its own: it may be a write mask
+	 * rather than a blend, and a masked draw still has to read the
+	 * destination back for the channels it does not write. */
+	ctx->blend_on = ctx->blend_insn ||
+			(ctx->blend_op != SGX_BLEND_NONE &&
+			 ctx->blend_op != SGX_BLEND_SRC);
 }
 
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa)

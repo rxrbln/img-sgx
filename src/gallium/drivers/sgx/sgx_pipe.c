@@ -1117,15 +1117,36 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 	if (!s)
 		return NULL;
 	s->op = sgx_blend_op_of(b);
+	s->colormask = b->rt[0].colormask & 0xfu;
 	/* Built from the factors rather than matched against a named operator.
 	 * The named ones stay as the fallback for anything the encoder cannot
 	 * express - the constant-colour factors, which take a different
 	 * instruction form. */
-	if (b->rt[0].blend_enable &&
-	    !sgx_blend_insn(b->rt[0].rgb_src_factor, b->rt[0].rgb_dst_factor,
-			    b->rt[0].rgb_func, b->rt[0].alpha_func,
-			    &s->hi, &s->lo))
+	/* A partial write mask needs the SOPWM form, which carries one; SOP2
+	 * has no mask. Either way the draw has to go through the blend path,
+	 * because the channels that are masked off keep what the destination
+	 * already held - and only a read-modify-write draw is handed that. */
+	if (s->colormask != 0xfu) {
+		unsigned src = b->rt[0].blend_enable ?
+			       b->rt[0].rgb_src_factor : 0x1u;   /* ONE */
+		unsigned dst = b->rt[0].blend_enable ?
+			       b->rt[0].rgb_dst_factor : 0x11u;  /* ZERO */
+
+		if (!sgx_blend_wm_insn(src, dst,
+				       b->rt[0].blend_enable ? b->rt[0].rgb_func : 0u,
+				       b->rt[0].blend_enable ? b->rt[0].alpha_func : 0u,
+				       s->colormask, &s->hi, &s->lo))
+			s->have_insn = 1;
+		else
+			sgx_dbg("colour mask 0x%x with %u/%u cannot be built\n",
+				s->colormask, b->rt[0].rgb_src_factor,
+				b->rt[0].rgb_dst_factor);
+	} else if (b->rt[0].blend_enable &&
+		   !sgx_blend_insn(b->rt[0].rgb_src_factor, b->rt[0].rgb_dst_factor,
+				   b->rt[0].rgb_func, b->rt[0].alpha_func,
+				   &s->hi, &s->lo)) {
 		s->have_insn = 1;
+	}
 	if (b->rt[0].blend_enable && !s->have_insn && s->op == SGX_BLEND_NONE)
 		sgx_dbg("blend: %u/%u with equation %u cannot be built, so the "
 			"draw is unblended\n",

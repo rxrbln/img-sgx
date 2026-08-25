@@ -85,6 +85,7 @@ struct sgx_blend_state {
 	 * source register is patched in when the program is assembled. */
 	uint32_t hi, lo;
 	int have_insn;
+	unsigned colormask;	/* PIPE_MASK_*, 0xf when nothing is masked */
 };
 
 /* Build the SOP2 blend instruction for one render target's blend state.
@@ -95,6 +96,13 @@ struct sgx_blend_state {
  * hi/lo when the state is expressible, non-zero when it is not. */
 int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 		   unsigned alpha_func, uint32_t *hi, uint32_t *lo);
+
+/* The same, as a SOPWM carrying a per-channel write mask. SOP2 has no mask, so
+ * anything short of all four channels has to be this form instead. `mask` is
+ * Mesa's PIPE_MASK_* set. */
+int sgx_blend_wm_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
+		      unsigned alpha_func, unsigned mask,
+		      uint32_t *hi, uint32_t *lo);
 
 uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa);
 uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);

@@ -202,3 +202,87 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 	      ((s2 & 7u) << 3) | (i2 ? SGX_BLEND_CMOD2 : 0u);
 	return 0;
 }
+
+/* Blending with a per-channel write mask - a SOPWM rather than a SOP2.
+ *
+ * SOP2 has no write mask, so glColorMask of anything but all four channels
+ * needs this form. It is a different opcode with its own field layout and its
+ * own select enum, which is the trap: writing it against SOP2's positions
+ * produces a word that assembles and means something else.
+ *
+ *   w1[31:27] 0x12, the group      w1[24]    CMOD1
+ *   w1[23]    skipinv              w1[21:20] colour equation
+ *   w1[18]    end                  w1[15]    CMOD2
+ *   w1[14:11] the write mask, R G B A from 14 down to 11
+ *   w1[10:9]  alpha equation       w1[8:6]   SEL1
+ *   w1[5:3]   SEL2
+ *
+ * and the selects are 0 zero, 1 asat, 2 s1, 3 s1a, 6 s2, 7 s2a - not SOP2's
+ * order. The equations move into the high word too, where SOP2 keeps them in
+ * the low one.
+ *
+ * Checked three ways: the base word matches the vendor's own constant, and
+ * every word this builds round-trips through the tree's assembler and
+ * disassembler to the instruction intended.
+ */
+#define SGX_WM_BASE		0x90840001u
+#define SGX_WM_CMOD1		(1u << 24)
+#define SGX_WM_CMOD2		(1u << 15)
+#define SGX_WM_COP		(3u << 20)
+#define SGX_WM_AOP		(3u << 9)
+#define SGX_WM_SEL1		(7u << 6)
+#define SGX_WM_SEL2		(7u << 3)
+#define SGX_WM_MASK		(0xfu << 11)
+
+/* SOP2's select code onto SOPWM's, which orders them differently. */
+static int sgx_wm_sel(unsigned sop2_sel, unsigned *out)
+{
+	static const unsigned char map[6] = { 0, 2, 6, 3, 7, 1 };
+
+	if (sop2_sel >= sizeof map / sizeof map[0])
+		return -1;
+	*out = map[sop2_sel];
+	return 0;
+}
+
+int sgx_blend_wm_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
+		      unsigned alpha_func, unsigned mask,
+		      uint32_t *hi, uint32_t *lo)
+{
+	unsigned s1, i1, s2, i2, cop, aop, w1, w2, nib;
+	int swap, swap_a;
+
+	if (!hi || !lo)
+		return -1;
+	if (sgx_blend_op_code(rgb_func, &cop, &swap) ||
+	    sgx_blend_op_code(alpha_func, &aop, &swap_a))
+		return -1;
+	/* The operand-order swap lives in the low word, which this form does
+	 * not otherwise use; refuse rather than emit something that ignores
+	 * the caller. */
+	if (swap || swap_a)
+		return -1;
+	if (cop >= 2 || aop >= 2) {
+		s1 = 0; i1 = 1;
+		s2 = 0; i2 = 1;
+	} else if (sgx_blend_factor(rgb_src, &s1, &i1) ||
+		   sgx_blend_factor(rgb_dst, &s2, &i2)) {
+		return -1;
+	}
+	if (sgx_wm_sel(s1, &w1) || sgx_wm_sel(s2, &w2))
+		return -1;
+
+	/* Mesa's mask is R=1 G=2 B=4 A=8; the hardware's nibble runs the other
+	 * way, R at the top. */
+	nib = ((mask & 0x1u) ? 8u : 0u) | ((mask & 0x2u) ? 4u : 0u) |
+	      ((mask & 0x4u) ? 2u : 0u) | ((mask & 0x8u) ? 1u : 0u);
+
+	*lo = SGX_BLEND_LO_NORMAL;
+	*hi = (SGX_WM_BASE & ~(SGX_WM_CMOD1 | SGX_WM_CMOD2 | SGX_WM_COP |
+			       SGX_WM_AOP | SGX_WM_SEL1 | SGX_WM_SEL2 |
+			       SGX_WM_MASK)) |
+	      (nib << 11) | ((w1 & 7u) << 6) | (i1 ? SGX_WM_CMOD1 : 0u) |
+	      ((w2 & 7u) << 3) | (i2 ? SGX_WM_CMOD2 : 0u) |
+	      ((cop & 3u) << 20) | ((aop & 3u) << 9);
+	return 0;
+}
