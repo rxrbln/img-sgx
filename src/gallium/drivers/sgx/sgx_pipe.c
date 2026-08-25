@@ -1930,10 +1930,10 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 {
 	const void *ib = NULL;
 	unsigned nout = sgx_hwtcl_tri_verts(info->mode, d->count);
-	unsigned stride_dw;
+	unsigned stride_dw, nel;
 	unsigned ntri = nout / 3, t, k, e;
 	struct sgx_vertex_buffer sv;
-	struct sgx_vertex_element se[SGX_HWTCL_MAX_IN + 2];
+	struct sgx_vertex_element se[SGX_MAX_VERTEX_ELEMENTS];
 	float *rec;
 	int ret;
 
@@ -2018,12 +2018,20 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 	sv.stride = stride_dw * sizeof *rec;
 	sv.size = (uint64_t)nout * sv.stride;
 	/* The record is already in hardware layout, so every dword of it is
-	 * one element: the attributes and the viewport alike are copied
-	 * straight across. */
+	 * one element and the whole width has to be described - the
+	 * attributes, the viewport and, when they ride here, the uniforms.
+	 * Describing only the first fourteen left everything above them at
+	 * the defaults: the staging record was right and what reached the
+	 * vertex buffer was not. */
 	memset(se, 0, sizeof se);
-	for (e = 0; e < SGX_HWTCL_MAX_IN + 2; e++) {
+	nel = (stride_dw + 3u) / 4u;
+	if (nel > SGX_MAX_VERTEX_ELEMENTS)
+		return -ENOSPC;
+	for (e = 0; e < nel; e++) {
+		unsigned left = stride_dw - e * 4u;
+
 		se[e].src_offset = e * 4 * sizeof(float);
-		se[e].ncomp = e < SGX_HWTCL_MAX_IN + 1 ? 4 : 2;
+		se[e].ncomp = left > 4u ? 4u : left;
 		se[e].stride = sv.stride;
 		se[e].slot = e * 4;
 	}
@@ -2055,8 +2063,7 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 
 	ret = sgx_set_vertex_buffers(&c->ctx, &sv, 1);
 	if (!ret)
-		ret = sgx_set_vertex_elements(&c->ctx, se,
-					      SGX_HWTCL_MAX_IN + 2);
+		ret = sgx_set_vertex_elements(&c->ctx, se, nel);
 	if (!ret)
 		ret = sgx_draw(&c->ctx, nout);
 	if (sgx_debug()) {

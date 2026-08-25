@@ -510,7 +510,7 @@ two   rec 2: 42001456 0c02a204 814000cc 40300000 00000000 0200103a 06000303
   of them is either correct or identical between the frame that renders and the
   frame that stalls. There is nothing left to find by reading from this side.
 
-### Going around it: uniforms in the vertex record
+### Going around it: uniforms in the vertex record - and this one works
 
   A frame needs several draw records only because a record's uniforms are fixed
   for the whole record. Put them in the *vertex record* instead, one copy per
@@ -527,36 +527,29 @@ two   rec 2: 42001456 0c02a204 814000cc 40300000 00000000 0200103a 06000303
   six viewport floats, then `0.725046 0.338095` for a rotation of 25 degrees
   scaled by 0.8, exactly as the caller set it - and the picture is still wrong.
 
-  The width looked like the answer and is not. A thirty-dword record cannot be
-  fetched in one line - `BSIZE` is four bits, so it becomes two lines of
-  fifteen - and every transfer that had worked until then was one line. That
-  reading was tested and is wrong.
+  The width looked like the answer and it was not; neither was the bank. The
+  fault was in this driver's own data path, and the record dump is what gave
+  it away by being *right*: the staging record held the matrix correctly and
+  the picture did not, so what went wrong was between the two.
 
-  `SGX_VTX_UNI_PAD=n` widens the uniform transfer without changing the shader,
-  which separates the DMA's shape from everything else: a `mat4` reads
-  `pa14..29` whatever the transfer's size is.
+  `ctx_upload_vertices()` copies the vertex elements it is given, and
+  `sgx_hwtcl_draw()` was describing four of them - the two attributes and the
+  viewport, dwords 0 to 13. The uniforms it had just written at dword 14
+  upwards had no element covering them, so they never reached the vertex
+  buffer and the shader read whatever the defaults left. Describing the whole
+  width fixes it.
 
-  | dwords transferred | lines | result |
-  | --- | --- | --- |
-  | 16 | one | renders |
-  | 17 | - | fails |
-  | 18, 20, 24, 32 | two | renders |
+  **With that, a frame carries a matrix per object.** Two quads, each with its
+  own transform, both drawn on the part in one frame, byte-identical to the
+  same program through the draw module at 0, 25, 70 and 150 degrees. The
+  multi-record path is not involved: one draw record holds both objects,
+  because what distinguishes them now travels in the vertices.
 
-  So a multi-line DMA is fine, and writing past the end of the bank is
-  harmless as long as the program does not *read* past it - twenty dwords at
-  offset 14 reaches `pa33` and still renders, because the shader only reads to
-  `pa29`. The earlier failures at twenty and thirty-two uniform dwords were the
-  shader reading past `pa31`, not the transfer.
-
-  Seventeen fails for its own reason, and it is worth writing down: it is
-  prime, so `sgx_hwtcl_dma_ctl()`'s divisor search finds no legal
-  `BSIZE`/`BLINES` pair and returns zero, and the caller refuses the frame.
-  `work/vertex-pds/` section 3.3 has the closed driver's answer - when no
-  divisor is found it emits **two descriptors**, sixteen dwords and the
-  remainder - and this driver has never implemented that branch.
-
-  Which leaves the in-record route's failure unexplained again. It is not the
-  line count and not the bank. Off by default until it is.
+  The limit is what the primary attribute bank leaves: eighteen uniform dwords
+  once the fourteen-dword record is in front of them. A 4x4 matrix per object
+  fits with room over, which is the shape a compositor draws - a matrix per
+  surface - and `sgx-egl-gears` does not, because its forty dwords of
+  per-gear state need a record of fifty-four.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
