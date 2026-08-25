@@ -582,7 +582,12 @@ block+0x04   depth + stencil reference
              [8]      stencil test enable
              [20]     depth WRITE DISABLE (1 = masked off)
              [24:22]  depth compare function, GL order NEVER=0 .. ALWAYS=7
-             [25]     GL_BLEND enable
+             [27:25]  object type: 0 opaque, 1 read-modify-write, 4
+                      punch-through - not a GL_BLEND enable. Bit 25 is
+                      the field's low bit, which is why setting it for
+                      blending looked like a flag. The vendor selects 4
+                      for a shader that discards, or 2 when it is also
+                      read-modify-write (psb_dri.so).
              (there is no depth-test-enable bit: "off" is func=ALWAYS + bit20)
 
 block+0x08   stencil control (present only when bit 2 is set)
@@ -1033,10 +1038,22 @@ the texture sample, and `0..9`, `12`, `13` nothing at all. So `useissue` selects
 the *source*, not the destination register — a value of 10 cannot be reconciled
 with the colour arriving in `pa0`.
 
-**What supplies a varying is the vertex record, not the `DOUTI`.** A second
-`DOUTI` spliced into the pixel program is inert however it is placed — the
-decisive case being `useissue=0`, which kills the frame when the program's own
-`DOUTI` carries it and does nothing when an injected one does. Poking the vertex
+**Both the record and the `DOUTI` supply a varying; the earlier "an injected
+second `DOUTI` is inert" was an artefact of where it was spliced.** The word
+has to go at code index 13 — index 12 is the `DOUTU` and 14 the `DOUTT` — and
+the per-draw primary-attribute register count has to be raised to cover what
+the extra issue claims. Done that way the register map shifts exactly as
+predicted: the injected varying takes `pa0`, the colour `pa1`, the texel `pa2`.
+
+`useissue` selects the source: **0..9 are texture coordinate sets TC0..TC9,
+delivered as real IEEE-754 floats**, 10 and 11 the packed colours, 15 none. The
+earlier sweep read 0..9 as "nothing renders" because it left `usedim` at 4, so
+the issue claimed four registers while the per-draw count said two; the same
+word with the count raised renders correctly. `usedim` is how many registers an
+issue claims, and which register a quantity lands in follows issue order, not
+`useissue`. The driver builds these words now — `xpsb_pds_douti()` — rather
+than carrying a table of captured ones, and a general `varying vec4` reaches
+the fragment program as four floats. Poking the vertex
 program's emitted-dword count instead moves the fragment side immediately:
 `pa1`'s texture breaks below 11 dwords and `pa0`'s colour below 7. Those
 boundaries match `xpsb_vtx_stride(ntex) = 8 + 3 * ntex` exactly — position
@@ -1115,11 +1132,29 @@ gap is `EFO` selection: 30% of their output, none of ours. Eleven shaders exceed
 alpha-test hardware path, and two vertex goldens that are *truncated*, being the
 final USP block only rather than the whole shader.
 
-**Not lowered**, named at runtime and errors under `-strict`: `UIR_KILL` (needs
-`ATST8`), `UIR_TEXLOD` (needs `SMPREPLACE`'s LOD operand), `UIR_BRC` (the `TEST`
-condition field was located at `word1[11:7]` but which encoding means which
-comparison was not resolved). Never emitted: `EFO`, `SOP2/3`, `SOPWM`, `FMAD16`
-and the integer forms.
+**Not lowered**, named at runtime and errors under `-strict`: `UIR_TEXLOD`
+(needs `SMPREPLACE`'s LOD operand) and `UIR_BRC`. Never emitted: `EFO`,
+`SOP2/3` from the backend (the driver splices them), `FMAD16` and the integer
+forms.
+
+`UIR_KILL` **is** lowered now, and not through `ATST8`. The vendor's front half
+is one instruction, recovered from Imagination's own compiler:
+
+```
+fadd.skipinv.testpoz.chan0 !c0, p1, rCOND, c48
+```
+
+It leaves "this fragment survives" in `p1`, and the write that ends the program
+is predicated on it. Measured on hardware: a discarded fragment leaves the
+destination in place, at ISP object type 0 as well as 1. That also settles a
+question left open here - the pixel back end does not write the output register
+regardless of whether the program wrote it.
+
+The `TEST` condition field at `word1[11:7]` **is** resolved: `[11:10]` is the
+sign term and `[9:7]` the zero term. `testpoz` (18) is "positive or zero",
+which is the survive condition for "kill where the value is negative"; the
+shape proposed earlier used `testnoz`, which is the opposite polarity. The full
+encoding is in `tools/usse-cc/backend/usse_isa.c`, `case USSE_TEST`.
 
 **Stated as assumptions rather than results**: the branch offset base, fragment
 output byte order (BGRA, inferred from two shaders), and one `sa` quad per
