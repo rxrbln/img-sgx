@@ -1804,6 +1804,16 @@ static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *ou
  * only named operator this was ever able to produce. The register the caller's
  * program wrote its result into is read out of the move and patched into the
  * blend, so the two fit together with one word changed. */
+/* Is this the closing "mov o0, rN" - the one instruction a blend may replace?
+ * Opcode group 0 with the output bank as destination and a temporary as the
+ * source; the pack instructions that write o0 directly are group 0x10. */
+static int sgx_insn_is_pixel_move(uint64_t insn)
+{
+	uint32_t w1 = (uint32_t)(insn >> 32);
+
+	return ((w1 >> 27) & 0x1fu) == 0x05u;
+}
+
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			     uint32_t hi, uint32_t lo, int have_insn,
 			     uint64_t *out, unsigned cap, unsigned *n)
@@ -1818,6 +1828,20 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	}
 	if (!fs || !fs->compiled || !fs->ninsns || fs->ninsns > cap)
 		return -EINVAL;
+	/* Only a program whose last instruction is the move that writes the
+	 * pixel can have that move replaced.
+	 *
+	 * A program that computes its colour ends with two pcku8f32 packing
+	 * straight into o0, and replacing only the last of them left the first
+	 * writing o0 one instruction before the blend reads it - so the
+	 * destination the blend was meant to read was whatever the pack had
+	 * just put there, and the register the blend was aimed at was a raw
+	 * float temp. That is the shape the vendor never allows: turning
+	 * blending on, its first act is to stop the program writing o0.
+	 * Refusing here degrades to an unblended draw, which is visibly wrong
+	 * rather than quietly corrupt. */
+	if (!sgx_insn_is_pixel_move(fs->code[fs->ninsns - 1]))
+		return -ENOTSUP;
 	for (i = 0; i < fs->ninsns; i++)
 		out[i] = fs->code[i];
 	reg = SGX_SRC_REG((uint32_t)(out[fs->ninsns - 1] & 0xffffffffu));

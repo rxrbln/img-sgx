@@ -1247,27 +1247,52 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			};
 			unsigned k;
 
+			/* The pair packs into a register, and one move puts it
+			 * in the pixel.
+			 *
+			 * Packing straight into o0 costs an instruction less
+			 * and is what this did, but it leaves a program whose
+			 * last instruction is a pack. Blending replaces the
+			 * closing instruction with the blend, which reads the
+			 * destination out of o0 - and with two packs writing
+			 * o0, the surviving one destroyed that destination one
+			 * instruction before the blend read it. The vendor
+			 * never lets a blended program write o0 before the
+			 * end; its move into o0 becomes a move into a temp the
+			 * moment blending is enabled.
+			 *
+			 * The pack destination is the colour's own first
+			 * register: the second pack reads +2 and +3, which
+			 * this does not disturb, and each pack reads its
+			 * sources before writing. */
 			for (k = 0; k < 2; k++) {
 				memset(&proto, 0, sizeof proto);
 				proto.op = USSE_PCKU8F32;
 				proto.mask = 1;
 				proto.scale = 1;
 				proto.bytemask = (uint8_t)pk[k].bm;
-				proto.dst.bank = USSE_OUT;
-				proto.dst.num = 0;
+				proto.dst.bank = USSE_TEMP;
+				proto.dst.num = (uint8_t)c->fragout;
 				proto.src[1].bank = USSE_TEMP;
 				proto.src[1].num = (uint8_t)(c->fragout + pk[k].s1);
 				proto.src[2].bank = USSE_TEMP;
 				proto.src[2].num = (uint8_t)(c->fragout + pk[k].s2);
-				/* The last one ends the program. Without .end the
-				 * USSE runs on into whatever follows it in
-				 * memory; the vertex path below has always set
-				 * it and the fragment path never did, leaving
-				 * every fragment program to depend on its
-				 * caller noticing. */
-				proto.end = (k == 1);
 				emit(c, &proto);
 			}
+			/* And the move that ends it. Without .end the USSE runs
+			 * on into whatever follows it in memory; the vertex
+			 * path below has always set it and the fragment path
+			 * never did, leaving every fragment program to depend
+			 * on its caller noticing. */
+			memset(&proto, 0, sizeof proto);
+			proto.op = USSE_MOV;
+			proto.mask = 1;
+			proto.dst.bank = USSE_OUT;
+			proto.dst.num = 0;
+			proto.src[1].bank = USSE_TEMP;
+			proto.src[1].num = (uint8_t)c->fragout;
+			proto.end = 1;
+			emit(c, &proto);
 		} else {
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_EMIT;

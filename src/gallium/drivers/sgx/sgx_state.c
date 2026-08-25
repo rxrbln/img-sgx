@@ -97,65 +97,65 @@ uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 
 /* Blending, from the factors rather than from a table of named operators.
  *
- * GL-IMPLEMENTATION.md, "Blending - decoded", records the whole encoding:
+ * The instruction is a SOP2, and its fields are the ones gl-re/state-model.md
+ * reads straight off the captures:
  *
- *   lo  0x10000000 normally, 0x40000000 for FUNC_REVERSE_SUBTRACT, which is
- *       an operand-order swap rather than a fifth opcode
- *   hi  [8:6]   factor-1 select, multiplying operand 1 (the source)
- *       [24]    factor-1 invert, giving 1 - x
- *       [5:3]   factor-2 select, multiplying operand 2 (the destination)
- *       [15]    factor-2 invert
- *       [21:20] colour op: 0 ADD, 1 SUB, 2 MIN, 3 MAX
- *       [10:9]  alpha op, same encoding
+ *   hi  [8:6]   CSEL1, the select multiplying the source
+ *       [24]    CMOD1, invert it - giving 1 - x
+ *       [5:3]   CSEL2, the select multiplying the destination
+ *       [15]    CMOD2, invert that
+ *       [21:20] ASEL1 and [10:9] ASEL2 - the *alpha* selects, not the
+ *               equations; carried through from the capture
+ *   lo  [19:18] the colour equation, [17:16] the alpha equation
+ *               0 ADD, 1 SUB, 2 MIN, 3 MAX
+ *       0x40000000 instead of 0x10000000 swaps the operand order, which is
+ *       what makes REVERSE_SUBTRACT
  *
- * The select is three bits: bit 2 picks the operand register, bits [1:0] are
- * 00 zero, 01 alpha-saturate, 10 colour, 11 alpha. GL_ONE really is encoded as
- * "zero, inverted", confirmed in both factor positions across the captures.
+ * The select enum is SOP2's own - 0 zero, 1 src, 2 dst, 3 src.a, 4 dst.a,
+ * 5 asat - and differs from SOPWM/SOP3's, where saturate is 1 and the colour
+ * selects sit elsewhere. Writing this against the SOPWM table encoded
+ * GL_SRC_COLOR as the destination and GL_DST_COLOR as zero; ONE and
+ * ONE_MINUS_SRC_ALPHA are the two codes the two enums agree on, which is
+ * exactly why the byte-for-byte check against the captured instruction passed
+ * with the table wrong.
  *
- * The base word is the captured premultiplied-over instruction with every
- * field this builds cleared, so anything the capture carried that is not one
- * of these fields is preserved rather than guessed at.
+ * GL_ONE really is encoded as "zero, inverted", confirmed in both factor
+ * positions across the captures.
  */
 #define SGX_BLEND_HI_CAPTURED	0x81848a1du
 #define SGX_BLEND_LO_NORMAL	0x10000000u
 #define SGX_BLEND_LO_REVSUB	0x40000000u
 
-#define SGX_BLEND_F1_SEL	(7u << 6)
-#define SGX_BLEND_F1_INV	(1u << 24)
-#define SGX_BLEND_F2_SEL	(7u << 3)
-#define SGX_BLEND_F2_INV	(1u << 15)
-#define SGX_BLEND_COP		(3u << 20)
-#define SGX_BLEND_AOP		(3u << 9)
-/* [10:9], the alpha op, is deliberately not in this set. The one instruction
- * this project has run on hardware carries 01 there for an ADD/ADD blend, so
- * whatever that field selects is not simply the alpha equation - and no
- * capture varies it. It is carried through from the capture rather than
- * computed, so the premultiplied-over case reproduces byte for byte. */
-#define SGX_BLEND_FIELDS	(SGX_BLEND_F1_SEL | SGX_BLEND_F1_INV | \
-				 SGX_BLEND_F2_SEL | SGX_BLEND_F2_INV | \
-				 SGX_BLEND_COP)
+#define SGX_BLEND_CSEL1		(7u << 6)
+#define SGX_BLEND_CMOD1		(1u << 24)
+#define SGX_BLEND_CSEL2		(7u << 3)
+#define SGX_BLEND_CMOD2		(1u << 15)
+#define SGX_BLEND_HI_FIELDS	(SGX_BLEND_CSEL1 | SGX_BLEND_CMOD1 | \
+				 SGX_BLEND_CSEL2 | SGX_BLEND_CMOD2)
+#define SGX_BLEND_COP		(3u << 18)
+#define SGX_BLEND_AOP		(3u << 16)
 
-/* PIPE_BLENDFACTOR_*, in Mesa's numbering, onto the select/invert pair. */
+/* PIPE_BLENDFACTOR_*, in Mesa's numbering, onto SOP2's select/invert pair. */
 static int sgx_blend_factor(unsigned f, unsigned *sel, unsigned *inv)
 {
 	switch (f) {
 	case 0x1:  *sel = 0; *inv = 1; return 0;	/* ONE */
-	case 0x2:  *sel = 2; *inv = 0; return 0;	/* SRC_COLOR */
+	case 0x2:  *sel = 1; *inv = 0; return 0;	/* SRC_COLOR */
 	case 0x3:  *sel = 3; *inv = 0; return 0;	/* SRC_ALPHA */
-	case 0x4:  *sel = 7; *inv = 0; return 0;	/* DST_ALPHA */
-	case 0x5:  *sel = 6; *inv = 0; return 0;	/* DST_COLOR */
-	case 0x6:  *sel = 1; *inv = 0; return 0;	/* SRC_ALPHA_SATURATE */
+	case 0x4:  *sel = 4; *inv = 0; return 0;	/* DST_ALPHA */
+	case 0x5:  *sel = 2; *inv = 0; return 0;	/* DST_COLOR */
+	case 0x6:  *sel = 5; *inv = 0; return 0;	/* SRC_ALPHA_SATURATE */
 	case 0x11: *sel = 0; *inv = 0; return 0;	/* ZERO */
-	case 0x12: *sel = 2; *inv = 1; return 0;	/* INV_SRC_COLOR */
+	case 0x12: *sel = 1; *inv = 1; return 0;	/* INV_SRC_COLOR */
 	case 0x13: *sel = 3; *inv = 1; return 0;	/* INV_SRC_ALPHA */
-	case 0x14: *sel = 7; *inv = 1; return 0;	/* INV_DST_ALPHA */
-	case 0x15: *sel = 6; *inv = 1; return 0;	/* INV_DST_COLOR */
+	case 0x14: *sel = 4; *inv = 1; return 0;	/* INV_DST_ALPHA */
+	case 0x15: *sel = 2; *inv = 1; return 0;	/* INV_DST_COLOR */
 	default:   return -1;	/* the constant-colour factors take another path */
 	}
 }
 
-/* PIPE_BLEND_*, onto the two-bit op field. REVERSE_SUBTRACT is SUB with the
- * operands swapped, which the low word does. */
+/* PIPE_BLEND_*, onto the two-bit equation field. REVERSE_SUBTRACT is SUB with
+ * the operands swapped, which the low word does. */
 static int sgx_blend_op_code(unsigned func, unsigned *op, int *swap)
 {
 	*swap = 0;
@@ -181,8 +181,8 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 	    sgx_blend_op_code(alpha_func, &aop, &swap_a))
 		return -1;
 	/* One low word carries the swap, so the two equations cannot disagree
-	 * about it. Mixed SUB and REVERSE_SUBTRACT needs SOP2's separate alpha
-	 * path, which this does not build. */
+	 * about it. Mixed SUB and REVERSE_SUBTRACT needs lo[14], which
+	 * reverses the alpha subtraction alone and this does not build. */
 	if (swap != swap_a)
 		return -1;
 	/* MIN and MAX force the factors to ONE/ONE whatever glBlendFunc said,
@@ -195,11 +195,10 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 		return -1;
 	}
 
-	*lo = swap ? SGX_BLEND_LO_REVSUB : SGX_BLEND_LO_NORMAL;
-	*hi = (SGX_BLEND_HI_CAPTURED & ~SGX_BLEND_FIELDS) |
-	      ((s1 & 7u) << 6) | (i1 ? SGX_BLEND_F1_INV : 0u) |
-	      ((s2 & 7u) << 3) | (i2 ? SGX_BLEND_F2_INV : 0u) |
-	      ((cop & 3u) << 20);
-	(void)aop;
+	*lo = (swap ? SGX_BLEND_LO_REVSUB : SGX_BLEND_LO_NORMAL) |
+	      ((cop & 3u) << 18) | ((aop & 3u) << 16);
+	*hi = (SGX_BLEND_HI_CAPTURED & ~SGX_BLEND_HI_FIELDS) |
+	      ((s1 & 7u) << 6) | (i1 ? SGX_BLEND_CMOD1 : 0u) |
+	      ((s2 & 7u) << 3) | (i2 ? SGX_BLEND_CMOD2 : 0u);
 	return 0;
 }
