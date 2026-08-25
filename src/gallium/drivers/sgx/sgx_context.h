@@ -123,6 +123,7 @@ struct sgx_context {
 	uint32_t clear_color;
 	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
 	int blend_on;
+	int clear_on;		/* the frame begins by clearing */
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
 	int cookie_valid;
@@ -200,6 +201,18 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo);
  * is that wide, so the red channel keeps five of its eight bits. Black, and
  * anything dark, is exact. */
 int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed);
+
+/* Whether the frame clears before it draws.
+ *
+ * Dropping the two clearing draws does not preserve the destination: measured
+ * on hardware, a second frame drawn with them dropped leaves the target black
+ * everywhere, including where the first frame had drawn. That is what a
+ * deferred renderer does - it resolves every tile it processes, whether any
+ * geometry reached it or not - so preserving the destination is a matter of
+ * loading it into the tile buffer rather than of not clearing it, and how to
+ * ask for that is not decoded. Off is therefore not usable yet, and the frame
+ * always clears. */
+int sgx_set_clear_enable(struct sgx_context *ctx, int on);
 
 int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims);
 

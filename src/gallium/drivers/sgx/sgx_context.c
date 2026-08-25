@@ -67,6 +67,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	ctx->max_prims = SGX_DPM_DEFAULT_MAX_PRIMS;
 	ctx->clear_color = XPSB_CLEAR_DEFAULT;
 	ctx->blend_op = SGX_BLEND_NONE;
+	ctx->clear_on = 1;
 	/* The render target, the depth buffer and the frame's own texture have
 	 * fixed addresses in the surface window, and the frame's relocations
 	 * name them. Anything the caller allocates - a texture of its own -
@@ -156,10 +157,15 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	xpsb_gen_heap(heap, (int)ctx->fb.width, (int)ctx->fb.height,
 		      ctx->stride, 1);
 	xpsb_gen_usse(use, ctx->clear_color);
-	xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
-			       (int)ctx->fb.width, (int)ctx->fb.height, 0);
-	ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v, 0, 1);
-	ctx->draw_cmd_off = xpsb_draw_cmd_off(0);
+	{
+		unsigned first = ctx->clear_on ? 0u : XPSB_USER_DRAW;
+
+		xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
+				       (int)ctx->fb.width, (int)ctx->fb.height,
+				       first);
+		ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v, first, 1);
+		ctx->draw_cmd_off = xpsb_draw_cmd_off(first);
+	}
 
 	memset(&dest, 0, sizeof dest);
 	dest.w = ctx->fb.width;
@@ -543,6 +549,19 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 	ctx->tex_bo = bo;
 	ctx->bo[SGX_CTX_BO_TEX] = *bo;
 	return 0;
+}
+
+int sgx_set_clear_enable(struct sgx_context *ctx, int on)
+{
+	if (!ctx)
+		return -EINVAL;
+	on = !!on;
+	if (ctx->clear_on == on)
+		return 0;
+	ctx->clear_on = on;
+	/* The clearing draws are part of the frame's records and relocations,
+	 * so the frame has to be built again without them. */
+	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
 }
 
 int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
@@ -959,7 +978,7 @@ int sgx_flush(struct sgx_context *ctx)
 		unsigned nrel, nrasrel;
 
 		memset(&cfg, 0, sizeof cfg);
-		cfg.first_draw = 0;
+		cfg.first_draw = ctx->clear_on ? 0u : XPSB_USER_DRAW;
 		cfg.ntex = 1;
 		nrel = xpsb_gen_ta_relocs(tarel, &cfg);
 		nrasrel = xpsb_gen_raster_relocs(rasrel, &cfg);

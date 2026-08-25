@@ -71,6 +71,13 @@ struct sgx_pipe_context {
 
 	struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
 	unsigned nvb;
+
+	/* What a frame can hold one of. A frame is a whole render with one
+	 * fragment program, one texture and one blend, so a draw that needs a
+	 * different one of any of them starts a new frame; these are what the
+	 * pending frame was begun with. */
+	void *cur_fs, *cur_blend, *frame_fs, *frame_blend;
+	struct pipe_resource *cur_tex, *frame_tex;
 };
 
 /* A resource is a Gallium object in front of one of ours. The layout - and in
@@ -841,6 +848,7 @@ static void sgx_pipe_bind_blend(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
+	c->cur_blend = state;
 	sgx_bind_blend(&c->ctx, state);
 }
 
@@ -923,6 +931,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 					"the unit's address\n", start + i);
 				continue;
 			}
+			c->cur_tex = pv->texture;
 			memset(&v, 0, sizeof(v));
 			v.gpu_va = (uint32_t)r->r.bo.gpu_va;
 			v.format = r->r.format;
@@ -1390,6 +1399,7 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
 	sgx_dbg("bind fs: %s\n", state ? "a compiled program" : "none");
+	c->cur_fs = state;
 	sgx_bind_fs(&c->ctx, (const struct sgx_shader *)state);
 }
 
@@ -1524,6 +1534,21 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 
 		draw_set_indexes(c->draw, p, info->index_size, ~0u);
 	}
+
+	/* A frame holds one fragment program, one texture and one blend, and a
+	 * draw needing a different one of them cannot join it. Ending the
+	 * frame here would be the answer if a frame could be made to preserve
+	 * what the last one left, and it cannot yet - see the note on
+	 * sgx_set_clear_enable(). Until then the draws merge and the last
+	 * state wins, which is reported rather than hidden. */
+	if (c->ctx.draws &&
+	    (c->cur_fs != c->frame_fs || c->cur_blend != c->frame_blend ||
+	     c->cur_tex != c->frame_tex))
+		sgx_dbg("draw: the state changed inside a frame; this draw and "
+			"the ones before it will share the newer state\n");
+	c->frame_fs = c->cur_fs;
+	c->frame_blend = c->cur_blend;
+	c->frame_tex = c->cur_tex;
 
 	/* An indirect draw takes its count from a buffer the hardware would
 	 * have to read. Dropping it is better than drawing something else. */
