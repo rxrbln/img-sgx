@@ -334,6 +334,35 @@ execution address `0x220` with the wait-on-DMA dependency.
   to twenty-four. That still does not reach a shader like `sgx-egl-gears`,
   which needs forty.
 
+**Where the blocker actually is, isolated.** A vertex program that merely
+*names* an `sa` register - no DMA anywhere, the uniforms simply compiled to the
+secondary bank and that bank left unfilled - leaves the tiler unfinished,
+`events2 0x00000048`, no MMU fault. It does not render a wrong picture from
+whatever the bank held; the task stops. So the vertex task has **no secondary
+attribute bank allocated at all** in this frame, and that allocation, not the
+DMA that would fill it, is the one thing missing. Two candidates for the field
+were tested and are not it:
+
+* the bit-6 group's middle word, bits [24:18], which is the field
+  `emit_mte_state` computes as `((4 * nconst + 127) << 11) & 0x01fc0000` and
+  which does allocate the *fragment* task's bank - one, two and four blocks all
+  leave the task stopped;
+* heap dword `0xf1`, the vertex `DOUTU`'s third word, `0x0000000c` on the
+  capture's hardware path against zero here - swept over 12, 16, 24, 34, 36,
+  40, 48, 64 and 128 with the uniforms placed past `pa31`, and it never lets
+  them be read.
+
+**A note on how the bank depth was measured.** The first attempt at it was
+wrong in a way worth recording: with the uniforms moved past `pa31` the
+compiled program is rejected by `sgx_pipe_compile_vs()` for naming too many
+primary attributes, the draw silently goes back through the draw module, and
+the output is then identical to the software path *because it is the software
+path*. Every measurement here now counts the debug line the hardware path
+prints per draw and reports it as `on-part=`, so a fallback cannot be read as a
+pass. With that counter in place the boundary is exactly `pa31`: sixteen
+uniform dwords at attribute offset 14 and at 16 render correctly on the part,
+and at 18, 20, 24 and 32 they do not.
+
 ### The measurements this replaced
 
 Two, on this driver's own frame, from before any of it ran:
