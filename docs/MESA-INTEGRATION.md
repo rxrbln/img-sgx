@@ -372,11 +372,36 @@ group entirely.
 
   What is left is a core that stops with no event, no fault, no counter moved
   and no scene growth, only when a frame carries a second draw record, and only
-  from the third such frame. Nothing further can be read from the registers
-  this driver knows about. The knobs are in the tree behind `sgx_dpm_watch` and
-  `SGX_SPLIT_EVERY`; what the next attempt wants is a register reference or a
-  capture of the closed driver drawing more than one object, not another
-  hypothesis.
+  from the third such frame.
+
+  ### One scene, where the closed driver has four
+
+  `gl-re/scene-management.md` sections 3 and 10 turn out to carry the most
+  promising lead in the tree, and it had not been read against this question.
+  Two things it settles from the GPL kernel's own source rather than from a
+  capture:
+
+  * `psb_scene.c:281` advances `pool->cur_scene` on every last pass, and
+    `ta_flags = 3` is hard-coded so **every** GL submission is a last pass. The
+    closed stack therefore runs a pool of four scenes and takes them in turn,
+    one per frame. This driver allocates one scene per file and reuses it, with
+    the per-frame clear standing in for rotation.
+  * "the depth of the pipeline is `num_buffers`, bounded above by **two**
+    hardware contexts" - and two is exactly the number of multi-record frames
+    that come out right before the third does not.
+
+  So a single reused scene is a real divergence from the hardware's model and
+  the arithmetic matches. Implemented - four scene objects at
+  `SGX_SCENE_VA + i * 0x400000`, taken round-robin and advanced after each
+  submit - and it is **worse, not better**: the one-record case fails too, 19
+  frames of 20. Something else takes the scene's address as fixed. Reverted,
+  and the machine wanted a cold boot afterwards before it would measure
+  anything again.
+
+  That does not retire the lead; it says the scene cannot simply be moved.
+  Finding what else assumes `SGX_SCENE_VA` is the next concrete step, and it is
+  a smaller question than any that came before it. The knobs are in the tree
+  behind `sgx_dpm_watch` and `SGX_SPLIT_EVERY`.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
