@@ -298,12 +298,28 @@ group entirely.
   32768 - the second is the one that actually reaches the DPM, the first only
   enlarges the binding - and neither changes anything.
 
-  This is the whole blocker for a matrix per object, and it is a bug in the
-  shared record path rather than anything the vertex stage needs. Fixing it
-  puts per-object uniforms on the hardware path straight away, because the
+  **It is not the frame, it is the frames.** A multi-record frame renders
+  correctly twice and then stops: with `SGX_SPLIT_EVERY=64`, gears at one and
+  two frames is clean, at three it fails, and at ten it fails more. So nothing
+  about a single multi-record frame is wrong - something it allocates is not
+  given back, and the third frame runs out.
+
+  That fits one thing in particular. The scene clear the kernel does on every
+  submit takes its range from `sgx_scene_info()`, which is a function of the
+  framebuffer size and *not* of how many primitive blocks the frame used. Each
+  draw record is a primitive block and the DPM allocates parameter pages per
+  block, so a second block's pages plausibly sit outside the range that gets
+  zeroed, are never reclaimed, and after two frames there is nothing left to
+  bin into - which is exactly the "tiler did not finish, events 0" that comes
+  out. The same shape of bug is already recorded in this file for the case
+  where the scene was not cleared at all: an ISP page fault after 235 frames.
+
+  That is where to start, and it is a bug in the kernel's per-frame
+  reclamation rather than anything the vertex stage needs. Fixing it puts
+  per-object uniforms on the hardware path straight away, because the
   program-copy machinery they ride on is already proven. `SGX_SPLIT_EVERY=64`
-  on `sgx-egl-gears` is the reproducer, and it needs no hardware transform at
-  all.
+  on `sgx-egl-gears` at three frames is the reproducer, and it needs no
+  hardware transform at all.
 
   Compiled and measured all the same: with its uniforms in the code
   `sgx-egl-gears` compiles to 113 USSE instructions and runs its vertex shader
