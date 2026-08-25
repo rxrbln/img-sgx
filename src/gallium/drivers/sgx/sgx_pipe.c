@@ -1002,10 +1002,19 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			v.height = r->r.height;
 			v.stride = r->r.stride;
 			v.twiddled = r->r.twiddled;
-			/* The hardware has no first-level field, so a view
+			/* Only a twiddled chain is described to the hardware.
+			 * A linear one is walked correctly for the first few
+			 * levels and then diverges - see sgx_resource.c - and
+			 * a chain that is right for three levels and garbage
+			 * for the rest is worse than none, so a non-power-of-
+			 * two texture samples its base level. The levels are
+			 * still allocated and still uploaded, so nothing else
+			 * has to know.
+			 *
+			 * The hardware has no first-level field, so a view
 			 * that starts above level 0 is described by pointing
 			 * at that level and shortening the chain. */
-			if (r->r.nlevels > 1 &&
+			if (r->r.nlevels > 1 && r->r.twiddled &&
 			    pv->u.tex.first_level < r->r.nlevels) {
 				unsigned f = pv->u.tex.first_level;
 				unsigned l = pv->u.tex.last_level < r->r.nlevels

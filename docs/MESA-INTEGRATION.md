@@ -1098,13 +1098,80 @@ Checked against softpipe rendering the same program on the same machine, a
 | 48x48 and 100x100, not powers of two | none, byte-identical |
 | 64x64 with GL_LINEAR | 3296 pixels, worst channel 5/255 - filter rounding |
 | 64x64 with GL_REPEAT, coordinates x3 | none, byte-identical |
-| 37x37 | 230 pixels at full contrast - a real defect, see below |
-| 512x512 | 1526 pixels - a real defect, see below |
 
-Two sizes are wrong and both are bounded: 37x37, where the width is not a
-multiple of four and the padded pitch is not what the sampler reads it as, and
-512x512, which is past whatever limit the descriptor's size field encodes.
-Neither blocks an application that uses ordinary texture sizes.
+### Every size, and the two "defects" that were not
+
+The sweep above stopped at 256 and found two sizes wrong. Both readings were
+mine and both were wrong. The full sweep - every power of two from 1 to 2048
+and twenty non-powers between - splits cleanly:
+
+| sizes | result |
+| --- | --- |
+| 1 … 256, powers of two | byte-identical |
+| 3, 5, 6, 7, 12, 20, 24, 33, 36, 40, 48, 100, 127, 129 | byte-identical |
+| 512, 1024, 2048 | differ |
+| 17, 37, 63, 255, 300, 333 | differ |
+
+Every non-power-of-two failure differs by **exactly 230 pixels**, the same
+count for 17, 37, 63 and 255 alike - which is already the wrong shape for a
+layout bug, since a wrong pitch does not corrupt the same number of pixels at
+four unrelated sizes. Mapping where those pixels are settles it: they are a
+handful of **one-pixel-wide full-height columns and full-width rows**, not
+blocks. That is off-by-one texel selection at a boundary, not corruption.
+
+Two controls confirm it. A **flat texture**, which makes texel choice
+invisible while exercising byte-for-byte identical addressing, is
+**byte-identical at every size through 2048** - so the pitch, the padding and
+the descriptor's size field are all correct at every size the cap allows.
+Shifting the coordinates so texel edges miss pixel centres makes 17 and 63
+identical too.
+
+So there is no padded-pitch defect at 37x37 and no size-field limit at 512x512.
+Both entries were wrong and both are withdrawn. What is left is that this part
+and a reference rasteriser round the texel coordinate differently at an exact
+boundary, which GL does not require them to agree on. It shows as a seam or two
+under magnification; under minification, where 512 and above sit when drawn
+into a 128-pixel readback, the same fractional difference crosses a texel edge
+more often and there are more seams. Minification is what mipmapping is for,
+and mipmapped sampling is exact - see below.
+
+### Mipmapping
+
+Implemented and exact. A power-of-two texture with a mip chain is laid out
+**twiddled**, which is what the hardware requires: levels packed contiguously
+at `offset(n) = cpp * sum of w*h below n`, texels in Morton order. The
+descriptor carries the level count in word 0 bits 20:17, and the 0xF the
+capture holds is that field saturated - which is how "not mipmapped" is
+spelled. Bit 9 picks trilinear.
+
+Measured against a reference rasteriser on the part, with a chain whose every
+level is a flat colour of its own so the colour that comes back names the level
+the hardware chose:
+
+| what | result |
+| --- | --- |
+| every power of two, 2 through 2048 | every level selected correctly |
+| the same with `LINEAR_MIPMAP_LINEAR` | every level selected correctly |
+| patterned level 0, 2 through 512 | byte-identical - this is what tests the swizzle |
+| `glGenerateMipmap` | correct; two channels of one level differ by 1/255 |
+
+`glGenerateMipmap` is the driver's own 2x2 box reduction. Mesa only asks the
+driver for it if `pipe_caps.generate_mipmap` is set, and otherwise falls back
+to rendering into each level - which a twiddled surface cannot be a target for,
+so without that cap the generated levels came back empty.
+
+Three transfer paths - `texture_subdata`, `resource_copy_region` and the scaled
+blit - took a level argument and ignored it, writing every level over level 0.
+Mesa uploads a chain one level at a time through a staging resource of its own,
+so that alone left every level but the base unwritten, and the first hardware
+run showed level 0 correct and everything below it black.
+
+**Non-power-of-two textures do not mipmap.** They cannot be twiddled, and the
+hardware walks a linear chain correctly for only the first three or four levels
+before diverging by a rule that has not been found - see gl-re/textures.md
+section 3.2, where the settling test that section asked for is now recorded.
+The levels are still allocated and uploaded; the sampler is told there is one
+of them, so such a texture samples its base level rather than reading garbage.
 
 ## What is still fixed
 
@@ -1115,9 +1182,12 @@ Neither blocks an application that uses ordinary texture sizes.
 - **The clear colour is 21 bits.** It is the immediate of a USSE program, so
   the red channel keeps five of its eight. Black is exact.
 - **Only 32-bit float vertex formats.**
-- **Two texture sizes are wrong**, both bounded and both above: 37x37, where
-  the padded pitch is not what the sampler reads it as, and 512x512, past
-  whatever limit the descriptor's size field encodes.
+- **Non-power-of-two textures do not mipmap** - they sample their base level.
+  Power-of-two ones mipmap exactly at every size from 2 to 2048.
+- **Nearest-filter texel choice differs from a reference rasteriser at exact
+  texel boundaries**, which GL does not require them to agree on. It is a seam
+  of single pixels, it is invisible on a flat texture at any size, and
+  mipmapped sampling is exact.
 - **`GL_LINEAR` is not bit-exact against softpipe** - about a fifth of the
   pixels differ by at most 5/255, which is filter rounding rather than a
   defect, and worth stating because a byte comparison is the wrong test for it.

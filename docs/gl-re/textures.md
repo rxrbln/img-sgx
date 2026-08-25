@@ -541,6 +541,16 @@ compare against a software reference.
 - LOD bias: §1.2. `ctx->Const.MaxTextureLodBias` is set to **4.0f** at 0x372cb,
   exactly the clamp used at 0x2d3a7.
 
+**Confirmed on the part.** Every claim in this section now has a hardware test
+behind it (`driver/test/sgx_egl_mip.c`, and `xpsb_tex_state_mode()` for the
+encoding). A twiddled chain of any power-of-two size from 2 to 2048 selects
+every one of its levels exactly as a reference rasteriser does, with the level
+count written to bits 20:17 as `nlevels - 1`; leaving the field at its
+saturated 0xF makes the hardware read level 0 and nothing else, so "0xF means
+not mipmapped" is confirmed from the hardware side as well as the code side.
+Bit 9 selects between the two levels either side of the computed LOD and is
+orthogonal to bits 10 and 12, as the 6x2 matrix says.
+
 ### 3.2 Level layout in memory
 
 Two layouts exist, because there are two backing surfaces.
@@ -589,6 +599,43 @@ is sampled), except for the NPOT case in §6.4 where it *does* emit a linear
 descriptor with a nonzero max-LOD. Settling test: an NPOT 2D texture with a full
 mip chain and `LINEAR_MIPMAP_LINEAR`, rendered minified — if level 1 shows up
 where `ALIGN(next_pow2(w),32)*next_pow2(h)` predicts, the guess holds.
+
+> **The settling test has been run, on the part, and the answer is a partial
+> no.** `driver/test/sgx_egl_mip.c` builds a chain whose every level is a flat
+> colour of its own and renders it at a texture-coordinate scale that puts the
+> level of detail on each level in turn, so the colour that comes back names the
+> level the hardware picked.
+>
+> The hardware **does** walk a chain on a linear surface — that much of §6.4 is
+> settled, and it is not a driver bug. But it stops agreeing partway down:
+>
+> | base width | levels read correctly | first level wrong |
+> | --- | --- | --- |
+> | 48 | 0, 1, 2 | 3 |
+> | 100 | 0, 1, 2, 3 | 4 |
+> | 1000 | 0 … 5 | 6 |
+> | 17, 3, 6 | 0 | 1 |
+>
+> Levels 1 and 2 of the 48 chain land **exactly** where the inferred stride
+> predicts, and nowhere else — placing level 1 at `ALIGN(w,32)*h` instead reads
+> the gap and comes back black — so the `next_pow2` in both axes is real, and
+> for the first few levels the inference is confirmed. What is *not* confirmed
+> is where it stops: 48 and 100 both break at the level where `ALIGN(16,32)`
+> first inflates a level from 16 texels to 32, but removing that alignment does
+> not put the failing level right either. Neither sum locates it.
+>
+> The 32-texel alignment is separately known to be real for level 0 — a 320-wide
+> texture uploaded at a `next_pow2` pitch of 512 instead of `ALIGN(320,32)` =
+> 320 renders level 0 as garbage, because the descriptor has no pitch field and
+> the hardware derives it from the width. So the pitch rule and the level-stride
+> rule are not the same rule, and the level-stride rule below the third or
+> fourth level is still unknown.
+>
+> Consequence for the driver: `sgx_resource.c` lays a linear chain out the
+> blob's way, and `sgx_pipe.c` tells the sampler it has **one** level. A chain
+> that is right for three levels and garbage below them is worse than no chain.
+> Power-of-two textures are twiddled and mipmap correctly at every size from 2
+> to 2048; non-power-of-two ones sample their base level.
 
 **There is exactly one address per texture unit.** `dword3` is the region's BO
 and `dword2` is 0 (0x2d7a0/0x2d83e). No per-level, per-face or per-slice
@@ -745,6 +792,14 @@ short captures. Both surfaces exist simultaneously; the twiddle costs a second B
 of the same size for the lifetime of the texture.
 
 ### 5.1 The swizzle
+
+**Confirmed on the part.** The forward mapping — Y into the even bit of each
+pair, X into the odd, over the low `min(log2w, log2h)` bits, with the longer
+axis' remaining bits above the interleaved block — is implemented in
+`xpsb_twiddle_index()` and renders **byte-identical to a reference rasteriser**
+for a patterned level 0 at 2, 8, 32, 128 and 512 square. A flat level proves
+nothing here, since it looks the same however its texels are ordered; the test
+uses a level with structure in it for exactly that reason.
 
 `psb_twiddle_texture` at **0x3d96d**:
 

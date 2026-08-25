@@ -68,9 +68,17 @@ static uint32_t next_pow2(uint32_t v)
 	return n;
 }
 
-/* Both chains come from gl-re/textures.md section 3.2. The twiddled one is
- * packed tight; the linear one pads each level to a power of two in both axes,
- * which is only meaningful because the hardware walks it that way. */
+/* The twiddled chain is gl-re/textures.md section 3.2 and is packed tight.
+ *
+ * The linear chain is the blob's layout and it does not fully work. Section
+ * 3.2 asks for a settling test; it has now been run, and the answer is no. A
+ * 48-wide chain reads correctly to level 2 and a 100-wide one to level 3, and
+ * the level after that is not where either the aligned sum or the unaligned
+ * one puts it. The hardware does walk a linear chain - three or four levels of
+ * one land exactly where the blob's stride predicts, which is more than
+ * chance - but not by a rule that has been found. So the levels are laid out
+ * the blob's way and the sampler is told there is only one of them; see
+ * sgx_pipe.c. */
 static void layout_levels(struct sgx_resource *r, unsigned bpp)
 {
 	uint32_t w = r->width, h = r->height, off = 0, i;
@@ -83,6 +91,11 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 			r->level[i].stride = 0;
 			off += bpp * w * h;
 		} else {
+			/* The pitch is never a choice: the descriptor has no
+			 * pitch field, so the hardware reads a level at
+			 * ALIGN(width,32) whatever is allocated. The level
+			 * stride is the blob's, which leaves room for that
+			 * pitch at every level. */
 			r->level[i].stride = bpp * ((w + 31u) & ~31u);
 			off += bpp * ((next_pow2(w) + 31u) & ~31u) *
 			       next_pow2(h);
