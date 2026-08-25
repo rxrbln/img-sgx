@@ -205,6 +205,16 @@ group entirely.
   32 registers, the record takes fourteen, and the uniform DMA lands at 14. A
   4x4 matrix fits; a 4x4 matrix and a normal matrix do not, which is why
   `sgx-egl-gears` still falls back.
+
+  Thirty-two is measured, not assumed. `sgx-egl-hwtcl` with one `mat4` -
+  uniforms at `pa14..29` - renders correctly; with a `mat4` and a `vec4`, at
+  `pa14..33`, it never does, at any declared depth. Heap dword `0xf1`, the
+  field `work/tcl-capture/` shows going from `0` to `0x0c` on the closed
+  driver's hardware path and the only plausible primary-attribute count in the
+  vertex PDS data segment, was swept over `0x0c`, `0x2e`, `0x30` and `0x40`
+  and changes nothing. The register field in the instruction encoding is seven
+  bits, so the ISA is not what limits it - the task's allocation is, and
+  nothing found so far raises it.
 - **At most two vertex attributes**, because the viewport rides in record
   dwords 8..13.
 - **Triangles only** - lists, strips, fans, quads and quad strips are expanded

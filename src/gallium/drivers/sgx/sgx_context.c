@@ -673,7 +673,7 @@ int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n)
 {
 	if (!ctx || !v || !n)
 		return -EINVAL;
-	if (SGX_HWTCL_MAT_AO + n > 32)
+	if (n > SGX_HWTCL_MAX_UNI)
 		return -EINVAL;
 	memcpy(ctx->vs_const, v, n * sizeof *v);
 	ctx->vs_const_dwords = n;

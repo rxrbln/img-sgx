@@ -22,7 +22,14 @@
  * The stock driver's hardware path instead has a second PDS program put its
  * constants in the secondary bank, which would lift this - see
  * work/vertex-pds/README.md section 7. Not established on hardware here. */
-#define SGX_HWTCL_MAX_UNI	(32u - SGX_HWTCL_MAT_AO)
+/* How deep the primary attribute bank is, measured rather than assumed: a
+ * vertex program whose uniforms end at pa29 renders correctly and one whose
+ * uniforms end at pa33 does not, whatever heap dword 0xf1 - the field a
+ * capture shows changing on the closed driver's hardware path - is set to.
+ * The register field in the instruction encoding is seven bits, so the limit
+ * is what the task is given, and nothing found so far raises it. */
+#define SGX_HWTCL_PA_DEPTH	32u
+#define SGX_HWTCL_MAX_UNI	(SGX_HWTCL_PA_DEPTH - SGX_HWTCL_MAT_AO)
 
 /* The vertex record hardware TCL needs: position 4, colour 4, texcoord 3 and
  * the second unit's 3, which is where a normal would ride. */

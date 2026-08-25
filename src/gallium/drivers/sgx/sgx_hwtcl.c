@@ -79,7 +79,7 @@ int sgx_hwtcl_install(uint32_t *heap, uint32_t *use, uint64_t heap_va,
 
 	if (!heap || !use || !nuni)
 		return -EINVAL;
-	if (SGX_HWTCL_MAT_AO + nuni > 32)
+	if (nuni > SGX_HWTCL_MAX_UNI)
 		return -EINVAL;
 	ctl = sgx_hwtcl_dma_ctl(nuni, SGX_HWTCL_MAT_AO);
 	if (!ctl)
@@ -138,7 +138,7 @@ int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va, const float *v,
 
 	if (!heap || !v || !ndwords)
 		return -EINVAL;
-	if (SGX_HWTCL_MAT_AO + ndwords > 32)
+	if (ndwords > SGX_HWTCL_MAX_UNI)
 		return -EINVAL;
 	ctl = sgx_hwtcl_dma_ctl(ndwords, SGX_HWTCL_MAT_AO);
 	if (!ctl)

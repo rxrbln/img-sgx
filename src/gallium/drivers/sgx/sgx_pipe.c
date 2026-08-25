@@ -1602,7 +1602,7 @@ static struct sgx_shader *sgx_pipe_compile_vs(struct pipe_context *pc,
 		return NULL;
 	/* A program whose uniforms do not fit the primary attribute bank has
 	 * no way to be fed, so it is not a hardware program at all. */
-	if (sh->nprimattr > 32) {
+	if (sh->nprimattr > SGX_HWTCL_PA_DEPTH) {
 		sgx_dbg("vs: %u primary attributes is past the bank\n",
 			sh->nprimattr);
 		free(sh);
