@@ -30,6 +30,11 @@
  * what the hardware writes rather than by a pixel format: four bytes a pixel,
  * the same row padding as a render target, and the same rows of slack. */
 #define SGX_BIND_DEPTH_STENCIL	(1u << 4)
+/* The display engine will scan this out. It changes which kind of object the
+ * kernel allocates, not just where it goes: only gma500's own GEM objects
+ * carry the GTT resource the display pins, so this cannot be decided after
+ * the fact. */
+#define SGX_BIND_SCANOUT	(1u << 5)
 
 /* The largest object worth allowing. The surface window is 128 MiB and the
  * parameter window 254 MiB, so nothing legitimate approaches this; it exists so
@@ -64,6 +69,10 @@ struct sgx_resource {
 	int stage_dirty;
 	unsigned bind;
 	int bound;			/* it has a GPU address */
+	/* The object came from somewhere else - a display server's scanout
+	 * buffer, say - so this resource may unbind it but must not close the
+	 * handle, which belongs to whoever made it. */
+	int foreign;
 	void *map;
 	unsigned map_count;		/* nesting, so unmap matches map */
 };

@@ -166,6 +166,10 @@ struct sgx_context {
 	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
 	int blend_on;
 	int clear_on;		/* the frame begins by clearing */
+	/* A clear with no draw behind it is still a frame that has to reach
+	 * the hardware. Without this a glClear that nothing follows is simply
+	 * lost, which is most of what a display server asks for. */
+	int clear_pending;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
 	int cookie_valid;
@@ -243,6 +247,11 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo);
  * is that wide, so the red channel keeps five of its eight bits. Black, and
  * anything dark, is exact. */
 int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed);
+/* The five-bit temporary-register field's value for a program of this size,
+ * or zero if it does not fit. */
+unsigned sgx_temp_field(unsigned ntemps);
+/* Ask for the frame's clear to be submitted even if no draw joins it. */
+void sgx_request_clear(struct sgx_context *ctx);
 
 /* Whether the frame clears before it draws.
  *

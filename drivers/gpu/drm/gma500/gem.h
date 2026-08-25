@@ -40,6 +40,12 @@ psb_gem_create(struct drm_device *dev, u64 size, const char *name, bool stolen, 
 int psb_gem_pin(struct psb_gem_object *pobj);
 void psb_gem_unpin(struct psb_gem_object *pobj);
 
+/* Whether a GEM object is one of these rather than some other kind the same
+ * device also hands out. to_psb_gem_object() is a container_of and will
+ * happily reinterpret anything, so anything that did not create the object
+ * itself has to ask first. */
+bool psb_gem_is_psb_object(const struct drm_gem_object *obj);
+
 /*
  * Memory management
  */

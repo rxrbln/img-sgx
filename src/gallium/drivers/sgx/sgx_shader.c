@@ -216,7 +216,12 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	/* Flatten the pool into the dword order the driver uploads. The
 	 * secondary PDS program DMAs this block into the sa bank; see
 	 * work/uniform-abi/. */
-	for (i = 0; i < res.npool && d + 4 <= UIR_MAX_POOL * 4; i++) {
+	/* Truncating here would hand the hardware a program whose constants
+	 * are partly whatever was in the bank, which renders wrongly rather
+	 * than failing - so a pool that does not fit is an error. */
+	if (res.npool > UIR_MAX_POOL)
+		return SGX_SHADER_TOO_BIG;
+	for (i = 0; i < res.npool; i++) {
 		memcpy(&sh->pool[d], res.pool[i].bits, 4 * sizeof(uint32_t));
 		d += 4;
 	}

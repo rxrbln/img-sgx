@@ -57,6 +57,7 @@
 #include "sgx_heap.h"
 #include "sgx_init.h"
 #include "sgx_use.h"
+#include "gem.h"
 
 /* Where the driver's own structures live inside the scene window. These are
  * the addresses tools/baremetal/sgxtri.c uses and renders with. */
@@ -339,6 +340,23 @@ static int sgx_ioctl_gem_new(struct drm_device *dev, void *data,
 	if (!sgx_flags_ok(args->flags, SGX_BO_SCANOUT | SGX_BO_CPU_CACHED))
 		return -EINVAL;
 
+	/* SCANOUT is not a hint. The display engine reaches a framebuffer
+	 * through psb_gem_pin(), which walks a struct psb_gem_object and needs
+	 * the GTT resource psb_gem_create() reserves - hand it a shmem object
+	 * instead and the fields after the base are reinterpreted, which ends
+	 * as a BUG in psb_gtt_insert_pages() rather than a wrong picture. */
+	if (args->flags & SGX_BO_SCANOUT) {
+		struct psb_gem_object *pobj;
+
+		pobj = psb_gem_create(dev, args->size, "sgx-scanout", false,
+				      PAGE_SIZE);
+		if (IS_ERR(pobj))
+			return PTR_ERR(pobj);
+		ret = drm_gem_handle_create(file, &pobj->base, &args->handle);
+		drm_gem_object_put(&pobj->base);
+		return ret;
+	}
+
 	shmem = drm_gem_shmem_create(dev, args->size);
 	if (IS_ERR(shmem))
 		return PTR_ERR(shmem);
@@ -464,14 +482,38 @@ static int sgx_mmu_bind_phys(struct sgx_mmu *m, u64 gpu_va, phys_addr_t phys,
 	return 0;
 }
 
+/* Two kinds of object reach these paths: what the SGX allocates for itself is
+ * a shmem object, and what has to be scanned out is one of gma500's, because
+ * only those carry the GTT resource the display engine pins. */
+static int sgx_obj_pin(struct drm_gem_object *obj)
+{
+	if (psb_gem_is_psb_object(obj))
+		return psb_gem_pin(to_psb_gem_object(obj));
+	return drm_gem_shmem_pin(to_drm_gem_shmem_obj(obj));
+}
+
+static void sgx_obj_unpin(struct drm_gem_object *obj)
+{
+	if (psb_gem_is_psb_object(obj))
+		psb_gem_unpin(to_psb_gem_object(obj));
+	else
+		drm_gem_shmem_unpin(to_drm_gem_shmem_obj(obj));
+}
+
+static struct page **sgx_obj_pages(struct drm_gem_object *obj)
+{
+	if (psb_gem_is_psb_object(obj))
+		return to_psb_gem_object(obj)->pages;
+	return to_drm_gem_shmem_obj(obj)->pages;
+}
+
 static int sgx_mmu_bind(struct sgx_mmu *m, struct drm_gem_object *obj,
 			u64 gpu_va, u64 offset, u64 size, bool unbind)
 {
-	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
 	struct page **pages;
 	u64 i, n = size >> SGX_PTE_SHIFT;
 
-	pages = shmem->pages;
+	pages = sgx_obj_pages(obj);
 	if (!unbind && !pages)
 		return -EINVAL;
 
@@ -683,7 +725,7 @@ static void sgx_drop_object(struct sgx_file *sf, struct drm_gem_object **obj,
 	if (!*obj)
 		return;
 	sgx_mmu_bind(&sf->mmu, *obj, va, 0, size, true);
-	drm_gem_shmem_unpin(to_drm_gem_shmem_obj(*obj));
+	sgx_obj_unpin(*obj);
 	drm_gem_object_put(*obj);
 	*obj = NULL;
 }
@@ -782,7 +824,7 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 			n = rb_next(n);
 			sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0, b->size,
 				     true);
-			drm_gem_shmem_unpin(to_drm_gem_shmem_obj(b->obj));
+			sgx_obj_unpin(b->obj);
 			rb_erase(&b->node, &sf->vm[i]);
 			drm_gem_object_put(b->obj);
 			kfree(b);
@@ -858,7 +900,7 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 		} else {
 			sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0, b->size,
 				     true);
-			drm_gem_shmem_unpin(to_drm_gem_shmem_obj(b->obj));
+			sgx_obj_unpin(b->obj);
 			rb_erase(&b->node, &sf->vm[args->window]);
 			drm_gem_object_put(b->obj);
 			kfree(b);
@@ -879,8 +921,7 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 				 * lazily. On failure the binding comes back
 				 * out of the tree, so there is exactly one
 				 * kfree on every path. */
-				ret = drm_gem_shmem_pin(
-					to_drm_gem_shmem_obj(obj));
+				ret = sgx_obj_pin(obj);
 				if (!ret)
 					ret = sgx_mmu_bind(&sf->mmu, obj,
 							   args->gpu_va,

@@ -27,6 +27,11 @@
 #include "util/u_screen.h"
 #include "util/u_memory.h"
 #include "util/u_inlines.h"
+#include "frontend/winsys_handle.h"
+
+#include <xf86drm.h>
+#include <drm_fourcc.h>
+#include <fcntl.h>
 #include "util/u_math.h"
 #include "draw/draw_context.h"
 #include "nir/nir_to_tgsi.h"
@@ -333,8 +338,14 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 	c->max_inputs = 8;
 	c->max_outputs = 1;
 	c->max_temps = 32;
-	c->max_const_buffer0_size =
-		sgx_screen_cap(SGX_CAP_MAX_VERTEX_UNIFORMS) * sizeof(float[4]);
+	/* The fragment stage's constants are not the vertex stage's, and this
+	 * used to be given the vertex figure: eighteen dwords, which is 72
+	 * components, less than half what GL asks for and far less than the
+	 * hardware holds. A fragment program's constants are DMAed into the
+	 * secondary attribute bank as the literal pool, so the pool is the
+	 * limit - 64 vec4, which is also exactly what one DOUTD descriptor can
+	 * move, its 4-bit block and line counts giving 16 x 16 dwords. */
+	c->max_const_buffer0_size = SGX_SHADER_MAX_POOL_VEC4 * sizeof(float[4]);
 	c->max_const_buffers = 1;
 	c->max_texture_samplers = sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
 	c->max_sampler_views = sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
@@ -492,6 +503,9 @@ static unsigned sgx_bind_of_pipe(unsigned bind)
 	if (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET |
 		    PIPE_BIND_SCANOUT | PIPE_BIND_SHARED))
 		out |= SGX_BIND_RENDER_TARGET;
+	if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
+		    PIPE_BIND_SHARED))
+		out |= SGX_BIND_SCANOUT;
 	if (bind & PIPE_BIND_VERTEX_BUFFER)
 		out |= SGX_BIND_VERTEX_BUFFER;
 	if (bind & PIPE_BIND_INDEX_BUFFER)
@@ -564,6 +578,138 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 	return &r->base;
 }
 
+/* Exporting a resource is what lets anything outside this driver see it: gbm
+ * hands the handle to drmModeAddFB for scanout, and EGL hands the file
+ * descriptor to another process. Without it a display server gets a null
+ * pointer where the stride should be, which is where glamor used to stop. */
+static bool sgx_pipe_resource_get_handle(struct pipe_screen *ps,
+					 struct pipe_context *pc,
+					 struct pipe_resource *pres,
+					 struct winsys_handle *whandle,
+					 unsigned usage)
+{
+	struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)ps;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	int fd;
+
+	(void)pc; (void)usage;
+	if (!r || !r->r.bo.handle)
+		return false;
+	/* One plane, one layer. A request for anything else is not something
+	 * this driver can answer, and answering it with plane zero would be
+	 * worse than refusing. */
+	if (whandle->plane || whandle->layer)
+		return false;
+
+	whandle->stride = r->r.stride;
+	whandle->offset = 0;
+	whandle->modifier = DRM_FORMAT_MOD_LINEAR;
+
+	switch (whandle->type) {
+	case WINSYS_HANDLE_TYPE_KMS:
+	case WINSYS_HANDLE_TYPE_SHARED:
+		whandle->handle = r->r.bo.handle;
+		return true;
+	case WINSYS_HANDLE_TYPE_FD:
+		fd = sgx_winsys_fd(s->ws);
+		if (fd < 0)
+			return false;
+		if (drmPrimeHandleToFD(fd, r->r.bo.handle, DRM_CLOEXEC,
+				       (int *)&whandle->handle))
+			return false;
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* The other half of resource_get_handle: taking an object somebody else
+ * allocated and giving it a pipe_resource. A display server hands its scanout
+ * buffer to GL this way - gbm allocates it, EGL imports it, and glamor draws
+ * into the result. Without this the import fails, glamor gets no texture for
+ * the screen, and nothing it draws ever reaches the display. */
+static struct pipe_resource *
+sgx_pipe_resource_from_handle(struct pipe_screen *ps,
+			      const struct pipe_resource *templ,
+			      struct winsys_handle *whandle,
+			      unsigned usage)
+{
+	struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)ps;
+	struct sgx_pipe_resource *r;
+	enum sgx_format fmt;
+	uint32_t gem = 0, want;
+	unsigned bpp;
+	int fd, own = 0;
+
+	(void)usage;
+	if (!templ || !whandle || templ->target == PIPE_BUFFER)
+		return NULL;
+	fmt = sgx_format_of(templ->format);
+	if (fmt == SGX_FMT_NONE)
+		return NULL;
+	bpp = xpsb_format_bpp((uint32_t)fmt);
+	if (!bpp)
+		return NULL;
+	/* There is no pitch field in the descriptor, so an imported surface
+	 * whose rows are not where the hardware will look for them cannot be
+	 * accepted - it would be sampled and rendered shifted. */
+	want = bpp * ((templ->width0 + 31u) & ~31u);
+	if (whandle->stride != want) {
+		sgx_dbg("import: stride %u is not the %u this hardware "
+			"reads\n", whandle->stride, want);
+		return NULL;
+	}
+
+	fd = sgx_winsys_fd(s->ws);
+	switch (whandle->type) {
+	case WINSYS_HANDLE_TYPE_KMS:
+	case WINSYS_HANDLE_TYPE_SHARED:
+		gem = whandle->handle;
+		break;
+	case WINSYS_HANDLE_TYPE_FD:
+		if (fd < 0 ||
+		    drmPrimeFDToHandle(fd, (int)whandle->handle, &gem))
+			return NULL;
+		own = 1;
+		break;
+	default:
+		return NULL;
+	}
+
+	r = CALLOC_STRUCT(sgx_pipe_resource);
+	if (!r)
+		return NULL;
+	r->base = *templ;
+	r->base.screen = ps;
+	r->ws = s->ws;
+	pipe_reference_init(&r->base.reference, 1);
+	r->r.format = fmt;
+	r->r.width = templ->width0;
+	r->r.height = templ->height0;
+	r->r.stride = whandle->stride;
+	r->r.bind = sgx_bind_of_pipe(templ->bind) | SGX_BIND_RENDER_TARGET;
+	/* The raster pass writes past the last row, as it does for a target
+	 * this driver allocated itself. */
+	r->r.size = (uint32_t)(((uint64_t)whandle->stride *
+				(templ->height0 + 32u) + 0xfffu) & ~0xfffull);
+	r->r.bo.handle = gem;
+	r->r.bo.size = r->r.size;
+	/* A handle that arrived by name rather than by descriptor belongs to
+	 * its maker; closing it here would pull it out from under them. */
+	r->r.foreign = !own;
+	if (sgx_bo_bind(s->ws, &r->r.bo,
+			(uint32_t)sgx_resource_window(r->r.bind))) {
+		sgx_dbg("import: %ux%u would not bind\n", r->r.width,
+			r->r.height);
+		FREE(r);
+		return NULL;
+	}
+	r->r.bound = 1;
+	sgx_dbg("import: %ux%u stride %u handle %u -> 0x%08x\n", r->r.width,
+		r->r.height, r->r.stride, gem, (uint32_t)r->r.bo.gpu_va);
+	return &r->base;
+}
+
 static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 				      struct pipe_resource *pres)
 {
@@ -623,6 +769,7 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 	if (c->draw)
 		draw_destroy(c->draw);
 	util_unreference_framebuffer_state(&c->fb);
+	sgx_dbg("context destroy\n");
 	/* releases the objects the context owns */
 	sgx_context_fini(&c->ctx);
 	free(c);
@@ -673,6 +820,8 @@ struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws)
 	s->base.is_format_supported = sgx_pipe_is_format_supported;
 	s->base.context_create = sgx_context_create;
 	s->base.resource_create = sgx_pipe_resource_create;
+	s->base.resource_get_handle = sgx_pipe_resource_get_handle;
+	s->base.resource_from_handle = sgx_pipe_resource_from_handle;
 	s->base.resource_destroy = sgx_pipe_resource_destroy;
 	s->base.fence_reference = sgx_pipe_fence_reference;
 	s->base.fence_finish = sgx_pipe_fence_finish;
@@ -822,6 +971,7 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 		 (uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
 		 (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
 	sgx_set_clear_color(&c->ctx, packed);
+	sgx_request_clear(&c->ctx);
 }
 
 static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
@@ -956,7 +1106,12 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 		c->vs_const_n = n;
 		sgx_set_vs_constants(&c->ctx, c->vs_const, n);
 	}
-	draw_set_mapped_constant_buffer(c->draw, stage, index, p, size);
+	/* The draw module runs the vertex stage and the stages that feed it,
+	 * and asserts on anything else - the fragment stage's constants are
+	 * the frame's business, not its. */
+	if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY ||
+	    stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL)
+		draw_set_mapped_constant_buffer(c->draw, stage, index, p, size);
 }
 
 static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
@@ -1136,7 +1291,8 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	if (!r || sgx_resource_map_level(&r->r, c->ctx.ws, level, &p,
 					 &lstride) != SGX_RESOURCE_OK)
 		return NULL;
-	sgx_dbg("texmap: level %u of %u, stride %u, twiddled %u\n", level,
+	sgx_dbg("texmap: %ux%u bind 0x%x level %u of %u, stride %u, tw %u\n",
+		r->r.width, r->r.height, r->r.bind, level,
 		r->r.nlevels, lstride, r->r.twiddled);
 	t = CALLOC_STRUCT(pipe_transfer);
 	if (!t) {
@@ -1168,6 +1324,20 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)t->resource;
 
 	(void)pc;
+	/* Whether anything was actually written into a big surface: a display
+	 * server that renders on the CPU leaves its result here, so a surface
+	 * that unmaps still empty says the drawing never happened. */
+	if (r && sgx_debug() && r->r.map && r->r.size >= (1u << 20)) {
+		const uint32_t *px = r->r.map;
+		unsigned i, n = r->r.size / 4, nz = 0;
+
+		for (i = 0; i < n && i < 65536; i++)
+			if (px[i] & 0x00ffffffu)
+				nz++;
+		sgx_dbg("texunmap: %ux%u, %u of the first 65536 dwords are "
+			"non-black, first 0x%08x\n", r->r.width, r->r.height,
+			nz, px[0]);
+	}
 	if (r)
 		sgx_resource_unmap_level(&r->r);
 	pipe_resource_reference(&t->resource, NULL);
@@ -1511,6 +1681,46 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		*fence = (struct pipe_fence_handle *)&sgx_the_fence;
 }
 
+/* The USSE backend has no branches: there is no lowering for a conditional
+ * jump, because the predicate-setting form of TEST has not been decoded. A
+ * shader with an if in it therefore does not compile at all, and a driver that
+ * cannot compile a fragment program draws nothing - which is what a display
+ * server's shaders, all of which branch, ran into.
+ *
+ * Flattening is the way out that does not need the instruction: an if whose
+ * two sides are short becomes a select, and a select is arithmetic. The limit
+ * is deliberately enormous because there is no cheaper alternative here - a
+ * branch that survives is not slow, it is a shader that will not run - and
+ * both arms of a flattened if execute, which on a fragment pipeline this wide
+ * costs less than it looks.
+ */
+static void sgx_nir_flatten_cf(struct nir_shader *nir)
+{
+	static const nir_opt_peephole_select_options flatten = {
+		.limit = ~0u,
+		.indirect_load_ok = true,
+		.expensive_alu_ok = true,
+		.discard_ok = true,
+	};
+	bool progress;
+	unsigned round = 0;
+
+	do {
+		progress = false;
+		NIR_PASS(progress, nir, nir_opt_loop);
+		NIR_PASS(progress, nir, nir_opt_loop_unroll);
+		NIR_PASS(progress, nir, nir_opt_if, 0);
+		NIR_PASS(progress, nir, nir_opt_peephole_select, &flatten);
+		NIR_PASS(progress, nir, nir_opt_copy_prop);
+		NIR_PASS(progress, nir, nir_opt_constant_folding);
+		NIR_PASS(progress, nir, nir_opt_algebraic);
+		NIR_PASS(progress, nir, nir_opt_dce);
+		/* A pass that keeps reporting progress without removing any
+		 * control flow would spin here, and a display server starting
+		 * up is the worst place to discover that. */
+	} while (progress && ++round < 16);
+}
+
 /* pipe_context::create_fs_state and ::create_vs_state.
  *
  * Gallium hands over a token stream, so this is where the decoder and the
@@ -1544,6 +1754,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		void *sh;
 
 		conv.type = PIPE_SHADER_IR_TGSI;
+		sgx_nir_flatten_cf(st->ir.nir);
 		conv.tokens = nir_to_tgsi(st->ir.nir, pc->screen);
 		if (!conv.tokens) {
 			sgx_dbg("stage %d: nir_to_tgsi produced nothing\n", stage);
@@ -2286,6 +2497,8 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	unsigned i;
 
+	sgx_dbg("draw_vbo: %u draw(s), mode %u, %u vertex buffer(s)\n",
+		num_draws, info ? info->mode : 0, c->nvb);
 	/* The vertex data has to be where the draw module can read it, which
 	 * is the CPU when it is the one running the vertex shader. */
 	for (i = 0; i < c->nvb; i++) {
@@ -2378,26 +2591,53 @@ static void *sgx_pipe_buffer_map(struct pipe_context *pc,
 				 struct pipe_transfer **out)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
-	struct sgx_resource *r = (struct sgx_resource *)res;
+	/* The resource is the wrapper, not the driver object inside it. This
+	 * used to cast pipe_resource straight to sgx_resource, which reads the
+	 * wrapper's own fields as a bo - harmless only for as long as nothing
+	 * called it, and glMapBufferRange calls it. */
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)res;
+	struct pipe_transfer *t;
 	void *p = NULL;
 
 	(void)level;
 	(void)usage;
-	(void)box;
 	if (out)
 		*out = NULL;
-	if (!r)
+	if (!r || !out || !box)
 		return NULL;
-	if (sgx_resource_map(r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+	if (sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
 		return NULL;
-	return p;
+	/* A caller that gets a pointer and no transfer has nothing to unmap
+	 * with, so the mapping would be leaked and the unmap would fault. */
+	t = CALLOC_STRUCT(pipe_transfer);
+	if (!t) {
+		sgx_resource_unmap(&r->r);
+		return NULL;
+	}
+	t->resource = NULL;
+	pipe_resource_reference(&t->resource, res);
+	t->level = level;
+	t->usage = usage;
+	t->box = *box;
+	t->stride = 0;
+	t->layer_stride = 0;
+	*out = t;
+	return (char *)p + box->x;
 }
 
 static void sgx_pipe_buffer_unmap(struct pipe_context *pc,
 				  struct pipe_transfer *t)
 {
+	struct sgx_pipe_resource *r;
+
 	(void)pc;
-	(void)t;
+	if (!t)
+		return;
+	r = (struct sgx_pipe_resource *)t->resource;
+	if (r)
+		sgx_resource_unmap(&r->r);
+	pipe_resource_reference(&t->resource, NULL);
+	FREE(t);
 }
 
 struct pipe_context *sgx_context_create(struct pipe_screen *screen,
@@ -2482,6 +2722,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.buffer_map = sgx_pipe_buffer_map;
 	c->base.buffer_unmap = sgx_pipe_buffer_unmap;
 	c->base.flush = sgx_pipe_flush;
+	sgx_dbg("context create\n");
 	c->base.destroy = sgx_pipe_context_destroy;
 	c->base.clear = sgx_pipe_clear;
 	c->base.set_viewport_states = sgx_pipe_set_viewport_states;
@@ -2497,6 +2738,11 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.set_sampler_views = sgx_pipe_set_sampler_views;
 	c->base.create_sampler_view = sgx_pipe_create_sampler_view;
 	c->base.sampler_view_destroy = sgx_pipe_sampler_view_destroy;
+	/* Not optional, whatever its absence from most drivers suggests:
+	 * st_destroy_context() calls it without checking, so a context that
+	 * is torn down - which is every context glamor opens, since it makes
+	 * a desktop GL one first and drops it - jumps through a null pointer. */
+	c->base.sampler_view_release = u_default_sampler_view_release;
 	c->base.create_sampler_state = sgx_pipe_create_sampler_state;
 	c->base.bind_sampler_states = sgx_pipe_bind_sampler_states;
 	c->base.delete_sampler_state = sgx_pipe_delete_state;

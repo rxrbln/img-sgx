@@ -15,6 +15,10 @@
 #ifndef _SGX_SHADER_H_
 #define _SGX_SHADER_H_
 
+/* The literal pool, in vec4 - what a fragment program's constants have to
+ * fit in, and what the screen advertises as its constant buffer size. */
+#define SGX_SHADER_MAX_POOL_VEC4	UIR_MAX_POOL
+
 #include <stdint.h>
 
 #include "tgsi_to_uir.h"

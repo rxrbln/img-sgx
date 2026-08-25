@@ -8,26 +8,44 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 /* Mirrors the table the kernel enforces. Keeping a copy here rather than
  * asking every time is only safe because GET_PARAM reports the same values and
  * sgx_winsys_create() checks them - a driver that assumed would drift. */
-/* dyn is where bump allocation starts, which is the window start everywhere
- * except the surface window: the frame binds its render target, depth buffer
- * and two texture units at fixed addresses there, and a bump allocator running
- * from the window start would hand those same addresses out to somebody else.
- * The reserved region is the low 96 MiB, four 24 MiB slots; see sgx_ctx_va in
- * the Gallium context, which has to agree with it. */
+/* dyn is where bump allocation starts. It is the window start for the windows
+ * nothing binds at a fixed address, and above the reserved block for the two
+ * that the frame does: the surface window, where the render target, the depth
+ * buffer and the two texture units sit at fixed addresses, and the raster
+ * geometry window, where the frame's own vertex and index block does.
+ *
+ * Running the bump allocator from the window start in either of those hands a
+ * caller's buffer the address the frame is about to want. It is not a
+ * theoretical collision: a display server allocates its vertex buffer before
+ * it sets a framebuffer, so the frame's raster geometry block was refused and
+ * nothing rendered at all. sgx_ctx_va and sgx_ctx_size in the Gallium context
+ * are the other half of this and have to agree with it. */
 static struct { uint64_t start, size, next, dyn; } win[SGX_VM_COUNT] = {
 	{ 0x30100000ull, 0x0fe00000ull, 0, 0x30100000ull },
 	{ 0x20010000ull, 0x00ff0000ull, 0, 0x20010000ull },
-	{ 0x80000000ull, 0x08000000ull, 0, 0x86000000ull },
-	{ 0x30000000ull, 0x00100000ull, 0, 0x30000000ull },
+	{ 0x80000000ull, 0x08000000ull, 0, 0x85000000ull },
+	{ 0x30000000ull, 0x00100000ull, 0, 0x30020000ull },
 	{ 0x40000000ull, 0x02000000ull, 0, 0x40000000ull },
+};
+
+/* Live bindings, sorted by address, one list per window. A bump pointer was
+ * enough while a context allocated once and kept everything, but anything that
+ * allocates and frees - a display server, or a test that walks texture sizes -
+ * exhausts the window instead of reusing what it returned. */
+struct sgx_vm_range {
+	uint64_t va, size;
+	struct sgx_vm_range *next;
 };
 
 struct sgx_winsys {
 	struct sgx_ioctl_ops ops;
+	struct sgx_vm_range *live[SGX_VM_COUNT];
 	uint64_t next[SGX_VM_COUNT];
 	int fd;			/* -1 unless a real device backs this */
 };
@@ -45,6 +63,8 @@ void sgx_winsys_set_fd(struct sgx_winsys *ws, int fd)
 
 uint64_t sgx_window_start(uint32_t w) { return w < 4 ? win[w].start : 0; }
 uint64_t sgx_window_size(uint32_t w)  { return w < 4 ? win[w].size  : 0; }
+
+static void range_drop(struct sgx_winsys *ws, uint32_t window, uint64_t va);
 
 struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
 {
@@ -74,7 +94,11 @@ struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
 		if (ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_GET_PARAM, &p) ||
 		    p.value != win[i].size)
 			goto bad;
-		ws->next[i] = win[i].start;
+		/* Bump allocation starts past whatever the frame reserves in
+		 * that window, not at the window's start - starting at the
+		 * start is what handed a caller's buffer the address the
+		 * frame's own block needs. */
+		ws->next[i] = win[i].dyn;
 	}
 	return ws;
 bad:
@@ -82,7 +106,21 @@ bad:
 	return NULL;
 }
 
-void sgx_winsys_destroy(struct sgx_winsys *ws) { free(ws); }
+void sgx_winsys_destroy(struct sgx_winsys *ws)
+{
+	unsigned w;
+
+	if (!ws)
+		return;
+	for (w = 0; w < SGX_VM_COUNT; w++)
+		while (ws->live[w]) {
+			struct sgx_vm_range *d = ws->live[w];
+
+			ws->live[w] = d->next;
+			free(d);
+		}
+	free(ws);
+}
 
 int sgx_bo_new(struct sgx_winsys *ws, struct sgx_bo *bo, uint64_t size,
 	       uint32_t flags)
@@ -175,6 +213,11 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	a.size = bo->size;
 	a.window = window;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: bind fd %d win %u handle %u at 0x%llx "
+			"+0x%llx -> %d\n", ws->fd, window, bo->handle,
+			(unsigned long long)va, (unsigned long long)bo->size,
+			ret);
 	if (ret)
 		return ret;
 	bo->gpu_va = va;
@@ -212,6 +255,7 @@ int sgx_bo_unbind(struct sgx_winsys *ws, struct sgx_bo *bo)
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
 	if (ret)
 		return ret;
+	range_drop(ws, bo->window, bo->gpu_va);
 	bo->gpu_va = 0;
 	return 0;
 }
@@ -226,6 +270,59 @@ int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	return bind_at(ws, bo, window, gpu_va);
 }
 
+/* Record a binding so the address is not handed out twice, and so it can be
+ * reused once it comes back. A range that cannot be recorded is not bound: a
+ * silent omission here is a double allocation later. */
+static int range_add(struct sgx_winsys *ws, uint32_t window, uint64_t va,
+		     uint64_t size)
+{
+	struct sgx_vm_range *r, **pp;
+
+	r = calloc(1, sizeof *r);
+	if (!r)
+		return -ENOMEM;
+	r->va = va;
+	r->size = size;
+	for (pp = &ws->live[window]; *pp && (*pp)->va < va; pp = &(*pp)->next)
+		;
+	r->next = *pp;
+	*pp = r;
+	return 0;
+}
+
+static void range_drop(struct sgx_winsys *ws, uint32_t window, uint64_t va)
+{
+	struct sgx_vm_range **pp;
+
+	for (pp = &ws->live[window]; *pp; pp = &(*pp)->next)
+		if ((*pp)->va == va) {
+			struct sgx_vm_range *d = *pp;
+
+			*pp = d->next;
+			free(d);
+			return;
+		}
+}
+
+/* First fit above the window's dynamic start, in the gaps between what is
+ * live. */
+static uint64_t range_find(struct sgx_winsys *ws, uint32_t window,
+			   uint64_t size)
+{
+	uint64_t va = (win[window].dyn + 0xfff) & ~0xfffull;
+	uint64_t end = win[window].start + win[window].size;
+	const struct sgx_vm_range *r;
+
+	for (r = ws->live[window]; r; r = r->next) {
+		if (r->va + r->size <= va)
+			continue;
+		if (va + size <= r->va)
+			break;		/* fits in the gap before r */
+		va = (r->va + r->size + 0xfff) & ~0xfffull;
+	}
+	return va + size <= end ? va : 0;
+}
+
 int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 {
 	uint64_t va;
@@ -233,12 +330,18 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 
 	if (!ws || !bo || window >= SGX_VM_COUNT)
 		return -EINVAL;
-	va = ws->next[window] ? ws->next[window] : win[window].dyn;
-	va = (va + 0xfff) & ~0xfffull;
+	va = range_find(ws, window, bo->size);
+	if (!va)
+		return -ENOSPC;
 	ret = bind_at(ws, bo, window, va);
 	if (ret)
 		return ret;
-	ws->next[window] = va + bo->size;
+	if (range_add(ws, window, va, bo->size)) {
+		sgx_bo_unbind(ws, bo);
+		return -ENOMEM;
+	}
+	if (va + bo->size > ws->next[window])
+		ws->next[window] = va + bo->size;
 	return 0;
 }
 
@@ -262,6 +365,7 @@ void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 		 * so closing the handle without it leaks the object rather
 		 * than freeing it. */
 		(void)ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
+		range_drop(ws, bo->window, bo->gpu_va);
 	}
 
 	memset(&c, 0, sizeof c);

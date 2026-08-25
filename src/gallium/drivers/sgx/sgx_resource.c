@@ -48,7 +48,7 @@ int sgx_resource_window(unsigned bind)
 	 * window; vertex and index data are not, and putting them there would
 	 * bind them behind the wrong requestor. */
 	if (bind & (SGX_BIND_SAMPLER_VIEW | SGX_BIND_RENDER_TARGET |
-		    SGX_BIND_DEPTH_STENCIL))
+		    SGX_BIND_DEPTH_STENCIL | SGX_BIND_SCANOUT))
 		return SGX_VM_SURFACE;
 	if (bind & (SGX_BIND_VERTEX_BUFFER | SGX_BIND_INDEX_BUFFER))
 		return SGX_VM_RASTGEOM;
@@ -160,7 +160,8 @@ sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 	if (!r->size || r->size > SGX_RESOURCE_MAX_BYTES)
 		return SGX_RESOURCE_BAD_SIZE;
 
-	if (sgx_bo_new(ws, &r->bo, r->size, 0)) {
+	if (sgx_bo_new(ws, &r->bo, r->size,
+		       (bind & SGX_BIND_SCANOUT) ? SGX_BO_SCANOUT : 0)) {
 		sgx_dbg("tex: %u levels of %ux%u wants %u bytes, refused\n",
 			nlevels, w, h, r->size);
 		memset(r, 0, sizeof(*r));
@@ -318,7 +319,8 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 			r->size = r->stride * (h + 32);
 	}
 
-	ret = sgx_bo_new(ws, &r->bo, r->size, 0);
+	ret = sgx_bo_new(ws, &r->bo, r->size,
+			 (bind & SGX_BIND_SCANOUT) ? SGX_BO_SCANOUT : 0);
 	if (ret)
 		return SGX_RESOURCE_NOMEM;
 	ret = sgx_bo_bind(ws, &r->bo, (uint32_t)window);
@@ -340,8 +342,12 @@ void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
 	/* Unbind and close, rather than just forgetting the struct. Forgetting
 	 * it leaks the object in the kernel, where the binding holds a
 	 * reference that nothing else will ever drop. */
-	if (r->bo.handle)
-		sgx_bo_free(ws, &r->bo);
+	if (r->bo.handle) {
+		if (r->foreign)
+			sgx_bo_unbind(ws, &r->bo);
+		else
+			sgx_bo_free(ws, &r->bo);
+	}
 	free(r->stage);
 	memset(r, 0, sizeof(*r));
 }

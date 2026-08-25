@@ -45,21 +45,25 @@ static const uint64_t sgx_ctx_va[SGX_CTX_BO_COUNT] = {
 	[SGX_CTX_BO_RASTGEOM] = 0x30000000ull,
 	[SGX_CTX_BO_USSE]     = 0x20800000ull,
 	[SGX_CTX_BO_VTX]      = 0x40000000ull,
-	[SGX_CTX_BO_DEPTH]    = 0x81800000ull,
-	[SGX_CTX_BO_TEX]      = 0x83000000ull,
-	[SGX_CTX_BO_TEX2]     = 0x84800000ull,
+	[SGX_CTX_BO_DEPTH]    = 0x81200000ull,
+	[SGX_CTX_BO_TEX]      = 0x82400000ull,
+	[SGX_CTX_BO_TEX2]     = 0x83a00000ull,
 };
 
-/* The four surface slots above are 24 MiB apart and occupy the low 96 MiB of
- * the 128 MiB surface window; the winsys bump-allocates above them, from
- * 0x86000000, and the two tables have to agree.
+/* The four surface slots above are sized to the largest thing the caps allow
+ * to be bound at each: 18 MiB for the render target and the depth buffer,
+ * which at 2048x2048 are 17 with the raster pass's slack, and 22 MiB for the
+ * two texture units, which at 2048x2048 with a mip chain are 21. That is 80
+ * MiB of the 128 MiB surface window; the winsys bump-allocates above them,
+ * from 0x85000000, and the two tables have to agree.
  *
- * They used to be 8 MiB apart, and that was the real ceiling on a texture or a
- * render target however large the advertised cap was: a 2048x2048 target is
- * 16 MiB and its mip chain is 21, so both ran into the next slot and the
- * hardware faulted on an address the object no longer owned. 24 MiB is what
- * the largest chain the caps allow actually needs. Nothing else names these
- * addresses - every descriptor is relocated from whatever the bind returned. */
+ * They used to be 8 MiB apart, and that was the real ceiling however large the
+ * advertised cap was: both a 2048 target and a 2048 chain ran into the next
+ * slot and the hardware faulted on an address the object no longer owned.
+ * Making them 24 MiB each went too far the other way and starved the bump
+ * region, which is where every resource is first bound. Nothing else names
+ * these addresses - every descriptor is relocated from what the bind
+ * returned. */
 
 /* The sizes the captured frame's buffers had; xpsb_frame_bufs carries the
  * same figures for the buffers that are not sized by the framebuffer. */
@@ -128,12 +132,23 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 	if (ctx->bound[which])
 		return 0;
 	ret = sgx_bo_new(ctx->ws, &ctx->bo[which], size, 0);
-	if (ret)
+	if (ret) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: ctx_alloc: slot %d, %llu bytes: "
+				"allocation refused %d\n", (int)which,
+				(unsigned long long)size, ret);
 		return ret;
+	}
 	ret = sgx_bo_bind_at(ctx->ws, &ctx->bo[which], sgx_ctx_window[which],
 			     sgx_ctx_va[which]);
-	if (ret)
+	if (ret) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: ctx_alloc: slot %d, %llu bytes "
+				"at 0x%llx: bind refused %d\n", (int)which,
+				(unsigned long long)size,
+				(unsigned long long)sgx_ctx_va[which], ret);
 		return ret;
+	}
 	ctx->bound[which] = 1;
 	return 0;
 }
@@ -376,6 +391,28 @@ static void ctx_update_state(struct sgx_context *ctx)
 	ctx->isp_word2 = sgx_isp_word2(&ctx->dsa.stencil[0]);
 	ctx->raster_word = sgx_raster_word(&ctx->rast);
 	ctx->isp_dirty = 0;
+}
+
+/* The task's temporary-register count goes in five bits, which caps it at 31.
+ * Read as a count of registers that is barely usable: a fragment program pays
+ * twenty registers of fixed overhead before its own values, so eleven would be
+ * left. SGX_TEMP_UNIT=quad programs the field in units of four registers
+ * instead, which is what makes a real shader fit; it is a knob rather than the
+ * default because which of the two the hardware means has not been settled,
+ * and over-allocating is safe while under-allocating corrupts another task's
+ * registers. Zero means the count cannot be expressed. */
+unsigned sgx_temp_field(unsigned ntemps)
+{
+	static int quad = -1;
+
+	if (quad < 0) {
+		const char *e = getenv("SGX_TEMP_UNIT");
+
+		quad = e && !strcmp(e, "quad");
+	}
+	if (quad)
+		ntemps = (ntemps + 3u) / 4u;
+	return ntemps <= 31u ? ntemps : 0u;
 }
 
 /* What the bound programs need in the sa bank. Each program's nsecattr is its
@@ -635,6 +672,12 @@ int sgx_set_clear_enable(struct sgx_context *ctx, int on)
 	/* The clearing draws are part of the frame's records and relocations,
 	 * so the frame has to be built again without them. */
 	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
+}
+
+void sgx_request_clear(struct sgx_context *ctx)
+{
+	if (ctx)
+		ctx->clear_pending = 1;
 }
 
 int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
@@ -1033,9 +1076,9 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 	 * it back returned something else. */
 	{
 		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-		unsigned n = ctx->fs->ntemps;
+		unsigned n = sgx_temp_field(ctx->fs->ntemps);
 
-		if (n > 31)
+		if (!n && ctx->fs->ntemps)
 			return -ENOSPC;
 		if (heap)
 			heap[XPSB_HEAP_USE_TEMPS] =
@@ -1046,9 +1089,10 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 temps:
 	{
 		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-		unsigned n = ctx->fs ? ctx->fs->ntemps : 0;
+		unsigned t = ctx->fs ? ctx->fs->ntemps : 0;
+		unsigned n = sgx_temp_field(t);
 
-		if (n > 31)
+		if (!n && t)
 			return -ENOSPC;
 		if (heap)
 			heap[XPSB_HEAP_USE_TEMPS] =
@@ -1519,7 +1563,10 @@ int sgx_flush(struct sgx_context *ctx)
 
 	if (!ctx)
 		return -EINVAL;
-	if (!ctx->draws)
+	/* A pending clear is work even with no draws: the frame's first record
+	 * is the clear itself, so the stream is well formed without a user
+	 * draw behind it. */
+	if (!ctx->draws && !ctx->clear_pending)
 		return 0;		/* nothing to do, and not an error */
 	if (!ctx->cookie_valid)
 		return -EINVAL;
@@ -1736,6 +1783,7 @@ int sgx_flush(struct sgx_context *ctx)
 
 	ctx->last_fence = fence;
 	ctx->draws = 0;
+	ctx->clear_pending = 0;
 	ctx->nrange = 0;
 	ctx->nuni_set = 0;
 	ctx->range_dropped = 0;

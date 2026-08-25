@@ -136,6 +136,11 @@ static const struct drm_gem_object_funcs psb_gem_object_funcs = {
 	.vm_ops = &psb_gem_vm_ops,
 };
 
+bool psb_gem_is_psb_object(const struct drm_gem_object *obj)
+{
+	return obj && obj->funcs == &psb_gem_object_funcs;
+}
+
 struct psb_gem_object *
 psb_gem_create(struct drm_device *dev, u64 size, const char *name, bool stolen, u32 align)
 {
