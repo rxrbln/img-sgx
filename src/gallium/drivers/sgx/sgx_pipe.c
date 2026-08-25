@@ -956,9 +956,16 @@ static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 	/* Before the driver's own, as the draw module's note asks: it binds
 	 * its own rasterizer state and would undo this. */
 	draw_set_rasterizer_state(c->draw, r ? &r->pipe : NULL, state);
-	if (r)
+	/* Both, or neither. Mesa unbinds by binding NULL - cso_unbind_context()
+	 * does it for every state object when a context is destroyed - so the
+	 * scissor line running unconditionally dereferenced NULL and took
+	 * glmark2 down on teardown. */
+	if (r) {
 		sgx_bind_rasterizer(&c->ctx, &r->hw);
 		c->ctx.scissor_enable = r->scissor;
+	} else {
+		c->ctx.scissor_enable = 0;
+	}
 }
 
 static void sgx_pipe_set_framebuffer(struct pipe_context *pc,

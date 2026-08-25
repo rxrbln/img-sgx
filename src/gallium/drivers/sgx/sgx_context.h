@@ -183,6 +183,11 @@ struct sgx_context {
 		enum sgx_blend_op blend;
 		uint32_t blend_hi, blend_lo;
 		int blend_insn;
+		/* Whether this record blends at all. The named operator below
+		 * is only the fallback for what the encoder cannot build, so
+		 * gating on it alone left every factor pair outside that short
+		 * list drawing unblended. */
+		int blended;
 		unsigned fs_uni;	/* which fragment-uniform set */
 	} *range;
 	unsigned nrange;

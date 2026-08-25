@@ -450,9 +450,11 @@ void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
 	ctx->blend_hi = b && b->have_insn ? b->hi : 0u;
 	ctx->blend_lo = b && b->have_insn ? b->lo : 0u;
 	ctx->blend_insn = b ? b->have_insn : 0;
-	ctx->blend_on = ctx->blend_insn ||
-			(ctx->blend_op != SGX_BLEND_NONE &&
-			 ctx->blend_op != SGX_BLEND_SRC);
+	/* SRC is the identity - source straight through - so it is no blend at
+	 * all whichever way it was expressed. */
+	ctx->blend_on = (ctx->blend_insn ||
+			 ctx->blend_op != SGX_BLEND_NONE) &&
+			ctx->blend_op != SGX_BLEND_SRC;
 }
 
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa)
@@ -1193,6 +1195,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].blend_lo = ctx->blend_lo;
 		ctx->range[ctx->nrange].blend_insn =
 			ctx->blend_on ? ctx->blend_insn : 0;
+		ctx->range[ctx->nrange].blended = ctx->blend_on;
 		ctx->range[ctx->nrange].has_tex = 0;
 		if (ctx->view_bound & 1u) {
 			uint32_t w0 = 0, w1 = 0;
@@ -1370,7 +1373,8 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 		enum sgx_blend_op op = ctx->nrange ? ctx->range[0].blend :
 				       (ctx->blend_on ? ctx->blend_op :
 							SGX_BLEND_NONE);
-		int blended = op != SGX_BLEND_NONE && op != SGX_BLEND_SRC;
+		int blended = ctx->nrange ? ctx->range[0].blended :
+			      (op != SGX_BLEND_NONE && op != SGX_BLEND_SRC);
 
 		if (!blended && (!fs || !fs->compiled))
 			return 0;
@@ -1862,8 +1866,13 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 		unsigned n = ctx->range[k].fs ? ctx->range[k].fs->ninsns : 0;
 		int rc = 0;
 
-		if (ctx->range[k].blend != SGX_BLEND_NONE &&
-		    ctx->range[k].blend != SGX_BLEND_SRC) {
+		/* Gated on whether the record blends, not on whether its
+		 * factors happened to match a named operator. sgx_blend_insn()
+		 * builds the instruction for any ordinary factor pair, and
+		 * testing the enum threw all of those away - SRC_ALPHA with
+		 * ONE_MINUS_SRC_ALPHA, the commonest blend in GL, was simply
+		 * drawn unblended. */
+		if (ctx->range[k].blended) {
 			if (!n)
 				return -EINVAL;
 			code = malloc((size_t)n * sizeof *code);
