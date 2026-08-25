@@ -206,7 +206,30 @@ So the transform hardware is reachable from this frame, and the group also
 carries the cull mode and the shade model that `sgx_raster_word()` has been
 computing with nowhere to put it.
 
-What is not yet right is the orientation: the captured viewport floats are
+What is not yet right is what the texture unit iterates. With the part
+transforming, the position comes out correct - coverage matches the software
+path exactly - and the texture coordinate does not: the quad samples the
+opposite corner of its texture. Three things were tried and none of them is it:
+
+- **Writing the caller's viewport into group 8.** The group is live and
+  writable - halving its x scale halves the coverage - but flipping the sign of
+  the y scale changes nothing at all, so the orientation is not only there.
+- **The capture's four vertex-format dwords**, at `+0x003a4`, `+0x003b4`,
+  `+0x003c0` and `+0x003c4`, with the record grown from eleven floats to twelve.
+  Coverage fell to 521 pixels of 16384: those offsets line up but their meaning
+  does not transfer.
+- **A wider pass-through.** The frame's vertex program is
+  `mov.skipinv.repeat8 o0, pa0`, which moves only the first eight floats of the
+  record, so an eleven-float record should need eleven. Assembling `repeat11`
+  (`28a1a001`) and `repeat12` and putting each in the slot changes nothing.
+
+That last one is the informative failure. The coordinate does not reach the
+texture unit through the vertex program's outputs at all - it is iterated, by a
+DOUTI the vertex PDS program configures, and on the transforming path that
+iterator has to read the program's outputs rather than the record. Which is the
+undecoded piece again, reached from the other side.
+
+The older note about orientation: the captured viewport floats are
 `64, 64, 64, -64, 0.5, 0.5` for a 128x128 target - `x + W/2, W/2, H/2 - y,
 -H/2` - and that `-H/2` is a y-flip the CPU path does not apply, so switching
 the whole driver over renders every texture upside down. Writing the caller's
