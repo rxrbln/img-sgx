@@ -255,8 +255,13 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	if (!heap || !use || !v)
 		return -EINVAL;
 
+	/* Whether the frame carries a depth test at all follows the caller's
+	 * framebuffer. It was hard-coded on, and has_zsbuf was computed in
+	 * sgx_pipe.c and read nowhere - so a target with no depth attachment
+	 * still got the captured frame's depth state. The per-draw ISP word
+	 * from the depth-stencil state refines it from there. */
 	xpsb_gen_heap(heap, (int)ctx->fb.width, (int)ctx->fb.height,
-		      ctx->stride, 1);
+		      ctx->stride, ctx->fb.has_zsbuf ? 1 : 0);
 	if (getenv("SGX_DUMP_BG")) {
 		unsigned k;
 
