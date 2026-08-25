@@ -147,13 +147,34 @@ inside the display driver.
 
 ## Where the vertex stage runs
 
-Not on the part. The hardware's vertex program is still the captured frame's
-pass-through, so a caller's vertex shader is executed by Mesa's draw module on
-the CPU - the arrangement i915 uses, and the one this frame wants, because what
-the draw module produces is already transformed, clipped and viewport-mapped:
-the eleven-float record the tiler reads. `sgx_pipe_vbuf.c` describes that record
-to the draw module, takes the vertices back, and expands strips and fans on the
-way, since the frame draws one triangle list.
+Not on the part, and this is the one software fallback left. A caller's vertex
+shader is executed by Mesa's draw module on the CPU - the arrangement i915 uses
+- because what the draw module produces is what this frame reads: an
+eleven-float record already transformed, clipped and viewport-mapped.
+`sgx_pipe_vbuf.c` describes that record to the draw module, takes the vertices
+back, and expands strips and fans, since the frame draws one triangle list.
+
+Moving it onto the USSE is blocked on reverse engineering that has not been
+done, not on wiring. Two measurements on this driver's own frame:
+
+- **The vertex program slot is live and writable.** Replacing the frame's
+  pass-through at USSE `+0x140` with the same instructions changes nothing, and
+  replacing it with an `emitvtx` that moves no registers makes the geometry
+  degenerate and cover the whole surface. So a compiled vertex program can be
+  put there.
+- **The viewport group is inert on this path.** The state block carries it, with
+  the right numbers - `64, 64, 64, -64, 0.5, 0.5` for a 128x128 target, which is
+  `x + W/2, W/2, H/2 - y, -H/2, (n+f)/2, (f-n)/2` exactly - but handing the
+  hardware NDC instead of screen space draws one pixel of sixteen thousand. The
+  hardware is not transforming; it is reading the coordinates as pixels.
+
+So the pieces are: a program that transforms, its matrix in the secondary
+attribute bank, and a viewport group that is live. The third is the blocker, and
+`work/tcl-capture/README.md` says where it is - the hardware path's vertex PDS
+program, `upload_vs_pds_primary_hw` at `0x4252D`, listed there under "Not yet
+done" along with decoding the vertex PDS at all. Until that is decoded the
+transform cannot move off the CPU, and claiming otherwise would mean shipping a
+driver that draws one pixel.
 
 ## Textures
 
