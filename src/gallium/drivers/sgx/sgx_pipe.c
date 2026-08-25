@@ -890,6 +890,27 @@ static void sgx_pipe_delete_state(struct pipe_context *pc, void *state)
 	free(state);
 }
 
+/* Fragment shaders need more than a free(): the context, the frame and every
+ * draw record that has been opened this frame hold raw pointers to the object,
+ * and the upload path reads ->compiled, ->ninsns and ->code[] out of whatever
+ * they point at. Freeing one while a record still names it uploads freed
+ * memory to the USSE, and a program without .end runs on. The record pointers
+ * are compared as addresses too, so a re-used allocation would compare equal
+ * and suppress the split that gives a record its own state. */
+static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (!state)
+		return;
+	if (c->cur_fs == state)
+		c->cur_fs = NULL;
+	if (c->frame_fs == state)
+		c->frame_fs = NULL;
+	sgx_forget_fs(&c->ctx, state);
+	free(state);
+}
+
 static void *sgx_pipe_create_rast(struct pipe_context *pc,
 				  const struct pipe_rasterizer_state *in)
 {
@@ -2161,6 +2182,9 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 		return;
 	if (c->vs == state)
 		c->vs = NULL;
+	/* ctx->vs points at v->hw, not at v, so clearing c->vs is not enough:
+	 * the upload path would still read the freed hardware shader. */
+	sgx_forget_vs(&c->ctx, v->hw);
 	draw_delete_vertex_shader(c->draw, v->draw_vs);
 	free(v->hw);
 	free(v);
@@ -2781,7 +2805,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.delete_rasterizer_state = sgx_pipe_delete_state;
 	c->base.create_fs_state = sgx_pipe_create_fs;
 	c->base.bind_fs_state = sgx_pipe_bind_fs;
-	c->base.delete_fs_state = sgx_pipe_delete_state;
+	c->base.delete_fs_state = sgx_pipe_delete_fs;
 	c->base.create_vs_state = sgx_pipe_create_vs;
 	c->base.bind_vs_state = sgx_pipe_bind_vs;
 	c->base.delete_vs_state = sgx_pipe_delete_vs;

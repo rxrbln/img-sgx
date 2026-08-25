@@ -67,7 +67,9 @@ static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
 			       unsigned int timeout_us)
 {
 	unsigned long long start = e->now_us(e->priv);
+#ifdef __KERNEL__
 	unsigned int spins = 0;
+#endif
 
 	for (;;) {
 		if ((e->rd(e->priv, off) & mask) == val)

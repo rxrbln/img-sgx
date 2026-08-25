@@ -252,6 +252,13 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 			ret, v->ctx->vs ? "" : " (no vertex program)",
 			v->ctx->fs ? "" : " (no fragment program)",
 			v->ctx->cookie_valid ? "" : " (no framebuffer)");
+		/* A refused draw used to be reported to the debug log and
+		 * nowhere else, so the frame went to the hardware missing the
+		 * geometry it was told about. Mark the frame instead: the
+		 * flush refuses it rather than submitting something that does
+		 * not describe what was drawn. */
+		if (ret)
+			v->ctx->frame_invalid = 1;
 	}
 }
 

@@ -135,6 +135,14 @@ struct sgx_context {
 	uint32_t stride;	/* render target stride in pixels */
 	unsigned ndraw, draw_cmd_off, nidx;
 	unsigned range_dropped;
+	/* Latched when a submit fails. This part does not recover from a
+	 * malformed frame - the core stops and the machine goes with it - so
+	 * once one frame has been refused the context stops offering more
+	 * rather than resubmitting into it every frame. */
+	int submits_off;
+	/* Set when a draw this frame was refused. The frame no longer matches
+	 * what the caller asked for, so it is not submitted. */
+	int frame_invalid;
 
 	/* One uniform set per distinct value the frame's draws asked for.
 	 * A record names the set it was opened with, and each set gets its own
@@ -356,6 +364,9 @@ unsigned sgx_context_ranges(const struct sgx_context *ctx);
  * joins it, so this counts only genuinely distinct ones past the limit. */
 unsigned sgx_context_dropped(const struct sgx_context *ctx);
 void sgx_context_dump_ranges(const struct sgx_context *ctx);
+void sgx_context_drop_frame(struct sgx_context *ctx);
+void sgx_forget_fs(struct sgx_context *ctx, const void *fs);
+void sgx_forget_vs(struct sgx_context *ctx, const void *vs);
 
 /* Whether the uniforms bound now differ from what the open draw record was
  * opened with, so that the caller can start a new one. */

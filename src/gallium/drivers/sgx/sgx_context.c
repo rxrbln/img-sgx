@@ -1005,6 +1005,14 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	base = ctx->vtx_uploaded;
 	if (base + count > XPSB_MAX_VTX)
 		return -ENOSPC;
+	/* XPSB_MAX_VTX is derived from an eleven-float record, but the write
+	 * below strides by vtx_floats - fourteen under hardware transform, and
+	 * more again with a second coordinate set in the record. Bounding one
+	 * against the other let the vertex array run into the index array the
+	 * tiler reads, which submits a malformed frame rather than failing. */
+	if ((size_t)XPSB_VTX_OFF +
+	    ((size_t)base + count) * ctx->vtx_floats * 4 > (size_t)XPSB_IDX_OFF)
+		return -ENOSPC;
 	out = (float *)(b + XPSB_VTX_OFF) + (size_t)base * ctx->vtx_floats;
 	idx = (uint16_t *)(b + XPSB_IDX_OFF) + base;
 
@@ -1047,8 +1055,14 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * their state share a primitive block. */
 	if (ctx->range_open && ctx->nrange)
 		ctx->range[ctx->nrange - 1].count += count;
-	else if (ctx->nrange >= SGX_MAX_DRAWS)
+	else if (ctx->nrange >= SGX_MAX_DRAWS) {
+		/* The vertices are already written and the frame's records
+		 * cannot describe them, so the frame is wrong whatever
+		 * happens next. Saying so beats submitting it and losing the
+		 * geometry silently. */
 		ctx->range_dropped++;
+		return -ENOSPC;
+	}
 	else if (ctx->nrange < SGX_MAX_DRAWS) {
 		ctx->range[ctx->nrange].first = base;
 		ctx->range[ctx->nrange].count = count;
@@ -1092,8 +1106,25 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 {
 	if (!ctx || !vertex_count)
 		return -EINVAL;
+	if (ctx->submits_off)
+		return -EIO;		/* a frame already failed; see below */
 	if (!ctx->cookie_valid)
 		return -EINVAL;		/* no framebuffer bound */
+	/* The parameter heap is sized for max_prims triangles and the DPM is
+	 * told that figure once per boot, so a frame that bins more than it
+	 * runs the tiler off the end of the heap - which faults and stops the
+	 * core rather than failing the frame. Refusing the draw is the only
+	 * thing that keeps a client that draws too much from taking the
+	 * machine with it. */
+	if (ctx->max_prims &&
+	    (ctx->nidx + vertex_count) / 3u > ctx->max_prims) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr,
+				"sgx: draw refused: %u triangles is past the "
+				"%u the parameter heap is sized for\n",
+				(ctx->nidx + vertex_count) / 3u, ctx->max_prims);
+		return -ENOSPC;
+	}
 	/* No fixed-function path exists on this hardware, so a draw without
 	 * both programs has nothing to run. */
 	if (!ctx->vs || !ctx->fs)
@@ -1112,6 +1143,54 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 unsigned sgx_context_ranges(const struct sgx_context *ctx)
 {
 	return ctx ? ctx->nrange : 0;
+}
+
+/* Everything a frame accumulates, put back. Used by both ends of a flush:
+ * a frame that submitted is finished with, and a frame that was refused must
+ * not be carried into the next one. */
+/* Forget a shader that is about to be freed. The context keeps the bound
+ * program, and each draw record opened this frame kept the one that was bound
+ * when it opened - all as raw pointers - so a shader deleted mid-frame has to
+ * be cleared out of every one of them or the upload reads freed memory. */
+void sgx_forget_fs(struct sgx_context *ctx, const void *fs)
+{
+	unsigned k;
+
+	if (!ctx || !fs)
+		return;
+	if (ctx->fs == fs)
+		ctx->fs = NULL;
+	for (k = 0; k < ctx->nrange; k++)
+		if (ctx->range[k].fs == fs) {
+			ctx->range[k].fs = NULL;
+			/* The frame can no longer be built as described. */
+			ctx->frame_invalid = 1;
+		}
+}
+
+void sgx_forget_vs(struct sgx_context *ctx, const void *vs)
+{
+	if (!ctx || !vs)
+		return;
+	if (ctx->vs == vs) {
+		ctx->vs = NULL;
+		ctx->frame_invalid = 1;
+	}
+}
+
+void sgx_context_drop_frame(struct sgx_context *ctx)
+{
+	if (!ctx)
+		return;
+	ctx->draws = 0;
+	ctx->clear_pending = 0;
+	ctx->nrange = 0;
+	ctx->nuni_set = 0;
+	ctx->range_dropped = 0;
+	ctx->range_open = 0;
+	ctx->vtx_uploaded = 0;	/* the next frame starts its own vertices */
+	ctx->nidx = 0;
+	ctx->frame_invalid = 0;
 }
 
 unsigned sgx_context_dropped(const struct sgx_context *ctx)
@@ -1844,6 +1923,14 @@ int sgx_flush(struct sgx_context *ctx)
 	int fence = -1;
 	int ret;
 
+	if (ctx && ctx->frame_invalid) {
+		/* A draw was refused after some of this frame had already
+		 * been built, so the records no longer describe the geometry.
+		 * Drop it rather than hand the tiler a frame that disagrees
+		 * with itself. */
+		sgx_context_drop_frame(ctx);
+		return -ENOSPC;
+	}
 	if (!ctx)
 		return -EINVAL;
 	/* A pending clear is work even with no draws: the frame's first record
@@ -2084,17 +2171,19 @@ int sgx_flush(struct sgx_context *ctx)
 			     cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 			     cmd + XPSB_TA_OOM_OFF / 4, noom, bos, nh,
 			     ctx->fb.width, ctx->fb.height, &fence);
-	if (ret)
+	if (ret) {
+		/* The frame is gone either way, so it must not stay in the
+		 * context. Leaving it there meant the next frame appended to
+		 * a frame that was never submitted, and the one after that to
+		 * both - so a single refusal grew without bound until
+		 * something malformed reached the hardware. */
+		sgx_context_drop_frame(ctx);
+		ctx->submits_off = 1;
 		return ret;
+	}
 
 	ctx->last_fence = fence;
-	ctx->draws = 0;
-	ctx->clear_pending = 0;
-	ctx->nrange = 0;
-	ctx->nuni_set = 0;
-	ctx->range_dropped = 0;
-	ctx->range_open = 0;
-	ctx->vtx_uploaded = 0;	/* the next frame starts its own vertices */
+	sgx_context_drop_frame(ctx);
 	ctx->flushes++;
 	return 0;
 }
