@@ -859,7 +859,9 @@ static void *sgx_pipe_create_dsa(struct pipe_context *pc,
 	(void)pc;
 	if (!d)
 		return NULL;
-	d->depth_enabled = in->depth_enabled;
+	/* A knob to take the depth test out of the picture while a rendering
+	 * defect is being narrowed down; not a supported mode. */
+	d->depth_enabled = getenv("SGX_NO_DEPTH") ? 0 : in->depth_enabled;
 	d->depth_writemask = in->depth_writemask;
 	d->depth_func = sgx_func_of(in->depth_func);
 	for (i = 0; i < 2; i++) {
@@ -906,6 +908,12 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 			  (in->cull_face == PIPE_FACE_NONE) ? 0u : 2u;
 	r->hw.front_ccw = in->front_ccw;
 	r->hw.flatshade = in->flatshade;
+	/* The flip predicate, which decides which device-space winding the
+	 * part throws away. gl-re/state-model.md:852 ties it to whether the
+	 * viewport transform flips y, and this frame's always does - but with
+	 * it clear, culling removed every triangle rather than half of them,
+	 * so the sense is being established on hardware rather than assumed. */
+	r->hw.target_y_flipped = getenv("SGX_YFLIP") ? 1 : 0;
 	return r;
 }
 
@@ -967,6 +975,10 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 
 		sgx_dbg("framebuffer: %ux%u, %u colour buffer(s), depth %d: %d\n",
 			f.width, f.height, fb->nr_cbufs, f.has_zsbuf, ret);
+		if (fb->nr_cbufs && fb->cbufs[0].texture)
+			sgx_dbg("  target format %u, hw code %d\n",
+				(unsigned)fb->cbufs[0].format,
+				(int)sgx_format_of(fb->cbufs[0].format));
 	}
 }
 
@@ -989,10 +1001,14 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 		color ? "given" : "none");
 	if (!(buffers & PIPE_CLEAR_COLOR) || !color)
 		return;
-	packed = (uint32_t)(CLAMP(color->f[3], 0.0f, 1.0f) * 255.0f + 0.5f) << 24 |
-		 (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
+	/* Blue high, red low. The colour is an immediate in the clear's USSE
+	 * program and the part stores it byte-reversed into an A8R8G8B8
+	 * target, so the channel written at <<16 is the one that lands in
+	 * byte 0 - blue. Built the other way round, a blue clear came out red
+	 * on the panel, which is what this looked like from the outside. */
+	packed = (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
 		 (uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
-		 (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+		 (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f);
 	sgx_set_clear_enable(&c->ctx, 1);
 	sgx_set_clear_color(&c->ctx, packed);
 	sgx_request_clear(&c->ctx);
@@ -1707,7 +1723,13 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		/* Read before the flush: it zeroes the counter on success, so
 		 * reporting afterwards always said none. */
 		unsigned n = c->ctx.draws;
-		int ret = sgx_flush(&c->ctx);
+		int ret;
+
+		/* Dumped before the flush for the same reason the count is
+		 * read before it: the flush resets the records, so afterwards
+		 * there is nothing left to report. */
+		sgx_context_dump_ranges(&c->ctx);
+		ret = sgx_flush(&c->ctx);
 
 		sgx_dbg("flush: %u draw(s), %u dropped, %d\n", n,
 			sgx_context_dropped(&c->ctx), ret);

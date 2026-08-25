@@ -51,6 +51,25 @@ struct sgx_device {
 	unsigned int open_count;
 	u64 frames;		/* submits since the core came up */
 	bool dpm_dirty;
+
+	/* Recovering the core is itself a reset of blocks that may still be
+	 * mastering, so doing it once a frame - which is what a client that
+	 * exhausts parameter memory every frame provokes - locks the machine
+	 * hard. Count consecutive failures and stop submitting instead. */
+	unsigned int stalls;
+	bool submits_off;
+	u64 recoveries;		/* partial renders since the core came up */
+
+	/* The DPM's heap load is device-wide, not per file. It is a handshake
+	 * carrying SGX_H_MEM_FLAG_INIT that the hardware accepts once per
+	 * power-on, so a second client re-issuing it is refused - which is
+	 * what stopped a GL client from running alongside the X server's own
+	 * context. One load serves every file: the page directory is re-armed
+	 * per submit, so the heap the DPM holds resolves to the submitting
+	 * client's own pages. */
+	bool dpm_loaded;
+	u32 dpm_pages;
+	u32 dpm_cookie[16];
 };
 
 int psb_sgx_init(struct drm_device *dev);

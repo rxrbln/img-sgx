@@ -10,9 +10,10 @@
  * against a second implementation. That is a weaker guarantee than the other
  * two headers carry and is worth knowing when reading a pass.
  *
- * The out-of-memory recovery is deliberately absent. sgx_scene.h has the
- * phases, but driving them needs the event loop that decides how many
- * recoveries to allow, and a wrong answer there livelocks rather than fails.
+ * The out-of-memory recovery is driven from psb_sgx_render.c rather than here:
+ * sgx_scene.h has the phases and this file has the waits, but the loop that
+ * decides how many recoveries to allow needs the frame's streams and its
+ * scene, which only the submit path holds.
  *
  * Copyright (C) 2026 Rene Rebe <rene@exactco.de>
  *
@@ -35,8 +36,16 @@
 #define SGX_F_EV_DPM_MEM_THRESH	(1u << 3)
 #define SGX_F_EV_OOM_MASK	(SGX_F_EV_DPM_OOM_MT | SGX_F_EV_DPM_OOM_GBL | \
 				 SGX_F_EV_DPM_MEM_THRESH)
+/* Only these two mean the heap is actually exhausted. The threshold is a
+ * warning the DPM raises well before that, on frames that go on to finish
+ * perfectly well - recovering on it aborts a healthy tiler mid-scene, which
+ * renders nothing and reports no fault, because the recovery itself
+ * succeeds. */
+#define SGX_F_EV_OOM_HARD	(SGX_F_EV_DPM_OOM_MT | SGX_F_EV_DPM_OOM_GBL)
 
 #define SGX_F_EV_TA_FINISHED	0x00002000u
+/* _PSB_CE_TA_TERMINATE, psb_reg.h:80 - the tiler acknowledging the abort. */
+#define SGX_F_EV_TA_TERMINATE	0x00001000u
 #define SGX_F_EV_END_RENDER	0x00040000u
 /* psb_schedule.c:863-865 - the 3D core telling the DPM it has finished handing
  * parameter pages back. The render ending is only half of a frame; the other
@@ -63,10 +72,10 @@ static inline int sgx_fire_ta(struct sgx_scene_env *sc, const unsigned int *ta,
 			      unsigned int ta_dwords, unsigned int *cookie,
 			      unsigned int offset,
 			      const unsigned int *oom, unsigned int oom_dwords,
-			      unsigned int *rca)
+			      unsigned int fire_flags, unsigned int *rca)
 {
 	sgx_apply_stream(&sc->k, ta, ta_dwords);
-	return sgx_scene_switch_fire(sc, SGX_S_FIRE_FLAG_RASTER_DEALLOC, 0,
+	return sgx_scene_switch_fire(sc, fire_flags, 0,
 				     cookie, offset,
 				     SGX_S_SCENE_ENGINE_TA,
 				     SGX_S_SCENE_FLAG_SETUP, oom, oom_dwords,
@@ -89,7 +98,8 @@ static inline int sgx_fire_raster(struct sgx_scene_env *sc,
 				  unsigned int ras_dwords, unsigned int *cookie,
 				  unsigned int offset,
 				  const unsigned int *oom,
-				  unsigned int oom_dwords, unsigned int *rca)
+				  unsigned int oom_dwords,
+				  unsigned int fire_flags, unsigned int *rca)
 {
 	const struct sgx_kick_env *e = &sc->k;
 
@@ -98,7 +108,7 @@ static inline int sgx_fire_raster(struct sgx_scene_env *sc,
 	sgx_apply_stream(e, ras, ras_dwords);
 
 	*rca = SGX_S_RETURN;
-	return sgx_scene_switch_fire(sc, SGX_S_FIRE_FLAG_RASTER_DEALLOC, 0,
+	return sgx_scene_switch_fire(sc, fire_flags, 0,
 				     cookie, offset,
 				     SGX_S_SCENE_ENGINE_RASTER,
 				     SGX_S_SCENE_FLAG_SETUP |
@@ -129,6 +139,72 @@ static inline int sgx_wait_event(const struct sgx_kick_env *e,
 	st = e->rd(e->priv, SGX_K_EVENT_STATUS);
 	e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR, ev | (st & SGX_F_EV_OOM_MASK));
 	return 0;
+}
+
+/* Wait for an event, but come back early if the DPM says it ran out of
+ * parameter memory.
+ *
+ * Returns 0 when the event arrived, 1 when the out-of-memory bits came up
+ * first, and -EBUSY on a timeout. sgx_wait_event() cannot express the middle
+ * case, so every out-of-memory looked like a tiler that did not finish - and
+ * the fix for the two is not the same one.
+ *
+ * Transcribed from wait_event() in tools/baremetal/sgxtri.c:3846-3938. The OOM
+ * bits are acknowledged here, as they are there, because the recovery has to
+ * see a clear status word before it fires anything. */
+static inline int sgx_wait_event_oom(const struct sgx_kick_env *e,
+				     unsigned int ev, unsigned int timeout_us)
+{
+	unsigned long long start = e->now_us(e->priv);
+
+	for (;;) {
+		unsigned int st = e->rd(e->priv, SGX_K_EVENT_STATUS);
+
+		if ((st & ev) == ev) {
+			e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR,
+			      ev | (st & SGX_F_EV_OOM_MASK));
+			return 0;
+		}
+		if (st & SGX_F_EV_OOM_HARD) {
+			e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR,
+			      st & SGX_F_EV_OOM_MASK);
+			return 1;
+		}
+		/* Acknowledged so it does not stay latched, but not acted on:
+		 * the tiler is still running and still expected to finish. */
+		if (st & SGX_F_EV_DPM_MEM_THRESH)
+			e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR,
+			      SGX_F_EV_DPM_MEM_THRESH);
+		if (e->now_us(e->priv) - start >= timeout_us)
+			return -16;	/* -EBUSY */
+#ifdef __KERNEL__
+		cpu_relax();
+		cond_resched();
+#endif
+	}
+}
+
+/* The same wait with the out-of-memory bits dropped rather than reported.
+ *
+ * Inside a recovery there is no tiler task current, so the DPM can raise them
+ * again with nothing to do about it; sgxtri re-arms a bounded number of times
+ * (wait_event_no_oom(), sgxtri.c:3946-3960) rather than treating them as an
+ * answer. Unbounded, a scene that raises one per pass never leaves the loop. */
+#define SGX_F_NO_OOM_RETRIES	16
+
+static inline int sgx_wait_event_no_oom(const struct sgx_kick_env *e,
+					unsigned int ev,
+					unsigned int timeout_us)
+{
+	unsigned int tries;
+
+	for (tries = 0; tries < SGX_F_NO_OOM_RETRIES; tries++) {
+		int ret = sgx_wait_event_oom(e, ev, timeout_us);
+
+		if (ret <= 0)
+			return ret;
+	}
+	return -16;
 }
 
 #endif

@@ -47,6 +47,7 @@
 #define SGX_S_DPM_CONTEXT	0x063c
 #define SGX_S_DPM_PARTIAL	0x0658
 #define SGX_S_DPM_ZLS_ENABLE	0x065c
+#define SGX_S_DPM_STATUS	0x0720
 #define SGX_S_DPM_FREE		0x0724
 #define SGX_S_DPM_REQUEST	0x0694
 #define SGX_S_DPM_REQUEST2	0x0698
@@ -72,6 +73,7 @@
 #define SGX_S_SCENE_ENGINE_RASTER	1
 
 /* scheduler completion actions, from psb_reg.h */
+#define SGX_S_RASTER_BLOCK	0
 #define SGX_S_RASTER	1
 #define SGX_S_RETURN	2
 #define SGX_S_TA	3
@@ -260,6 +262,40 @@ out:
 fail:
 	e->wr(e->priv, SGX_S_DPM_ZLS_ENABLE, 0);
 	return -22;	/* -EINVAL */
+}
+
+/* Xpsb_oom_abort at 0x3cf0, transcribed from xpsb_oom_abort() in
+ * tools/xpsb-open/xpsb_hw.c:734-758: stop the tiler and choose the recovery
+ * mode. It does not grow the parameter heap - the answer it gives back asks
+ * for a partial render, which rasters what is already binned and then resumes
+ * the tiler into the pages that frees.
+ *
+ * cookie[15] latches the DPM status: bit 4 means a global abort, every macro
+ * tile, and bits 3:0 name the one the DPM picked otherwise. cookie[13] bit 30
+ * is set by the previous resume when almost no headroom came back, and
+ * escalates the next abort to global - which is what stops a scene from
+ * recovering forever without making progress. */
+static inline int sgx_oom_abort(struct sgx_scene_env *s, unsigned int *cookie,
+				unsigned int *bca, unsigned int *rca,
+				unsigned int *oflags)
+{
+	const struct sgx_kick_env *e = &s->k;
+	unsigned int status = e->rd(e->priv, SGX_S_DPM_STATUS);
+
+	cookie[15] = status;
+	if (cookie[13] & 0x40000000u) {
+		if (!(status & 0x10))
+			cookie[15] = 0x10;
+		sgx_wrb(e, SGX_S_DPM_MODE, 4);
+	} else {
+		sgx_wrb(e, SGX_S_DPM_MODE, (status & 0x10) ? 4 : 2);
+	}
+
+	*bca = SGX_S_RASTER_BLOCK;
+	*rca = SGX_S_TA;
+	*oflags = SGX_S_FIRE_FLAG_XHW_OOM;
+	cookie[14] = 1;
+	return 0;
 }
 
 /* The out-of-memory branch of Xpsb_scene_switch_fire at 0x47b8: the tiler

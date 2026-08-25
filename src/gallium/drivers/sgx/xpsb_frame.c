@@ -318,6 +318,32 @@ void xpsb_heap_set_blend(uint32_t *h, int on)
 		h[XPSB_HEAP_ISP] &= ~XPSB_ISP_BLEND;
 }
 
+/* Group 12 is not in the captured block, so switching culling on is a layout
+ * change and not a store: the mask gains its bit, the word goes between group
+ * 11 and group 14, and the descriptor that DMAs the block has to name one more
+ * dword. Off restores the captured fifteen exactly, which is what keeps
+ * test_heap's dword-for-dword diff against the capture green. */
+void xpsb_heap_set_cull(uint32_t *h, uint32_t word, int on)
+{
+	uint32_t tcset;
+	unsigned n;
+
+	tcset = h[XPSB_HEAP_STATE_G14 +
+		  ((h[XPSB_HEAP_STATE] & XPSB_STATE_CULL_BIT) ? 1u : 0u)];
+	if (on) {
+		h[XPSB_HEAP_STATE] |= XPSB_STATE_CULL_BIT;
+		h[XPSB_HEAP_STATE_G12] = word;
+		h[XPSB_HEAP_STATE_G14 + 1] = tcset;
+		n = XPSB_STATE_DWORDS + 1;
+	} else {
+		h[XPSB_HEAP_STATE] &= ~XPSB_STATE_CULL_BIT;
+		h[XPSB_HEAP_STATE_G14] = tcset;
+		h[XPSB_HEAP_STATE_G14 + 1] = 0;
+		n = XPSB_STATE_DWORDS;
+	}
+	h[XPSB_HEAP_STATE_DESC + 1] = XPSB_DMA_CTL(n);
+}
+
 /* DOUTI iterator control words, one per sampled unit, from the two captures
  * that have this plumbing shape: tools/isa-pds/pds_corpus.txt P_mt2 for one
  * unit and P_mt3 for two. Bits 3:0 are the texture coordinate set, and that is
@@ -832,7 +858,21 @@ unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 		uint32_t *w = u + slots[k].off / 4;
 		uint64_t i0 = slots[k].insn[0];
 
-		if (slots[k].off == 0x0040) i0 |= clear & 0x1fffffu;
+		/* The clear colour is an immediate inside this instruction, so
+		 * how wide the field is bounds what a clear can express. The
+		 * captured default is 0x1a1a26, whose top byte is 0x1a - small
+		 * enough that a 21-bit field carried it, which is why the
+		 * truncation went unnoticed: any clear whose top channel goes
+		 * over 0x1f came out quantised to five bits.
+		 * XPSB_CLEAR_MASK re-runs that on hardware. */
+		if (slots[k].off == 0x0040) {
+			uint32_t mask = 0x1fffffu;
+			const char *e = getenv("XPSB_CLEAR_MASK");
+
+			if (e && *e)
+				mask = (uint32_t)strtoul(e, NULL, 0);
+			i0 |= clear & mask;
+		}
 		w[0] = (uint32_t)i0;
 		w[1] = (uint32_t)(i0 >> 32);
 		for (j = 1; j < 4; j++) {

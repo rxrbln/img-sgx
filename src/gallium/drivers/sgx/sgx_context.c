@@ -197,6 +197,21 @@ static uint64_t sgx_dpm_param_bytes(const struct sgx_context *ctx)
 		if (wpages && cap > wpages)
 			cap = wpages;
 	}
+	if (cap < SGX_DPM_MIN_CAP_PAGES) {
+		uint32_t want = SGX_DPM_MIN_CAP_PAGES;
+
+		if (want > room)
+			want = room;
+		{
+			uint32_t wp = (uint32_t)(sgx_window_bytes(
+				(uint32_t)sgx_ctx_window[SGX_CTX_BO_PARAM]) >> 12);
+
+			if (wp && want > wp)
+				want = wp;
+		}
+		if (cap < want)
+			cap = want;
+	}
 	if (cap < est)
 		cap = est;
 	return (uint64_t)cap << 12;
@@ -606,6 +621,18 @@ static int ctx_emit_state(struct sgx_context *ctx)
 	heap[XPSB_HEAP_ISP] = ctx->nrange ? ctx->range[0].isp :
 			      (ctx->isp_word0 |
 			       (ctx->blend_on ? XPSB_ISP_BLEND : 0u));
+	/* The cull and shade-model word was being computed and then dropped,
+	 * so the frame rasterised with whatever the captured block held -
+	 * which carries no cull group at all, meaning no culling whatever the
+	 * caller asked for. */
+	if ((XPSB_HEAP_STATE_G14 + 2) * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
+		return -ENOSPC;
+	/* Off by default: growing the state block stops the frame rendering
+	 * altogether, so the group's position in the block is not yet right.
+	 * SGX_CULL=1 turns it on to work on that without losing the driver. */
+	if (getenv("SGX_CULL"))
+		xpsb_heap_set_cull(heap, ctx->raster_word,
+				   ctx->raster_word != 0);
 	return 0;
 }
 
@@ -1090,6 +1117,25 @@ unsigned sgx_context_ranges(const struct sgx_context *ctx)
 unsigned sgx_context_dropped(const struct sgx_context *ctx)
 {
 	return ctx ? ctx->range_dropped : 0;
+}
+
+/* What the frame is actually going to draw: one line per primitive block, so
+ * a record that covers one triangle where it should cover a strip is visible
+ * rather than inferred. */
+void sgx_context_dump_ranges(const struct sgx_context *ctx)
+{
+	unsigned k, tot = 0;
+
+	if (!ctx || !getenv("SGX_DEBUG"))
+		return;
+	for (k = 0; k < ctx->nrange; k++)
+		tot += ctx->range[k].count;
+	fprintf(stderr, "sgx: %u record(s), %u vertices total\n",
+		ctx->nrange, tot);
+	for (k = 0; k < ctx->nrange && k < 8; k++)
+		fprintf(stderr, "sgx:   record %u: first %u count %u isp %08x\n",
+			k, ctx->range[k].first, ctx->range[k].count,
+			ctx->range[k].isp);
 }
 
 /* Where the fragment program's constants sit in the heap before the secondary

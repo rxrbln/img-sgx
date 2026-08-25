@@ -66,6 +66,12 @@ struct sgx_framebuffer {
  * event to explain it. The DPM packs page indices in 16 bits, which is what
  * bounds the cap. */
 #define SGX_DPM_CAP_MULTIPLIER		4u
+/* Every context maps at least this much parameter heap, whatever its render
+ * target needs. The DPM's heap load is a handshake the hardware takes once per
+ * boot, so the first client to submit fixes the budget for every client after
+ * it - and a heap sized from a 128x128 target then starved a 640x480 one.
+ * Sizing them all alike is what makes that single load serve everybody. */
+#define SGX_DPM_MIN_CAP_PAGES		0x4000u	/* 64 MiB */
 #define SGX_DPM_MAX_PAGE_INDEX		0x10000u
 
 /* Room for all four streams at the offsets the captured frame used. */
@@ -349,6 +355,7 @@ unsigned sgx_context_ranges(const struct sgx_context *ctx);
 /* Draws that found no free record. A draw whose state matches the open record
  * joins it, so this counts only genuinely distinct ones past the limit. */
 unsigned sgx_context_dropped(const struct sgx_context *ctx);
+void sgx_context_dump_ranges(const struct sgx_context *ctx);
 
 /* Whether the uniforms bound now differ from what the open draw record was
  * opened with, so that the caller can start a new one. */

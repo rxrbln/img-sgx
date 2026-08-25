@@ -719,6 +719,42 @@ emitting nothing at all when nothing did. That is why offsets shift — and it
 means the hardware *retains* MTE state between blocks, so an open driver may
 always emit the full set rather than track deltas.
 
+#### The captured state block has no cull group
+
+Worked out from the captured heap in `tools/xpsb-open/xpsb_heap.c:167-172`
+while trying to make `glEnable(GL_CULL_FACE)` reach the hardware. The block
+that `xpsb_frame.c` builds starts at heap dword `0x1147`:
+
+| dword | value | group |
+| --- | --- | --- |
+| `0x1147` | `0x00004f41` | the mask itself |
+| `0x1148` | `0x01d00000` | 0 — ISP word 0 |
+| `0x1149`–`0x114b` | | 6 — shader uniform + pixel-shader descriptor |
+| `0x114c`–`0x1151` | `42800000 42800000 42800000 c2800000 3f000000 3f000000` | 8 — viewport, six floats, here for 128×128 |
+| `0x1152` | 0 | 9 — always 0 |
+| `0x1153` | `0x0b001800` | 10 |
+| `0x1154` | `0x358637bd` | 11 |
+| `0x1155` | `0x00000005` | 14 — texture coordinate sets |
+
+`0x4f41` is `0100 1111 0100 0001`: groups 0, 6, 8, 9, 10, 11 and 14. **Group 12,
+the cull word, is not in it** — the dword that follows group 11 is group 14,
+the texture-coordinate-set word, whose `5` is `0b101`: one two-component set,
+exactly what this frame's vertex record carries. (`5` is not expressible as a cull word
+anyway: the atom builds `v ∈ {0,1,2}` and then ORs `0x60000` for `GL_FLAT` and
+`0x10000`, never bit 2.)
+
+So making the driver honour `glCullFace` is not a store into an existing dword.
+It needs group 12's bit set in the mask at `0x1147` and its dword inserted
+between group 11 and group 14, moving the coordinate-set word up by one, and
+the descriptor that DMAs the block (`xpsb_heap.c:232`, `{ 0x01158,
+HEAPA(0x0451c), 15, 0 }`) grown from fifteen dwords to sixteen. Everything
+downstream that indexes the block by a literal dword has to move with it.
+
+This also means the frame currently rasterises **with no culling at all**,
+whatever the caller asked for, and that a client which enables culling submits
+roughly twice the geometry the tiler needs — which is parameter memory it did
+not have to spend.
+
 **29 features produce no mask change at all** — they are handled in the shader, on
 the CPU, or ignored: alpha-to-coverage, `GL_MULTISAMPLE`, anisotropic filtering, LOD
 bias, `glClipPlane`, `glDrawBuffer(GL_FRONT)`, lighting, line/point smoothing, line

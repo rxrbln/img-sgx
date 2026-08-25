@@ -67,12 +67,30 @@ static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
 			       unsigned int timeout_us)
 {
 	unsigned long long start = e->now_us(e->priv);
+	unsigned int spins = 0;
 
 	for (;;) {
 		if ((e->rd(e->priv, off) & mask) == val)
 			return 0;
 		if (e->now_us(e->priv) - start >= timeout_us)
 			return -16;	/* -EBUSY */
+		/* Poulsbo is a single core and the long waits here are entered
+		 * under the device-wide fire lock with a two-second budget.
+		 * Spinning one out uninterrupted starves everything else on
+		 * the machine, which presents as a locked-up system rather
+		 * than a frame that failed.
+		 *
+		 * The yield is held back until the wait is clearly a long one.
+		 * Several of these polls are handshakes that answer within
+		 * microseconds, and sleeping through one loses it: rescheduling
+		 * on every pass made the DPM's heap load fail outright. */
+#ifdef __KERNEL__
+		cpu_relax();
+		if (++spins >= 4096u) {
+			spins = 0;
+			cond_resched();
+		}
+#endif
 	}
 }
 

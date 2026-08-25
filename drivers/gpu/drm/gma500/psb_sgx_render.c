@@ -67,6 +67,12 @@
 #define SGX_PDS_EXEC_VA		0x20000000u
 #define SGX_SCENE_VA		0x40800000ull
 #define SGX_DPM_PT_VA		0x41000000ull
+/* The out-of-memory resume programs a page table of its own, separate from
+ * both the scene and the DPM's. sgxtri puts it at the same address
+ * (GPU_OOM_PT, sgxtri.c:2690) and gives it one page; the DPM writes 17
+ * eight-byte region records into it. */
+#define SGX_OOM_PT_VA		0x40700000ull
+#define SGX_OOM_PT_BYTES	0x88u
 
 /* The DPM's page table is indexed by the heap page's index inside its 256 MiB
  * region, so it has to reach the last page the heap occupies - and not extend
@@ -104,6 +110,10 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
  * from the DPM's side there was room. Same constants as
  * gallium/sgx_context.h. */
 #define SGX_DPM_RESERVE_PAGES	0x600u
+/* Userspace maps this many times what the DPM is told, so the tiler has room
+ * to overrun; the same ratio bounds what the DPM may be given here. Kept in
+ * step with gallium/sgx_context.h. */
+#define SGX_DPM_CAP_MULTIPLIER	4u
 #define SGX_DPM_MIN_WORK_PAGES	0x41u
 #define SGX_DPM_BYTES_PER_MTILE	4096u
 #define SGX_DPM_BYTES_PER_PRIM	256u
@@ -152,6 +162,15 @@ static const struct {
 	/* Moved up to make room below it. Nothing programs this window's start
 	 * into a base register - the parameter heap's address is handed to the
 	 * DPM explicitly - so it is free to sit anywhere the page tables cover. */
+	/* The size is not a round number and must not be trimmed to one. The
+	 * DPM indexes the heap by page index inside the 256 MiB region and
+	 * wraps at 0xffff, reaching that page whether the heap owns it or not.
+	 * A base of 0x31000000 puts the first page at index 0x1000, so the
+	 * window has to run all the way to 0x40000000 for index 0xffff to have
+	 * RAM behind it. At 0x0ee00000 it stopped at index 0xfdff and every
+	 * frame that reached the wrap faulted at 0x3ffff000 with no
+	 * out-of-memory event, because from the DPM's side there was room.
+	 * 0x40000000 is where the scene window starts, so nothing is lost. */
 	[SGX_VM_PARAM]    = { 0x31000000ull, 0x0ee00000ull, "parameter heap" },
 	[SGX_VM_PDS]      = { 0x20010000ull, 0x00ff0000ull, "heap, USSE, PDS" },
 	[SGX_VM_SURFACE]  = { 0x80000000ull, 0x08000000ull, "render targets" },
@@ -184,10 +203,6 @@ struct sgx_file {
 	struct rb_root vm[ARRAY_SIZE(sgx_windows)];
 	struct sgx_mmu mmu;
 
-	/* The DPM's view of the parameter heap. Loaded once per file, because
-	 * loading it is a handshake with the hardware and the heap does not
-	 * move between frames. */
-	u32 dpm_cookie[16];
 	/* The scene cookie persists across frames. The fire path writes back
 	 * into dwords 13 to 15 - the allocation context and whether headroom
 	 * came back - and rebuilding it every submit threw that away, so the
@@ -197,7 +212,6 @@ struct sgx_file {
 	u32 scene_w, scene_h;
 	u32 scene_need, clear_start, clear_pages;
 	void *scene_cpu;	/* the scene, mapped, so it can be cleared */
-	bool dpm_loaded;
 
 	/* The scene and the DPM's page table are the driver's, not the
 	 * caller's. The cookie that describes the scene is built here from the
@@ -208,6 +222,15 @@ struct sgx_file {
 	u64 scene_va, scene_size;
 	struct drm_gem_object *dpm_pt_obj;
 	u64 dpm_pt_va, dpm_pt_size;
+
+	/* The private table the out-of-memory resume swaps the DPM onto, and
+	 * its mapping. Both were left unset, so the resume programmed a page
+	 * table at address zero - which is the fault the recovery used to end
+	 * in (sgxtri.c:3980-3985 records the same bug on the bare-metal
+	 * side). */
+	struct drm_gem_object *oom_pt_obj;
+	u64 oom_pt_va;
+	void *oom_pt_cpu;
 
 	struct sgx_use_regs use;
 };
@@ -220,6 +243,20 @@ static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 
 static bool sgx_recover = true;
 module_param_named(sgx_recover, sgx_recover, bool, 0644);
+
+/* How many out-of-memory recoveries one frame may take. sgxtri's oom_max()
+ * defaults to the same 64: a scene that has not fitted after that many partial
+ * renders is not going to. */
+static unsigned int sgx_max_oom = 64;
+module_param_named(sgx_max_oom, sgx_max_oom, uint, 0644);
+MODULE_PARM_DESC(sgx_max_oom,
+		 "out-of-memory recoveries allowed within one frame");
+
+/* How many consecutive frames may fail before the core is left alone. */
+static unsigned int sgx_max_stalls = 8;
+module_param_named(sgx_max_stalls, sgx_max_stalls, uint, 0644);
+MODULE_PARM_DESC(sgx_max_stalls,
+		 "consecutive failed frames after which submits are refused");
 MODULE_PARM_DESC(recover, "reset the core after a frame that did not finish");
 
 static bool sgx_reset = true;
@@ -756,6 +793,17 @@ static void sgx_scene_unmap(struct sgx_file *sf)
 	sf->scene_cpu = NULL;
 }
 
+static void sgx_oom_pt_unmap(struct sgx_file *sf)
+{
+	struct iosys_map map;
+
+	if (!sf->oom_pt_cpu || !sf->oom_pt_obj)
+		return;
+	iosys_map_set_vaddr(&map, sf->oom_pt_cpu);
+	drm_gem_shmem_vunmap_locked(to_drm_gem_shmem_obj(sf->oom_pt_obj), &map);
+	sf->oom_pt_cpu = NULL;
+}
+
 static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
 			    u32 scene_size, u64 param_va, u32 dpm_pages)
 {
@@ -786,6 +834,31 @@ static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
 		sf->dpm_pt_size = pt_size;
 	}
 	return ret;
+}
+
+/* The recovery's private page table, allocated the first time a recovery needs
+ * one rather than with the scene. Every frame paid for it otherwise, and doing
+ * it on the ordinary path is what stopped the DPM taking the heap at all. */
+static int sgx_oom_pt_ensure(struct drm_device *dev, struct sgx_file *sf)
+{
+	struct iosys_map map;
+	int ret;
+
+	if (sf->oom_pt_cpu)
+		return 0;
+	ret = sgx_own_object(dev, sf, SGX_OOM_PT_VA, PAGE_SIZE,
+			     &sf->oom_pt_obj, &sf->oom_pt_va);
+	if (ret)
+		return ret;
+	ret = drm_gem_shmem_vmap_locked(to_drm_gem_shmem_obj(sf->oom_pt_obj),
+					&map);
+	if (ret) {
+		drm_err(dev, "cannot map the recovery page table: %d\n", ret);
+		return ret;
+	}
+	sf->oom_pt_cpu = map.vaddr;
+	memset(sf->oom_pt_cpu, 0, SGX_OOM_PT_BYTES);
+	return 0;
 }
 
 static int sgx_open(struct drm_device *dev, struct drm_file *file)
@@ -840,7 +913,9 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 		}
 	}
 	sgx_scene_unmap(sf);
+	sgx_oom_pt_unmap(sf);
 	sgx_drop_object(sf, &sf->scene_obj, sf->scene_va, sf->scene_size);
+	sgx_drop_object(sf, &sf->oom_pt_obj, sf->oom_pt_va, PAGE_SIZE);
 	sgx_drop_object(sf, &sf->dpm_pt_obj, sf->dpm_pt_va, sf->dpm_pt_size);
 	sgx_mmu_fini(&sf->mmu);
 	mutex_destroy(&sf->vm_lock);
@@ -989,6 +1064,115 @@ static u64 sgx_window_va(struct sgx_file *sf, unsigned int window, u64 *size)
 
 #define SGX_FIRE_TIMEOUT_US	2000000u	/* as sgxtri waits: 2 s */
 
+/* One out-of-memory recovery: a partial render, then the tiler resumed.
+ *
+ * Transcribed from frame_oom_cycle() in tools/baremetal/sgxtri.c:4522-4609,
+ * which is what recovers every scene the bare-metal side renders. The phases,
+ * in the order the hardware needs them:
+ *
+ *   1  stop the tiler and pick the mode        sgx_oom_abort()
+ *   2  wait for it to acknowledge              TA_TERMINATE
+ *   3  raster what is already binned           answers RASTER
+ *   4  drain the DPM across a context swap     answers TA
+ *   5  resume the tiler                        sgx_oom_partial(), via XHW_OOM
+ *
+ * A first out-of-memory takes both raster passes; a later one only the second,
+ * because cookie[13] bit 31 is already set by then. The flags carry
+ * XHW_OOM from here to the end of the frame, which is what routes the closing
+ * fire into the resume rather than into an ordinary bind.
+ *
+ * SGX_TA_ZLS_BASE is programmed first. The resume enables the DPM's Z
+ * load/store, but the only place that register is written is the clean-bind
+ * branch, which every recovery fire skips - so it would otherwise carry
+ * whatever the last clean bind left. sgxtri:4529-4540 does the same and
+ * records that on hardware it made no measurable difference; it is transcribed
+ * because leaving it out is a divergence, not because it is known to matter.
+ */
+static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
+			 struct sgx_file *sf, const u32 *ras, u32 ras_dwords,
+			 const u32 *oom, u32 oom_dwords, u32 heap_va,
+			 u32 *fire_flags, unsigned int n)
+{
+	u32 *cookie = sf->scene_cookie;
+	u32 bca = 0, rca = 0, oflags = 0;
+	unsigned int pass;
+	int ret;
+
+	ret = sgx_oom_pt_ensure(dev, sf);
+	if (ret)
+		return ret;
+	/* Per file, so it follows the address space rather than probe. */
+	sgx->scene.oom_page_table = (u32)sf->oom_pt_va;
+	sgx->scene.regions = sf->oom_pt_cpu;
+
+	writel(heap_va + cookie[9], sgx->regs + SGX_S_TA_ZLS_BASE);
+
+	sgx_oom_abort(&sgx->scene, cookie, &bca, &rca, &oflags);
+	*fire_flags |= oflags;
+	if (bca != SGX_S_RASTER_BLOCK || rca != SGX_S_TA) {
+		drm_err(dev, "the abort asked for %u/%u, not a partial render\n",
+			bca, rca);
+		return -EIO;
+	}
+
+	if (sgx_wait_event_no_oom(&sgx->scene.k, SGX_F_EV_TA_TERMINATE,
+				  SGX_FIRE_TIMEOUT_US)) {
+		drm_err(dev, "the tiler never acknowledged the abort\n");
+		return -EBUSY;
+	}
+
+	for (pass = 0; pass < 2; pass++) {
+		ret = sgx_fire_raster(&sgx->scene, ras, ras_dwords, cookie,
+				      heap_va, oom, oom_dwords, *fire_flags,
+				      &rca);
+		if (ret)
+			return ret;
+		if (sgx_wait_event_no_oom(&sgx->scene.k, SGX_F_EV_END_RENDER,
+					  SGX_FIRE_TIMEOUT_US)) {
+			drm_err(dev, "the partial render did not finish\n");
+			return -EBUSY;
+		}
+		/* A pass that answered RASTER freed nothing, so there is no
+		 * handback to wait for; anything else has to drain before the
+		 * tiler is let go, or it bins into pages still being
+		 * reclaimed. */
+		if (rca != SGX_S_RASTER &&
+		    sgx_wait_event_no_oom(&sgx->scene.k,
+					  SGX_F_EV_DPM_3D_MEM_FREE,
+					  SGX_FIRE_TIMEOUT_US)) {
+			drm_err(dev, "the partial render never freed its pages\n");
+			return -EBUSY;
+		}
+		if (rca == SGX_S_TA)
+			break;
+		if (rca != SGX_S_RASTER) {
+			drm_err(dev, "the partial render answered %u\n", rca);
+			return -EIO;
+		}
+	}
+	if (rca != SGX_S_TA) {
+		drm_err(dev, "the partial render never handed the tiler back\n");
+		return -EIO;
+	}
+
+	/* The resume, reached because fire_flags still carries XHW_OOM. There
+	 * is no TA kick on this path - the tiler is let go by the closing
+	 * DPM_MODE write inside sgx_oom_partial(). */
+	ret = sgx_scene_switch_fire(&sgx->scene, *fire_flags, 0, cookie,
+				    heap_va, SGX_S_SCENE_ENGINE_TA,
+				    SGX_S_SCENE_FLAG_SETUP |
+				    SGX_S_SCENE_FLAG_SETUP_ONLY |
+				    SGX_S_SCENE_FLAG_DIRTY |
+				    SGX_S_SCENE_FLAG_COMPLETE, NULL, 0, &rca);
+	if (ret)
+		return ret;
+	if (sgx_dpm_watch)
+		drm_info(dev, "recovery %u: %s\n", n,
+			 (cookie[13] & 0x40000000u) ?
+			 "came back with under 32 pages" : "headroom recovered");
+	return 0;
+}
+
 /* Hand back a fence for the frame just fired. It is created signalled: the
  * fire above was synchronous, so by here the work is done. */
 static int sgx_submit_fence(struct sgx_device *sgx, struct drm_sgx_submit *args)
@@ -1031,6 +1215,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	u32 *cookie;
 	u32 scene_size;
 	u32 *ta = NULL, *ras = NULL, *oom = NULL;
+	u32 fire_flags = SGX_S_FIRE_FLAG_RASTER_DEALLOC;
+	unsigned int noom = 0;
 	u32 rca = 0;
 	u64 heap_va;
 	int ret;
@@ -1168,6 +1354,11 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		ret = -ENODEV;
 		goto out;
 	}
+	if (sgx->submits_off) {
+		mutex_unlock(&sgx->fire_lock);
+		ret = -EIO;
+		goto out;
+	}
 	/* Set before anything is programmed, not after it has worked: a submit
 	 * that fails is exactly the one that leaves the core needing a restart,
 	 * and marking it only on success meant the next client inherited the
@@ -1245,10 +1436,11 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	/* and this file's USE base registers, for the same reason */
 	sgx_use_arm(&sgx->scene.k, &sf->use);
 
+
 	/* The DPM has to know where the parameter heap is before a scene can
 	 * be tiled into it. Once per file: the load is a handshake, and the
 	 * heap does not move between frames. */
-	if (!sf->dpm_loaded) {
+	if (!sgx->dpm_loaded) {
 		u64 param_sz = 0;
 		u64 param_va = sgx_window_va(sf, SGX_VM_PARAM, &param_sz);
 		u64 pt_va = sf->dpm_pt_va;
@@ -1260,7 +1452,25 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		}
 		{
 			u32 have = (u32)(param_sz >> 12);
+			/* Sized for the whole mapped heap, not for this
+			 * frame. The load happens once per boot - the
+			 * hardware refuses a second INIT handshake - so
+			 * whatever it is told has to serve every client that
+			 * follows, including ones with much larger render
+			 * targets. Sizing it from the first frame's cookie
+			 * meant a 128x128 test set the budget and the next
+			 * client ran the tiler off the end of it. */
 			u32 dp = sgx_dpm_pages(cookie[1], have);
+
+			/* A quarter of the mapped heap, which is exactly the
+			 * ratio the heap is allocated at: userspace maps four
+			 * times what the DPM is told so the tiler has room to
+			 * overrun into. Telling it the whole heap removed that
+			 * headroom and the tiler faulted off the end; telling
+			 * it the first frame's estimate let a 128x128 client
+			 * set the budget for every client after it. */
+			if (dp < have / SGX_DPM_CAP_MULTIPLIER)
+				dp = have / SGX_DPM_CAP_MULTIPLIER;
 
 			/* Refuse rather than trim. Handing the DPM fewer pages
 			 * than the scene needs does not make it bin less: the
@@ -1276,7 +1486,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				ret = -ENOSPC;
 				goto unlock;
 			}
-			ret = sgx_ta_mem_info(dp, sf->dpm_cookie, &sz);
+			ret = sgx_ta_mem_info(dp, sgx->dpm_cookie, &sz);
 			if (ret)
 				goto unlock;
 			drm_dbg(dev,
@@ -1285,21 +1495,22 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				 sf->dpm_pt_size);
 			drm_dbg(dev,
 				"DPM cookie: pages %u avail %u tail %u, mtiles %u\n",
-				 sf->dpm_cookie[2], sf->dpm_cookie[3],
-				 sf->dpm_cookie[6], cookie[1]);
+				 sgx->dpm_cookie[2], sgx->dpm_cookie[3],
+				 sgx->dpm_cookie[6], cookie[1]);
 		}
 		ret = sgx_ta_mem_load(&sgx->scene.k, (u32)pt_va, (u32)param_va,
 				      SGX_H_MEM_FLAG_TA |
 				      SGX_H_MEM_FLAG_RASTER |
 				      SGX_H_MEM_FLAG_HOSTA |
 				      SGX_H_MEM_FLAG_HOSTD |
-				      SGX_H_MEM_FLAG_INIT, sf->dpm_cookie);
+				      SGX_H_MEM_FLAG_INIT, sgx->dpm_cookie);
 		if (ret) {
 			drm_err(dev, "the DPM did not take the heap\n");
 			sgx_stall_recover(sgx, sf, "a heap the DPM refused");
 			goto unlock;
 		}
-		sf->dpm_loaded = true;
+		sgx->dpm_loaded = true;
+		sgx->dpm_pages = sgx->dpm_cookie[2];
 		/* What the DPM ended up with, to hold against sgxtri's. */
 		drm_dbg(dev,
 			"DPM regs: base 0x%08x span 0x%08x tail 0x%08x global 0x%08x\n",
@@ -1339,11 +1550,44 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	wmb();
 	sgx_fault_clear(sgx);
 	ret = sgx_fire_ta(&sgx->scene, ta, args->ta_stream_count, cookie,
-			  (u32)heap_va, oom, args->oom_stream_count, &rca);
+			  (u32)heap_va, oom, args->oom_stream_count,
+			  fire_flags, &rca);
 	if (ret)
 		goto unlock;
-	ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_TA_FINISHED,
-			     SGX_FIRE_TIMEOUT_US);
+	/* A scene bigger than the parameter heap is not an error: the tiler
+	 * says so, the scene is rendered as far as it got, the pages that
+	 * frees are handed back and the tiler carries on into them. Without
+	 * this loop that report was indistinguishable from a tiler that hung,
+	 * and the frame was thrown away. */
+	for (;;) {
+		ret = sgx_wait_event_oom(&sgx->scene.k, SGX_F_EV_TA_FINISHED,
+					 SGX_FIRE_TIMEOUT_US);
+		if (ret <= 0)
+			break;
+		if (!args->raster_stream_count || !args->oom_stream_count) {
+			drm_err(dev,
+				"out of parameter memory with no way to recover: %u raster, %u out-of-memory dword(s)\n",
+				args->raster_stream_count,
+				args->oom_stream_count);
+			ret = -ENOSPC;
+			break;
+		}
+		if (++noom > sgx_max_oom) {
+			drm_err(dev,
+				"the scene did not fit after %u recoveries\n",
+				noom - 1);
+			ret = -ENOSPC;
+			break;
+		}
+		ret = sgx_oom_cycle(dev, sgx, sf, ras,
+				    args->raster_stream_count, oom,
+				    args->oom_stream_count, (u32)heap_va,
+				    &fire_flags, noom);
+		if (ret)
+			break;
+	}
+	if (noom && !ret)
+		sgx->recoveries += noom;
 	/* After the tiler, not before it. Reading these at the top of a submit
 	 * shows the same values whether or not the frame before consumed
 	 * anything and gave it back, which is the flaw in the first pass of
@@ -1402,7 +1646,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		ret = sgx_fire_raster(&sgx->scene, ras,
 				      args->raster_stream_count, cookie,
 				      (u32)heap_va, oom,
-				      args->oom_stream_count, &rca);
+				      args->oom_stream_count, fire_flags,
+				      &rca);
 		if (ret)
 			goto unlock;
 		ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
@@ -1466,6 +1711,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		}
 	}
 
+	sgx->stalls = 0;
 
 unlock:
 	mutex_unlock(&sgx->fire_lock);
@@ -1772,6 +2018,15 @@ static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 
 	if (!sgx_recover)
 		return;
+	if (sgx->submits_off)
+		return;
+	if (++sgx->stalls > sgx_max_stalls) {
+		sgx->submits_off = true;
+		drm_err(sgx->ddev,
+			"%u frames in a row did not finish; refusing further submits until every client has gone\n",
+			sgx->stalls - 1);
+		return;
+	}
 	drm_warn(sgx->ddev, "recovering the core after %s\n", what);
 	sgx_spank(sgx);
 	sgx_kick_env_init(&e, sgx, 0);
@@ -1782,8 +2037,14 @@ static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 	sgx->alloc_mode0 = sgx->scene.alloc_mode;
 	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
 	sgx_dpm_reset(sgx);
-	if (sf)
-		sf->dpm_loaded = false;
+	if (sf) {
+		sgx->dpm_loaded = false;
+		/* The recovery's own state, which the register reset does not
+		 * reach: left set, the next frame's raster fire takes the
+		 * partial-render branch instead of the plain one. */
+		sf->scene_cookie[13] = 0;
+		sf->scene_cookie[14] = 0;
+	}
 	sgx->dpm_dirty = false;
 }
 
@@ -1805,6 +2066,8 @@ static void sgx_core_restart(struct sgx_device *sgx)
 	sgx->use_ctrl = sgx_hw_init(&e, sgx->vopt);
 	sgx->alloc_mode0 = sgx->scene.alloc_mode;
 	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
+	sgx->stalls = 0;
+	sgx->submits_off = false;
 }
 
 /* Bring the 3D core up. Called from psb_driver_load() once gma500 has mapped
@@ -1817,6 +2080,12 @@ int psb_sgx_init(struct drm_device *dev)
 	int ret;
 
 	sgx->ddev = dev;
+	/* Without this the reset below, and the one when the last client
+	 * closes, are both skipped - sgx_core_restart() guards on it. The DPM
+	 * then keeps the heap it was handed across a module reload, refuses
+	 * the next one with "the DPM did not take the heap", and every frame
+	 * after that renders nothing. Only a power cycle cleared it. */
+	sgx->pdev = dev_is_pci(dev->dev) ? to_pci_dev(dev->dev) : NULL;
 
 	ret = drmm_mutex_init(sgx->ddev, &sgx->fire_lock);
 	if (ret)
@@ -1831,6 +2100,11 @@ int psb_sgx_init(struct drm_device *dev)
 	{
 		struct sgx_kick_env e;
 
+		/* What sgx_reset has always promised and never did: the DPM's
+		 * heap load is a handshake with no teardown, so a core that
+		 * comes up still holding the last load refuses the next one. */
+		if (sgx->pdev)
+			sgx_hw_reset(sgx->pdev);
 		sgx_kick_env_init(&e, sgx, 0);
 		sgx_cold_init(sgx);
 		sgx_mmu_enable_requestors(sgx);

@@ -177,7 +177,7 @@ static void sgx_vbuf_destroy(struct vbuf_render *r)
  * ones with no source are left out, so the record's defaults stand. */
 static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 {
-	struct sgx_vertex_element ve[3];
+	struct sgx_vertex_element ve[6];
 	struct sgx_vertex_buffer vb;
 	unsigned n = 0;
 
@@ -187,12 +187,15 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 
 		fprintf(stderr, "sgx: verts %u x %u bytes:", count,
 			v->vertex_size);
-		for (k = 0; k < count && k < 3; k++)
-			fprintf(stderr, "  (%.1f %.1f %.1f %.1f)",
-				f[k * v->vertex_size / 4 + 0],
-				f[k * v->vertex_size / 4 + 1],
-				f[k * v->vertex_size / 4 + 2],
-				f[k * v->vertex_size / 4 + 3]);
+		for (k = 0; k < count && k < 3; k++) {
+			const float *p = f + k * v->vertex_size / 4;
+
+			fprintf(stderr, "  pos(%.2f %.2f %.5f %.5f)",
+				p[0], p[1], p[2], p[3]);
+			if (v->have_color)
+				fprintf(stderr, " col(%.3f %.3f %.3f %.3f)",
+					p[4], p[5], p[6], p[7]);
+		}
 		fputc('\n', stderr);
 	}
 	vb.data = data;
@@ -200,11 +203,34 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 	vb.stride = v->vertex_size;
 	vb.size = (uint64_t)v->vertex_size * count;
 
-	ve[n].src_offset = 0;  ve[n].vb_index = 0; ve[n].ncomp = 4;
+	/* Three components, not four. The draw module has already done the
+	 * perspective divide, so what it leaves in the fourth is 1/w - and the
+	 * hardware record wants 1.0 there, which is what sgxtri's own gears
+	 * write (tools/baremetal/gears.c:96,161) after dividing on the CPU the
+	 * same way. Copying 1/w in made the part divide a second time: at w
+	 * near 1 nothing showed, but under a perspective projection it
+	 * collapsed every triangle to a sliver, which is why the gears came
+	 * out as scattered pixels tracing their own silhouette.
+	 * ctx_upload_vertices() defaults the slot to 1.0f, so leaving it out
+	 * is what puts the right value there. */
+	ve[n].src_offset = 0;  ve[n].vb_index = 0; ve[n].ncomp = 3;
 	ve[n].stride = v->vertex_size; ve[n].slot = 0; n++;
 	if (v->have_color) {
-		ve[n].src_offset = 16; ve[n].vb_index = 0; ve[n].ncomp = 4;
-		ve[n].stride = v->vertex_size; ve[n].slot = 4; n++;
+		/* Blue first. The frame's iterator packs the record's colour
+		 * floats into one 8888 dword and the first of them becomes the
+		 * low byte, which an A8R8G8B8 target reads as blue - so handing
+		 * it R,G,B,A put every gear's red into the blue channel.
+		 * Measured: 0.758 arrived as 0xc1 in byte 0, the right value in
+		 * the wrong place. Four single-component elements rather than
+		 * one of four, because the order is what is being changed. */
+		static const unsigned char src[4] = { 24, 20, 16, 28 };
+		unsigned c;
+
+		for (c = 0; c < 4; c++) {
+			ve[n].src_offset = src[c]; ve[n].vb_index = 0;
+			ve[n].ncomp = 1; ve[n].stride = v->vertex_size;
+			ve[n].slot = 4 + c; n++;
+		}
 	}
 	if (v->have_tex) {
 		/* Two components, not three: the record's third coordinate
@@ -229,9 +255,9 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 	}
 }
 
-/* The frame draws one triangle list, so a strip or a fan is expanded here.
- * Points and lines have no path on this part yet and are dropped rather than
- * drawn as something else. */
+/* The frame draws one triangle list, so a strip, a fan or a quad is expanded
+ * here. Points and lines have no path on this part yet and are dropped rather
+ * than drawn as something else. */
 static unsigned sgx_vbuf_tris(struct sgx_vbuf *v, unsigned nr, unsigned *out)
 {
 	unsigned i, n = 0;
@@ -252,11 +278,29 @@ static unsigned sgx_vbuf_tris(struct sgx_vbuf *v, unsigned nr, unsigned *out)
 		}
 		break;
 	case MESA_PRIM_TRIANGLE_FAN:
+	case MESA_PRIM_POLYGON:
 		for (i = 1; i + 1 < nr; i++) {
 			out[n++] = 0; out[n++] = i; out[n++] = i + 1;
 		}
 		break;
+	/* Quads reach here whole: the draw module hands the backend the
+	 * caller's own mode when no pipeline stage runs, and dropping them
+	 * lost every gear tooth in glxgears. */
+	case MESA_PRIM_QUADS:
+		for (i = 0; i + 3 < nr; i += 4) {
+			out[n++] = i;     out[n++] = i + 1; out[n++] = i + 2;
+			out[n++] = i;     out[n++] = i + 2; out[n++] = i + 3;
+		}
+		break;
+	case MESA_PRIM_QUAD_STRIP:
+		for (i = 0; i + 3 < nr; i += 2) {
+			out[n++] = i;     out[n++] = i + 1; out[n++] = i + 3;
+			out[n++] = i;     out[n++] = i + 3; out[n++] = i + 2;
+		}
+		break;
 	default:
+		sgx_dbg("draw: primitive %u has no path and was dropped\n",
+			v->prim);
 		break;
 	}
 	return n;

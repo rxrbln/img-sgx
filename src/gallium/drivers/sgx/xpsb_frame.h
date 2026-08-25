@@ -94,6 +94,18 @@
 #define XPSB_HEAP_ISP     0x1148
 #define XPSB_ISP_BLEND    (1u << 25)
 
+/* The per-draw state block: a presence mask followed by the groups it names,
+ * in bit order. The capture carries 0, 6, 8, 9, 10, 11 and 14 - fifteen dwords
+ * and no cull group - so culling grows the block by one and moves the
+ * coordinate-set word up. See GL-IMPLEMENTATION.md, "The captured state block
+ * has no cull group". */
+#define XPSB_HEAP_STATE      0x1147
+#define XPSB_STATE_CULL_BIT  (1u << 12)
+#define XPSB_HEAP_STATE_G12  0x1155	/* where group 12 goes, once present */
+#define XPSB_HEAP_STATE_G14  0x1155	/* group 14 without it, +1 with it */
+#define XPSB_HEAP_STATE_DESC 0x1158
+#define XPSB_STATE_DWORDS    15
+
 /* USSE programs live in 32-byte slots in buffer 2. Slot 0x0100 is the
  * fragment program - one instruction in the captured frame, four slots' worth
  * of room for the composite shader's two. */
@@ -488,6 +500,9 @@ void xpsb_heap_set_sec_pds(uint32_t *h, uint32_t off, unsigned dsize,
 
 /* Blend enable, the only part of blending that lives in the heap. */
 void xpsb_heap_set_blend(uint32_t *h, int on);
+/* Put the cull/front-face/shade-model group into the per-draw state block, or
+ * take it back out. With on == 0 the block is left exactly as captured. */
+void xpsb_heap_set_cull(uint32_t *h, uint32_t word, int on);
 
 /* Vertex-record size in floats, and everything in the heap that has to agree
  * with a sampled-unit count: the vertex DMA dword count and byte stride, the

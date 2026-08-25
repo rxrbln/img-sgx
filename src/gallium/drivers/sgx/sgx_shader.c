@@ -177,7 +177,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * properly, which is what a constant-coloured program does - and what
 	 * it used to get wrong, writing the bit pattern of a float into the
 	 * pixel. */
-	opts.frag_out_packed = has_tex;
+	/* The colour arrives packed whether or not the program samples: the
+	 * frame's iterator hands it over as one 8888 dword in pa0, so a
+	 * program that treats pa0..pa3 as four floats reads the bit pattern of
+	 * that dword as a float and saturates - which is why gears came out
+	 * fully saturated or black per fragment rather than shaded.
+	 * SGX_FRAG_PACKED=0 restores the old keying to re-run the comparison. */
+	{
+		const char *e = getenv("SGX_FRAG_PACKED");
+
+		opts.frag_out_packed = (e && *e == '0') ? has_tex : 1;
+	}
 	/* The register allocator's budget, not the hardware's. Sixty-four was
 	 * enough while a program had to fit eight instructions; a real one
 	 * needs more, and what the hardware can be told about is a separate

@@ -393,3 +393,201 @@ Three details it exists to get right, all of which fail silently:
 
 Doing 1 before 2 and upstreaming it alone would fail the userspace requirement
 and freeze an interface no real workload has touched.
+
+## Out-of-memory recovery: what the kernel still has to do
+
+`tools/baremetal/README.md` §"The out-of-memory path renders the whole scene"
+records the sequence as it runs on bare metal. This section records the *delta*
+- what `driver/gma500/` is missing against it, established by reading both
+sides. The register machinery is already here: `sgx_scene.h:116-263` is a
+write-for-write transcription of `scene_fire_common()` and `sgx_scene.h:271-338`
+of `xpsb_oom_partial()`. The `oom` command stream is generated
+(`gallium/sgx_context.c:1854`), relocated (`:1938-1945`), carried through the
+UAPI (`winsys/sgx_winsys.c:389-424`), validated (`psb_sgx_render.c:1119-1130`)
+and handed to both fires (`:1341`, `:1404`). **Only the driving of it is
+absent**, which is what `sgx_fire.h:13-15` already says.
+
+| missing | where it belongs |
+| --- | --- |
+| `sgx_oom_abort()` does not exist; `SGX_S_DPM_STATUS` (0x0720) is not defined anywhere in `driver/gma500/` | new inline in `sgx_scene.h` beside `sgx_oom_partial()` at `:271` |
+| `sgx_scene_env.oom_page_table` and `.regions` are declared (`sgx_scene.h:85-86`) and **never assigned** | allocate one page in `sgx_scene_ensure()` (`psb_sgx_render.c:759`), assign near `sgx_mmu_arm()` (`:1230`) |
+| `sgx_wait_event()` (`sgx_fire.h:114-132`) cannot report "out of memory"; it only times out after `SGX_FIRE_TIMEOUT_US` | a tri-state wait modelled on `sgxtri.c:3846-3938`, plus a bounded no-OOM retry after `sgxtri.c:3946-3960` |
+| no recovery loop: the TA wait at `psb_sgx_render.c:1356` fails straight into `sgx_stall_recover()` | the `while (… == WAIT_OOM)` loop of `sgxtri.c:4675-4686` |
+| no `frame_oom_cycle()` equivalent - no `TA_TERMINATE` wait, no two-pass raster, no `XHW_OOM` re-fire | new static function around `psb_sgx_render.c:1398` |
+| `fire_flags` are hard-coded in `sgx_fire_ta()` (`sgx_fire.h:69`) and `sgx_fire_raster()` (`:101`); `PSB_FIRE_FLAG_XHW_OOM` (`sgx_scene.h:70`) is defined and never used | a parameter on both |
+| `SGX_TA_ZLS_BASE` is written only in the clean-bind branch (`sgx_scene.h:138`), which `SETUP_ONLY` skips | first statement of the new cycle, after `sgxtri.c:4538-4540`. Low expected value: `tools/baremetal/README.md:701-707` lists it among the writes *eliminated* on hardware |
+| `sgx_dpm_reset()` (`psb_sgx_render.c:1671-1685`) covers the five registers but not `cookie[13]`/`cookie[14]`, which `sgxtri.c:4321-4322` also clears | latent today, a trap once `sgx_oom_abort()` lands: a failed recovery leaves `cookie[14] == 1` and the next frame takes the partial-render branch |
+| no heap growth after a recovered frame (`sgxtri.c:4326-4353`, driven from `:5074-5081`); the DPM is loaded once per file (`psb_sgx_render.c:1256`) and the size never revisited | after a recovered frame, before `unlock:`. The heap is already mapped four times over, so the memory is there |
+
+`sgx_stall_recover()` is **not** a substitute: applied to an out-of-memory it
+throws away a scene that was recoverable and re-runs the heap load. It should
+be gated to waits that failed *without* the OOM bits set.
+
+Note that `_PSB_CE_DPM_OUT_OF_MEMORY_ZLS` is not part of the OOM mask and is
+fatal on the bare-metal side too (`sgxtri.c:3885-3892`).
+
+## Why a failing frame took the machine with it
+
+Measured symptom: glxgears under Xorg exhausted parameter memory, and the
+target stopped answering ssh and had to be power cycled by hand.
+
+That a *GPU* lockup follows an unrecovered out-of-memory is expected and
+documented - `psb_sgx_render.c:1266-1272`, `sgxtri.c:5047-5051`,
+`tools/baremetal/README.md:684` and `:686-696` all record it, and the log order
+matches: "tiler ran out of parameter memory", then a fault at `0x3ffff000`,
+which is DPM page index `0xffff` - the 16-bit index saturated, the tiler walked
+off the end of its span.
+
+That the *host* went with it is a separate defect and was not documented
+anywhere in this tree. The best-supported cause is `sgx_poll_reg()`
+(`sgx_kick.h:65-77`): a busy loop with no `cpu_relax()` and no `cond_resched()`,
+entered under the device-wide `fire_lock` (`psb_sgx_render.c:1158`-`:1470`)
+with a two-second budget (`:996`). Poulsbo is a single core. Every failing
+frame span one core for two seconds inside an ioctl holding the only lock, then
+reset the core, and X submitted again immediately. It is preemptible in
+principle - the loop is process context - but it presents as an unresponsive
+machine and is enough to trip a soft-lockup watchdog. `cpu_relax()` and
+`cond_resched()` are now in that loop.
+
+Two other candidates were considered and are *not* established:
+
+* A `DRM_ERROR` flood from hard IRQ context - `psb_irq.c:159-190` emits up to
+  eleven lines per interrupt on a BIF fault and never pulses `CLEAR_FAULT`, so
+  the fault stays latched. Against it: `sgx_cold_init()` masks the SGX events
+  (`psb_sgx_render.c:1747-1750`) after `gma_irq_install()`, so they should not
+  assert. Reading `EVENT_HOST_ENABLE`/`ENABLE2` on the live machine settles it.
+* A stalled BIF blocking the memory arbiter. Physically plausible on a part
+  that shares the memory path with the display engine; **no evidence either
+  way in this tree**.
+
+## What the draw module hands the vertex backend
+
+Established against Mesa 26.2.1's `src/gallium/auxiliary/draw/`, because
+`sgx_vbuf_tris()` had been written as if only triangles could arrive.
+
+`draw_vbuf.h:94-100` says it outright: a backend must handle TRIANGLES, LINES
+and POINTS, and *"other prims at the discretion of the driver, for the benefit
+of the passthrough path"*.
+
+**QUADS, QUAD_STRIP and POLYGON arrive unreduced** whenever `PT_PIPELINE` is
+not set. Nothing on the pt/emit path reduces them: `draw_pt.c:120` passes the
+original mode, `draw_pt_vsplit.c:231` forwards it, `draw_pt_fetch_shade_pipeline.c:80`
+applies only `u_assembled_prim()` (which strips adjacency and leaves quads
+alone), and `draw_pt_emit.c:157`/`:239` call `set_primitive()` with that value.
+`draw_prim_assembler.c:274-291` turns a QUAD_STRIP into QUADS, not triangles.
+
+`PT_PIPELINE` is set only by: no render backend at all; `draw_need_pipeline()`
+(`draw_pipe_validate.c:49-135`, which tests the *reduced* prim, so there is no
+quad-specific rule - poly stipple, non-FILL fill mode, polygon offset,
+`light_twoside`, written cull distances); actual clipping
+(`draw_pt_fetch_shade_pipeline.c:358-360`); or a GS/TES emitting over 65535
+vertices. The pipeline path itself only ever emits points, lines and triangles
+(`draw_pipe_vbuf.c:273`, `:285`, `:297` - three constant `set_primitive()`
+calls, and `draw_stage` has no quad entry point).
+
+There is a driver override, `vbuf_render::need_pipeline` (`draw_vbuf.h:68-70`,
+consulted at `draw_pipe_validate.c:57-60`). No in-tree Mesa driver implements
+it and neither do we. `PIPE_CAP_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION` is
+not a gate - it only picks which corner is last during decomposition.
+
+So a desktop-GL client that draws quads reaches `sgx_vbuf_tris()` with
+`MESA_PRIM_QUADS`, and dropping it drew nothing. glxgears is exactly that
+client: `/srv/t2/xc/programs/glxgears/glxgears.c:96-221` is six `glBegin`
+blocks, **all quads and quad strips, not one triangle** - 1058 vertices, 440
+quads, 880 triangles per frame in 18 batches. It also enables `GL_CULL_FACE`
+(`:281`, default `GL_BACK`, `glFrontFace` never called), `GL_DEPTH_TEST`
+(`:284`, default `GL_LESS`), and toggles `glShadeModel` between `GL_FLAT`
+(`:111`) and `GL_SMOOTH` (`:210`) *inside* the display list. Colour comes from
+`glMaterialfv` only - there is no `glColor` in the file.
+
+## Three state words that are computed and thrown away
+
+Found by grepping for the readers of each field rather than the writers.
+
+* **`ctx->raster_word`** - cull, front face and shade model. Computed at
+  `gallium/sgx_context.c:456` from a correct implementation of the
+  `v = 1 + (winding XOR face XOR y_flipped)` rule (`gallium/sgx_state.c:70-83`).
+  It has exactly two references in the tree: its declaration
+  (`sgx_context.h:122`) and that assignment. **Nothing ever emits it**, so the
+  frame runs with whatever the captured `drmquad` state block held and
+  `glEnable(GL_CULL_FACE)` is ignored.
+* **`ctx->isp_word2`** - the stencil word, `sgx_context.c:455`, same story.
+  Worse than inert: `sgx_isp_word0()` sets bit 11, *"a second ISP set
+  follows"*, when `stencil[1].enabled` (`sgx_state.c:29-30`), promising the
+  hardware a block nothing writes.
+* **`target_y_flipped`** - declared `sgx_state.h:57`, used in the cull polarity
+  XOR at `sgx_state.c:76`, and never assigned, so always 0. Checked rather than
+  assumed: `gl-re/state-model.md:852` says the flip predicate is 0 exactly when
+  the viewport transform flips y, and `xpsb_frame.c:265,287-288` builds that
+  transform as `H/2, -H/2` unconditionally - there is no path in this driver
+  that emits the non-flipped form. So 0 is the correct value today and the
+  field is inert rather than wrong. It becomes live the moment a render target
+  needs the other convention, and the cull word is what would then invert.
+
+Emitting the cull word is not just a store, and that is the reason it is still
+open - see `GL-IMPLEMENTATION.md`, "The captured state block has no cull
+group".
+
+## The DPM's heap load is once per boot, and what that costs
+
+Measured, not inferred, and it invalidates any result taken without allowing
+for it.
+
+`sgx_ta_mem_load()` carries `SGX_H_MEM_FLAG_INIT` (`psb_sgx_render.c:1489`).
+The hardware accepts that handshake **once per boot**; a second one comes back
+refused, which the driver reports as "the DPM did not take the heap". None of
+the resets available clears it - not a module reload, not `sgx_dpm_reset()`,
+and not the D3hot cycle in `sgx_hw_reset()`, which was verified to run
+("reset through D3hot (No_Soft_Reset is clear)") and still leave the DPM
+holding its load. A warm reboot does clear it.
+
+Three things follow.
+
+**The load has to be device-wide.** It was per `drm_file`, so the second client
+to submit was always refused - which is precisely why a GL client could not run
+beside the X server's own glamor context. `dpm_loaded`, `dpm_pages` and
+`dpm_cookie` now live in `struct sgx_device` (`psb_sgx_render.h`), and every
+file shares the one load: the page directory is re-armed per submit
+(`sgx_mmu_arm()`, `:1400`), so the heap the DPM holds resolves to the
+submitting client's own pages.
+
+**The first client fixes the budget for the rest.** Whatever page count that
+one load is given is what every later client gets, so a small render target
+running first starves a larger one, and the larger one faults at `0x3ffff000` -
+DPM page index `0xffff`, the index saturated. Each of the five framebuffer
+feature tests passes on its own; four of them fail if another ran first. The
+driver now floors the mapped heap at `SGX_DPM_MIN_CAP_PAGES`
+(`gallium/sgx_context.h`) so contexts are sized alike, and hands the DPM a
+quarter of what is mapped - the same 1:4 ratio the heap is allocated at, which
+keeps the headroom the tiler overruns into. That reduces the problem without
+removing it: the load is still one per boot.
+
+**A failed frame poisons everything after it.** Once a submit has faulted,
+every later one renders black, so a measurement taken after a fault cascade
+says nothing about the change under test. Several hours went into bisecting
+kernel changes against a target that was black for this reason alone - a
+pristine `HEAD` build drew nothing either, which is what finally identified it.
+
+`driver/test/fbcheck.sh --isolate` reboots before each check for exactly this
+reason, and is the only way to get a per-feature verdict that is not
+contaminated by whatever ran before it.
+
+## `driver/test/fbcheck.sh` - the framebuffer feature checks
+
+Runs the 3D feature tests against the render node with no X server involved,
+and blits to `/dev/fb0` with `--fb` so the panel shows what is being measured.
+
+```
+$ driver/test/fbcheck.sh --isolate --fb
+  PASS texture                13456 px, (32,32) 808000  (96,96) 000080
+  PASS gears                  114128/307200 px, 697 colours
+  PASS blending               over-only 283c14  blended 643278
+  PASS mipmapping             9 of 9 levels selected correctly
+  PASS hardware TCL           8500 px, (32,32) 808000  (96,96) 000080
+```
+
+Every check reads rendered pixels - a pixel count, a distinct-colour count, or
+a texel read back. None of them passes on frame rate or on an absent fault
+count, because a driver that submits nothing runs at vsync and reports no
+faults while drawing an entirely black frame. This project has twice drawn
+conclusions from exactly that, and the checks are shaped to make it impossible.
