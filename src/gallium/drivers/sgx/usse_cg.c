@@ -40,7 +40,7 @@ struct cg {
 	size_t errn;
 	int failed, allow_unlowered, fragment, frag_out_packed;
 	int frag_tex_preiterated, frag_tex_pa_base;
-	int vtx_uniform_pa_base;
+	int vtx_uniform_pa_base, vtx_no_pool;
 	const unsigned char *vtx_out_slot;
 
 	uint32_t *vbase, *vfirst, *vlast;
@@ -396,7 +396,7 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		o.base = (uint8_t)(c->tc_base + QUAD * r->index);
 		return o;
 	case UIR_REG_UNIFORM:
-		if (!c->fragment && c->vtx_uniform_pa_base) {
+		if (!c->fragment && c->vtx_no_pool) {
 			o.bank = USSE_PA;
 			o.base = (uint8_t)(c->vtx_uniform_pa_base +
 					   QUAD * r->index);
@@ -1207,6 +1207,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.frag_tex_pa_base = (opts && opts->frag_tex_pa_base) ?
 			     opts->frag_tex_pa_base : 1;
 	c.vtx_uniform_pa_base = opts ? opts->vtx_uniform_pa_base : 0;
+	c.vtx_no_pool = opts ? opts->vtx_no_literal_pool : 0;
 	c.vtx_out_slot = (opts && opts->vtx_out_slots) ? opts->vtx_out_slot :
 							 NULL;
 	c.moe_known = 1;	/* reset state is increment 1 on every slot */

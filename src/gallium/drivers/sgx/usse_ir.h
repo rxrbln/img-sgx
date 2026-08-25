@@ -202,6 +202,13 @@ struct uir_codegen_opts {
 	 * shader's outputs are numbered in declaration order, which is not
 	 * the same thing. Output i is emitted to o[4 * vtx_out_slot[i]] when
 	 * vtx_out_slots is non-zero; otherwise output i goes to o[4 * i]. */
+	/* A vertex program has no literal pool it can reach: the pool lives in
+	 * the secondary attribute bank and this stage has nothing that fills
+	 * it. Set for any vertex program, whatever bank its uniforms are in,
+	 * so that an immediate is resolved to the hardware's own 0.0 and 1.0
+	 * or refused - never placed in a pool the driver would then have to
+	 * upload somewhere. */
+	int vtx_no_literal_pool;
 	unsigned char vtx_out_slot[16];
 	int vtx_out_slots;
 };

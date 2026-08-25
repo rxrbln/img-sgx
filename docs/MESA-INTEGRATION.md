@@ -340,8 +340,18 @@ secondary bank and that bank left unfilled - leaves the tiler unfinished,
 `events2 0x00000048`, no MMU fault. It does not render a wrong picture from
 whatever the bank held; the task stops. So the vertex task has **no secondary
 attribute bank allocated at all** in this frame, and that allocation, not the
-DMA that would fill it, is the one thing missing. Two candidates for the field
-were tested and are not it:
+DMA that would fill it, is the one thing missing.
+
+That first showed up with a confound and was re-measured without it. Compiling
+the uniforms into `sa` also lets the codegen put an immediate in the literal
+pool, and `ctx_upload_pools()` writes a pool into the heap at its `sa` index -
+which for a vertex program lands on live frame state. The rule that a vertex
+program has no reachable pool now applies to every vertex program through
+`uir_codegen_opts::vtx_no_literal_pool`, whatever bank its uniforms are in,
+rather than only when they are primary attributes. With no pool to upload, the
+task still stops.
+
+Four candidates for the allocation field were tested and none is it:
 
 * the bit-6 group's middle word, bits [24:18], which is the field
   `emit_mte_state` computes as `((4 * nconst + 127) << 11) & 0x01fc0000` and
@@ -351,6 +361,17 @@ were tested and are not it:
   capture's hardware path against zero here - swept over 12, 16, 24, 34, 36,
   40, 48, 64 and 128 with the uniforms placed past `pa31`, and it never lets
   them be read.
+* heap dword `0xed`, the `DOUTU`'s second word, whose `[31:27]` is the
+  temporary count. The capture's hardware path has `0x04000000` there against
+  zero here, so bit 26 is set exactly on the path that uses `sa`; or-ing it, and
+  the neighbouring bits, changes nothing.
+* heap dword `0xec`'s low nibble, 4 here and 9 on the capture, which
+  `xpsb_heap.c` carries per block precisely because what it selects is not
+  established. It is **not a mode field**: the relocation table has three
+  records against `0xec`, and the first masks `0x0000000f` - the kernel writes
+  that nibble as part of the USE address. Overwriting it after relocation only
+  breaks the launch, so the 9-against-4 difference is a different program base
+  register, not a setting.
 
 **A note on how the bank depth was measured.** The first attempt at it was
 wrong in a way worth recording: with the uniforms moved past `pa31` the
