@@ -115,7 +115,16 @@ struct sgx_context {
 	unsigned ndraw, draw_cmd_off, nidx;
 	/* One entry per group of draws that share their state: where its
 	 * indices start and how many there are. */
-	struct { unsigned first, count; uint32_t isp; } range[SGX_MAX_DRAWS];
+	struct {
+		unsigned first, count;
+		uint32_t isp;
+		/* The texture this group samples, as the PDS data needs it:
+		 * the two descriptor words and the address. A record after the
+		 * first carries its own copy of that data, so these are what
+		 * go into it. */
+		uint32_t tex_w0, tex_w1, tex_va;
+		int has_tex;
+	} range[SGX_MAX_DRAWS];
 	unsigned nrange;
 	int range_open;		/* the current record is still taking draws */
 	unsigned fs_uploaded;	/* instructions written to the USSE slot */

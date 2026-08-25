@@ -726,6 +726,19 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		 * matters is what was bound when the group opened. */
 		ctx->range[ctx->nrange].isp = ctx->isp_word0 |
 			(ctx->blend_on ? XPSB_ISP_BLEND : 0u);
+		ctx->range[ctx->nrange].has_tex = 0;
+		if (ctx->view_bound & 1u) {
+			uint32_t w0 = 0, w1 = 0;
+
+			if (sgx_sampler_words(&ctx->views[0], &ctx->samplers[0],
+					      &w0, &w1) == SGX_SAMPLER_OK) {
+				ctx->range[ctx->nrange].tex_w0 = w0;
+				ctx->range[ctx->nrange].tex_w1 = w1;
+				ctx->range[ctx->nrange].tex_va =
+					ctx->views[0].gpu_va;
+				ctx->range[ctx->nrange].has_tex = 1;
+			}
+		}
 		ctx->nrange++;
 		ctx->range_open = 1;
 	}
@@ -942,6 +955,26 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
  * single user record and the relocations have just filled in its addresses, so
  * it is the template: what differs between records is the index count and
  * where the indices start, and both are in the record. */
+/* The primary PDS data the pixel state names: twelve dwords at heap+0x340,
+ * with unit 0's texture control, format and address at the indices
+ * xpsb_pds_gen_primary() puts them at. A record after the first gets a copy so
+ * that the texture it samples is its own. */
+#define SGX_PDS_DATA_OFF	XPSB_PRI_PDS_OFF
+#define SGX_PDS_DATA_DWORDS	12u
+#define SGX_PDS_TEX_CTL		2u	/* ds bank 0, index 2 */
+#define SGX_PDS_TEX_FMT		3u
+#define SGX_PDS_TEX_ADDR	10u	/* ds bank 1, index 2 */
+#define SGX_PDS_COPY_OFF	0x140000u
+/* The copy has to carry the code as well as the data: the descriptor names the
+ * data segment and the code begins at data + 4 * size, so a copy of the data
+ * alone leaves the program running whatever follows it - which faulted the
+ * vertex data master at address zero. */
+#define SGX_PDS_COPY_BYTES	0x80u
+#define SGX_PDS_COPY_STEP	0x80u
+/* Where in the second block the pixel state's three PDS words sit: the second
+ * of them is the primary program, (size << 24) | ((address >> 4) & 0xffffff). */
+#define SGX_STATE_PDS_PRI	(0x452cu - SGX_STATE_WINDOW_OFF)
+
 /* The window of heap a draw's state block lives in, and where in it the record
  * points. The captured user draw's block is at 0x4560 and the ISP word it uses
  * is at 0x4520, so the window is taken from below the one to above the other. */
@@ -1012,6 +1045,30 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				      (XPSB_HEAP_ISP * 4 -
 				       SGX_STATE_WINDOW_OFF)) =
 				ctx->range[k].isp;
+
+			/* And its own copy of the PDS data, so the texture the
+			 * unit samples is this record's rather than the
+			 * frame's. */
+			if (ctx->range[k].has_tex) {
+				uint32_t pds = SGX_PDS_COPY_OFF +
+					       k * SGX_PDS_COPY_STEP;
+				uint32_t *d = (uint32_t *)((char *)heap + pds);
+				uint32_t *w;
+
+				if (pds + SGX_PDS_COPY_BYTES >
+				    ctx->bo[SGX_CTX_BO_HEAP].size)
+					return -ENOSPC;
+				memcpy(d, (char *)heap + SGX_PDS_DATA_OFF,
+				       SGX_PDS_COPY_BYTES);
+				d[SGX_PDS_TEX_CTL] = ctx->range[k].tex_w0;
+				d[SGX_PDS_TEX_FMT] = ctx->range[k].tex_w1;
+				d[SGX_PDS_TEX_ADDR] = ctx->range[k].tex_va;
+
+				w = (uint32_t *)((char *)heap + off +
+						 SGX_STATE_PDS_PRI);
+				*w = (*w & 0xff000000u) |
+				     (uint32_t)(((va + pds) >> 4) & 0x00ffffffu);
+			}
 			r[0] = (tmpl[0] & ~0x0fffffffu) |
 			       (uint32_t)(((va + off + SGX_STATE_IN_WINDOW) >> 4) &
 					  0x0fffffffu);
@@ -1135,12 +1192,13 @@ int sgx_flush(struct sgx_context *ctx)
 		return ret;
 	if (getenv("SGX_DUMP_STATE")) {
 		const uint32_t *h = ctx->bo[SGX_CTX_BO_HEAP].map;
-		static const uint32_t at[3] = { 0x300, 0x44e0, 0x4560 };
+		static const uint32_t at[6] = { 0x300, 0x44e0, 0x4560,
+						0x2c4, 0x44c4, 0x451c };
 		unsigned b, k;
 
-		for (b = 0; b < 3 && h; b++) {
+		for (b = 0; b < 6 && h; b++) {
 			fprintf(stderr, "state block 0x%04x:", at[b]);
-			for (k = 0; k < 24; k++)
+			for (k = 0; k < 20; k++)
 				fprintf(stderr, "%s%08x",
 					(k % 8) ? " " : "\n  ",
 					h[at[b] / 4 + k]);

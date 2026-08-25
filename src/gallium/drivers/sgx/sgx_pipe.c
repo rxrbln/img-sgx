@@ -924,9 +924,13 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				(struct sgx_pipe_resource *)pv->texture;
 
 			/* The frame relocates the texture address out of its
-			 * own object, so the caller's has to be that object
-			 * before the descriptor is built from its address. */
-			if (sgx_use_texture(&c->ctx, start + i, &r->r.bo)) {
+			 * own object, so the frame's first texture has to be
+			 * that object. The ones after it keep the address they
+			 * were allocated at and are named by the copy of the
+			 * PDS data their draw record carries, which is what
+			 * lets one frame sample more than one texture. */
+			if (!c->ctx.draws &&
+			    sgx_use_texture(&c->ctx, start + i, &r->r.bo)) {
 				sgx_dbg("view %u: the texture would not take "
 					"the unit's address\n", start + i);
 				continue;
