@@ -1362,22 +1362,6 @@ int sgx_flush(struct sgx_context *ctx)
 	ret = ctx_emit_draw_records(ctx);
 	if (ret)
 		return ret;
-	if (getenv("SGX_DUMP_STATE")) {
-		const uint32_t *h = ctx->bo[SGX_CTX_BO_HEAP].map;
-		static const uint32_t at[6] = { 0x300, 0x44e0, 0x4560,
-						0x2c4, 0x44c4, 0x451c };
-		unsigned b, k;
-
-		for (b = 0; b < 6 && h; b++) {
-			fprintf(stderr, "state block 0x%04x:", at[b]);
-			for (k = 0; k < 20; k++)
-				fprintf(stderr, "%s%08x",
-					(k % 8) ? " " : "\n  ",
-					h[at[b] / 4 + k]);
-			fprintf(stderr, "\n");
-		}
-	}
-
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
 		if (ctx->bound[i])
 			bos[nh++] = &ctx->bo[i];

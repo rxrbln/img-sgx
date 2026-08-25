@@ -169,12 +169,27 @@ done, not on wiring. Two measurements on this driver's own frame:
   hardware is not transforming; it is reading the coordinates as pixels.
 
 So the pieces are: a program that transforms, its matrix in the secondary
-attribute bank, and a viewport group that is live. The third is the blocker, and
-`work/tcl-capture/README.md` says where it is - the hardware path's vertex PDS
-program, `upload_vs_pds_primary_hw` at `0x4252D`, listed there under "Not yet
-done" along with decoding the vertex PDS at all. Until that is decoded the
-transform cannot move off the CPU, and claiming otherwise would mean shipping a
-driver that draws one pixel.
+attribute bank, and a viewport group that is live. The third is the blocker.
+
+`work/tcl-capture/README.md` enumerates the whole delta between the two paths
+for one captured quad - 55 bytes of parameter heap, four dwords of vertex
+format, a 4x4 matrix block at `+0x0459c` and three PDS words - which reads like
+a recipe to copy. It is not one, because those offsets are the binary driver's
+heap layout and this frame is a reconstruction. Checked, word for word: the four
+vertex-format dwords do line up, and this frame holds the software value at each
+of them. The three PDS words do not. At `+0x04490`, `+0x044e8` and `+0x04568`
+this frame holds `movs doutt, ds1[0], ds1[1], ds0[16], ds0[16]` and two like it -
+already at the data-segment indices the capture calls the hardware form, with
+different operands in different positions. They are not the same instructions,
+so the capture's before-and-after cannot be applied to them.
+
+That leaves the actual question - what makes the viewport group live - where
+that README leaves it, under "Not yet done": the hardware path's vertex PDS
+program, `upload_vs_pds_primary_hw` at `0x4252D`, and decoding the vertex PDS at
+all, which needs program boundaries out of the command stream because the heap
+interleaves PDS code with float data. Until that is decoded the transform cannot
+move off the CPU, and claiming otherwise would mean shipping a driver that draws
+one pixel.
 
 ## Textures
 
