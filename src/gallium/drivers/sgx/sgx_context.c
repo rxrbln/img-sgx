@@ -997,9 +997,17 @@ unsigned sgx_context_dropped(const struct sgx_context *ctx)
 	return ctx ? ctx->range_dropped : 0;
 }
 
-/* Copy each bound program's literal pool into the heap object, at the offset
- * its pool_base names. The secondary PDS program DMAs it from there into the
- * sa bank; see work/uniform-abi/. */
+/* Where the fragment program's constants sit in the heap before the secondary
+ * PDS program moves them into the secondary attribute bank. The heap has
+ * nothing between 0x400 and 0x43e4 that any relocation names; 0x400 is the
+ * secondary program itself and 0x480 and 0x500 are the hardware-transform
+ * path's, so this is the next free block. */
+/* movs doutd, ds0[0], ds0[1], .. - the same instruction the vertex constant
+ * loader uses, reading the two data dwords written below it. */
+#define SGX_PDS_DOUTD_0		0x07030223u
+
+/* Copy each bound program's literal pool into the heap object. The secondary
+ * PDS program DMAs it from there into the sa bank; see work/uniform-abi/. */
 /* Put the compiled fragment program where the frame's binding words already
  * point. The captured frame carries its own program in that slot; sgxtri
  * replaces it the same way for its Gouraud path, so a compiled one that fits
@@ -1078,16 +1086,9 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 		uint32_t uo = XPSB_USSE_FRAG_OFF;
 		unsigned room = small;
 
-		if (ctx->fs->ninsns * 2 > small) {
-			/* Off by default. Placing the program here and
-			 * rewriting the PDS word that names it is not enough
-			 * on its own - the hardware runs the frame and never
-			 * finishes, so the USE base the address resolves
-			 * through is not the one the frame has programmed.
-			 * Until that is understood a long program is refused,
-			 * which is a clean failure rather than a stalled GPU. */
-			if (!getenv("SGX_LONG_FS"))
-				return -ENOSPC;
+		/* Force even a short program to the long region, to tell an
+		 * address problem apart from a length one. */
+		if (ctx->fs->ninsns * 2 > small || getenv("SGX_FS_FORCE_LONG")) {
 			uo = SGX_USSE_FRAG_LONG;
 			room = (SGX_USSE_FRAG_LONG_END -
 				SGX_USSE_FRAG_LONG) / 4;
@@ -1099,6 +1100,27 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 		for (i = 0; i < ctx->fs->ninsns; i++) {
 			slot[i * 2]     = (uint32_t)(ctx->fs->code[i] & 0xffffffffu);
 			slot[i * 2 + 1] = (uint32_t)(ctx->fs->code[i] >> 32);
+		}
+		if (getenv("SGX_DEBUG")) {
+			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+			uint32_t w0 = 0, w1 = 0;
+
+			ctx_use_word(ctx, XPSB_USSE_FRAG_OFF, &w0);
+			ctx_use_word(ctx, SGX_USSE_FRAG_LONG, &w1);
+			fprintf(stderr, "sgx: use word: frame has 0x%08x, "
+				"computed for 0x%x is 0x%08x, for 0x%x is "
+				"0x%08x\n", heap ? heap[XPSB_PRI_PDS_DW] : 0,
+				XPSB_USSE_FRAG_OFF, w0, SGX_USSE_FRAG_LONG, w1);
+		}
+		/* Rewriting the word with what ctx_use_word() computes for the
+		 * offset the program is already at must change nothing. If it
+		 * does, the word does not mean what this code thinks. */
+		if (uo == XPSB_USSE_FRAG_OFF && getenv("SGX_FS_REWRITE")) {
+			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+			uint32_t uw = 0;
+
+			if (!ctx_use_word(ctx, uo, &uw) && heap)
+				heap[XPSB_PRI_PDS_DW] = uw;
 		}
 		if (uo != XPSB_USSE_FRAG_OFF) {
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
@@ -1143,10 +1165,51 @@ temps:
 	return 0;
 }
 
+/* Build the secondary PDS program that loads the fragment program's constants.
+ * The frame carries a bare HALT there, so without this a program that reads a
+ * secondary attribute reads whatever the bank last held - which is why a
+ * shader with constants rendered wrongly and then stalled the hardware, while
+ * the same shader without them ran at any length. Returns the data size in
+ * dwords, or zero when there is nothing to load. */
+static unsigned ctx_sec_pds(struct sgx_context *ctx)
+{
+	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	const struct sgx_shader *fs = ctx->fs;
+	uint32_t ctl;
+
+	if (!heap || !fs || !fs->pool_dwords)
+		return 0;
+	ctl = sgx_hwtcl_dma_ctl(fs->pool_dwords, fs->pool_base);
+	if (!ctl)
+		return 0;
+	/* Two data dwords, then the code: the binding says the code segment
+	 * starts at data + 4 * size. Dword 0 is the source address and is a
+	 * placeholder the relocation fills. */
+	heap[XPSB_SEC_PDS_OFF / 4 + 0] = 0;
+	heap[XPSB_SEC_PDS_OFF / 4 + 1] = ctl;
+	heap[XPSB_SEC_PDS_OFF / 4 + 2] = SGX_PDS_DOUTD_0;
+	heap[XPSB_SEC_PDS_OFF / 4 + 3] = XPSB_PDS_HALT;
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: sec pds: %u dwords -> sa%u, ctl 0x%08x, "
+			"pool[0..3] %08x %08x %08x %08x\n", fs->pool_dwords,
+			fs->pool_base, ctl, fs->pool[0], fs->pool[1],
+			fs->pool[2], fs->pool[3]);
+	/* The bank allocation is in blocks of 128 and has to cover what the
+	 * program reads, not what the captured one did. */
+	{
+		unsigned n = fs->pool_base + fs->pool_dwords;
+
+		heap[XPSB_HEAP_PDS_CTL] =
+			(heap[XPSB_HEAP_PDS_CTL] & ~XPSB_SA_BLOCK_MASK) |
+			((((n + 0x7fu) >> 7) << 18) & XPSB_SA_BLOCK_MASK);
+	}
+	return 2;
+}
+
 static int ctx_upload_pools(struct sgx_context *ctx)
 {
 	const struct sgx_shader *sh[2];
-	unsigned i;
+	unsigned i, base;
 	uint32_t *dst;
 
 	if (!ctx->bound[SGX_CTX_BO_HEAP])
@@ -1166,10 +1229,14 @@ static int ctx_upload_pools(struct sgx_context *ctx)
 
 		if (!sh[i] || !sh[i]->pool_dwords)
 			continue;
-		end = (uint64_t)(sh[i]->pool_base + sh[i]->pool_dwords) * 4;
+		/* The fragment program's pool goes to the block the secondary
+		 * PDS program reads; the vertex stage keeps the placement it
+		 * already had. */
+		base = (i == 1) ? SGX_FS_CONST_OFF / 4 : sh[i]->pool_base;
+		end = (uint64_t)(base + sh[i]->pool_dwords) * 4;
 		if (end > ctx->bo[SGX_CTX_BO_HEAP].size)
 			return -ENOSPC;
-		memcpy(dst + sh[i]->pool_base, sh[i]->pool,
+		memcpy(dst + base, sh[i]->pool,
 		       sh[i]->pool_dwords * sizeof(uint32_t));
 		ctx->uploads++;
 	}
@@ -1310,6 +1377,18 @@ static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *ou
 	w = SGX_USE_REG_BG;
 	w = (w & ~0x0000000fu) | (reg & 0x0000000fu);
 	w = (w & ~0x000000f0u) | (((off >> 0xf) << 4) & 0x000000f0u);
+	/* Bits 7:4 are the offset's high bits in this encoding, but the frame
+	 * carries 2 there for a program at offset 0x100, where the offset's
+	 * high bits are zero - so the field is something else as well, and
+	 * emit-pixel-shader.md calls it a leftover size. SGX_USE_SIZE_FIELD
+	 * forces it, to find out whether it is what truncates a long program. */
+	{
+		const char *e = getenv("SGX_USE_SIZE_FIELD");
+
+		if (e && *e)
+			w = (w & ~0x000000f0u) |
+			    ((uint32_t)(atoi(e) << 4) & 0x000000f0u);
+	}
 	w = (w & ~0x0007ff00u) | (((off >> 4) << 8) & 0x0007ff00u);
 	*out = w;
 	return 0;
@@ -1671,6 +1750,11 @@ int sgx_flush(struct sgx_context *ctx)
 		memset(&cfg, 0, sizeof cfg);
 		cfg.first_draw = ctx->clear_on ? 0u : XPSB_USER_DRAW;
 		cfg.ntex = ctx->hwtcl ? 2u : 1u;
+		cfg.sec_pds_dwords = ctx_sec_pds(ctx);
+		if (cfg.sec_pds_dwords) {
+			cfg.sec_pds_off = XPSB_SEC_PDS_OFF;
+			cfg.sec_const_off = SGX_FS_CONST_OFF;
+		}
 		nrel = xpsb_gen_ta_relocs(tarel, &cfg);
 		nrasrel = xpsb_gen_raster_relocs(rasrel, &cfg);
 		if (!nrel || !nrasrel)

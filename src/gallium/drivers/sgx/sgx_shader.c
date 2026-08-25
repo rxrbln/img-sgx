@@ -100,7 +100,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	struct uir_codegen_opts opts;
 	struct uir_codegen_result res;
 	char cgerr[256] = "";
-	unsigned at = 0, i, d = 0;
+	unsigned at = 0, i, d = 0, has_tex = 0;
 	enum tgsi_xlat_status xs;
 	int rc;
 
@@ -139,6 +139,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		if (insns[i].opcode != 52 && insns[i].opcode != 54 &&
 		    insns[i].opcode != 72)
 			continue;
+		has_tex = 1;
 		for (k = 0; k < insns[i].nsrc; k++)
 			if (insns[i].src[k].file == TGSI_F_INPUT) {
 				sh->tex_inputs |= 1u << insns[i].src[k].index;
@@ -169,7 +170,19 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		opts.vtx_out_slots = 1;
 	}
 
-	opts.frag_out_packed = 1;
+	/* Only a program that samples gets its colour already packed: the
+	 * texture unit hands the texel over as a primary attribute in that
+	 * form, so moving it to the output is the whole program. One that
+	 * computes its colour holds four floats instead and has to be packed
+	 * properly, which is what a constant-coloured program does - and what
+	 * it used to get wrong, writing the bit pattern of a float into the
+	 * pixel. */
+	opts.frag_out_packed = has_tex;
+	/* The register allocator's budget, not the hardware's. Sixty-four was
+	 * enough while a program had to fit eight instructions; a real one
+	 * needs more, and what the hardware can be told about is a separate
+	 * question - see sgx_temp_field(). */
+	opts.max_temps = SGX_SHADER_MAX_TEMPS;
 	/* And the texel is delivered the same way: this frame's texture unit
 	 * samples per fragment and hands the result over as a primary
 	 * attribute, so a sample is a read rather than an SMP. */

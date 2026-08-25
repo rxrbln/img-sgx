@@ -250,6 +250,11 @@ int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed);
 /* The five-bit temporary-register field's value for a program of this size,
  * or zero if it does not fit. */
 unsigned sgx_temp_field(unsigned ntemps);
+
+/* Where a fragment program's constants sit in the heap before the secondary
+ * PDS program moves them into the secondary attribute bank. Nothing else in
+ * the heap or the relocations names this block. */
+#define SGX_FS_CONST_OFF	0x600u
 /* Ask for the frame's clear to be submitted even if no draw joins it. */
 void sgx_request_clear(struct sgx_context *ctx);
 
