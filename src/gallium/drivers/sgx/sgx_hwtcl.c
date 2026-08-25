@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "sgx_hwtcl.h"
@@ -55,6 +56,19 @@ static const uint32_t hwtcl_vp[] = {
  * described as several lines. This is the divisor search the stock driver
  * runs at psb_dri.so:0x381c5: the largest burst below sixteen that divides
  * the transfer. */
+int sgx_hwtcl_sa_uniforms(void)
+{
+	const char *e = getenv("SGX_VTX_SA");
+
+	return e && *e && *e != '0';
+}
+
+/* Whether the parameter stream carries the input-state record at all. */
+int sgx_hwtcl_ta_record(void)
+{
+	return sgx_hwtcl_sa_uniforms() || getenv("SGX_TA_HALT") != NULL;
+}
+
 uint32_t sgx_hwtcl_dma_ctl(unsigned d, unsigned ao)
 {
 	unsigned bs = d, i;
@@ -93,6 +107,11 @@ int sgx_hwtcl_install(uint32_t *heap, uint32_t *use, uint64_t heap_va,
 		return -EINVAL;
 
 	memcpy(use + SGX_HWTCL_USSE_OFF / 4, hwtcl_vp, sizeof hwtcl_vp);
+	/* With the uniforms in the secondary bank this program carries no
+	 * uniform DMA at all - the input-const-state program does it - and
+	 * issuing one here would wait on a transfer never set up. */
+	if (sgx_hwtcl_sa_uniforms())
+		return 0;
 	heap[VPDS_SRC_DW] = (uint32_t)(heap_va + SGX_HWTCL_MAT_OFF);
 	heap[VPDS_CTL_DW] = ctl;
 	code[4] = code[3];
@@ -157,5 +176,77 @@ int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 		return -ENOSPC;
 	heap[SGX_HWTCL_VTX_TEMPS_DW] =
 		(heap[SGX_HWTCL_VTX_TEMPS_DW] & ~0xf8000000u) | (n << 27);
+	return 0;
+}
+
+/* The vertex PDS program's DOUTU words, which its code names as ds0[4],
+ * ds0[5] and ds1[1] against a data segment starting at heap +0x3a0. */
+#define VPDS_DOUTU0_DW	0xecu
+#define VPDS_DOUTU1_DW	0xedu
+#define VPDS_DOUTU2_DW	0xf1u
+
+#define PDS_DOUTD_0	0x07030223u	/* movs doutd, ds0[0], ds0[1], .. */
+#define PDS_DOUTU_2	0x07042345u	/* movs doutu, ds0[2], ds0[3], ds1[2] */
+
+int sgx_hwtcl_input_const_state(uint32_t *heap, uint64_t heap_va,
+				uint32_t *rec, const float *v, unsigned n)
+{
+	uint32_t *prog = heap + SGX_HWTCL_SEC_PDS_OFF / 4;
+	uint32_t ctl;
+
+	if (!heap || !rec || !v || !n)
+		return -EINVAL;
+	if (n > 16)
+		return -ENOSPC;		/* one burst; the split is not built */
+	/* SGX_TA_PA_UNI aims this program's DMA at the primary bank, where the
+	 * frame's own uniform DOUTD puts them and where the shader is still
+	 * compiled to read them. If the picture comes out right, the program
+	 * runs and its DMA lands in pa - which would mean this route cannot
+	 * reach the secondary bank at all. */
+	ctl = sgx_hwtcl_dma_ctl(n, getenv("SGX_TA_PA_UNI") ?
+				   SGX_HWTCL_MAT_AO : 0u);
+	if (!ctl)
+		return -EINVAL;
+
+	/* The control: emit the record but bind a program that does nothing,
+	 * with the uniforms left where they work. If the frame still renders,
+	 * the record, the stream prefix and the relocation shift are all
+	 * sound and only the program is at fault. */
+	if (getenv("SGX_TA_HALT")) {
+		memset(prog, 0, (SGX_HWTCL_SEC_PDS_DATA + 4) * 4);
+		prog[SGX_HWTCL_SEC_PDS_DATA] = XPSB_PDS_HALT;
+		rec[0] = 0x40000000u |
+			 (uint32_t)(((heap_va + SGX_HWTCL_SEC_PDS_OFF) >> 4) &
+				    0x0fffffffu);
+		rec[1] = ((SGX_HWTCL_SEC_PDS_DATA << 24) & 0xfc000000u) |
+			 SGX_HWTCL_INPUT_STATE | 1u;
+		return 0;
+	}
+
+	memcpy(heap + SGX_HWTCL_MAT_OFF / 4, v, n * sizeof *v);
+	memset(prog, 0, (SGX_HWTCL_SEC_PDS_DATA + 4) * 4);
+	prog[0] = (uint32_t)(heap_va + SGX_HWTCL_MAT_OFF);
+	prog[1] = ctl;
+	prog[2] = heap[VPDS_DOUTU0_DW];
+	/* The capture's word here is 0x04000000 - bit 26 set, above the
+	 * temporary count at [31:27] - on the path whose shader reads the
+	 * secondary bank, and zero on the path whose shader does not. */
+	prog[3] = heap[VPDS_DOUTU1_DW] | 0x04000000u;
+	prog[10] = heap[VPDS_DOUTU2_DW];
+	prog[SGX_HWTCL_SEC_PDS_DATA + 0] = PDS_DOUTD_0;
+	prog[SGX_HWTCL_SEC_PDS_DATA + 1] = PDS_DOUTU_2;
+	prog[SGX_HWTCL_SEC_PDS_DATA + 2] = XPSB_PDS_HALT;
+
+	/* Only one program may launch the shader. This one does, through its
+	 * DOUTU, so the draw record's program must stop after fetching the
+	 * record rather than launching it a second time. */
+	if (getenv("SGX_VTX_ONE_LAUNCH"))
+		heap[0xf4u + 2u] = XPSB_PDS_HALT;
+
+	rec[0] = 0x40000000u |
+		 (uint32_t)(((heap_va + SGX_HWTCL_SEC_PDS_OFF) >> 4) &
+			    0x0fffffffu);
+	rec[1] = ((SGX_HWTCL_SEC_PDS_DATA << 24) & 0xfc000000u) |
+		 SGX_HWTCL_INPUT_STATE | (((3u * 4u + 15u) >> 4) & 0xffu);
 	return 0;
 }

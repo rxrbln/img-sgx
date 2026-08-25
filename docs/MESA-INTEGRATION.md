@@ -351,6 +351,35 @@ program has no reachable pool now applies to every vertex program through
 rather than only when they are primary attributes. With no pool to upload, the
 task still stops.
 
+**The closed driver has no vertex secondary program either.** `strings` on
+`psb_dri.so` has `psb_ps_primary.c`, `psb_ps_secondary.c` and `psb_vs.c` with
+`upload_vs_pds_primary` and `upload_vs_pds_primary_hw` - and no vertex
+secondary. So the `sa1..sa16` its compiled vertex program reads are not filled
+by a secondary program at all; they are filled by `emit_input_const_state`,
+whose program is bound by the input-state record and, as the emitter at
+`0x29d06` shows, ends in the `DOUTU` that launches the shader.
+
+**That program is built here now, and it stalls.** `sgx_hwtcl_input_const_state()`
+lays out exactly what the capture shows - twelve data dwords with the constants
+address and DMA control at `ds0[0..1]`, the three `DOUTU` words at `ds0[2]`,
+`ds0[3]` and `ds1[2]` copied from this frame's own vertex program, `0x04000000`
+or-ed into the second because the capture has bit 26 set there, and the code
+`doutd`/`doutu`/`halt` after them. The tiler does not finish. It does not
+finish with the draw record's own `(if0) doutu` replaced by a `halt` so that
+only one program launches the shader either.
+
+**And the failure is not about the bank.** Aiming the same program's `DOUTD` at
+`pa14` - where this frame's own uniform DMA puts the matrix, and where the
+shader is still compiled to read it - stalls just the same. So an input-state
+program that does *anything* stops the tiler, while one that is a bare `HALT`
+leaves the frame rendering byte-identically. The record, the two-dword stream
+prefix and the relocation shift that goes with it are all sound; what is wrong
+is something about the program's context - its data segment base, the `ds0`
+against `ds1` split, or a field of the record that is still read as constant.
+The scaffolding is in the tree behind `SGX_VTX_SA`, with `SGX_TA_HALT` as the
+control that proves the machinery, so the next attempt starts from a working
+harness.
+
 Four candidates for the allocation field were tested and none is it:
 
 * the bit-6 group's middle word, bits [24:18], which is the field

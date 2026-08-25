@@ -134,6 +134,14 @@ static uint64_t sgx_dpm_param_bytes(const struct sgx_context *ctx)
  * geometry, the draw records and the geometry itself. sgxtri's frame_build()
  * writes the same buffers; this is that sequence with the parts driven by
  * environment variables and by its own capture hooks left out. */
+/* Dwords the parameter stream carries ahead of the first draw record: the
+ * input-state record, when the uniforms live in the secondary bank. */
+static unsigned ctx_ta_prefix(const struct sgx_context *ctx)
+{
+	return (ctx->hwtcl && sgx_hwtcl_ta_record()) ?
+	       SGX_HWTCL_TA_PREFIX_DW : 0u;
+}
+
 static int ctx_build_frame(struct sgx_context *ctx)
 {
 	struct xpsb_surface_desc dest, tex;
@@ -180,8 +188,11 @@ static int ctx_build_frame(struct sgx_context *ctx)
 		xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
 				       (int)ctx->fb.width, (int)ctx->fb.height,
 				       first);
-		ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v, first, 1);
-		ctx->draw_cmd_off = xpsb_draw_cmd_off(first);
+		unsigned pre = ctx_ta_prefix(ctx);
+
+		ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v + pre,
+						     first, 1);
+		ctx->draw_cmd_off = xpsb_draw_cmd_off(first) + pre * 4;
 	}
 
 	memset(&dest, 0, sizeof dest);
@@ -1222,9 +1233,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 
 	if (!v || ctx->nrange < 2)
 		return 0;		/* the frame already holds the one */
-	if ((at + ctx->nrange + 1) * XPSB_DRAW_STRIDE * 4 > XPSB_VTX_OFF)
+	if ((ctx_ta_prefix(ctx) + (at + ctx->nrange + 1) * XPSB_DRAW_STRIDE) * 4 >
+	    XPSB_VTX_OFF)
 		return -ENOSPC;
 
+	v += ctx_ta_prefix(ctx);
 	memcpy(tmpl, v + at * XPSB_DRAW_STRIDE, sizeof tmpl);
 	memcpy(term, v + (at + 1) * XPSB_DRAW_STRIDE, sizeof term);
 	idx_base = tmpl[3];
@@ -1469,6 +1482,15 @@ int sgx_flush(struct sgx_context *ctx)
 				return -EINVAL;
 		}
 
+		/* The draw records moved, so every relocation that writes
+		 * into them moves with them: its destination is a dword
+		 * index into the vertex buffer and the prefix is in front. */
+		if (ctx_ta_prefix(ctx))
+			for (i = 0; i < nrel; i++)
+				if (tarel[i].dst_buffer == XPSB_BUF_VTX &&
+				    tarel[i].where * 4u < XPSB_VTX_OFF)
+					tarel[i].where += ctx_ta_prefix(ctx);
+
 		memset(dstv, 0, sizeof dstv);
 		memset(dstn, 0, sizeof dstn);
 		dstv[XPSB_BUF_HEAP] = ctx->bo[SGX_CTX_BO_HEAP].map;
@@ -1498,6 +1520,19 @@ int sgx_flush(struct sgx_context *ctx)
 		 * happen here: the binding word is relocated, so writing it
 		 * when the frame was built would be undone, and the HALT has
 		 * to be in place before the binding points at it. */
+		/* After the relocations, because the program copies this
+		 * frame's DOUTU words and the first of them carries an
+		 * address the kernel writes. */
+		if (ctx_ta_prefix(ctx)) {
+			ret = sgx_hwtcl_input_const_state(
+				ctx->bo[SGX_CTX_BO_HEAP].map,
+				sgx_ctx_va[SGX_CTX_BO_HEAP],
+				ctx->bo[SGX_CTX_BO_VTX].map,
+				ctx->vs_const, ctx->vs_const_dwords);
+			if (ret)
+				return ret;
+		}
+
 		if (ctx->hwtcl) {
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 

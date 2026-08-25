@@ -149,7 +149,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	/* A vertex program's uniforms arrive as primary attributes, DMAed in
 	 * by the vertex PDS just past the vertex record - there is no
 	 * secondary PDS program on this stage to fill an sa bank. */
-	opts.vtx_uniform_pa_base = SGX_HWTCL_MAT_AO;
+	opts.vtx_uniform_pa_base = (sgx_hwtcl_sa_uniforms() &&
+				    !getenv("SGX_TA_PA_UNI")) ? 0 :
+				   SGX_HWTCL_MAT_AO;
 	opts.vtx_no_literal_pool = 1;
 	if (stage == UIR_STAGE_VERTEX && io && io->nout) {
 		if (!sgx_vs_out_slots(io, opts.vtx_out_slot, io->nout)) {

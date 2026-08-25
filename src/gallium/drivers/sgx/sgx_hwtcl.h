@@ -67,6 +67,39 @@ int sgx_hwtcl_set_program(uint32_t *use, uint64_t use_size,
 /* How many temporaries the vertex task may use. */
 int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n);
 
+/* Uniforms in the secondary attribute bank instead of the primary one, which
+ * is what lifts the eighteen-dword ceiling the primary bank imposes.
+ * SGX_VTX_SA turns it on. */
+int sgx_hwtcl_sa_uniforms(void);
+int sgx_hwtcl_ta_record(void);
+
+/* The parameter stream is a sequence of self-describing records and word 1's
+ * constant says which kind: 0x0002a200 opens a draw block, 0x0001e100 is the
+ * input-state record psb_ta_input_state (psb_dri.so 0x3b606) emits. Its only
+ * caller is the tail of emit_input_const_state, the function that builds the
+ * program which loads a vertex shader's constants - and that program ends in
+ * a DOUTU, so it launches the shader itself rather than only feeding it. Two
+ * dwords, ahead of every draw record. */
+#define SGX_HWTCL_TA_PREFIX_DW	2u
+#define SGX_HWTCL_INPUT_STATE	0x0001e100u
+
+/* Where that program is built. The heap template writes nothing above dword
+ * 0xfb, the fragment task's moved null program takes 0x400 and the uniforms
+ * 0x480, so this block is free. Its data segment is twelve dwords - the size
+ * has to be a multiple of four, psb_ta.c:287 - and ds0[k] is data dword k
+ * while ds1[k] is data dword 8 + k, the split the capture's own block
+ * resolves. */
+#define SGX_HWTCL_SEC_PDS_OFF	0x0500u
+#define SGX_HWTCL_SEC_PDS_DATA	12u
+
+/* Build it: a DOUTD that loads n uniform dwords into the secondary bank at
+ * attribute offset 0, then the DOUTU that launches the vertex program, taken
+ * from the three words this frame's own vertex PDS program uses - heap dwords
+ * 0xec, 0xed and 0xf1 - so it launches exactly what the draw record's program
+ * would have. Writes the two-dword input-state record into rec[0..1]. */
+int sgx_hwtcl_input_const_state(uint32_t *heap, uint64_t heap_va,
+				uint32_t *rec, const float *v, unsigned n);
+
 /* How many uniform dwords the DOUTD carries, and where they come from. */
 int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va,
 			   const float *v, unsigned ndwords);
