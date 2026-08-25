@@ -1099,10 +1099,20 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 	if (!s)
 		return NULL;
 	s->op = sgx_blend_op_of(b);
-	if (b->rt[0].blend_enable && s->op == SGX_BLEND_NONE)
-		sgx_dbg("blend: %u/%u is not one of the operators this part "
-			"has, so the draw is unblended\n",
-			b->rt[0].rgb_src_factor, b->rt[0].rgb_dst_factor);
+	/* Built from the factors rather than matched against a named operator.
+	 * The named ones stay as the fallback for anything the encoder cannot
+	 * express - the constant-colour factors, which take a different
+	 * instruction form. */
+	if (b->rt[0].blend_enable &&
+	    !sgx_blend_insn(b->rt[0].rgb_src_factor, b->rt[0].rgb_dst_factor,
+			    b->rt[0].rgb_func, b->rt[0].alpha_func,
+			    &s->hi, &s->lo))
+		s->have_insn = 1;
+	if (b->rt[0].blend_enable && !s->have_insn && s->op == SGX_BLEND_NONE)
+		sgx_dbg("blend: %u/%u with equation %u cannot be built, so the "
+			"draw is unblended\n",
+			b->rt[0].rgb_src_factor, b->rt[0].rgb_dst_factor,
+			b->rt[0].rgb_func);
 	return s;
 }
 

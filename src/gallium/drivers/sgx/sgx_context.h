@@ -176,6 +176,8 @@ struct sgx_context {
 		 * operator's rather than the caller's. */
 		const struct sgx_shader *fs;
 		enum sgx_blend_op blend;
+		uint32_t blend_hi, blend_lo;
+		int blend_insn;
 	} *range;
 	unsigned nrange;
 	/* Grown on demand rather than fixed. Sixty-four records was below what
@@ -204,6 +206,8 @@ struct sgx_context {
 	uint64_t tex_prev_va;
 	uint32_t clear_color;
 	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
+	uint32_t blend_hi, blend_lo;	/* the instruction the factors built */
+	int blend_insn;			/* and whether they built one */
 	int blend_on;
 	int clear_on;		/* the frame begins by clearing */
 	/* A clear with no draw behind it is still a frame that has to reach

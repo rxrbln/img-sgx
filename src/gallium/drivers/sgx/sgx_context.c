@@ -443,8 +443,15 @@ void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
 	if (!ctx)
 		return;
 	ctx->blend_op = b ? b->op : SGX_BLEND_NONE;
-	ctx->blend_on = ctx->blend_op != SGX_BLEND_NONE &&
-			ctx->blend_op != SGX_BLEND_SRC;
+	/* The instruction the factors compiled to, when they could be. It is
+	 * what the program's final instruction becomes; the named operator is
+	 * only the fallback for what the encoder cannot express. */
+	ctx->blend_hi = b && b->have_insn ? b->hi : 0u;
+	ctx->blend_lo = b && b->have_insn ? b->lo : 0u;
+	ctx->blend_insn = b ? b->have_insn : 0;
+	ctx->blend_on = ctx->blend_insn ||
+			(ctx->blend_op != SGX_BLEND_NONE &&
+			 ctx->blend_op != SGX_BLEND_SRC);
 }
 
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa)
@@ -1152,6 +1159,10 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].fs = ctx->fs;
 		ctx->range[ctx->nrange].blend = ctx->blend_on ? ctx->blend_op :
 							       SGX_BLEND_NONE;
+		ctx->range[ctx->nrange].blend_hi = ctx->blend_hi;
+		ctx->range[ctx->nrange].blend_lo = ctx->blend_lo;
+		ctx->range[ctx->nrange].blend_insn =
+			ctx->blend_on ? ctx->blend_insn : 0;
 		ctx->range[ctx->nrange].has_tex = 0;
 		if (ctx->view_bound & 1u) {
 			uint32_t w0 = 0, w1 = 0;
@@ -1309,6 +1320,7 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
  * replaces it the same way for its Gouraud path, so a compiled one that fits
  * the slot runs in its place. */
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
+			     uint32_t hi, uint32_t lo, int have_insn,
 			     uint64_t *out, unsigned cap, unsigned *n);
 
 static int ctx_upload_fs(struct sgx_context *ctx)
@@ -1343,7 +1355,9 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 
 			if (!code)
 				return -ENOMEM;
-			r = ctx_blend_program(fs, op, code, fs->ninsns, &n);
+			r = ctx_blend_program(fs, op, ctx->blend_hi,
+					      ctx->blend_lo, ctx->blend_insn,
+					      code, fs->ninsns, &n);
 			if (r) {
 				free(code);
 				return r;
@@ -1741,20 +1755,31 @@ static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *ou
 #define SGX_SRC_REG(w0)		(((w0) >> 7) & 0xffu)
 #define SGX_SRC_FIELD(r)	(((uint32_t)(r) & 0xffu) << 7)
 
+/* Replace the program's closing move with the blend instruction.
+ *
+ * hi/lo come from the factors when sgx_blend_insn() could build them, and from
+ * the one captured premultiplied-over instruction otherwise - which is the
+ * only named operator this was ever able to produce. The register the caller's
+ * program wrote its result into is read out of the move and patched into the
+ * blend, so the two fit together with one word changed. */
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
+			     uint32_t hi, uint32_t lo, int have_insn,
 			     uint64_t *out, unsigned cap, unsigned *n)
 {
 	unsigned i, reg;
 
-	if (op != SGX_BLEND_OVER)
-		return -ENOTSUP;	/* the only operator built this way yet */
+	if (!have_insn) {
+		if (op != SGX_BLEND_OVER)
+			return -ENOTSUP;
+		hi = SGX_SOP2_OVER_HI;
+		lo = SGX_SOP2_OVER_LO;
+	}
 	if (!fs || !fs->compiled || !fs->ninsns || fs->ninsns > cap)
 		return -EINVAL;
 	for (i = 0; i < fs->ninsns; i++)
 		out[i] = fs->code[i];
 	reg = SGX_SRC_REG((uint32_t)(out[fs->ninsns - 1] & 0xffffffffu));
-	out[fs->ninsns - 1] = ((uint64_t)SGX_SOP2_OVER_HI << 32) |
-			      (SGX_SOP2_OVER_LO | SGX_SRC_FIELD(reg));
+	out[fs->ninsns - 1] = ((uint64_t)hi << 32) | (lo | SGX_SRC_FIELD(reg));
 	*n = fs->ninsns;
 	return 0;
 }
@@ -1785,8 +1810,11 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 			if (!code)
 				return -ENOMEM;
 			rc = ctx_blend_program(ctx->range[k].fs,
-					       ctx->range[k].blend, code, n,
-					       &n);
+					       ctx->range[k].blend,
+					       ctx->range[k].blend_hi,
+					       ctx->range[k].blend_lo,
+					       ctx->range[k].blend_insn,
+					       code, n, &n);
 			if (rc) {
 				/* Only one operator is built this way so far.
 				 * An operator that is not draws unblended -

@@ -76,7 +76,21 @@ enum sgx_blend_op {
 
 struct sgx_blend_state {
 	enum sgx_blend_op op;
+	/* The blend instruction this state compiles to, when it can be built
+	 * from the factors rather than matched against a named operator. The
+	 * source register is patched in when the program is assembled. */
+	uint32_t hi, lo;
+	int have_insn;
 };
+
+/* Build the SOP2 blend instruction for one render target's blend state.
+ *
+ * The equation lives in the fragment program on this part, so blending is a
+ * final instruction rather than a register - see GL-IMPLEMENTATION.md,
+ * "Blending - decoded; the equation lives in the shader". Returns 0 and fills
+ * hi/lo when the state is expressible, non-zero when it is not. */
+int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
+		   unsigned alpha_func, uint32_t *hi, uint32_t *lo);
 
 uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa);
 uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);
