@@ -397,6 +397,24 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
 
 /* Write each bound unit's pair of words into the heap. The captured layout
  * puts unit 0 at XPSB_TEXCTL_OFF and the units are two dwords apart. */
+/* The depth and stencil state, into the frame's per-draw ISP word. It was
+ * being computed on every bind and then not written anywhere, so the depth
+ * test was whatever the captured frame had - on, with LESS - however the
+ * caller had set it. */
+static int ctx_emit_state(struct sgx_context *ctx)
+{
+	uint32_t *heap;
+
+	if (!ctx->bo[SGX_CTX_BO_HEAP].map)
+		return -EINVAL;
+	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	if ((XPSB_HEAP_ISP + 1) * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
+		return -ENOSPC;
+	heap[XPSB_HEAP_ISP] = ctx->isp_word0 |
+			      (ctx->blend_on ? XPSB_ISP_BLEND : 0u);
+	return 0;
+}
+
 static int ctx_emit_samplers(struct sgx_context *ctx)
 {
 	uint32_t *heap;
@@ -868,6 +886,9 @@ int sgx_flush(struct sgx_context *ctx)
 	 * runs. Uploading them at flush rather than at bind is what makes two
 	 * draws with the same shaders cost one upload. */
 	ret = ctx_upload_pools(ctx);
+	if (ret)
+		return ret;
+	ret = ctx_emit_state(ctx);
 	if (ret)
 		return ret;
 	ret = ctx_emit_samplers(ctx);

@@ -121,6 +121,7 @@ struct sgx_context {
 	struct sgx_bo *tex_bo;		/* the caller's, if it owns unit 0     */
 	uint64_t tex_prev_va;
 	uint32_t clear_color;
+	int blend_on;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
 	int cookie_valid;
