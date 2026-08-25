@@ -270,10 +270,37 @@ caller's raw attributes rather than the draw module's transformed ones, and
 append the viewport to the program. `sgx_context` had the vertex fetch for
 exactly that before the draw module was wired in front of it.
 
-Two ordinary questions remain rather than one undecoded piece: whether the
-secondary attribute bank the literal pool uploads into is readable from a vertex
-program as it is from a fragment one, and what does the clipping the draw module
-does today.
+### The vertex task, mapped
+
+The vertex program's data segment is based at the vertex-fetch descriptor,
+`0x3a0`, not at the pixel PDS's `0x340`. `ds1[0]` there is the vertex stride -
+`0x2c`, forty-four - which is what the fetch program multiplies the index by,
+and that is what fixes the mapping. So the vertex PDS reads:
+
+```
+mul   ds1[48], ir0.l, ds1[0].l                  index x stride
+movsa doutd,  ds0[0], ds0[1], ds1[48], ds1[48]  fetch the record
+movs  doutu,  ds0[4], ds0[5], ds1[1], ds1[1]    issue the vertex program
+halt
+```
+
+which puts the USE task's payload at heap `0x3b0`, `0x3b4` and `0x3c4`, exactly
+mirroring the fragment task's `0x340`, `0x344` and `0x360` - and `0x344` is the
+temporary count this driver already had to find. `0x3b0` **is** relocated: the
+table has three records at heap dword `0xec` with `pre_add 0x140`, the vertex
+slot, `arg0 = 0x10` and data master 0, which is the program's address with a
+size of sixteen. `0x3b4` is not relocated, so a driver may write it; the
+capture sets it from 0 to `0xe0000000`, twenty-eight in bits [31:27].
+
+Setting it makes no difference here, so whatever bounds a longer vertex program
+on this frame is not that field. That is the open question, and it is a narrow
+one: **a two-instruction vertex program keeps the texture coordinate and a
+four-instruction one loses it**, with the geometry correct either way and
+nothing else changed.
+
+Two further questions behind it: whether the secondary attribute bank the
+literal pool uploads into is readable from a vertex program as it is from a
+fragment one, and what does the clipping the draw module does today.
 
 The rest of this section is the other route, kept because it says what does not
 work.
