@@ -391,17 +391,25 @@ group entirely.
     that come out right before the third does not.
 
   So a single reused scene is a real divergence from the hardware's model and
-  the arithmetic matches. Implemented - four scene objects at
-  `SGX_SCENE_VA + i * 0x400000`, taken round-robin and advanced after each
-  submit - and it is **worse, not better**: the one-record case fails too, 19
-  frames of 20. Something else takes the scene's address as fixed. Reverted,
-  and the machine wanted a cold boot afterwards before it would measure
-  anything again.
+  the arithmetic matches. It was implemented twice.
 
-  That does not retire the lead; it says the scene cannot simply be moved.
-  Finding what else assumes `SGX_SCENE_VA` is the next concrete step, and it is
-  a smaller question than any that came before it. The knobs are in the tree
-  behind `sgx_dpm_watch` and `SGX_SPLIT_EVERY`.
+  The first attempt stepped the extra scenes from `SGX_SCENE_VA` by four
+  megabytes, which put the third one on top of the DPM's page table at
+  `0x41000000` - the window's occupants are listed in `sgx_drv.c` right beside
+  the constant, and this is what came of not reading them. It took the
+  single-record case down with it, 19 frames of 20, and the machine wanted a
+  cold boot afterwards.
+
+  The second put them at `0x41800000` upwards, clear of the vertex buffer, the
+  out-of-memory table, the scene and the page table alike. **One record then
+  runs clean with four rotating scenes, and two records fail exactly as
+  before** - three frames, ten, thirty, the same counts as with a single scene.
+
+  So rotation is not the fix, and the lead is retired rather than left hanging:
+  a reused scene is a divergence from the closed stack, but it is not this
+  failure. It also costs about a quarter of the frame rate, 57.8 against 79.7,
+  so there is no reason to carry it. Reverted. The knobs are in the tree behind
+  `sgx_dpm_watch` and `SGX_SPLIT_EVERY`.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
