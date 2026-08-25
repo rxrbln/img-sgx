@@ -341,7 +341,7 @@ static int ctx_build_frame(struct sgx_context *ctx)
 		return -EINVAL;
 	heap[XPSB_TEXCTL_OFF / 4] = w0;
 	heap[XPSB_TEXSTATE_OFF / 4] = w1;
-	if (!ctx->tex_bo && ctx->bo[SGX_CTX_BO_TEX].map)
+	if (!ctx->tex_bo[0] && ctx->bo[SGX_CTX_BO_TEX].map)
 		for (i = 0; i < 64 * 64; i++)
 			((uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[i] =
 				(((i >> 3) ^ (i >> 9)) & 1) ? 0xffffffffu :
@@ -407,16 +407,17 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	ret = ctx_alloc(ctx, SGX_CTX_BO_VTX, sgx_ctx_size[SGX_CTX_BO_VTX]);
 	if (ret)
 		return ret;
-	if (!ctx->tex_bo) {
+	if (!ctx->tex_bo[0]) {
 		ret = ctx_alloc(ctx, SGX_CTX_BO_TEX,
 				sgx_ctx_size[SGX_CTX_BO_TEX]);
 		if (ret)
 			return ret;
 	}
-	/* Two sampled units are what give the fourteen-dword record, and the
-	 * second unit's descriptor is read whether or not anything samples
-	 * it, so it needs something mapped behind it. */
-	if (ctx->hwtcl) {
+	/* The second unit's descriptor is read whether or not anything samples
+	 * it, so it needs something mapped behind it - and two units no longer
+	 * imply hardware transform now that they can share one coordinate
+	 * set, so it is allocated either way. */
+	{
 		ret = ctx_alloc(ctx, SGX_CTX_BO_TEX2,
 				sgx_ctx_size[SGX_CTX_BO_TEX2]);
 		if (ret)
@@ -833,33 +834,40 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 {
 	int ret;
 
+	enum sgx_ctx_bo slot;
+
 	if (!ctx || !bo)
 		return -EINVAL;
-	if (unit != 0)
+	/* One buffer per unit the frame's relocations name. */
+	if (unit == 0)
+		slot = SGX_CTX_BO_TEX;
+	else if (unit == 1)
+		slot = SGX_CTX_BO_TEX2;
+	else
 		return -ENOTSUP;
-	if (ctx->tex_bo == bo)
+	if (ctx->tex_bo[unit] == bo)
 		return 0;
-	if (ctx->bound[SGX_CTX_BO_TEX]) {
-		sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_TEX]);
-		ctx->bound[SGX_CTX_BO_TEX] = 0;
-	} else if (ctx->tex_bo) {
-		sgx_bo_unbind(ctx->ws, ctx->tex_bo);
-		if (!ctx->tex_prev_va ||
-		    sgx_bo_bind_at(ctx->ws, ctx->tex_bo,
-				   sgx_ctx_window[SGX_CTX_BO_TEX],
-				   ctx->tex_prev_va))
-			sgx_bo_bind(ctx->ws, ctx->tex_bo,
-				    sgx_ctx_window[SGX_CTX_BO_TEX]);
+	if (ctx->bound[slot]) {
+		sgx_bo_free(ctx->ws, &ctx->bo[slot]);
+		ctx->bound[slot] = 0;
+	} else if (ctx->tex_bo[unit]) {
+		sgx_bo_unbind(ctx->ws, ctx->tex_bo[unit]);
+		if (!ctx->tex_prev_va[unit] ||
+		    sgx_bo_bind_at(ctx->ws, ctx->tex_bo[unit],
+				   sgx_ctx_window[slot],
+				   ctx->tex_prev_va[unit]))
+			sgx_bo_bind(ctx->ws, ctx->tex_bo[unit],
+				    sgx_ctx_window[slot]);
 	}
-	ctx->tex_prev_va = bo->gpu_va;
+	ctx->tex_prev_va[unit] = bo->gpu_va;
 	if (bo->gpu_va)
 		sgx_bo_unbind(ctx->ws, bo);
-	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TEX],
-			     sgx_ctx_va[SGX_CTX_BO_TEX]);
+	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[slot],
+			     sgx_ctx_va[slot]);
 	if (ret)
 		return ret;
-	ctx->tex_bo = bo;
-	ctx->bo[SGX_CTX_BO_TEX] = *bo;
+	ctx->tex_bo[unit] = bo;
+	ctx->bo[slot] = *bo;
 	return 0;
 }
 
@@ -2426,7 +2434,22 @@ int sgx_flush(struct sgx_context *ctx)
 		 * transform path emits eleven. Raising it alone makes the
 		 * frame refuse to build. That record width is what a second
 		 * texture unit is really waiting on. */
+		/* The issue list says how many units there are and where each
+		 * one's address slot sits: two units may share a coordinate
+		 * set, and an iterated varying takes an issue of its own, so
+		 * neither follows the record width the way this once assumed. */
 		cfg.ntex = ctx->hwtcl ? 2u : 1u;
+		cfg.nissue = 0;
+		if (!ctx->hwtcl && ctx->fs && ctx->fs->attribs.nset) {
+			unsigned nu = xpsb_attrib_issues(&ctx->fs->attribs,
+							 &cfg.nissue,
+							 cfg.tex_issue);
+
+			if (nu)
+				cfg.ntex = nu;
+			else
+				cfg.nissue = 0;
+		}
 		/* Where the fragment program is, so the relocation names it by
 		 * the right base register and offset rather than by the
 		 * captured 0x100. */

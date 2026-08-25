@@ -1191,7 +1191,42 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			src[1].base = (uint8_t)(c->frag_tex_pa_base +
 						n->src[1].index);
 			src[1].swz = UIR_SWZ_XYZW;
-			emit_vec(c, USSE_MOV, &d, 1, src, 0x2, &p2);
+			if (c->frag_out_packed) {
+				emit_vec(c, USSE_MOV, &d, 1, src, 0x2, &p2);
+				break;
+			}
+			/* The texel arrives as one packed 8888 dword, which a
+			 * program that only moves it to the output can hand
+			 * over as it stands. One that computes with it needs
+			 * four floats, so each byte is unpacked into its own
+			 * register - and the dword's first byte is blue, the
+			 * order the pixel back end reads. */
+			{
+				static const uint8_t byte[4] = { 2, 1, 0, 3 };
+				static const uint16_t reset[4] = {
+					MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+				};
+				unsigned k;
+
+				/* Emitted straight, so the MOE has to be put
+				 * back first or a swizzle left by the last
+				 * vector instruction redirects the source. */
+				set_moe(c, reset);
+				for (k = 0; k < QUAD; k++) {
+					memset(&p2, 0, sizeof p2);
+					p2.op = USSE_UNPCKF32U8;
+					p2.mask = 1;
+					p2.scale = 1;
+					p2.bytemask = 1;
+					p2.dst.bank = USSE_TEMP;
+					p2.dst.num = (uint8_t)(d.base + k);
+					p2.src[1].bank = USSE_PA;
+					p2.src[1].num = src[1].base;
+					p2.src[1].comp = byte[k];
+					p2.src[2] = p2.src[1];
+					emit(c, &p2);
+				}
+			}
 			break;
 		}
 		if (n->op == UIR_TEXPROJ) {

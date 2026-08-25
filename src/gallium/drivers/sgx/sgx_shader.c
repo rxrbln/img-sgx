@@ -107,12 +107,36 @@ static int frag_is_passthrough(const struct tgsi_insn *insns, unsigned n)
 		if (in->dst.file != TGSI_F_OUTPUT)
 			continue;
 		/* TGSI_OPCODE_MOV, in Mesa's numbering. */
-		if (in->opcode != 1 || in->nsrc != 1 ||
-		    in->src[0].file != TGSI_F_INPUT)
-			return 0;
-		moved_in = 1;
+		if (in->opcode == 1 && in->nsrc == 1 &&
+		    in->src[0].file == TGSI_F_INPUT) {
+			moved_in = 1;
+			continue;
+		}
+		/* A sample straight into the output is the same case: the
+		 * texel arrives packed and goes out as it stands. TEX, TXP
+		 * and TXL. */
+		if (in->opcode == 52 || in->opcode == 54 || in->opcode == 72) {
+			moved_in = 1;
+			continue;
+		}
+		return 0;
 	}
 	return moved_in;
+}
+
+/* Whether anything the program does with a sampled texel is more than handing
+ * it straight to the output. Such a program needs the texel as four floats,
+ * because a packed dword cannot be added to or multiplied by anything. */
+static int frag_computes_with_tex(const struct tgsi_insn *insns, unsigned n)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if (insns[i].opcode == 52 || insns[i].opcode == 54 ||
+		    insns[i].opcode == 72)
+			if (insns[i].dst.file != TGSI_F_OUTPUT)
+				return 1;
+	return 0;
 }
 
 enum sgx_shader_status
@@ -169,7 +193,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		has_tex = 1;
 		for (k = 0; k < insns[i].nsrc; k++)
 			if (insns[i].src[k].file == TGSI_F_INPUT) {
-				sh->tex_inputs |= 1u << insns[i].src[k].index;
+				unsigned in = insns[i].src[k].index;
+
+				sh->tex_inputs |= 1u << in;
+				/* Two samplers may read one coordinate set,
+				 * and each still needs its own issue and its
+				 * own texel register, so this counts units
+				 * rather than marking the input. */
+				if (in < 16 && sh->tex_units[in] < 255)
+					sh->tex_units[in]++;
 				break;
 			}
 	}
@@ -221,7 +253,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 *
 	 * So: packed if the program samples, or if it is a pass-through of an
 	 * input to the output. Anything else packs. */
-	opts.frag_out_packed = has_tex || frag_is_passthrough(insns, n);
+	/* Packed only when nothing computes: a program that samples into a
+	 * temporary and then does arithmetic holds floats, and claiming those
+	 * were already packed sends a float's bit pattern to the pixel. */
+	opts.frag_out_packed = frag_is_passthrough(insns, n) &&
+			       !frag_computes_with_tex(insns, n);
 
 	/* Where the fragment stage's inputs land. A program that samples, or
 	 * that does nothing but move an input to the output, reads the packed
@@ -247,7 +283,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			if (set >= XPSB_NSET_MAX)
 				break;
 			sh->attribs.set[set].width = sampled ? 3 : 4;
-			sh->attribs.set[set].sampled |= (uint8_t)sampled;
+			if (sampled)
+				sh->attribs.set[set].sampled =
+					sh->tex_units[io->in_index[i]];
 			sh->attribs.set[set].iterated |= (uint8_t)!sampled;
 			if (set + 1 > sh->attribs.nset)
 				sh->attribs.nset = set + 1;

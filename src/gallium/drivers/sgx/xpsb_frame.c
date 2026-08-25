@@ -380,22 +380,30 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 {
 	unsigned i, n = 0;
 
-	for (i = 0; i < a->nset && n < XPSB_PDS_MAX_ISSUE; i++) {
+	for (i = 0; i < a->nset; i++) {
+		unsigned u, nu = a->set[i].sampled ? a->set[i].sampled : 1u;
+
 		if (!a->set[i].sampled && !a->set[i].iterated)
 			continue;
-		memset(&out[n], 0, sizeof out[n]);
-		out[n].texissue = a->set[i].sampled ? (uint8_t)i :
-				  XPSB_DOUTI_NONE;
-		out[n].texdim = 3;
-		if (a->set[i].iterated) {
-			out[n].useissue = (uint8_t)i;
-			out[n].usedim = a->set[i].width;
-			out[n].unpacked = 1;
-		} else {
-			out[n].useissue = XPSB_DOUTI_NONE;
-			out[n].usedim = 1;
+		/* One issue per unit reading the set - two units sharing a
+		 * coordinate set is two issues on the same texissue, each
+		 * with its own texture state and its own texel register. The
+		 * set's iterated value rides on the first of them. */
+		for (u = 0; u < nu && n < XPSB_PDS_MAX_ISSUE; u++) {
+			memset(&out[n], 0, sizeof out[n]);
+			out[n].texissue = a->set[i].sampled ? (uint8_t)i :
+					  XPSB_DOUTI_NONE;
+			out[n].texdim = 3;
+			if (a->set[i].iterated && !u) {
+				out[n].useissue = (uint8_t)i;
+				out[n].usedim = a->set[i].width;
+				out[n].unpacked = 1;
+			} else {
+				out[n].useissue = XPSB_DOUTI_NONE;
+				out[n].usedim = 1;
+			}
+			n++;
 		}
-		n++;
 	}
 	/* The colour goes on the first issue when that issue iterates nothing
 	 * of its own, and on one of its own otherwise. Without any set at all
@@ -413,6 +421,23 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	out[0].usedim = 4;
 	out[0].unpacked = 0;
 	return n;
+}
+
+unsigned xpsb_attrib_issues(const struct xpsb_attribs *a, unsigned *nissue,
+			    unsigned char *issue_of)
+{
+	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
+	unsigned n = attrib_issues(a, issue), i, u = 0;
+
+	for (i = 0; i < n; i++)
+		if (issue[i].texissue != XPSB_DOUTI_NONE) {
+			if (issue_of && u < XPSB_MAX_TEX)
+				issue_of[u] = (unsigned char)i;
+			u++;
+		}
+	if (nissue)
+		*nissue = n;
+	return u;
 }
 
 unsigned xpsb_attrib_stride(const struct xpsb_attribs *a)
@@ -1314,14 +1339,18 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			break;
 		case RC_PRI:
 			out[n] = xpsb_ta_relocs[i];
-			out[n++].background = pri_pds_dwords(c->ntex) << 24;
+			out[n++].background =
+				pri_pds_dwords(c->nissue ? c->nissue :
+					       c->ntex) << 24;
 			break;
 		case RC_TEX: {
 			unsigned u;
 
 			for (u = 0; u < c->ntex; u++) {
+				unsigned at = c->nissue ? c->tex_issue[u] : u;
+
 				out[n] = xpsb_ta_relocs[i];
-				out[n].where = XPSB_TEXADDR_DW + 2 * u;
+				out[n].where = XPSB_TEXADDR_DW + 2 * at;
 				out[n].buffer = XPSB_BUF_TEX + u;
 				out[n++].pre_add = c->tex_offset[u];
 			}

@@ -331,6 +331,13 @@ struct xpsb_reloc_cfg {
 	 * section 5 - and it is what lets a caller draw over an existing
 	 * picture instead of replacing it. */
 	unsigned bg_load;
+	/* Where each sampled unit's address slot is, and how many issues the
+	 * primary program carries. Two units may share one coordinate set and
+	 * an iterated varying takes an issue of its own, so neither follows
+	 * the unit count. Zero keeps one issue per unit, which is what the
+	 * captured frames have. */
+	unsigned nissue;
+	unsigned char tex_issue[XPSB_MAX_TEX];
 };
 
 /* Screen-space rectangle with its texture rectangle, drmquad.c:748-758's four
@@ -528,7 +535,7 @@ struct xpsb_attribs {
 	unsigned nset;
 	struct {
 		uint8_t width;		/* floats in the record, 2..4      */
-		uint8_t sampled;	/* a texture unit reads it         */
+		uint8_t sampled;	/* texture units reading it        */
 		uint8_t iterated;	/* the program reads it as floats  */
 	} set[XPSB_NSET_MAX];
 };
@@ -547,6 +554,11 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 
 /* Floats in the record an attribute configuration describes. */
 unsigned xpsb_attrib_stride(const struct xpsb_attribs *a);
+
+/* Issues the primary program carries, and where each sampled unit's issue is.
+ * Returns the number of sampled units; issue_of may be NULL. */
+unsigned xpsb_attrib_issues(const struct xpsb_attribs *a, unsigned *nissue,
+			    unsigned char *issue_of);
 
 /* The vertex USE program's emit count, which follows the same record. */
 void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords);

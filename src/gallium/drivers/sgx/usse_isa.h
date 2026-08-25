@@ -46,6 +46,7 @@ enum usse_op {
 	USSE_MOV,
 	USSE_MOVC,	/* dst = test(s0) ? s1 : s2                 */
 	USSE_PCKU8F32,
+	USSE_UNPCKF32U8,	/* one byte of a packed dword to a float */
 	USSE_SMP,
 	USSE_LIMM,
 	USSE_SMLSI,

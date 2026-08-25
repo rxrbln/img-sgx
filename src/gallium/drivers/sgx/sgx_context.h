@@ -225,8 +225,10 @@ struct sgx_context {
 	int target_is_scanout;	/* the display owns it; do not allocate */
 	struct sgx_bo *target_bo;	/* the caller's, if it owns the target */
 	uint64_t target_prev_va;	/* where it was before it became one   */
-	struct sgx_bo *tex_bo;		/* the caller's, if it owns unit 0     */
-	uint64_t tex_prev_va;
+	/* The caller's textures, one per unit the frame relocates: each is
+	 * rebound at the address that unit's relocation names. */
+	struct sgx_bo *tex_bo[2];
+	uint64_t tex_prev_va[2];
 	uint32_t clear_color;
 	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
 	uint32_t blend_hi, blend_lo;	/* the instruction the factors built */

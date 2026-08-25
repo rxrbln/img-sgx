@@ -52,6 +52,8 @@ struct sgx_shader {
 	/* What the frame must iterate for this program: which coordinate sets
 	 * the record carries, how wide they are, and which are sampled. */
 	struct xpsb_attribs attribs;
+	/* How many texture units sample each input, indexed by TGSI input. */
+	unsigned char tex_units[16];
 
 	/* The literal pool, in the dword order the driver uploads. */
 	uint32_t pool[UIR_MAX_POOL * 4];

@@ -34,7 +34,7 @@ static const uint8_t op_srcs[USSE_OP_COUNT] = {
 	0x6,				/* DP                   */
 	0x6, 0x6,			/* MIN MAX              */
 	0x2, 0x7,			/* MOV MOVC             */
-	0x6,				/* PCKU8F32             */
+	0x6, 0x6,			/* PCKU8F32 UNPCKF32U8  */
 	0x3,				/* SMP: src0 + src1     */
 	0x0, 0x0, 0x0, 0x0, 0x0, 0x0,	/* LIMM SMLSI EMIT NOP BA BR */
 	0x6				/* TEST                 */
@@ -44,7 +44,7 @@ static const char *const op_names[USSE_OP_COUNT] = {
 	"fmad", "fadm", "fmsa", "fsubflr",
 	"frcp", "frsq", "flog", "fexp",
 	"fdp", "fmin", "fmax",
-	"mov", "movc", "pcku8f32", "smp", "mov", "smlsi", "emit", "nop",
+	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
 	"ba", "br", "fadd"
 };
 
@@ -98,6 +98,7 @@ static unsigned op_feat(unsigned op)
 	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
 	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
 	case USSE_DP: case USSE_MIN: case USSE_MAX: case USSE_PCKU8F32:
+	case USSE_UNPCKF32U8:
 		return F_MASK | F_SYNCS | F_NOSCH | F_END | F_PRED;
 	case USSE_SMP:
 		return F_MASK | F_SYNCS | F_PRED;
@@ -312,10 +313,13 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		enc_common(&w1, in);
 		break;
 
+	case USSE_UNPCKF32U8:
 	case USSE_PCKU8F32:
 		putf(&w1, 31, 27, 0x08);
-		putf(&w1, 8, 6, 0);		/* destination format u8  */
-		putf(&w1, 11, 9, 6);		/* source format f32      */
+		/* The two format fields name the destination and the source;
+		 * unpacking is the same instruction with them swapped. */
+		putf(&w1, 8, 6, in->op == USSE_PCKU8F32 ? 0 : 6);
+		putf(&w1, 11, 9, in->op == USSE_PCKU8F32 ? 6 : 0);
 		putf(&w1, 5, 2, in->bytemask);
 		putf(&w0, 18, 18, in->scale);
 		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err))
