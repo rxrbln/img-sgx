@@ -117,6 +117,11 @@ struct sgx_vertex_buffer {
 /* How much of that block the driver will fill: the uniforms, the sampler
  * state blocks between them and the literal pool, and the pool itself. */
 #define SGX_MAX_FS_CONST_DW	256u
+/* Distinct fragment-uniform sets one frame may carry. The uniforms live in a
+ * block the secondary PDS reads, and a record that renders with different ones
+ * needs its own block - so a frame with more sets than this has to be split
+ * into two frames rather than rendered with the wrong values. */
+#define SGX_FS_MAX_UNI_SETS	32u
 
 struct sgx_context {
 	struct sgx_winsys *ws;
@@ -178,6 +183,7 @@ struct sgx_context {
 		enum sgx_blend_op blend;
 		uint32_t blend_hi, blend_lo;
 		int blend_insn;
+		unsigned fs_uni;	/* which fragment-uniform set */
 	} *range;
 	unsigned nrange;
 	/* Grown on demand rather than fixed. Sixty-four records was below what
@@ -219,6 +225,12 @@ struct sgx_context {
 	 * a shader whose colour is a uniform painted with whatever the bank
 	 * happened to hold. */
 	uint32_t fs_const[SGX_MAX_FS_CONST_DW];
+	/* One snapshot per distinct set the frame uses, so a record renders
+	 * with the uniforms that were bound when it opened rather than with
+	 * whatever the last draw of the frame left behind. */
+	uint32_t (*fs_uni_set)[SGX_MAX_FS_CONST_DW];
+	unsigned fs_uni_set_dwords[SGX_FS_MAX_UNI_SETS];
+	unsigned nfs_uni_set;
 	unsigned fs_const_dwords;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */

@@ -95,6 +95,10 @@ struct sgx_pipe_context {
 	 * different one of any of them starts a new frame; these are what the
 	 * pending frame was begun with. */
 	void *cur_fs, *cur_blend, *frame_fs, *frame_blend;
+	/* Bumped whenever the fragment constant buffer is set, so a draw can
+	 * tell that the uniforms it will render with are not the ones the
+	 * open record was built for. */
+	unsigned fs_const_serial, frame_fs_const_serial;
 	struct pipe_resource *cur_tex, *frame_tex;
 };
 
@@ -1213,6 +1217,7 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 	 * there. */
 	if (stage == MESA_SHADER_FRAGMENT && index == 0)
 		sgx_set_fs_constants(&c->ctx, p, p ? size / 4 : 0);
+		c->fs_const_serial++;
 	/* The draw module runs the vertex stage and the stages that feed it,
 	 * and asserts on anything else - the fragment stage's constants are
 	 * the frame's business, not its. */
@@ -2673,14 +2678,21 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	 * what the last one left, and it cannot yet - see the note on
 	 * sgx_set_clear_enable(). Until then the draws merge and the last
 	 * state wins, which is reported rather than hidden. */
+	/* The fragment uniforms are in that list too. They live in one heap
+	 * block the secondary PDS reads, so a draw that changes them and joins
+	 * the record before it makes both draws render with the last values -
+	 * two quads at different depths came out the same colour, which reads
+	 * exactly like the depth test having done nothing. */
 	if (c->ctx.draws &&
 	    (c->cur_fs != c->frame_fs || c->cur_blend != c->frame_blend ||
-	     c->cur_tex != c->frame_tex)) {
+	     c->cur_tex != c->frame_tex ||
+	     c->fs_const_serial != c->frame_fs_const_serial)) {
 		sgx_dbg("draw: the state changed, so this draw gets its own "
 			"record\n");
 		sgx_next_draw_record(&c->ctx);
 	}
 	c->frame_fs = c->cur_fs;
+	c->frame_fs_const_serial = c->fs_const_serial;
 	c->frame_blend = c->cur_blend;
 	c->frame_tex = c->cur_tex;
 

@@ -129,6 +129,7 @@ void sgx_context_fini(struct sgx_context *ctx)
 		if (ctx->bound[i])
 			sgx_bo_free(ctx->ws, &ctx->bo[i]);
 	free(ctx->range);
+	free(ctx->fs_uni_set);
 	memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -979,6 +980,36 @@ static unsigned ctx_uni_set(struct sgx_context *ctx)
 	return ctx->nuni_set++;
 }
 
+/* Which fragment-uniform set the draw about to open a record would use,
+ * adding it if it is new. Mirrors ctx_uni_set() on the vertex side: records
+ * that share their uniforms share a set, so a frame that never changes them
+ * carries exactly one. Returns SGX_FS_MAX_UNI_SETS when the frame is full,
+ * which the caller turns into a refusal rather than the wrong colours. */
+static unsigned ctx_fs_uni_set(struct sgx_context *ctx)
+{
+	unsigned i;
+
+	if (!ctx->fs_const_dwords)
+		return 0;
+	for (i = 0; i < ctx->nfs_uni_set; i++)
+		if (ctx->fs_uni_set_dwords[i] == ctx->fs_const_dwords &&
+		    !memcmp(ctx->fs_uni_set[i], ctx->fs_const,
+			    ctx->fs_const_dwords * sizeof ctx->fs_const[0]))
+			return i;
+	if (ctx->nfs_uni_set >= SGX_FS_MAX_UNI_SETS)
+		return SGX_FS_MAX_UNI_SETS;
+	if (!ctx->fs_uni_set) {
+		ctx->fs_uni_set = calloc(SGX_FS_MAX_UNI_SETS,
+					 sizeof *ctx->fs_uni_set);
+		if (!ctx->fs_uni_set)
+			return SGX_FS_MAX_UNI_SETS;
+	}
+	memcpy(ctx->fs_uni_set[ctx->nfs_uni_set], ctx->fs_const,
+	       ctx->fs_const_dwords * sizeof ctx->fs_const[0]);
+	ctx->fs_uni_set_dwords[ctx->nfs_uni_set] = ctx->fs_const_dwords;
+	return ctx->nfs_uni_set++;
+}
+
 /* Whether a draw with the uniforms bound now can join the open record. */
 int sgx_vs_constants_changed(const struct sgx_context *ctx)
 {
@@ -1152,6 +1183,9 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
 		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS)
 			return -ENOSPC;
+		ctx->range[ctx->nrange].fs_uni = ctx_fs_uni_set(ctx);
+		if (ctx->range[ctx->nrange].fs_uni >= SGX_FS_MAX_UNI_SETS)
+			return -ENOSPC;
 		/* The state as it is now: a record carries its own, so what
 		 * matters is what was bound when the group opened. */
 		ctx->range[ctx->nrange].isp = ctx->isp_word0 |
@@ -1273,6 +1307,7 @@ void sgx_context_drop_frame(struct sgx_context *ctx)
 	ctx->clear_pending = 0;
 	ctx->nrange = 0;
 	ctx->nuni_set = 0;
+	ctx->nfs_uni_set = 0;
 	ctx->range_dropped = 0;
 	ctx->range_open = 0;
 	ctx->vtx_uploaded = 0;	/* the next frame starts its own vertices */
@@ -1704,6 +1739,17 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 #define SGX_STATE_WINDOW	0x100u
 #define SGX_STATE_IN_WINDOW	(0x4560u - SGX_STATE_WINDOW_OFF)
 #define SGX_STATE_COPY_OFF	0x100000u	/* well past the captured heap */
+/* Where in the state block the secondary PDS descriptor sits - heap dword
+ * 0x1149, one before the control word and two before the primary. A record
+ * with its own uniforms needs its own secondary program, because that program
+ * is what names the block the uniforms are read from. */
+#define SGX_STATE_PDS_SEC	(0x4524u - SGX_STATE_WINDOW_OFF)
+/* Per-record copies of the secondary program and of the uniform block it
+ * reads. Four dwords of program, and one block of constants each. */
+#define SGX_SEC_PDS_COPY_OFF	0x160000u
+#define SGX_SEC_PDS_COPY_STEP	0x20u
+#define SGX_FS_CONST_COPY_OFF	0x180000u
+#define SGX_FS_CONST_COPY_STEP	(SGX_MAX_FS_CONST_DW * 4u)
 
 /* The PDS data word that names a fragment program, built the way the frame's
  * relocations build it. */
@@ -1872,6 +1918,23 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		return -ENOSPC;
 
 	v += ctx_ta_prefix(ctx);
+	/* Record zero keeps the frame's own state block, so its uniforms are
+	 * the frame's block - which ctx_refresh_fs_constants() has been
+	 * overwriting with whatever was bound last. Put the set this record
+	 * actually opened with back, or the first record of a frame renders
+	 * with the last draw's values. */
+	{
+		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+		unsigned set = ctx->range[0].fs_uni;
+
+		if (heap && ctx->fs_uni_set && set < ctx->nfs_uni_set &&
+		    ctx->fs_uni_set_dwords[set] &&
+		    SGX_FS_CONST_OFF + ctx->fs_uni_set_dwords[set] * 4u <=
+		    ctx->bo[SGX_CTX_BO_HEAP].size)
+			memcpy(heap + SGX_FS_CONST_OFF / 4,
+			       ctx->fs_uni_set[set],
+			       ctx->fs_uni_set_dwords[set] * 4u);
+	}
 	memcpy(tmpl, v + at * XPSB_DRAW_STRIDE, sizeof tmpl);
 	memcpy(term, v + (at + 1) * XPSB_DRAW_STRIDE, sizeof term);
 	idx_base = tmpl[3];
@@ -1976,6 +2039,44 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						 SGX_STATE_PDS_PRI);
 				*w = (*w & 0xff000000u) |
 				     (uint32_t)(((va + pds) >> 4) & 0x00ffffffu);
+			}
+
+			/* And its own uniforms. The secondary program names
+			 * the block it reads from in its first data dword, so
+			 * a record that renders with different uniforms needs
+			 * a copy of both. Sharing one block made every record
+			 * of a frame render with the values the last draw
+			 * happened to leave. */
+			{
+				unsigned set = ctx->range[k].fs_uni;
+				uint32_t cb = SGX_FS_CONST_COPY_OFF +
+					      k * SGX_FS_CONST_COPY_STEP;
+				uint32_t sp = SGX_SEC_PDS_COPY_OFF +
+					      k * SGX_SEC_PDS_COPY_STEP;
+				uint32_t *d, *ws;
+
+				if (cb + SGX_FS_CONST_COPY_STEP >
+				    ctx->bo[SGX_CTX_BO_HEAP].size ||
+				    sp + SGX_SEC_PDS_COPY_STEP >
+				    ctx->bo[SGX_CTX_BO_HEAP].size)
+					return -ENOSPC;
+				if (ctx->fs_uni_set &&
+				    set < ctx->nfs_uni_set &&
+				    ctx->fs_uni_set_dwords[set])
+					memcpy((char *)heap + cb,
+					       ctx->fs_uni_set[set],
+					       ctx->fs_uni_set_dwords[set] * 4u);
+				d = (uint32_t *)((char *)heap + sp);
+				memcpy(d, heap + XPSB_SEC_PDS_OFF / 4,
+				       SGX_SEC_PDS_COPY_STEP);
+				/* The relocation writes this dword as a plain
+				 * heap address, so the copy is built the same
+				 * way rather than shifted. */
+				d[0] = (uint32_t)(va + cb);
+				ws = (uint32_t *)((char *)heap + off +
+						  SGX_STATE_PDS_SEC);
+				*ws = (*ws & 0xff000000u) |
+				      (uint32_t)(((va + sp) >> 4) & 0x00ffffffu);
 			}
 			r[0] = (tmpl[0] & ~0x0fffffffu) |
 			       (uint32_t)(((va + off + SGX_STATE_IN_WINDOW) >> 4) &
