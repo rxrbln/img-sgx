@@ -335,13 +335,21 @@ group entirely.
   triangles - the clear and present passes - and has nothing per primitive
   block in it. The raster side does not count TA draw records at all.
 
-  What is left is where the DPM records the pages a *second* primitive block
-  takes, which is neither the scene's cleared range nor the free list nor the
-  render pass. That is the question, and it wants a register dump across the
-  three frames rather than another guess: `SGX_H_DPM_TA_TAIL_2`,
-  `SGX_H_DPM_TA_GLOBAL` and the local counters are already read once after the
-  heap load in `psb_sgx_render.c`, and reading them per submit against a
-  one-record and a two-record frame would show which counter walks.
+  And the measurement says **there is no leak at all.** `sgx_dpm_watch` logs
+  `SGX_H_DPM_TA_TAIL_2`, `SGX_H_DPM_TA_GLOBAL` and the three local counters on
+  every submit. Across four frames of one record and four frames of two, every
+  submit reads the same values - `tail 0x0b5e0000 global 0 A/B/C 0x460 tailreg
+  0x420` - including the frames that fail. The DPM's page accounting does not
+  move between frames in either case, so nothing is being consumed and not
+  returned.
+
+  That kills the model these notes were building towards, which is worth
+  saying plainly: "a multi-record frame leaks parameter pages" was inference
+  from the shape of the failure - clean twice, then not - and the registers do
+  not support it. What is true is only the shape itself, and the cause is still
+  open. The two facts to reconcile are that the failure is reproducible at the
+  third frame whether the split falls in frame 1 or frame 3, and that no DPM
+  counter moves. The knob stays in the tree behind `sgx_dpm_watch`.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts

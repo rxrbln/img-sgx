@@ -109,6 +109,10 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 #define SGX_DPM_PRIM_SPREAD	4u
 #define SGX_DPM_MAX_PRIMS	4096u
 
+static bool sgx_dpm_watch;
+module_param_named(sgx_dpm_watch, sgx_dpm_watch, bool, 0644);
+MODULE_PARM_DESC(sgx_dpm_watch, "log the DPM's counters on every submit");
+
 static unsigned int sgx_dpm_prims = SGX_DPM_MAX_PRIMS;
 module_param_named(sgx_dpm_prims, sgx_dpm_prims, uint, 0644);
 MODULE_PARM_DESC(dpm_prims,
@@ -1238,6 +1242,21 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_C),
 			 readl(sgx->regs + SGX_H_DPM_TA_TAIL));
 	}
+
+	/* What the DPM has left, per submit. A frame with more than one draw
+	 * record does not get all its parameter pages back and the third such
+	 * frame in a file fails; which of these counters walks says where the
+	 * pages are being recorded, and that is a measurement rather than
+	 * another guess. */
+	if (sgx_dpm_watch)
+		drm_info(dev,
+			 "DPM: tail 0x%08x global 0x%08x A 0x%08x B 0x%08x C 0x%08x tailreg 0x%08x\n",
+			 readl(sgx->regs + SGX_H_DPM_TA_TAIL_2),
+			 readl(sgx->regs + SGX_H_DPM_TA_GLOBAL),
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_A),
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_B),
+			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_C),
+			 readl(sgx->regs + SGX_H_DPM_TA_TAIL));
 
 	/* Everything the frame reads - the state heap, the shader code, the
 	 * draw records, the geometry - was written by userspace through
