@@ -519,6 +519,15 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	/* Hardware TCL's record is fourteen dwords whatever is sampled, and
 	 * this is where the stride is set, so it wins over the view count. */
 	xpsb_heap_set_ntex(heap, ctx->hwtcl ? 2u : ctx->nviews);
+	/* set_ntex sizes the fetch for the record alone; when the record also
+	 * carries the uniforms it is wider than that, and this is the last
+	 * place either is written. */
+	if (ctx->hwtcl && sgx_hwtcl_inrec_uniforms()) {
+		int r = sgx_hwtcl_set_record(heap, ctx->vtx_floats);
+
+		if (r)
+			return r;
+	}
 	{
 		const char *e = getenv("SGX_HEAP_POKE_OFF");
 
@@ -672,7 +681,8 @@ int sgx_set_hwtcl(struct sgx_context *ctx, int on)
 	if (ctx->hwtcl == on)
 		return 0;
 	ctx->hwtcl = on;
-	ctx->vtx_floats = on ? SGX_VTX_FLOATS_HWTCL : SGX_VTX_FLOATS;
+	ctx->vtx_floats = on ? sgx_hwtcl_record_dwords(ctx->vs_const_dwords) :
+			 SGX_VTX_FLOATS;
 	/* The record's width is built into the frame - the vertex DMA's
 	 * control word and the fetch program's stride both carry it - so
 	 * changing it after a framebuffer is bound means building the frame
@@ -700,6 +710,8 @@ int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n)
 		return -EINVAL;
 	memcpy(ctx->vs_const, v, n * sizeof *v);
 	ctx->vs_const_dwords = n;
+	if (ctx->hwtcl)
+		ctx->vtx_floats = sgx_hwtcl_record_dwords(n);
 	return 0;
 }
 
@@ -1479,6 +1491,8 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 		return -EINVAL;
 	if (sgx_hwtcl_limm_uniforms())
 		return 0;		/* the values are in the code */
+	if (sgx_hwtcl_inrec_uniforms())
+		return 0;		/* the values are in the record */
 	return sgx_hwtcl_set_uniforms(heap, sgx_ctx_va[SGX_CTX_BO_HEAP],
 				      ctx->vs_const, ctx->vs_const_dwords);
 }

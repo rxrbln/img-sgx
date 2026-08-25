@@ -87,6 +87,26 @@ int sgx_hwtcl_sa_uniforms(void);
  * SGX_VTX_LIMM. */
 int sgx_hwtcl_limm_uniforms(void);
 
+/* Uniforms carried in the vertex record, one copy per vertex, at the dwords
+ * just past the record's own fourteen - which is where the uniform DMA used to
+ * put them, so the compiled program and the epilogue are unchanged.
+ *
+ * This is what gives a frame a matrix per object. A record's uniforms are
+ * fixed for the whole record, so per-object values otherwise need a draw
+ * record each, and a frame with two of those stalls on its third frame - see
+ * driver/mesa/README.md. Per vertex, one record carries them all.
+ *
+ * The primary attribute bank is 32 registers and the record takes the first
+ * fourteen, so this holds the same eighteen dwords the DMA did. SGX_VTX_INREC.
+ */
+int sgx_hwtcl_inrec_uniforms(void);
+
+/* The record's width in dwords when it carries n uniform dwords. */
+unsigned sgx_hwtcl_record_dwords(unsigned n);
+
+/* Point the vertex fetch at a record of that width. */
+int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords);
+
 /* How many uniform dwords a program can carry in its code. */
 #define SGX_HWTCL_MAX_UNI_LIMM	UIR_MAX_LIMM
 

@@ -56,6 +56,41 @@ static const uint32_t hwtcl_vp[] = {
  * described as several lines. This is the divisor search the stock driver
  * runs at psb_dri.so:0x381c5: the largest burst below sixteen that divides
  * the transfer. */
+int sgx_hwtcl_inrec_uniforms(void)
+{
+	const char *e = getenv("SGX_VTX_INREC");
+
+	return e && *e && *e != '0';
+}
+
+unsigned sgx_hwtcl_record_dwords(unsigned n)
+{
+	if (!sgx_hwtcl_inrec_uniforms())
+		return SGX_HWTCL_STRIDE;
+	if (n > SGX_HWTCL_MAX_UNI)
+		n = SGX_HWTCL_MAX_UNI;
+	return SGX_HWTCL_STRIDE + n;
+}
+
+/* The vertex fetch's DMA control counts dwords and the fetch program
+ * multiplies the index by the stride in bytes; both come from the record's
+ * width, which is why they are written together. Past sixteen dwords the DMA
+ * takes more than one line, the same split sgx_hwtcl_dma_ctl() does. */
+int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords)
+{
+	uint32_t ctl;
+
+	if (!heap || dwords < SGX_HWTCL_STRIDE ||
+	    dwords > SGX_HWTCL_PA_DEPTH)
+		return -EINVAL;
+	ctl = sgx_hwtcl_dma_ctl(dwords, 0);
+	if (!ctl)
+		return -EINVAL;
+	heap[XPSB_VTXDMA_DW] = ctl;
+	heap[XPSB_VTXSTRIDE_DW] = dwords * 4u;
+	return 0;
+}
+
 int sgx_hwtcl_limm_uniforms(void)
 {
 	const char *e = getenv("SGX_VTX_LIMM");
@@ -167,7 +202,8 @@ int sgx_hwtcl_install(uint32_t *heap, uint32_t *use, uint64_t heap_va,
 	 * transfer whose source was never written hangs the task. The code
 	 * then stays four dwords, which is what the per-record copies expect.
 	 */
-	if (sgx_hwtcl_sa_uniforms() || sgx_hwtcl_limm_uniforms())
+	if (sgx_hwtcl_sa_uniforms() || sgx_hwtcl_limm_uniforms() ||
+	    sgx_hwtcl_inrec_uniforms())
 		return 0;
 	heap[VPDS_SRC_DW] = (uint32_t)(heap_va + SGX_HWTCL_MAT_OFF);
 	heap[VPDS_CTL_DW] = ctl;

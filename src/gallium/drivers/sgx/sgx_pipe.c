@@ -1880,7 +1880,7 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	 * What would lift that is a record per uniform set, and a frame with
 	 * more than one draw record does not survive on this path yet - see
 	 * driver/mesa/. */
-	if (sgx_vs_constants_changed(&c->ctx)) {
+	if (!sgx_hwtcl_inrec_uniforms() && sgx_vs_constants_changed(&c->ctx)) {
 		sgx_dbg("hwtcl: the uniforms changed inside a frame; the draw "
 			"module takes it from here\n");
 		c->hwtcl = 0;
@@ -1930,6 +1930,7 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 {
 	const void *ib = NULL;
 	unsigned nout = sgx_hwtcl_tri_verts(info->mode, d->count);
+	unsigned stride_dw;
 	unsigned ntri = nout / 3, t, k, e;
 	struct sgx_vertex_buffer sv;
 	struct sgx_vertex_element se[SGX_HWTCL_MAX_IN + 2];
@@ -1947,7 +1948,8 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			return -EINVAL;
 	}
 
-	rec = calloc(nout, SGX_VTX_FLOATS_HWTCL * sizeof *rec);
+	stride_dw = sgx_hwtcl_record_dwords(c->vs_const_n);
+	rec = calloc(nout, stride_dw * sizeof *rec);
 	if (!rec)
 		return -ENOMEM;
 
@@ -1955,14 +1957,27 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 		for (k = 0; k < 3; k++) {
 			unsigned at = sgx_hwtcl_corner(info->mode, t, k);
 			unsigned src = d->start + at;
-			float *o = rec + (size_t)(t * 3 + k) *
-					 SGX_VTX_FLOATS_HWTCL;
+			float *o = rec + (size_t)(t * 3 + k) * stride_dw;
 
 			if (info->index_size) {
 				src = sgx_hwtcl_index(ib, info->index_size,
 						      d->start + at);
 				src += (unsigned)d->index_bias;
 			}
+			/* This draw's uniforms, one copy per vertex, where
+			 * the uniform DMA would otherwise have put them.
+			 * That is what lets consecutive draws with different
+			 * values share a single draw record. */
+			if (sgx_hwtcl_inrec_uniforms()) {
+				unsigned u, un = c->vs_const_n;
+
+				if (un > SGX_HWTCL_MAX_UNI)
+					un = SGX_HWTCL_MAX_UNI;
+				for (u = 0; u < un; u++)
+					o[SGX_HWTCL_MAT_AO + u] =
+						c->vs_const[u];
+			}
+
 			/* The viewport, in the dwords the attributes leave
 			 * free, where the epilogue reads it from. */
 			o[8]  = c->viewport.scale[0];
@@ -2000,7 +2015,7 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 
 	memset(&sv, 0, sizeof sv);
 	sv.data = rec;
-	sv.stride = SGX_VTX_FLOATS_HWTCL * sizeof *rec;
+	sv.stride = stride_dw * sizeof *rec;
 	sv.size = (uint64_t)nout * sv.stride;
 	/* The record is already in hardware layout, so every dword of it is
 	 * one element: the attributes and the viewport alike are copied
@@ -2051,7 +2066,7 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			const float *r = rec + (size_t)q * SGX_VTX_FLOATS_HWTCL;
 
 			fprintf(stderr, "sgx: rec %u:", q);
-			for (e = 0; e < SGX_VTX_FLOATS_HWTCL; e++)
+			for (e = 0; e < stride_dw; e++)
 				fprintf(stderr, " %g", r[e]);
 			fprintf(stderr, "\n");
 		}
