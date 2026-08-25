@@ -327,12 +327,21 @@ group entirely.
   frames the failure count is the same with it on as with it off. Reverted.
 
   So three reclamation mechanisms are ruled out - the scene clear's range, the
-  parameter heap's size, and the DPM heap load - and what is left is where the
-  pages a *second* primitive block takes are actually recorded. The render pass
-  is the other half of the cycle and has not been looked at: the ISP consumes
-  the parameter buffer and that is what should give the pages back, so a raster
-  stream built around the captured frame's single user draw is the next thing
-  to read.
+  parameter heap's size, and the DPM heap load. The render pass was the next
+  suspect, on the reasoning that the ISP consumes the parameter buffer and that
+  is what gives the pages back, so a raster stream built for the captured
+  frame's draws would not cover extra ones. Read, and it does not fit:
+  `xpsb_gen_rastgeom_from()` fills a fixed three-entry table of full-screen
+  triangles - the clear and present passes - and has nothing per primitive
+  block in it. The raster side does not count TA draw records at all.
+
+  What is left is where the DPM records the pages a *second* primitive block
+  takes, which is neither the scene's cleared range nor the free list nor the
+  render pass. That is the question, and it wants a register dump across the
+  three frames rather than another guess: `SGX_H_DPM_TA_TAIL_2`,
+  `SGX_H_DPM_TA_GLOBAL` and the local counters are already read once after the
+  heap load in `psb_sgx_render.c`, and reading them per submit against a
+  one-record and a two-record frame would show which counter walks.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
