@@ -25,6 +25,7 @@
 #include <stdint.h>
 
 #include "tgsi_to_uir.h"
+#include "xpsb_frame.h"
 #include "tgsi_parse.h"
 
 /* Where the code buffer starts and how far it may grow. It grows because a
@@ -48,6 +49,9 @@ struct sgx_shader {
 	/* Ends by selecting against o0's incoming value (it discards), so the
 	 * draw needs the read-modify-write object type. */
 	unsigned needs_dst;
+	/* What the frame must iterate for this program: which coordinate sets
+	 * the record carries, how wide they are, and which are sampled. */
+	struct xpsb_attribs attribs;
 
 	/* The literal pool, in the dword order the driver uploads. */
 	uint32_t pool[UIR_MAX_POOL * 4];

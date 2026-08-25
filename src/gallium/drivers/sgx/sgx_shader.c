@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sgx_shader.h"
+#include "xpsb_frame.h"
 #include "sgx_hwtcl.h"
 #include "usse.h"
 
@@ -221,6 +222,55 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * So: packed if the program samples, or if it is a pass-through of an
 	 * input to the output. Anything else packs. */
 	opts.frag_out_packed = has_tex || frag_is_passthrough(insns, n);
+
+	/* Where the fragment stage's inputs land. A program that samples, or
+	 * that does nothing but move an input to the output, reads the packed
+	 * colour in pa0 and the texels behind it - the shape every capture
+	 * has. Anything else holds real floats, and a packed dword read as
+	 * four floats is what made a computed varying come out black, so its
+	 * inputs are iterated into coordinate sets instead. */
+	if (stage == UIR_STAGE_FRAGMENT && io) {
+		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
+		unsigned tex_base[XPSB_NSET_MAX] = { 0 }, i, ntex = 0, nvary = 0;
+
+		memset(&sh->attribs, 0, sizeof sh->attribs);
+		for (i = 0; i < io->nin && i < 16; i++) {
+			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
+			unsigned set;
+
+			if (sampled)
+				set = ntex++;
+			else if (opts.frag_out_packed)
+				continue;	/* it is the packed colour */
+			else
+				set = nvary++;
+			if (set >= XPSB_NSET_MAX)
+				break;
+			sh->attribs.set[set].width = sampled ? 3 : 4;
+			sh->attribs.set[set].sampled |= (uint8_t)sampled;
+			sh->attribs.set[set].iterated |= (uint8_t)!sampled;
+			if (set + 1 > sh->attribs.nset)
+				sh->attribs.nset = set + 1;
+		}
+		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
+		ntex = nvary = 0;
+		for (i = 0; i < io->nin && i < 16; i++) {
+			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
+
+			if (sampled)
+				opts.frag_in_base[i] = (unsigned char)
+					tex_base[ntex < XPSB_NSET_MAX ?
+						 ntex++ : 0];
+			else if (opts.frag_out_packed)
+				opts.frag_in_base[i] = (unsigned char)colour;
+			else
+				opts.frag_in_base[i] = (unsigned char)
+					set_base[nvary < XPSB_NSET_MAX ?
+						 nvary++ : 0];
+		}
+		opts.frag_in_bases = 1;
+		opts.frag_tex_pa_base = (int)tex_base[0];
+	}
 	/* The register allocator's budget, not the hardware's. Sixty-four was
 	 * enough while a program had to fit eight instructions; a real one
 	 * needs more, and what the hardware can be told about is a separate

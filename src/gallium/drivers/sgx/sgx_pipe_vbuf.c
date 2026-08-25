@@ -58,6 +58,7 @@ struct sgx_vbuf {
 	unsigned gather_cap;
 	float *clip;			/* scissor-clipped triangles */
 	unsigned clip_cap;		/* in vertices */
+	unsigned have_vary;		/* floats of an iterated set */
 };
 
 /* Three attributes, always, whether the shader produces them or not: the
@@ -76,6 +77,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	};
 	struct vertex_info *vi = &v->vinfo;
 	unsigned tex_mask = sgx_fs_tex_inputs(v->ctx);
+	unsigned vary = sgx_fs_vary_floats(v->ctx);
 	int found[5], nfound = 0, colour = -1, tex = -1;
 	int pos, i;
 
@@ -109,14 +111,26 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 		colour = found[0];
 
 	v->have_color = colour >= 0;
-	v->have_tex = tex >= 0;
+	v->have_tex = tex >= 0 && !vary;
+	v->have_vary = (vary && found[0] >= 0) ? vary : 0;
 	sgx_dbg("layout: %d varying(s), tex mask 0x%x -> colour %d, coord %d\n",
 		nfound, tex_mask, colour, tex);
 
 	vi->num_attribs = 0;
 	draw_emit_vertex_attr(vi, EMIT_4F, pos < 0 ? 0 : pos);
-	draw_emit_vertex_attr(vi, EMIT_4F, colour < 0 ? 0 : colour);
-	draw_emit_vertex_attr(vi, EMIT_3F, tex < 0 ? 0 : tex);
+	/* A program that computes with a varying is handed it as floats in a
+	 * coordinate set rather than as the packed colour, because a packed
+	 * dword read as four floats saturates to nonsense. The record then
+	 * carries it at its own width in the third slot, and the colour slot
+	 * keeps whatever the shader put there. */
+	if (vary) {
+		draw_emit_vertex_attr(vi, EMIT_4F, colour < 0 ? 0 : colour);
+		draw_emit_vertex_attr(vi, vary >= 4 ? EMIT_4F : EMIT_3F,
+				      found[0] >= 0 ? found[0] : 0);
+	} else {
+		draw_emit_vertex_attr(vi, EMIT_4F, colour < 0 ? 0 : colour);
+		draw_emit_vertex_attr(vi, EMIT_3F, tex < 0 ? 0 : tex);
+	}
 	draw_compute_vertex_size(vi);
 	v->vertex_size = vi->size * 4;
 }
@@ -366,6 +380,14 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			ve[n].ncomp = 1; ve[n].stride = v->vertex_size;
 			ve[n].slot = 4 + c; n++;
 		}
+	}
+	if (v->have_vary) {
+		/* An iterated varying occupies the coordinate set whole, so
+		 * every component it declares is written - unlike a texture
+		 * coordinate, whose third float the record already holds. */
+		ve[n].src_offset = 32; ve[n].vb_index = 0;
+		ve[n].ncomp = (unsigned char)v->have_vary;
+		ve[n].stride = v->vertex_size; ve[n].slot = 8; n++;
 	}
 	if (v->have_tex) {
 		/* Two components, not three: the record's third coordinate

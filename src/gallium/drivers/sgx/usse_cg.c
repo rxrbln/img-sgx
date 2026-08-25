@@ -40,7 +40,8 @@ struct cg {
 	size_t errn;
 	int failed, allow_unlowered, fragment, frag_out_packed;
 	int frag_tex_preiterated, frag_tex_pa_base;
-	int vtx_uniform_pa_base, vtx_no_pool, vtx_limm;
+	int vtx_uniform_pa_base, vtx_no_pool, vtx_limm, frag_in_bases;
+	int vtx_imm;		/* materialise immediates as LIMM      */
 	uint32_t uni_temp;		/* scratch quads the uniforms land in */
 	uint32_t uni_live[UIR_MAX_UNIFORM];	/* where uniform i is, this insn */
 	uint32_t imm_live[UIR_MAX_SRC];	/* where source k's immediate is */
@@ -398,7 +399,9 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		return o;
 	case UIR_REG_IN:
 		o.bank = USSE_PA;
-		o.base = (uint8_t)(QUAD * r->index);
+		o.base = (uint8_t)(c->frag_in_bases && r->index < 16 ?
+				   c->opts.frag_in_base[r->index] :
+				   QUAD * r->index);
 		return o;
 	case UIR_REG_TEXCOORD:
 		o.bank = USSE_PA;
@@ -454,7 +457,7 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		/* Materialised in front of the instruction that reads it,
 		 * which resolve() finds by where the operand sits in that
 		 * instruction's source array. */
-		if (!c->fragment && c->vtx_limm && c->cur_src &&
+		if (c->vtx_imm && c->cur_src &&
 		    r >= c->cur_src && r < c->cur_src + UIR_MAX_SRC) {
 			size_t k = (size_t)(r - c->cur_src);
 
@@ -621,7 +624,12 @@ static int alloc_regs(struct cg *c)
 	uint32_t *freeat;
 	uint32_t i, k, next = 0, peak = 0;
 
+	/* Texture coordinates follow the inputs; with explicit bases the
+	 * inputs are not four registers apart, so it is the end of the last
+	 * one that they follow. */
 	c->tc_base = QUAD * c->nin;
+	if (c->frag_in_bases && c->nin)
+		c->tc_base = (uint32_t)c->opts.frag_in_base[c->nin - 1] + QUAD;
 
 	freeat = calloc(budget + 1, sizeof *freeat);
 	if (!freeat) { fail(c, "out of memory"); return -1; }
@@ -665,7 +673,7 @@ static int alloc_regs(struct cg *c)
 	 * most three of them, so this is what a program of any uniform count
 	 * costs. Holding them all at once needed four temporaries each, and
 	 * the task's temporary count is five bits. */
-	if (!c->fragment && c->vtx_limm) {
+	if (c->vtx_imm) {
 		c->uni_temp = peak;
 		peak += QUAD * UIR_MAX_SRC;
 	}
@@ -821,7 +829,7 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 	struct usse_insn in;
 	unsigned s, k;
 
-	if (c->fragment || !c->vtx_limm)
+	if (!c->vtx_imm)
 		return;
 	for (s = 0; s < UIR_MAX_UNIFORM; s++)
 		c->uni_live[s] = NOREG;
@@ -830,7 +838,7 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 	c->uni_used = 0;
 	c->cur_src = n->src;
 
-	for (s = 0; s < n->nsrc; s++) {
+	for (s = 0; c->vtx_limm && s < n->nsrc; s++) {
 		unsigned u = n->src[s].index;
 
 		if (n->src[s].cls != UIR_REG_UNIFORM)
@@ -899,7 +907,6 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 static void emit_frag_tail(struct cg *c)
 {
 	struct usse_insn proto;
-	struct opnd d, s[3];
 
 	/* Without .end the USSE runs on into whatever follows it in memory. */
 	memset(&proto, 0, sizeof proto);
@@ -1440,7 +1447,16 @@ int usse_codegen_ex(const struct uir_shader *s,
 			     opts->frag_tex_pa_base : 1;
 	c.vtx_uniform_pa_base = opts ? opts->vtx_uniform_pa_base : 0;
 	c.vtx_no_pool = opts ? opts->vtx_no_literal_pool : 0;
+	c.frag_in_bases = opts && opts->frag_in_bases;
 	c.vtx_limm = opts ? opts->vtx_uniform_limm : 0;
+	/* A vertex program has no literal pool, but an immediate needs no
+	 * attribute register either: it is written into the instruction
+	 * stream in front of the instruction that reads it. That is what the
+	 * uniform path already did, and it was reachable only when the driver
+	 * put its uniforms there too - so a shader with a plain constant in it
+	 * was refused outright. */
+	c.vtx_imm = !c.fragment && (c.vtx_limm ||
+				    (opts && opts->vtx_no_literal_pool));
 	c.vtx_out_slot = (opts && opts->vtx_out_slots) ? opts->vtx_out_slot :
 							 NULL;
 	c.moe_known = 1;	/* reset state is increment 1 on every slot */

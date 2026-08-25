@@ -372,6 +372,88 @@ static unsigned pri_pds_dwords(unsigned ntex)
 	return nd;
 }
 
+/* The issue list an attribute configuration produces. The colour rides on the
+ * first issue and every set that is sampled or iterated gets one, in set
+ * order - which is also the order they claim primary attribute registers in. */
+static unsigned attrib_issues(const struct xpsb_attribs *a,
+			      struct xpsb_pds_issue *out)
+{
+	unsigned i, n = 0;
+
+	for (i = 0; i < a->nset && n < XPSB_PDS_MAX_ISSUE; i++) {
+		if (!a->set[i].sampled && !a->set[i].iterated)
+			continue;
+		memset(&out[n], 0, sizeof out[n]);
+		out[n].texissue = a->set[i].sampled ? (uint8_t)i :
+				  XPSB_DOUTI_NONE;
+		out[n].texdim = 3;
+		if (a->set[i].iterated) {
+			out[n].useissue = (uint8_t)i;
+			out[n].usedim = a->set[i].width;
+			out[n].unpacked = 1;
+		} else {
+			out[n].useissue = XPSB_DOUTI_NONE;
+			out[n].usedim = 1;
+		}
+		n++;
+	}
+	/* The colour goes on the first issue when that issue iterates nothing
+	 * of its own, and on one of its own otherwise. Without any set at all
+	 * it is the whole list - the vendor's untextured word. */
+	if (!n || out[0].useissue != XPSB_DOUTI_NONE) {
+		if (n >= XPSB_PDS_MAX_ISSUE)
+			return 0;
+		memmove(out + 1, out, n * sizeof *out);
+		memset(&out[0], 0, sizeof out[0]);
+		out[0].texissue = XPSB_DOUTI_NONE;
+		out[0].usedim = 4;
+		n++;
+	}
+	out[0].useissue = XPSB_DOUTI_COLOUR0;
+	out[0].usedim = 4;
+	out[0].unpacked = 0;
+	return n;
+}
+
+unsigned xpsb_attrib_stride(const struct xpsb_attribs *a)
+{
+	unsigned i, n = 8;
+
+	for (i = 0; i < a->nset; i++)
+		n += a->set[i].width;
+	return n;
+}
+
+void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
+		       unsigned *set_base, unsigned *tex_base)
+{
+	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
+	unsigned n = attrib_issues(a, issue), i, reg = 0, s = 0;
+
+	if (colour)
+		*colour = 0;
+	for (i = 0; i < n; i++) {
+		if (issue[i].useissue != XPSB_DOUTI_NONE) {
+			if (issue[i].unpacked) {
+				if (set_base)
+					set_base[issue[i].useissue] = reg;
+				reg += issue[i].usedim;
+			} else {
+				if (colour)
+					*colour = reg;
+				reg++;
+			}
+		}
+		if (issue[i].texissue != XPSB_DOUTI_NONE) {
+			if (tex_base)
+				tex_base[s] = reg;
+			s++;
+			reg++;
+		}
+	}
+	(void)i;
+}
+
 /* Rebuilds the primary PDS program in place. The USE task words and the
  * texture state words are read back out of the heap rather than carried here,
  * so whatever xpsb_frame_set_texture() wrote survives and the ntex == 1 form
@@ -421,6 +503,87 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex)
 	h[XPSB_VTXDMA_DW] = XPSB_DMA_CTL(nfloat);
 	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
 	heap_set_pri_pds(h, ntex);
+}
+
+/* Group 14 holds three bits per coordinate set: 1 for two floats, 3 for three,
+ * 5 for three delivered projected - which is what a sampled set is - and 7 for
+ * four. The captured word is 0x00000005, one projected set. */
+static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
+{
+	uint32_t w = 0;
+	unsigned i;
+
+	for (i = 0; i < a->nset; i++) {
+		unsigned v;
+
+		if (a->set[i].sampled)
+			v = 5;
+		else if (a->set[i].width >= 4)
+			v = 7;
+		else if (a->set[i].width == 3)
+			v = 3;
+		else
+			v = 1;
+		w |= v << (3 * i);
+	}
+	return w;
+}
+
+int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a)
+{
+	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
+	uint32_t data[XPSB_PDS_MAX_DATA], code[XPSB_PDS_MAX_CODE], use[3];
+	unsigned nd, nc, off, n, i, t = 0, nfloat, cull;
+
+	if (!h || !a || a->nset > XPSB_NSET_MAX)
+		return -1;
+	n = attrib_issues(a, issue);
+	if (!n)
+		return -1;
+
+	use[0] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 0)];
+	use[1] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 1)];
+	use[2] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(1, 0)];
+	for (i = 0; i < n; i++) {
+		unsigned s;
+
+		if (issue[i].texissue == XPSB_DOUTI_NONE)
+			continue;
+		s = t * XPSB_TEX_UNIT_STEP;
+		issue[i].ctl = h[(XPSB_TEXCTL_OFF + s) / 4];
+		issue[i].fmt = h[(XPSB_TEXSTATE_OFF + s) / 4];
+		issue[i].addr = pds_tex_addr[t < XPSB_NTEX_MAX ? t : 0];
+		t++;
+	}
+	if (xpsb_pds_gen_primary_issues(n, issue, use, data, &nd, code, &nc,
+					&off))
+		return -1;
+	/* The code segment must stay clear of the vertex PDS program's data
+	 * at heap+0x3a0, which is what caps the issue list. */
+	if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_VTXDMA_DW * 4)
+		return -1;
+
+	memset(h + XPSB_PRI_PDS_DW, 0,
+	       (XPSB_PDS_MAX_DATA + XPSB_PDS_MAX_CODE) * 4);
+	memcpy(h + XPSB_PRI_PDS_DW, data, nd * 4);
+	memcpy(h + XPSB_PRI_PDS_DW + off / 4, code, nc * 4);
+	if (XPSB_PRI_PDS_OFF + off + nc * 4 <= XPSB_SEC_PDS_NULL)
+		h[XPSB_SEC_PDS_NULL / 4] = XPSB_PDS_HALT;
+
+	h[XPSB_HEAP_PDS_CTL] = (h[XPSB_HEAP_PDS_CTL] & ~XPSB_VARYING_MASK) |
+			       (xpsb_pds_issue_regs(n, issue) &
+				XPSB_VARYING_MASK);
+	h[XPSB_HEAP_PDS_PRI] = (h[XPSB_HEAP_PDS_PRI] & 0x00ffffffu) | (nd << 24);
+
+	nfloat = xpsb_attrib_stride(a);
+	h[XPSB_VTXDMA_DW] = XPSB_DMA_CTL(nfloat);
+	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
+	h[XPSB_HEAP_STATE_G10] = (h[XPSB_HEAP_STATE_G10] & ~XPSB_STATE_G10_DW) |
+				 ((nfloat << XPSB_STATE_G10_SHIFT) &
+				  XPSB_STATE_G10_DW);
+	cull = (h[XPSB_HEAP_STATE] & XPSB_STATE_CULL_BIT) ? 1u : 0u;
+	h[XPSB_HEAP_STATE_G14 + cull] = attrib_tcset_word(a);
+	return 0;
 }
 
 void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords)

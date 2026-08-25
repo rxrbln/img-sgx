@@ -101,6 +101,9 @@
  * has no cull group". */
 #define XPSB_HEAP_STATE      0x1147
 #define XPSB_STATE_CULL_BIT  (1u << 12)
+#define XPSB_HEAP_STATE_G10  0x1153	/* record dwords in [28:24]          */
+#define XPSB_STATE_G10_DW    0x1f000000u
+#define XPSB_STATE_G10_SHIFT 24
 #define XPSB_HEAP_STATE_G12  0x1155	/* where group 12 goes, once present */
 #define XPSB_HEAP_STATE_G14  0x1155	/* group 14 without it, +1 with it */
 #define XPSB_HEAP_STATE_DESC 0x1158
@@ -510,6 +513,40 @@ void xpsb_heap_set_cull(uint32_t *h, uint32_t word, int on);
  * the iterated varying count. */
 unsigned xpsb_vtx_stride(unsigned ntex);
 void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex);
+
+/* Coordinate sets one draw may carry. Each costs one PDS issue when it is
+ * iterated or sampled, and the primary program has room for three. */
+#define XPSB_NSET_MAX	2
+
+/* What a draw hands the fragment stage. The record is position, colour, then
+ * each coordinate set in order at its own width; a set may be sampled by a
+ * texture unit, delivered to the program as floats, or both.
+ *
+ * The iterated colour always rides on the first issue, packed, which is the
+ * shape every capture has. */
+struct xpsb_attribs {
+	unsigned nset;
+	struct {
+		uint8_t width;		/* floats in the record, 2..4      */
+		uint8_t sampled;	/* a texture unit reads it         */
+		uint8_t iterated;	/* the program reads it as floats  */
+	} set[XPSB_NSET_MAX];
+};
+
+/* Install an attribute configuration: the primary PDS program's issue list,
+ * the primary-attribute register count, the vertex record stride and its DMA
+ * descriptor, and the MTE words that tell the tiler the record's shape.
+ * Returns 0, or -1 when the configuration does not fit. */
+int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a);
+
+/* Where each quantity lands in the primary attribute bank, in issue order:
+ * the packed colour first, then each set's iterated floats and each sampled
+ * unit's texel. Any of the out pointers may be NULL. */
+void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
+		       unsigned *set_base, unsigned *tex_base);
+
+/* Floats in the record an attribute configuration describes. */
+unsigned xpsb_attrib_stride(const struct xpsb_attribs *a);
 
 /* The vertex USE program's emit count, which follows the same record. */
 void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords);

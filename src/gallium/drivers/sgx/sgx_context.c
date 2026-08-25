@@ -547,6 +547,30 @@ unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx)
 	return (ctx && ctx->fs) ? ctx->fs->tex_inputs : 0;
 }
 
+/* Floats the record must carry for the bound program's first iterated
+ * coordinate set, or zero when it reads the packed colour instead. */
+/* The record the bound programs need. A program handed a varying as floats
+ * carries it at its own width, so the record is wider than the captured
+ * eleven - and the element list is checked against this before the frame is
+ * built, so it has to follow the binding rather than the flush. */
+void sgx_update_vtx_floats(struct sgx_context *ctx)
+{
+	if (!ctx || ctx->hwtcl)
+		return;
+	ctx->vtx_floats = (ctx->fs && ctx->fs->attribs.nset) ?
+			  xpsb_attrib_stride(&ctx->fs->attribs) :
+			  SGX_VTX_FLOATS;
+}
+
+unsigned sgx_fs_vary_floats(const struct sgx_context *ctx)
+{
+	if (!ctx || !ctx->fs || !ctx->fs->attribs.nset)
+		return 0;
+	if (!ctx->fs->attribs.set[0].iterated || ctx->fs->attribs.set[0].sampled)
+		return 0;
+	return ctx->fs->attribs.set[0].width;
+}
+
 const struct sgx_shader *sgx_passthrough_vs(void)
 {
 	/* Nothing of it is uploaded - the frame carries the program already -
@@ -583,6 +607,7 @@ int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs)
 		return -EINVAL;
 	ctx->fs = fs;
 	ctx_update_sa(ctx);
+	sgx_update_vtx_floats(ctx);
 	return 0;
 }
 
@@ -682,7 +707,10 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	uint32_t *heap;
 	unsigned i;
 
-	if (!ctx->nviews)
+	/* Not only when something is sampled: an untextured program that reads
+	 * a varying still needs the frame's iterator configured for it, and
+	 * this is where that is written. */
+	if (!ctx->nviews && !(ctx->fs && ctx->fs->attribs.nset))
 		return 0;
 	if (!ctx->bo[SGX_CTX_BO_HEAP].map)
 		return -EINVAL;
@@ -712,7 +740,27 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	 * moved. Rebuilding the program is what makes them take. */
 	/* Hardware TCL's record is fourteen dwords whatever is sampled, and
 	 * this is where the stride is set, so it wins over the view count. */
-	xpsb_heap_set_ntex(heap, ctx->hwtcl ? 2u : ctx->nviews);
+	/* The bound fragment program says what has to be iterated: the packed
+	 * colour and one texel per sampled unit as before, or - for a program
+	 * that computes with a varying - the varying's own coordinate set,
+	 * delivered as floats. Hardware TCL's record is fourteen dwords
+	 * whatever is sampled, so it keeps the two-unit shape. */
+	if (!ctx->hwtcl && ctx->fs && ctx->fs->attribs.nset &&
+	    !xpsb_heap_set_attribs(heap, &ctx->fs->attribs)) {
+		ctx->vtx_floats = xpsb_attrib_stride(&ctx->fs->attribs);
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: attribs: %u set(s), stride %u, "
+				"regs %u, g10 %08x, g14 %08x, itr %08x\n",
+				ctx->fs->attribs.nset, ctx->vtx_floats,
+				heap[XPSB_HEAP_PDS_CTL] & XPSB_VARYING_MASK,
+				heap[XPSB_HEAP_STATE_G10],
+				heap[XPSB_HEAP_STATE_G14 +
+				     ((heap[XPSB_HEAP_STATE] &
+				       XPSB_STATE_CULL_BIT) ? 1u : 0u)],
+				heap[XPSB_PRI_PDS_DW + 8 + 1]);
+	} else {
+		xpsb_heap_set_ntex(heap, ctx->hwtcl ? 2u : ctx->nviews);
+	}
 	/* set_ntex sizes the fetch for the record alone; when the record also
 	 * carries the uniforms it is wider than that, and this is the last
 	 * place either is written. */

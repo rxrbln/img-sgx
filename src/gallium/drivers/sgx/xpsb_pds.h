@@ -10,6 +10,12 @@
 #include <stdint.h>
 
 #define XPSB_PDS_NTEX_MAX  2
+/* Issues one primary program may carry. Each costs two ds1 and two ds0 slots,
+ * and the code segment sits between the data segment and the vertex PDS
+ * program's own data at heap+0x3a0 - which is what caps this at three, not
+ * anything in the hardware. A wider list needs the primary program moved the
+ * way the driver already moves its per-record copies. */
+#define XPSB_PDS_MAX_ISSUE 3
 #define XPSB_PDS_MAX_DATA  16
 #define XPSB_PDS_MAX_CODE  8   /* 6 emitted + room for the XPSB_PDS_INJECT test hook */
 
@@ -59,6 +65,66 @@ struct xpsb_pds_tex {
 	uint32_t addr;
 	uint32_t itr;
 };
+
+/* DOUTI iterator control word. The fields are the vendor's
+ * psb_emit_ps_primary_compiled(): the low nibble is the coordinate set handed
+ * to the TAG and the [15:12] nibble is what is delivered to the USE, 15 in
+ * either meaning "none". usedim is how many primary-attribute registers the
+ * USE issue claims - one when the value is delivered packed, which is how the
+ * iterated colour arrives.
+ *
+ * A varying is texissue 15 with useissue set to its coordinate set; a sampled
+ * unit is the reverse; the vendor also merges the two into one word. */
+#define XPSB_DOUTI_NONE		15u
+#define XPSB_DOUTI_COLOUR0	10u	/* the packed diffuse colour       */
+#define XPSB_DOUTI_COLOUR1	11u
+#define XPSB_DOUTI_TEXLAST	(1u << 11)
+#define XPSB_DOUTI_USEEN	(1u << 24)
+#define XPSB_DOUTI_USELAST	(1u << 25)
+#define XPSB_DOUTI_UNPACKED	(1u << 20)	/* format is not packed 8888 */
+#define XPSB_DOUTI_FMT_DEFAULT	(3u << 26)	/* the vendor's default      */
+
+static inline uint32_t xpsb_pds_douti(unsigned texissue, unsigned texdim,
+				      unsigned useissue, unsigned usedim,
+				      uint32_t flags)
+{
+	uint32_t w = (texissue & 0xfu) | ((useissue & 0xfu) << 12) |
+		     XPSB_DOUTI_FMT_DEFAULT | flags;
+
+	if (texissue != XPSB_DOUTI_NONE && texdim)
+		w |= ((texdim - 1u) & 3u) << 8;
+	if (useissue != XPSB_DOUTI_NONE)
+		w |= (((usedim ? usedim : 1u) - 1u) & 3u) << 22 |
+		     XPSB_DOUTI_USEEN;
+	return w;
+}
+
+/* One issue of the primary program: what it hands the TAG, what it hands the
+ * USE, and how many registers the latter claims. */
+struct xpsb_pds_issue {
+	uint8_t texissue;	/* coordinate set to sample, or 15       */
+	uint8_t texdim;		/* 2 or 3; only read when sampling       */
+	uint8_t useissue;	/* what to iterate, or 15                */
+	uint8_t usedim;		/* components iterated                   */
+	uint8_t unpacked;	/* delivered as floats rather than packed */
+	uint32_t word;		/* control word verbatim; 0 = build one   */
+	uint32_t ctl, fmt, addr; /* texture state, when sampling         */
+};
+
+/* As xpsb_pds_gen_primary(), but from an explicit issue list: one DOUTI per
+ * issue and a DOUTT only for those that sample. The last-issue flags are
+ * applied to the last of each kind. */
+int xpsb_pds_gen_primary_issues(unsigned nissue,
+				const struct xpsb_pds_issue *issue,
+				const uint32_t use[3],
+				uint32_t *data, unsigned *ndata,
+				uint32_t *code, unsigned *ncode,
+				unsigned *code_off);
+
+/* How many primary-attribute registers an issue list claims: a packed value
+ * occupies one register whatever its usedim says, and every sampled unit's
+ * texel occupies one more. */
+unsigned xpsb_pds_issue_regs(unsigned nissue, const struct xpsb_pds_issue *issue);
 
 /* Build the primary PDS program for ntex sampled units. use[] is the 3-dword
  * USE task control block. data and code must have room for XPSB_PDS_MAX_DATA

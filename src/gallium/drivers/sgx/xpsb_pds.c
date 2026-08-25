@@ -78,82 +78,109 @@ static void put(uint32_t *data, unsigned *n, unsigned bank, unsigned idx,
 		*n = d + 1;
 }
 
-int xpsb_pds_gen_primary(unsigned ntex, const struct xpsb_pds_tex *tex,
-			 const uint32_t use[3],
-			 uint32_t *data, unsigned *ndata,
-			 uint32_t *code, unsigned *ncode,
-			 unsigned *code_off)
+unsigned xpsb_pds_issue_regs(unsigned nissue, const struct xpsb_pds_issue *issue)
 {
-	unsigned n = 0, c = 0, t;
+	unsigned i, n = 0;
 
-	/* Three or more units continue the same pattern, but no capture shows
-	 * one, so it is not emitted. */
-	if (ntex < 1 || ntex > XPSB_PDS_NTEX_MAX || !tex || !use) {
+	for (i = 0; i < nissue; i++) {
+		if (issue[i].useissue != XPSB_DOUTI_NONE)
+			n += issue[i].unpacked ? (issue[i].usedim ?
+						  issue[i].usedim : 1u) : 1u;
+		if (issue[i].texissue != XPSB_DOUTI_NONE)
+			n++;
+	}
+	return n;
+}
+
+int xpsb_pds_gen_primary_issues(unsigned nissue,
+				const struct xpsb_pds_issue *issue,
+				const uint32_t use[3],
+				uint32_t *data, unsigned *ndata,
+				uint32_t *code, unsigned *ncode,
+				unsigned *code_off)
+{
+	unsigned n = 0, c = 0, i, t = 0;
+	int lastuse = -1, lasttex = -1;
+
+	if (!nissue || nissue > XPSB_PDS_MAX_ISSUE || !issue || !use) {
 		errno = EINVAL;
 		return -1;
+	}
+	for (i = 0; i < nissue; i++) {
+		if (issue[i].useissue != XPSB_DOUTI_NONE)
+			lastuse = (int)i;
+		if (issue[i].texissue != XPSB_DOUTI_NONE)
+			lasttex = (int)i;
 	}
 
 	memset(data, 0, XPSB_PDS_MAX_DATA * sizeof *data);
 	put(data, &n, 0, 0, use[0]);
 	put(data, &n, 0, 1, use[1]);
 	put(data, &n, 1, 0, use[2]);
-
-	/* Test hook, pre-DOUTU half: XPSB_PDS_INJECT_PRE runs *before* the
-	 * DOUT* instructions consume the data store, so an injected ALU op can
-	 * be observed in the rendered image. */
-	{
-		const char *inj = getenv("XPSB_PDS_INJECT_PRE");
-		while (inj && *inj && c < XPSB_PDS_MAX_CODE - 1) {
-			char *end;
-			unsigned long v = strtoul(inj, &end, 16);
-
-			if (end == inj)
-				break;
-			code[c++] = (uint32_t)v;
-			inj = end;
-			while (*inj == ' ' || *inj == ',')
-				inj++;
-		}
-	}
 	code[c++] = MOVS(0, 0, S1L, S1H, S2L, S2L, DOUTU);
 
-	for (t = 0; t < ntex; t++) {
-		put(data, &n, 0, 2 + 2 * t, tex[t].ctl);
-		put(data, &n, 0, 3 + 2 * t, tex[t].fmt);
-		put(data, &n, 1, 1 + 2 * t, tex[t].itr);
-		put(data, &n, 1, 2 + 2 * t, tex[t].addr);
-		/* DOUTI is one dword, so only slot 0 is live; the capture
-		 * leaves the other three pointing at unit 0's state words for
-		 * every unit, and SRC1 stays 1 here to reproduce that. */
-		code[c++] = MOVS(1, t, S2H, S1L, S1H, S1H, DOUTI);
-		code[c++] = MOVS(1 + t, 1 + t, S1L, S1H, S2L, S2H, DOUTT);
-	}
-	/* Test hook. XPSB_PDS_INJECT is a space-separated list of hex dwords
-	 * spliced in ahead of the HALT, so PDS opcodes this driver never emits
-	 * can be executed on real hardware. Off unless the variable is set. */
-	{
-		const char *inj = getenv("XPSB_PDS_INJECT");
-		while (inj && *inj && c < XPSB_PDS_MAX_CODE - 1) {
-			char *end;
-			unsigned long v = strtoul(inj, &end, 16);
+	/* ds1[1 + 2i] is the issue's control word and ds1[2 + 2i] the texture
+	 * address, with the state pair in ds0 - the layout the captured
+	 * program uses, extended one slot pair per issue. */
+	for (i = 0; i < nissue; i++) {
+		uint32_t w = issue[i].word ? issue[i].word :
+			     xpsb_pds_douti(issue[i].texissue, issue[i].texdim,
+					    issue[i].useissue, issue[i].usedim,
+					    (issue[i].unpacked ?
+					     XPSB_DOUTI_UNPACKED : 0u) |
+					    ((int)i == lasttex ?
+					     XPSB_DOUTI_TEXLAST : 0u) |
+					    ((int)i == lastuse ?
+					     XPSB_DOUTI_USELAST : 0u));
 
-			if (end == inj)
-				break;
-			code[c++] = (uint32_t)v;
-			inj = end;
-			while (*inj == ' ' || *inj == ',')
-				inj++;
+		put(data, &n, 0, 2 + 2 * i, issue[i].ctl);
+		put(data, &n, 0, 3 + 2 * i, issue[i].fmt);
+		put(data, &n, 1, 1 + 2 * i, w);
+		put(data, &n, 1, 2 + 2 * i, issue[i].addr);
+		code[c++] = MOVS(1, i, S2H, S1L, S1H, S1H, DOUTI);
+		if (issue[i].texissue != XPSB_DOUTI_NONE) {
+			code[c++] = MOVS(1 + i, 1 + i, S1L, S1H, S2L, S2H,
+					 DOUTT);
+			t++;
 		}
 	}
+	(void)t;
 	code[c++] = HALT;
-
-	/* PDS addresses are 16-byte aligned (EURASIA_PDS_BASEADD_ALIGNSHIFT) and
-	 * the code segment starts at data + 4*size, so the data segment is
-	 * padded to a multiple of four dwords. */
 	n = (n + 3) & ~3u;
 
 	*ndata = n;
 	*ncode = c;
 	*code_off = n * 4;
 	return 0;
+}
+
+int xpsb_pds_gen_primary(unsigned ntex, const struct xpsb_pds_tex *tex,
+			 const uint32_t use[3],
+			 uint32_t *data, unsigned *ndata,
+			 uint32_t *code, unsigned *ncode,
+			 unsigned *code_off)
+{
+	struct xpsb_pds_issue issue[XPSB_PDS_NTEX_MAX];
+	unsigned t;
+
+	/* The captured shape as an issue list: every unit samples its own
+	 * coordinate set, and the iterated colour rides on the first one's
+	 * issue. The words this produces are the captured words. */
+	if (ntex < 1 || ntex > XPSB_PDS_NTEX_MAX || !tex || !use) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(issue, 0, sizeof issue);
+	for (t = 0; t < ntex; t++) {
+		issue[t].texissue = (uint8_t)t;
+		issue[t].texdim = 3;
+		issue[t].useissue = t ? XPSB_DOUTI_NONE : XPSB_DOUTI_COLOUR0;
+		issue[t].usedim = t ? 1 : 4;
+		issue[t].word = tex[t].itr;
+		issue[t].ctl = tex[t].ctl;
+		issue[t].fmt = tex[t].fmt;
+		issue[t].addr = tex[t].addr;
+	}
+	return xpsb_pds_gen_primary_issues(ntex, issue, use, data, ndata,
+					   code, ncode, code_off);
 }

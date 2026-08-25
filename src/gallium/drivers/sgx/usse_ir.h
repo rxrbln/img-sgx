@@ -192,6 +192,14 @@ struct uir_codegen_opts {
 	 * the captured frame; the field exists so the driver can sweep it on
 	 * hardware rather than the number being written in twice. */
 	int frag_tex_pa_base;
+	/* Where each fragment input sits in the primary attribute bank. The
+	 * default is four registers per input, which is right when every
+	 * input is an iterated vector; it is wrong the moment the frame
+	 * delivers a packed colour (one register) or a sampled texel (one)
+	 * alongside them, so the driver hands the real bases in. Zero entries
+	 * with frag_in_bases clear keep the default. */
+	unsigned char frag_in_base[16];
+	int frag_in_bases;
 	/* Where a vertex program's uniforms live. The fragment stage reads
 	 * them out of the secondary attribute bank, which a secondary PDS
 	 * program fills; the vertex stage has no such program in the captured
