@@ -510,6 +510,38 @@ two   rec 2: 42001456 0c02a204 814000cc 40300000 00000000 0200103a 06000303
   of them is either correct or identical between the frame that renders and the
   frame that stalls. There is nothing left to find by reading from this side.
 
+### Going around it: uniforms in the vertex record
+
+  A frame needs several draw records only because a record's uniforms are fixed
+  for the whole record. Put them in the *vertex record* instead, one copy per
+  vertex, and consecutive draws with different values share a single record -
+  a matrix per object without the multi-record path at all.
+
+  The change is small because the layout is the one that already works: the
+  record keeps its fourteen dwords and the uniforms go at dword 14 upwards,
+  where the uniform DMA was putting them, so the compiled program, the
+  attribute base and the epilogue are unchanged. `SGX_VTX_INREC=1` skips the
+  DMA and `sgx_hwtcl_set_record()` widens the vertex fetch instead.
+
+  The record comes out right - dumped, it is position, texture coordinate, the
+  six viewport floats, then `0.725046 0.338095` for a rotation of 25 degrees
+  scaled by 0.8, exactly as the caller set it - and the picture is still wrong.
+
+  What separates it from every arrangement that works is the width. Thirty
+  dwords cannot be fetched in one line: `BSIZE` is four bits, so the DMA
+  becomes two lines of fifteen. **Every transfer that has worked here is one
+  line** - the fourteen-dword record, the sixteen-dword uniform load - **and
+  every one that has failed is two**: twenty uniform dwords, thirty-two, and
+  now this. That sits alongside the 32-register bank rather than replacing it,
+  since a sixteen-dword load at attribute offset 18 is one line and fails on
+  the bank alone.
+
+  Telling the two apart wants a shader with seventeen or eighteen uniform
+  dwords - past the one-line limit, still inside the bank - and none of the
+  test shaders has that shape. If multi-line is the real limit then this route
+  caps a record at sixteen dwords and is not useful; if it is not, per-object
+  uniforms follow from what is already written. Off by default either way.
+
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
   per-object uniforms on the hardware path straight away, because the
