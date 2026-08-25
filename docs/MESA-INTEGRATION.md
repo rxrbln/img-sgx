@@ -910,6 +910,10 @@ Neither blocks an application that uses ordinary texture sizes.
   something it cannot deliver.
 - **The clear colour is 21 bits.** It is the immediate of a USSE program, so
   the red channel keeps five of its eight. Black is exact.
-- **No blending.** A blend state is accepted and ignored.
-- **Only 32-bit float vertex formats**, and the texture the frame carries is
-  the generated checkerboard rather than a caller's.
+- **Only 32-bit float vertex formats.**
+- **Two texture sizes are wrong**, both bounded and both above: 37x37, where
+  the padded pitch is not what the sampler reads it as, and 512x512, past
+  whatever limit the descriptor's size field encodes.
+- **`GL_LINEAR` is not bit-exact against softpipe** - about a fifth of the
+  pixels differ by at most 5/255, which is filter rounding rather than a
+  defect, and worth stating because a byte comparison is the wrong test for it.
