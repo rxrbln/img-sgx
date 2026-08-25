@@ -1159,10 +1159,18 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 	if (stage == MESA_SHADER_VERTEX && index == 0 && p && size) {
 		unsigned n = size / 4;
 
+		unsigned want = n;
+
 		if (!sgx_hwtcl_limm_uniforms() && n > SGX_HWTCL_MAX_UNI)
 			n = SGX_HWTCL_MAX_UNI;
 		if (n > SGX_HWTCL_MAX_UNI_LIMM)
 			n = SGX_HWTCL_MAX_UNI_LIMM;
+		/* Truncating renders with whatever the bank held for the
+		 * uniforms that did not fit, which looks like a shading bug
+		 * rather than a limit being hit. */
+		if (want != n)
+			sgx_dbg("vertex uniforms: %u dwords truncated to %u\n",
+				want, n);
 		memcpy(c->vs_const, p, n * 4);
 		c->vs_const_n = n;
 		sgx_set_vs_constants(&c->ctx, c->vs_const, n);
