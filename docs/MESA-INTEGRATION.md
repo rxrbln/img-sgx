@@ -248,6 +248,36 @@ opposite corner of its texture. Three things were tried and none of them is it:
 So the coordinate the texture unit iterates, on the transforming path, is a
 constant that depends on nothing in the vertex record and nothing in the vertex
 program. It is not the program's outputs, not the coordinate slot, and not the
+### The way round it
+
+All of the above is about making the *part* transform - putting the frame on the
+hardware TCL path, where the viewport group is live and the vertices arrive in
+NDC. There is a second way, and it needs none of it.
+
+**A vertex program that computes runs in this frame unchanged.** Putting
+`mov o0, pa1 / mov o1, pa0 / mov.repeat6 o2, pa2 / emitvtx.end.freep` in the
+slot - a program that swaps x and y rather than copying - changes what is
+rendered, with the frame otherwise exactly as it ships: screen space out, no
+group 12, the iterator untouched. So the vertex stage does not have to move to
+the hardware TCL path at all. It can stay on the path that works, with the
+program doing the transform and writing screen space, which is what the frame
+already expects of it.
+
+That turns the remaining work from a decode into a build: compile the caller's
+vertex shader for `UIR_STAGE_VERTEX`, which the compiler already does, append
+`emitvtx.end.freep`, put it in the slot at USSE `+0x140`, feed the record the
+caller's raw attributes rather than the draw module's transformed ones, and
+append the viewport to the program. `sgx_context` had the vertex fetch for
+exactly that before the draw module was wired in front of it.
+
+Two ordinary questions remain rather than one undecoded piece: whether the
+secondary attribute bank the literal pool uploads into is readable from a vertex
+program as it is from a fragment one, and what does the clipping the draw module
+does today.
+
+The rest of this section is the other route, kept because it says what does not
+work.
+
 colour slot. What is left is the DOUTI that the vertex PDS program configures -
 the undecoded piece, arrived at from the other side and with three of its
 alternatives ruled out by measurement rather than by argument.
