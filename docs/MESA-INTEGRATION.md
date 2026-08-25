@@ -539,17 +539,33 @@ two   rec 2: 42001456 0c02a204 814000cc 40300000 00000000 0200103a 06000303
   buffer and the shader read whatever the defaults left. Describing the whole
   width fixes it.
 
-  **With that, a frame carries a matrix per object.** Two quads, each with its
-  own transform, both drawn on the part in one frame, byte-identical to the
-  same program through the draw module at 0, 25, 70 and 150 degrees. The
-  multi-record path is not involved: one draw record holds both objects,
-  because what distinguishes them now travels in the vertices.
+  **With that, a frame carries a matrix per object.** Measured on
+  `sgx-egl-hwtcl` with `SGX_N_OBJECTS=n`, each quad textured and given its own
+  transform, against the same program through the draw module:
+
+  | objects in the frame | drawn on the part | picture |
+  | --- | --- | --- |
+  | 2 | 2 | byte-identical |
+  | 4 | 4 | byte-identical |
+  | 8 | 8 | byte-identical |
+  | 16 | 16 | byte-identical |
+
+  Every draw goes to the part and the frame holds **one** draw record, because
+  what distinguishes the objects now travels in the vertices rather than in
+  per-record state. The multi-record path that stalls is not involved, which is
+  the point: the bug is routed around rather than fixed.
+
+  That is the shape a compositor draws - a textured quad per surface with a
+  matrix of its own - and it is what `kwin`, `hyprland` and Qt's scene graph
+  ask for.
 
   The limit is what the primary attribute bank leaves: eighteen uniform dwords
-  once the fourteen-dword record is in front of them. A 4x4 matrix per object
-  fits with room over, which is the shape a compositor draws - a matrix per
-  surface - and `sgx-egl-gears` does not, because its forty dwords of
-  per-gear state need a record of fifty-four.
+  per object, once the fourteen-dword record is in front of them. A 4x4 matrix
+  fits with two dwords over. `sgx-egl-gears` does not fit - its forty dwords of
+  per-gear state would need a record of fifty-four - and it still goes through
+  the draw module. Reclaiming the six dwords the viewport occupies in the
+  record, by having the MTE apply it or by materialising it with `LIMM` the way
+  the uniforms are in the other mode, would take the ceiling to twenty-four.
 
   That is where to start, and it is a bug in the kernel's per-frame
   reclamation rather than anything the vertex stage needs. Fixing it puts
