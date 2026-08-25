@@ -23,6 +23,8 @@
 #define _LARGEFILE64_SOURCE
 #include <errno.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -561,7 +563,12 @@ int xpsb_untwiddle_level(void *dst, const void *src, uint32_t w, uint32_t h,
 int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 			const struct xpsb_surface_desc *s, int mode)
 {
-	static const uint32_t addr_code[3] = { 0, 2, 7 };
+	/* The first three are Xpsb.so's own Render enum, whose third mode is a
+	 * clamp variant whose code 7 gl-re/textures.md section 1.2 records as
+	 * never determined. Mirrored repeat is not in that enum at all - it is
+	 * code 1, from psb_dri.so's translate_wrap at 0x2d280 - so it gets a
+	 * mode of its own rather than borrowing the one nobody decoded. */
+	static const uint32_t addr_code[4] = { 0, 2, 7, 1 };
 	static const uint32_t filter_code[2] = { 0, 1 };
 	uint32_t base;
 
@@ -570,7 +577,7 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 		return -1;
 	}
 	if (xpsb_surface_check(s)) return -1;
-	if (s->umode > 2 || s->vmode > 2 ||
+	if (s->umode > 3 || s->vmode > 3 ||
 	    s->minfilter > 1 || s->magfilter > 1) {
 		errno = EINVAL;
 		return -1;
@@ -1136,6 +1143,17 @@ unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
 		if (out[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
 		    out[i].where == 0x01003a && out[i].buffer == 3)
 			out[i].pre_add = c->dest_offset;
+		/* The ISP background object: raster register 0x4c4's value,
+		 * the fourth dword of the raster stream. The captured frame
+		 * names the record at rastgeom 0x1000; the load-back one is
+		 * at 0x50, which is what the OOM chunk points it at. */
+		if (c->bg_load && out[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
+		    out[i].where == 0x008003 && out[i].buffer == 4) {
+			out[i].pre_add = 0x50;
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr, "sgx: background object -> "
+					"the load-back record\n");
+		}
 	}
 	return XPSB_NUM_RAS_RELOCS;
 }

@@ -208,6 +208,7 @@
 #define XPSB_WRAP_REPEAT    0
 #define XPSB_WRAP_CLAMP     1
 #define XPSB_WRAP_CLAMPGL   2
+#define XPSB_WRAP_MIRROR    3
 #define XPSB_FILTER_NEAREST 0
 #define XPSB_FILTER_LINEAR  1
 
@@ -308,6 +309,13 @@ struct xpsb_reloc_cfg {
 	 * byte count psb_grab_use_base() reserves. */
 	uint32_t frag_use_off;
 	unsigned frag_use_size;
+	/* Point the ISP's background object at the load-back record instead of
+	 * the clearing one, so a tile the tiler did not bin comes back holding
+	 * what the colour buffer already had rather than the clear. It is the
+	 * same swap the out-of-memory chunk does - gl-re/scene-management.md
+	 * section 5 - and it is what lets a caller draw over an existing
+	 * picture instead of replacing it. */
+	unsigned bg_load;
 };
 
 /* Screen-space rectangle with its texture rectangle, drmquad.c:748-758's four

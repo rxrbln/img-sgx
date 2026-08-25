@@ -1359,7 +1359,13 @@ int usse_codegen_ex(const struct uir_shader *s,
 			fail(&c, "branch to undefined label %u", c.fix[i].target);
 			break;
 		}
-		off = (long)c.labelpc[c.fix[i].target] - (long)c.fix[i].at - 1;
+		/* The target is the branch's own address plus the offset, not
+		 * one past it. Read off the SGX540 microkernel: over its
+		 * sixteen relative branches, pc + off lands on a block head
+		 * eleven times against two for pc + off + 1, and the clearest
+		 * case has pc + off + 1 landing on an instruction that depends
+		 * on the one the branch would have skipped. */
+		off = (long)c.labelpc[c.fix[i].target] - (long)c.fix[i].at;
 		memset(&b, 0, sizeof b);
 		b.op = USSE_BR;
 		b.skipinv = 1;

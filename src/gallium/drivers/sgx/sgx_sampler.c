@@ -32,7 +32,7 @@ static uint32_t wrap_hw(enum sgx_wrap w)
 {
 	switch (w) {
 	case SGX_WRAP_CLAMP_TO_EDGE:	return 1;
-	case SGX_WRAP_MIRROR_REPEAT:	return 2;
+	case SGX_WRAP_MIRROR_REPEAT:	return 3;
 	case SGX_WRAP_REPEAT:
 	default:			return 0;
 	}

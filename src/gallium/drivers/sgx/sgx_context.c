@@ -458,13 +458,18 @@ static void ctx_update_state(struct sgx_context *ctx)
 }
 
 /* The task's temporary-register count goes in five bits, which caps it at 31.
- * Read as a count of registers that is barely usable: a fragment program pays
- * twenty registers of fixed overhead before its own values, so eleven would be
- * left. SGX_TEMP_UNIT=quad programs the field in units of four registers
- * instead, which is what makes a real shader fit; it is a knob rather than the
- * default because which of the two the hardware means has not been settled,
- * and over-allocating is safe while under-allocating corrupts another task's
- * registers. Zero means the count cannot be expressed. */
+ * The unit is one register per count, not a quad of them: the closed driver's
+ * packed-YUV blit uses r0..r5 and writes 6 (XPSB_VID_TEMPS), its composite
+ * programs use none and write 0, and its hardware-transform vertex program
+ * writes 28 - every one of them the register count, none of them a quarter of
+ * it. SGX_TEMP_UNIT=quad exists only to re-run that comparison; it would
+ * under-allocate fourfold and is contradicted by the evidence above.
+ *
+ * Thirty-one is therefore the real ceiling, and a fragment program pays
+ * twenty registers of it before its own values - four scratch quads and the
+ * output stand-in, in alloc_regs(). That overhead is this compiler's, not the
+ * hardware's, and is where the headroom for a bigger shader has to come from.
+ * Zero means the count cannot be expressed. */
 unsigned sgx_temp_field(unsigned ntemps)
 {
 	static int quad = -1;
