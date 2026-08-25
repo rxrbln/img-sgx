@@ -167,10 +167,39 @@ static uint64_t sgx_dpm_param_bytes(const struct sgx_context *ctx)
 			(uint64_t)ctx->max_prims * SGX_DPM_BYTES_PER_PRIM *
 			SGX_DPM_PRIM_MTILE_SPREAD;
 	uint32_t pages = (uint32_t)((work + 4095u) >> 12);
+	uint32_t est, cap, first, room;
 
 	if (pages < SGX_DPM_MIN_WORK_PAGES)
 		pages = SGX_DPM_MIN_WORK_PAGES;
-	return (uint64_t)(pages + SGX_DPM_RESERVE_PAGES) << 12;
+	est = pages + SGX_DPM_RESERVE_PAGES;
+
+	/* Map more than the kernel hands the DPM. The tiler overruns the
+	 * estimate it is given, and sgxtri leaves it room to: it maps four
+	 * times as much and reports the estimate alone. Mapping exactly what
+	 * the DPM is told means the first page past the estimate is not
+	 * mapped, so the overrun is an MMU fault a page or two past the end -
+	 * with no out-of-memory event, because from the DPM's side there was
+	 * still room. That is what a heavy GL client hit.
+	 *
+	 * Two things bound the cap: the DPM packs a page index in sixteen
+	 * bits, counted from the base of the 256 MiB region the heap sits in,
+	 * and the window itself. */
+	cap = est * SGX_DPM_CAP_MULTIPLIER;
+	first = (uint32_t)((sgx_ctx_va[SGX_CTX_BO_PARAM] & 0x0fffffffu) >> 12);
+	room = SGX_DPM_MAX_PAGE_INDEX > first ?
+	       SGX_DPM_MAX_PAGE_INDEX - first : 0u;
+	if (cap > room)
+		cap = room;
+	{
+		uint32_t wpages = (uint32_t)(sgx_window_bytes(
+			(uint32_t)sgx_ctx_window[SGX_CTX_BO_PARAM]) >> 12);
+
+		if (wpages && cap > wpages)
+			cap = wpages;
+	}
+	if (cap < est)
+		cap = est;
+	return (uint64_t)cap << 12;
 }
 
 /* The frame's static content: the state heap, the shader code, the raster
@@ -212,6 +241,18 @@ static int ctx_build_frame(struct sgx_context *ctx)
 
 	xpsb_gen_heap(heap, (int)ctx->fb.width, (int)ctx->fb.height,
 		      ctx->stride, 1);
+	if (getenv("SGX_DUMP_BG")) {
+		unsigned k;
+
+		fprintf(stderr, "sgx: heap 0x0c0 (clear object):");
+		for (k = 0x30; k < 0x40; k++)
+			fprintf(stderr, " %08x", heap[k]);
+		fprintf(stderr, "\nsgx: heap 0x120 (load-back object):");
+		for (k = 0x48; k < 0x58; k++)
+			fprintf(stderr, " %08x", heap[k]);
+		fprintf(stderr, "\nsgx: rt descriptor heap[1] %08x heap[3] %08x\n",
+			heap[1], heap[3]);
+	}
 	xpsb_gen_usse(use, ctx->clear_color);
 
 	/* The wide record first, then the program that reads it: installing
@@ -315,7 +356,16 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	/* The parameter heap is what the DPM bins into, and it is not the
 	 * scene: sizing it to scene_size gave two pages, which
 	 * sgx_ta_mem_info() refuses outright. */
-	ret = ctx_alloc(ctx, SGX_CTX_BO_PARAM, sgx_dpm_param_bytes(ctx));
+	{
+		uint64_t pb = sgx_dpm_param_bytes(ctx);
+
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: parameter heap %llu KiB for "
+				"%u prims, %u macro tiles\n",
+				(unsigned long long)(pb >> 10), ctx->max_prims,
+				ctx->cookie[1]);
+		ret = ctx_alloc(ctx, SGX_CTX_BO_PARAM, pb);
+	}
 	if (ret)
 		return ret;
 	ret = ctx_alloc(ctx, SGX_CTX_BO_HEAP, sgx_ctx_size[SGX_CTX_BO_HEAP]);
@@ -1811,6 +1861,9 @@ int sgx_flush(struct sgx_context *ctx)
 
 		memset(&cfg, 0, sizeof cfg);
 		cfg.first_draw = 0u;
+		/* Without a clear the target has to survive, so the tiles the
+		 * tiler did not bin load back instead of clearing. */
+		cfg.bg_load = !ctx->clear_on;
 		cfg.ntex = ctx->hwtcl ? 2u : 1u;
 		cfg.sec_pds_dwords = ctx_sec_pds(ctx);
 		if (cfg.sec_pds_dwords) {

@@ -236,6 +236,11 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	return 0;
 }
 
+uint64_t sgx_window_bytes(uint32_t window)
+{
+	return window < SGX_VM_COUNT ? win[window].size : 0;
+}
+
 int sgx_winsys_reserve(struct sgx_winsys *ws, uint32_t window, uint64_t upto)
 {
 	if (!ws || window >= SGX_VM_COUNT)

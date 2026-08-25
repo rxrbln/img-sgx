@@ -88,6 +88,11 @@ int sgx_bo_unbind(struct sgx_winsys *ws, struct sgx_bo *bo);
  * them. Call it once, before anything is allocated in that window. */
 int sgx_winsys_reserve(struct sgx_winsys *ws, uint32_t window, uint64_t upto);
 
+/* How large a window is, so a caller sizing an allocation against it does not
+ * have to carry its own copy of the table. Zero for a window that does not
+ * exist. */
+uint64_t sgx_window_bytes(uint32_t window);
+
 int sgx_bo_bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 		   uint64_t gpu_va);
 
