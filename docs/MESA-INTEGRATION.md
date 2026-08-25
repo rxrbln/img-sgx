@@ -147,15 +147,82 @@ inside the display driver.
 
 ## Where the vertex stage runs
 
-Not on the part, and this is the one software fallback left. A caller's vertex
-shader is executed by Mesa's draw module on the CPU - the arrangement i915 uses
-- because what the draw module produces is what this frame reads: an
-eleven-float record already transformed, clipped and viewport-mapped.
-`sgx_pipe_vbuf.c` describes that record to the draw module, takes the vertices
-back, and expands strips and fans, since the frame draws one triangle list.
+On the part, with `SGX_HWTCL=1`, for shaders that fit the limits below; on the
+CPU otherwise. A caller's GLSL vertex shader is compiled to USSE machine code
+and executed by the hardware, and the result is byte-identical to what the draw
+module produces on the CPU - measured on a rotated textured quad at 0, 25 and
+70 degrees, 0 pixels of 16384 different in each.
 
-Moving it onto the USSE is blocked on reverse engineering that has not been
-done, not on wiring. Two measurements on this driver's own frame:
+`sgx_hwtcl.c` installs the program and the uniform DMA; `sgx_hwtcl_draw()` in
+`sgx_pipe.c` builds the record and bypasses the draw module. Without
+`SGX_HWTCL=1`, and for any shader outside the limits, the draw module runs the
+shader on the CPU as before and `sgx_pipe_vbuf.c` shapes its output - the
+arrangement i915 uses.
+
+### What it took
+
+Five things, each of which produced a frame that submitted cleanly and drew
+nothing at all until it was right. None of them reports an error: dmesg stays
+empty through every one.
+
+1. **The vertex task's temporary-register count**, heap dword `0xed`, bits
+   `[31:27]` - the vertex-side twin of the fragment task's
+   `XPSB_HEAP_USE_TEMPS` at `0xd1`. It is zero in the captured frame because
+   the pass-through program uses no temporaries. A compiled program writing
+   `r0` upwards then writes out of range and the frame draws nothing.
+   `work/tcl-capture/` sees the closed driver set the same field to
+   `0xe0000000`, 28, on its own hardware-transform path. This one cost the most
+   to find: with it wrong, the record, the program, the relocations and the
+   uniforms were all already correct.
+2. **A vertex program has no literal pool.** The pool lives in the secondary
+   attribute bank and nothing fills it on this stage, so an immediate compiled
+   into it reads whatever the bank held - `mov o3, sa3` for a `1.0`. The
+   codegen now resolves `0.0` and `1.0` to the hardwired `c48`/`c52` and
+   refuses any other constant in a vertex program rather than reading garbage.
+3. **The perspective divide and the viewport, appended to the shader in TGSI.**
+   The shader ends in clip space and the part wants window coordinates. The six
+   viewport floats ride in the vertex record's spare dwords, which is what
+   makes the two-attribute limit below.
+4. **Two-dimensional constant sources.** `nir_to_tgsi` writes every uniform as
+   `CONST[buffer][register]`, and the TGSI parser refused the dimension token
+   outright - so *every* shader with a uniform failed to parse. Buffer 0 is
+   now decoded and anything else refused.
+5. **Unwritten varying components.** The record has fixed slots and every dword
+   of them is read, so a shader writing `OUT[1].xy` leaves the third component
+   - a coordinate's projective divisor - as whatever the output register held.
+   The epilogue now fills what the shader does not write with `1.0`. Until it
+   did, the geometry was already exact and the colours were not.
+
+The perspective divide in the shader is what avoids the unresolved problem
+recorded further down: state group 12 makes the part apply the viewport itself,
+but the texture coordinate then reads as a constant `(1, 1)` and six separate
+attempts did not find why. Doing the viewport in the program sidesteps that
+group entirely.
+
+### What it does not do yet
+
+- **At most eighteen dwords of vertex uniforms.** The primary attribute bank is
+  32 registers, the record takes fourteen, and the uniform DMA lands at 14. A
+  4x4 matrix fits; a 4x4 matrix and a normal matrix do not, which is why
+  `sgx-egl-gears` still falls back.
+- **At most two vertex attributes**, because the viewport rides in record
+  dwords 8..13.
+- **Triangles only** - lists, strips, fans, quads and quad strips are expanded
+  here; points and lines go back to the draw module.
+
+Both of the first two lift the same way: put the constants in the *secondary*
+attribute bank, as the closed driver does, and leave the primary bank to the
+record. `work/tcl-capture/` has the descriptors from a real capture and
+`work/vertex-pds/` section 7 the chunking rule - the constant load is a 17-dword
+`DOUTD` split as `01e0000f` (16 dwords at attribute offset 0, not last) plus
+`80001000` (1 dword at offset 16, last). What is missing is the binding word
+that points at a vertex secondary PDS program; this frame's `XPSB_HEAP_PDS_SEC`
+is the fragment task's, and `work/vertex-pds/` section 6 finds the vertex one is
+a bare HALT on the software path.
+
+### The measurements this replaced
+
+Two, on this driver's own frame, from before any of it ran:
 
 - **The vertex program slot is live and writable.** Replacing the frame's
   pass-through at USSE `+0x140` with the same instructions changes nothing, and

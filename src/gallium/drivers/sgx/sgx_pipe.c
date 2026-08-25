@@ -30,6 +30,7 @@
 #include "util/u_math.h"
 #include "draw/draw_context.h"
 #include "nir/nir_to_tgsi.h"
+#include "compiler/nir/nir.h"
 #include "tgsi/tgsi_dump.h"
 #include "util/u_upload_mgr.h"
 #include "util/u_transfer.h"
@@ -38,6 +39,7 @@
 #include "draw/draw_vbuf.h"
 
 #include "sgx_pipe_vbuf.h"
+#include "sgx_hwtcl.h"
 
 #include "sgx_context.h"
 #include "sgx_screen.h"
@@ -56,6 +58,8 @@ struct sgx_pipe_screen {
 	struct sgx_winsys *ws;
 };
 
+struct sgx_pipe_velems;
+
 struct sgx_pipe_context {
 	struct pipe_context base;
 	struct sgx_context ctx;
@@ -67,10 +71,17 @@ struct sgx_pipe_context {
 
 	struct pipe_framebuffer_state fb;
 	struct pipe_viewport_state viewport;
-	void *vs;			/* struct draw_vertex_shader * */
+	void *vs;			/* struct sgx_pipe_vs * */
 
 	struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
 	unsigned nvb;
+	struct sgx_pipe_velems *velems;
+
+	/* Hardware transform. Off unless the caller's vertex shader compiled
+	 * and its uniforms fit the primary attribute bank; see sgx_hwtcl.h. */
+	int hwtcl;
+	float vs_const[SGX_HWTCL_MAX_UNI];
+	unsigned vs_const_n;
 
 	/* What a frame can hold one of. A frame is a whole render with one
 	 * fragment program, one texture and one blend, so a draw that needs a
@@ -123,6 +134,16 @@ struct sgx_pipe_rast {
 struct sgx_pipe_velems {
 	struct pipe_vertex_element el[PIPE_MAX_ATTRIBS];
 	unsigned n;
+};
+
+/* A vertex shader is two things at once: the draw module's, which runs it on
+ * the CPU, and a compiled USSE program, which runs it on the part. Both are
+ * built at create time because which one a draw uses is not known until the
+ * draw - a shader whose uniforms do not fit the primary attribute bank has to
+ * go back to the draw module. */
+struct sgx_pipe_vs {
+	void *draw_vs;
+	struct sgx_shader *hw;
 };
 
 struct sgx_pipe_fence {
@@ -894,9 +915,19 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 			size = cb->buffer_size;
 		}
 	}
-	/* The vertex stage's constants are the draw module's, since that is
-	 * what runs the program. The fragment stage's go into the secondary
+	/* The vertex stage's constants go two places: the draw module's copy
+	 * for when it runs the program, and the primary attribute bank for
+	 * when the part does. The fragment stage's go into the secondary
 	 * attribute bank when the frame is built. */
+	if (stage == MESA_SHADER_VERTEX && index == 0 && p && size) {
+		unsigned n = size / 4;
+
+		if (n > SGX_HWTCL_MAX_UNI)
+			n = SGX_HWTCL_MAX_UNI;
+		memcpy(c->vs_const, p, n * 4);
+		c->vs_const_n = n;
+		sgx_set_vs_constants(&c->ctx, c->vs_const, n);
+	}
 	draw_set_mapped_constant_buffer(c->draw, stage, index, p, size);
 }
 
@@ -1294,6 +1325,8 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    const struct pipe_shader_state *st,
 				    int stage);
+static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
+			       unsigned cap, unsigned ntemp);
 
 static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    const struct pipe_shader_state *st,
@@ -1301,6 +1334,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 {
 	struct sgx_shader *sh;
 	struct tgsi_insn insns[256];
+	struct tgsi_io io;
 	unsigned n = 0;
 	int tstage = 0;
 
@@ -1355,8 +1389,8 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			return NULL;
 		}
 		{
-			int pr = tgsi_parse_tokens(tok, ntok, insns, 256, &n,
-						  &tstage);
+			int pr = tgsi_parse_tokens_io(tok, ntok, insns, 256,
+						      &n, &tstage, &io);
 
 			if (pr != TGSI_PARSE_OK) {
 				sgx_dbg("stage %d: %u tokens did not parse: %s\n",
@@ -1366,11 +1400,31 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		}
 	}
 
+	/* A vertex program has to end in window coordinates; the shader ends
+	 * in clip space. */
+	if (stage == UIR_STAGE_VERTEX) {
+		unsigned ntemp = 0, k, s;
+
+		for (k = 0; k < n; k++) {
+			if (insns[k].dst.file == TGSI_F_TEMPORARY &&
+			    insns[k].dst.index + 1 > ntemp)
+				ntemp = insns[k].dst.index + 1;
+			for (s = 0; s < insns[k].nsrc; s++)
+				if (insns[k].src[s].file == TGSI_F_TEMPORARY &&
+				    insns[k].src[s].index + 1 > ntemp)
+					ntemp = insns[k].src[s].index + 1;
+		}
+		if (!sgx_vs_add_epilogue(insns, &n, 256, ntemp)) {
+			sgx_dbg("stage 0: no room for the viewport epilogue\n");
+			return NULL;
+		}
+	}
+
 	sh = calloc(1, sizeof(*sh));
 	if (!sh)
 		return NULL;
-	if (sgx_shader_from_tgsi(sh, stage, insns, n, NULL, 0, NULL, 0) !=
-	    SGX_SHADER_OK) {
+	if (sgx_shader_from_tgsi_io(sh, stage, insns, n, NULL, 0, &io, NULL,
+				    0) != SGX_SHADER_OK) {
 		sgx_dbg("stage %d: %u TGSI instructions did not compile\n",
 			stage, n);
 		free(sh);
@@ -1390,12 +1444,204 @@ static void *sgx_pipe_create_fs(struct pipe_context *pc,
 /* The vertex shader is the draw module's: it is what executes it. The
  * hardware still runs the frame's pass-through program, which is what the
  * draw module's output is shaped for. */
+
+/* The vertex program the part runs has to hand the tiler window coordinates:
+ * the MTE's own viewport transform is programmed only on the closed driver's
+ * hardware branch, which needs state this frame does not carry
+ * (gl-re/hw-tcl-vertex-format.md section 4). So the divide and the viewport
+ * are appended to the shader here, in TGSI, before it is compiled.
+ *
+ * The six viewport floats ride in the vertex record's spare dwords - 8..13,
+ * which is what is left when two attributes have taken 0..7 - because the
+ * primary attribute bank has no room for them beside a 4x4 matrix: fourteen
+ * dwords of record and sixteen of uniform already fill thirty of its
+ * thirty-two. Those spare dwords are IN[2].xyzw and IN[3].xy.
+ *
+ * The way to lift the two-attribute limit is the vertex secondary PDS
+ * program, which puts constants in the secondary bank and leaves the primary
+ * bank to the record; work/tcl-capture/ has the descriptors a capture used and
+ * work/vertex-pds/ section 7 the chunking rule. Its binding word is not in
+ * this frame, so it is not something this driver can write yet. */
+#define SGX_HWTCL_VP_IN		2	/* first input holding the viewport */
+
+static void sgx_vs_src(struct tgsi_src *s, enum tgsi_file file, unsigned index,
+		       unsigned char swizzle)
+{
+	memset(s, 0, sizeof *s);
+	s->file = file;
+	s->index = index;
+	s->swizzle = swizzle;
+}
+
+/* swizzle selecting one channel in all four positions */
+#define SWZ1(c)	(unsigned char)((c) | ((c) << 2) | ((c) << 4) | ((c) << 6))
+#define SWZ_ID	0xe4
+
+static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
+			       unsigned cap, unsigned ntemp)
+{
+	unsigned pos = ntemp, rcp = ntemp + 1, i, k;
+	unsigned char written[TGSI_PARSE_MAX_IO];
+	struct tgsi_insn *o;
+
+	if (*n + 6 + TGSI_PARSE_MAX_IO > cap)
+		return 0;
+
+	/* What the shader leaves unwritten in a varying is not zero, it is
+	 * whatever the output registers held - and the record has fixed slots,
+	 * so an unwritten component is still read. A coordinate's third
+	 * component is the projective divisor and a colour's is a channel;
+	 * one is right for both. */
+	memset(written, 0, sizeof written);
+	for (i = 0; i < *n; i++)
+		if (insns[i].dst.file == TGSI_F_OUTPUT &&
+		    insns[i].dst.index < TGSI_PARSE_MAX_IO)
+			written[insns[i].dst.index] |= insns[i].dst.writemask;
+
+	/* Everything the shader wrote to the position now lands in a temp, so
+	 * the epilogue has something to read: an output register cannot be
+	 * read back. */
+	for (i = 0; i < *n; i++)
+		if (insns[i].dst.file == TGSI_F_OUTPUT && insns[i].dst.index == 0)
+			insns[i].dst.file = TGSI_F_TEMPORARY,
+			insns[i].dst.index = pos;
+
+	/* The END the shader already carries has to stay last. */
+	if (*n && insns[*n - 1].opcode == 117)
+		(*n)--;
+	else
+		return 0;
+
+	o = &insns[(*n)++];
+	memset(o, 0, sizeof *o);
+	o->opcode = 3;			/* RCP */
+	o->dst.file = TGSI_F_TEMPORARY;
+	o->dst.index = rcp;
+	o->dst.writemask = 0xf;
+	o->nsrc = 1;
+	sgx_vs_src(&o->src[0], TGSI_F_TEMPORARY, pos, SWZ1(3));
+
+	o = &insns[(*n)++];
+	memset(o, 0, sizeof *o);
+	o->opcode = 7;			/* MUL */
+	o->dst.file = TGSI_F_TEMPORARY;
+	o->dst.index = pos;
+	o->dst.writemask = 0x7;
+	o->nsrc = 2;
+	sgx_vs_src(&o->src[0], TGSI_F_TEMPORARY, pos, SWZ_ID);
+	sgx_vs_src(&o->src[1], TGSI_F_TEMPORARY, rcp, SWZ1(0));
+
+	/* x, y and z each scale and offset by their own pair. */
+	for (k = 0; k < 3; k++) {
+		static const unsigned char in[3] = {
+			SGX_HWTCL_VP_IN, SGX_HWTCL_VP_IN, SGX_HWTCL_VP_IN + 1
+		};
+		static const unsigned char sc[3] = { 0, 2, 0 };
+		static const unsigned char tr[3] = { 1, 3, 1 };
+
+		o = &insns[(*n)++];
+		memset(o, 0, sizeof *o);
+		o->opcode = 16;		/* MAD */
+		o->dst.file = TGSI_F_OUTPUT;
+		o->dst.index = 0;
+		o->dst.writemask = 1u << k;
+		o->nsrc = 3;
+		sgx_vs_src(&o->src[0], TGSI_F_TEMPORARY, pos, SWZ1(k));
+		sgx_vs_src(&o->src[1], TGSI_F_INPUT, in[k], SWZ1(sc[k]));
+		sgx_vs_src(&o->src[2], TGSI_F_INPUT, in[k], SWZ1(tr[k]));
+	}
+
+	/* w is spent - the divide has already happened. */
+	o = &insns[(*n)++];
+	memset(o, 0, sizeof *o);
+	o->opcode = 1;			/* MOV */
+	o->dst.file = TGSI_F_OUTPUT;
+	o->dst.index = 0;
+	o->dst.writemask = 0x8;
+	o->nsrc = 1;
+	memset(&o->src[0], 0, sizeof o->src[0]);
+	o->src[0].file = TGSI_F_IMMEDIATE;
+	o->src[0].swizzle = SWZ_ID;
+	o->src[0].imm[0] = o->src[0].imm[1] = 1.0f;
+	o->src[0].imm[2] = o->src[0].imm[3] = 1.0f;
+
+	for (i = 1; i < TGSI_PARSE_MAX_IO; i++) {
+		if (!written[i] || written[i] == 0xf)
+			continue;
+		o = &insns[(*n)++];
+		memset(o, 0, sizeof *o);
+		o->opcode = 1;			/* MOV */
+		o->dst.file = TGSI_F_OUTPUT;
+		o->dst.index = i;
+		o->dst.writemask = (unsigned char)(0xf & ~written[i]);
+		o->nsrc = 1;
+		o->src[0].file = TGSI_F_IMMEDIATE;
+		o->src[0].swizzle = SWZ_ID;
+		o->src[0].imm[0] = o->src[0].imm[1] = 1.0f;
+		o->src[0].imm[2] = o->src[0].imm[3] = 1.0f;
+	}
+
+	o = &insns[(*n)++];
+	memset(o, 0, sizeof *o);
+	o->opcode = 117;		/* END */
+	return 1;
+}
+
+/* Compile the caller's vertex shader for the part. `st` must already be the
+ * clone taken in sgx_pipe_create_vs(): nir_to_tgsi consumes the NIR it is
+ * given, and so does the draw module, so the two cannot share one. */
+static struct sgx_shader *sgx_pipe_compile_vs(struct pipe_context *pc,
+					      const struct pipe_shader_state *st)
+{
+	struct sgx_shader *sh;
+
+	if (!st)
+		return NULL;
+	sh = sgx_pipe_create_shader(pc, st, UIR_STAGE_VERTEX);
+	if (!sh)
+		return NULL;
+	/* A program whose uniforms do not fit the primary attribute bank has
+	 * no way to be fed, so it is not a hardware program at all. */
+	if (sh->nprimattr > 32) {
+		sgx_dbg("vs: %u primary attributes is past the bank\n",
+			sh->nprimattr);
+		free(sh);
+		return NULL;
+	}
+	return sh;
+}
+
 static void *sgx_pipe_create_vs(struct pipe_context *pc,
 				const struct pipe_shader_state *st)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_vs *v = calloc(1, sizeof(*v));
+	struct pipe_shader_state copy;
+	int cloned = 0;
 
-	return draw_create_vertex_shader(c->draw, st);
+	if (!v || !st) {
+		free(v);
+		return NULL;
+	}
+	/* The clone comes first. Both the draw module and nir_to_tgsi consume
+	 * the NIR they are handed, so compiling from the caller's after the
+	 * draw module has taken it reads a shader that is already gone -
+	 * which is exactly what it did, as a segfault inside nir_to_tgsi. */
+	copy = *st;
+	if (st->type == PIPE_SHADER_IR_NIR && st->ir.nir) {
+		copy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
+		cloned = copy.ir.nir != NULL;
+	}
+	v->draw_vs = draw_create_vertex_shader(c->draw, st);
+	if (!v->draw_vs) {
+		free(v);
+		return NULL;
+	}
+	v->hw = (st->type != PIPE_SHADER_IR_NIR || cloned) ?
+		sgx_pipe_compile_vs(pc, &copy) : NULL;
+	sgx_dbg("create vs: draw module yes, hardware %s\n",
+		v->hw ? "yes" : "no");
+	return v;
 }
 
 static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
@@ -1410,22 +1656,38 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_vs *v = state;
 
 	c->vs = state;
-	sgx_dbg("bind vs: %s\n", state ? "the caller's, for the draw module" : "none");
-	draw_bind_vertex_shader(c->draw, state);
-	/* The hardware's own vertex program is the frame's pass-through, and
-	 * the context refuses a draw without one bound. It is the same program
-	 * whatever the caller's shader is, because the caller's runs in the
-	 * draw module. */
-	sgx_bind_vs(&c->ctx, sgx_passthrough_vs());
+	draw_bind_vertex_shader(c->draw, v ? v->draw_vs : NULL);
+	/* The frame is built for one record width, so whether the part runs
+	 * the transform is settled here, before any draw. A shader with no
+	 * hardware program puts the frame back to the narrow record. */
+	sgx_set_hwtcl(&c->ctx, c->hwtcl && v && v->hw);
+	/* Under hardware transform the part runs the caller's own program;
+	 * otherwise it runs the frame's pass-through, because what reaches it
+	 * has already been through the draw module. The context refuses a draw
+	 * without one or the other. */
+	if (c->hwtcl && v && v->hw)
+		sgx_bind_vs(&c->ctx, v->hw);
+	else
+		sgx_bind_vs(&c->ctx, sgx_passthrough_vs());
+	sgx_dbg("bind vs: %s\n", (c->hwtcl && v && v->hw) ? "on the part" :
+		"the draw module's");
 }
 
 static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_vs *v = state;
 
-	draw_delete_vertex_shader(c->draw, state);
+	if (!v)
+		return;
+	if (c->vs == state)
+		c->vs = NULL;
+	draw_delete_vertex_shader(c->draw, v->draw_vs);
+	free(v->hw);
+	free(v);
 }
 
 /* pipe_context::set_vertex_buffers and the vertex element state.
@@ -1468,6 +1730,7 @@ static void sgx_pipe_bind_velems(struct pipe_context *pc, void *state)
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_velems *v = state;
 
+	c->velems = v;
 	draw_set_vertex_elements(c->draw, v ? v->n : 0, v ? v->el : NULL);
 }
 
@@ -1507,6 +1770,250 @@ static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
 	return p;
 }
 
+
+/* ---- hardware transform ------------------------------------------------
+ *
+ * When the vertex program runs on the part, the draw module is out of the
+ * path entirely: what the hardware fetches is the caller's own vertex data,
+ * and the program reads it as primary attributes. The compiler puts input i
+ * at pa[4*i], so the record is the caller's attributes at four-dword strides
+ * - and the record is fourteen dwords, so there is room for three of them.
+ *
+ * The hardware's draw record is a triangle list, so anything else has to be
+ * expanded into one here. That is index arithmetic, not vertex processing:
+ * no attribute is read, computed or transformed on the CPU. */
+#define SGX_HWTCL_MAX_IN	2
+
+static int sgx_hwtcl_prim_ok(unsigned mode)
+{
+	switch (mode) {
+	case MESA_PRIM_TRIANGLES:
+	case MESA_PRIM_TRIANGLE_STRIP:
+	case MESA_PRIM_TRIANGLE_FAN:
+	case MESA_PRIM_QUADS:
+	case MESA_PRIM_QUAD_STRIP:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* How many triangle corners `n` vertices of this mode produce. */
+static unsigned sgx_hwtcl_tri_verts(unsigned mode, unsigned n)
+{
+	switch (mode) {
+	case MESA_PRIM_TRIANGLES:	return (n / 3) * 3;
+	case MESA_PRIM_TRIANGLE_STRIP:
+	case MESA_PRIM_TRIANGLE_FAN:	return n >= 3 ? (n - 2) * 3 : 0;
+	case MESA_PRIM_QUADS:		return (n / 4) * 6;
+	case MESA_PRIM_QUAD_STRIP:	return n >= 4 ? ((n - 2) / 2) * 6 : 0;
+	default:			return 0;
+	}
+}
+
+/* The corner-th corner of the tri-th triangle, as an offset into the draw. */
+static unsigned sgx_hwtcl_corner(unsigned mode, unsigned tri, unsigned corner)
+{
+	switch (mode) {
+	case MESA_PRIM_TRIANGLES:
+		return tri * 3 + corner;
+	case MESA_PRIM_TRIANGLE_STRIP:
+		/* Odd triangles wind the other way, so two corners swap. */
+		if (tri & 1)
+			return tri + (corner == 0 ? 1 : corner == 1 ? 0 : 2);
+		return tri + corner;
+	case MESA_PRIM_TRIANGLE_FAN:
+		return corner == 0 ? 0 : tri + corner;
+	case MESA_PRIM_QUADS: {
+		static const unsigned c[6] = { 0, 1, 2, 0, 2, 3 };
+
+		return (tri / 2) * 4 + c[(tri & 1) * 3 + corner];
+	}
+	case MESA_PRIM_QUAD_STRIP: {
+		static const unsigned c[6] = { 0, 1, 3, 0, 3, 2 };
+
+		return (tri / 2) * 2 + c[(tri & 1) * 3 + corner];
+	}
+	default:
+		return 0;
+	}
+}
+
+/* Whether this draw can go straight to the part. */
+static int sgx_hwtcl_can(struct sgx_pipe_context *c,
+			 const struct pipe_draw_info *info)
+{
+	const struct sgx_pipe_vs *v = c->vs;
+	unsigned i;
+
+	if (!c->hwtcl || !v || !v->hw || !c->velems || !c->nvb)
+		return 0;
+	if (info->instance_count > 1 || info->index_size > 4)
+		return 0;
+	if (!sgx_hwtcl_prim_ok(info->mode))
+		return 0;
+	/* Two, not three: the third would take the record dwords the viewport
+	 * rides in. See sgx_vs_add_epilogue(). */
+	if (c->velems->n > SGX_HWTCL_MAX_IN)
+		return 0;
+	for (i = 0; i < c->velems->n; i++) {
+		const struct pipe_vertex_element *e = &c->velems->el[i];
+
+		if (!sgx_pipe_float_comps((uint8_t)e->src_format))
+			return 0;
+		if (e->instance_divisor || e->vertex_buffer_index >= c->nvb)
+			return 0;
+	}
+	if (!c->vs_const_n)
+		return 0;
+	return 1;
+}
+
+/* Read one index. */
+static unsigned sgx_hwtcl_index(const void *p, unsigned size, unsigned at)
+{
+	if (size == 1)
+		return ((const uint8_t *)p)[at];
+	if (size == 2)
+		return ((const uint16_t *)p)[at];
+	return ((const uint32_t *)p)[at];
+}
+
+/* Build the record the hardware fetches and hand it to the context. Nothing
+ * here computes: every float is copied from the caller's buffer to the slot
+ * the compiled program reads it from. */
+static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
+			  const struct pipe_draw_info *info,
+			  const struct pipe_draw_start_count_bias *d)
+{
+	const void *ib = NULL;
+	unsigned nout = sgx_hwtcl_tri_verts(info->mode, d->count);
+	unsigned ntri = nout / 3, t, k, e;
+	struct sgx_vertex_buffer sv;
+	struct sgx_vertex_element se[SGX_HWTCL_MAX_IN + 2];
+	float *rec;
+	int ret;
+
+	sgx_dbg("hwtcl: mode %u, %u vertices -> %u corners\n", info->mode,
+		d->count, nout);
+	if (!nout)
+		return 0;
+	if (info->index_size) {
+		ib = info->has_user_indices ? info->index.user :
+		     sgx_pipe_resource_cpu(&c->base, info->index.resource);
+		if (!ib)
+			return -EINVAL;
+	}
+
+	rec = calloc(nout, SGX_VTX_FLOATS_HWTCL * sizeof *rec);
+	if (!rec)
+		return -ENOMEM;
+
+	for (t = 0; t < ntri; t++)
+		for (k = 0; k < 3; k++) {
+			unsigned at = sgx_hwtcl_corner(info->mode, t, k);
+			unsigned src = d->start + at;
+			float *o = rec + (size_t)(t * 3 + k) *
+					 SGX_VTX_FLOATS_HWTCL;
+
+			if (info->index_size) {
+				src = sgx_hwtcl_index(ib, info->index_size,
+						      d->start + at);
+				src += (unsigned)d->index_bias;
+			}
+			/* The viewport, in the dwords the attributes leave
+			 * free, where the epilogue reads it from. */
+			o[8]  = c->viewport.scale[0];
+			o[9]  = c->viewport.translate[0];
+			o[10] = c->viewport.scale[1];
+			o[11] = c->viewport.translate[1];
+			o[12] = c->viewport.scale[2];
+			o[13] = c->viewport.translate[2];
+			for (e = 0; e < c->velems->n; e++) {
+				const struct pipe_vertex_element *el =
+					&c->velems->el[e];
+				const struct pipe_vertex_buffer *vb =
+					&c->vb[el->vertex_buffer_index];
+				unsigned nc = sgx_pipe_float_comps(
+					(uint8_t)el->src_format);
+				unsigned stride = el->src_stride;
+				const char *p = vb->is_user_buffer ?
+					vb->buffer.user :
+					sgx_pipe_resource_cpu(&c->base,
+							      vb->buffer.resource);
+
+				if (!p || !stride) {
+					free(rec);
+					return -EINVAL;
+				}
+				p += vb->buffer_offset + el->src_offset +
+				     (size_t)src * stride;
+				memcpy(o + 4 * e, p, nc * sizeof(float));
+				/* A three-component position still needs its
+				 * w, and the program reads all four. */
+				if (nc < 4)
+					o[4 * e + 3] = 1.0f;
+			}
+		}
+
+	memset(&sv, 0, sizeof sv);
+	sv.data = rec;
+	sv.stride = SGX_VTX_FLOATS_HWTCL * sizeof *rec;
+	sv.size = (uint64_t)nout * sv.stride;
+	/* The record is already in hardware layout, so every dword of it is
+	 * one element: the attributes and the viewport alike are copied
+	 * straight across. */
+	memset(se, 0, sizeof se);
+	for (e = 0; e < SGX_HWTCL_MAX_IN + 2; e++) {
+		se[e].src_offset = e * 4 * sizeof(float);
+		se[e].ncomp = e < SGX_HWTCL_MAX_IN + 1 ? 4 : 2;
+		se[e].stride = sv.stride;
+		se[e].slot = e * 4;
+	}
+	/* SGX_HWTCL_FIXED swaps the caller's compiled program for the built-in
+	 * transform, whose uniforms are a row-major matrix that has to end in
+	 * window coordinates. The caller's constants are the columns of its
+	 * own matrix, so this transposes them and folds the viewport in - the
+	 * same arrangement sgxtri renders with. */
+	if (getenv("SGX_HWTCL_FIXED") && c->vs_const_n >= 16) {
+		float r[16];
+		unsigned i, j;
+
+		for (j = 0; j < 4; j++)
+			r[12 + j] = c->vs_const[4 * j + 3];
+		for (i = 0; i < 3; i++)
+			for (j = 0; j < 4; j++)
+				r[4 * i + j] =
+					c->viewport.scale[i] *
+					c->vs_const[4 * j + i] +
+					c->viewport.translate[i] *
+					c->vs_const[4 * j + 3];
+		sgx_set_vs_fixed(&c->ctx, 1);
+		sgx_set_vs_constants(&c->ctx, r, 16);
+	}
+	ret = sgx_set_vertex_buffers(&c->ctx, &sv, 1);
+	if (!ret)
+		ret = sgx_set_vertex_elements(&c->ctx, se,
+					      SGX_HWTCL_MAX_IN + 2);
+	if (!ret)
+		ret = sgx_draw(&c->ctx, nout);
+	if (sgx_debug()) {
+		unsigned q;
+
+		for (q = 0; q < 3 && q < nout; q++) {
+			const float *r = rec + (size_t)q * SGX_VTX_FLOATS_HWTCL;
+
+			fprintf(stderr, "sgx: rec %u:", q);
+			for (e = 0; e < SGX_VTX_FLOATS_HWTCL; e++)
+				fprintf(stderr, " %g", r[e]);
+			fprintf(stderr, "\n");
+		}
+	}
+	sgx_dbg("hwtcl: %u element(s), draw returned %d\n", c->velems->n, ret);
+	free(rec);
+	return ret;
+}
+
 /* pipe_context::draw_vbo. Gallium batches several draws into one call, and
  * each is a separate primitive range, so each is a separate draw here. */
 static void sgx_pipe_draw_vbo(struct pipe_context *pc,
@@ -1520,7 +2027,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	unsigned i;
 
 	/* The vertex data has to be where the draw module can read it, which
-	 * is the CPU: it runs the vertex shader. */
+	 * is the CPU when it is the one running the vertex shader. */
 	for (i = 0; i < c->nvb; i++) {
 		const struct pipe_vertex_buffer *vb = &c->vb[i];
 		const void *p = NULL;
@@ -1564,6 +2071,24 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	}
 	sgx_dbg("draw_vbo: mode %u, %u range(s), %u instance(s), %u buffer(s)\n",
 		info->mode, num_draws, info->instance_count, c->nvb);
+
+	/* The part runs the vertex program when it can. What it cannot do -
+	 * a shader whose uniforms outgrow the primary attribute bank, a
+	 * primitive the draw record cannot express - goes back through the
+	 * draw module, and says so rather than silently costing frames. */
+	if (sgx_hwtcl_can(c, info)) {
+		int ret = 0;
+
+		for (i = 0; i < num_draws && !ret; i++)
+			ret = sgx_hwtcl_draw(c, info, &draws[i]);
+		if (!ret)
+			return;
+		sgx_dbg("draw_vbo: the hardware path returned %d\n", ret);
+		return;
+	}
+	if (c->hwtcl)
+		sgx_dbg("draw_vbo: mode %u falls back to the draw module\n",
+			info->mode);
 	draw_vbo(c->draw, info, drawid_offset, indirect, draws, num_draws, 0);
 	draw_flush(c->draw);
 }
@@ -1619,6 +2144,14 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.priv = priv;
 	sgx_context_init(&c->ctx, s->ws);
 
+	/* Hardware transform, while the fallbacks it still needs are being
+	 * removed. Off by default so a regression here cannot cost anyone a
+	 * frame that works today. */
+	{
+		const char *e = getenv("SGX_HWTCL");
+
+		c->hwtcl = e && *e && *e != '0';
+	}
 	c->draw = draw_create(&c->base);
 	if (!c->draw) {
 		free(c);

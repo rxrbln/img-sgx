@@ -39,6 +39,20 @@ enum tgsi_parse_status {
 const char *tgsi_parse_status_name(enum tgsi_parse_status st);
 
 #define TGSI_PARSE_MAX_IMM	64
+#define TGSI_PARSE_MAX_IO	16
+
+/* What the declarations say about a shader's inputs and outputs. The decoded
+ * instruction form carries register indices only, and a driver has to know
+ * what those indices mean: which output is the position, which varying is a
+ * texture coordinate. Indexed by register number; 0xff where nothing was
+ * declared. */
+struct tgsi_io {
+	uint8_t in_semantic[TGSI_PARSE_MAX_IO];
+	uint8_t in_index[TGSI_PARSE_MAX_IO];
+	uint8_t out_semantic[TGSI_PARSE_MAX_IO];
+	uint8_t out_index[TGSI_PARSE_MAX_IO];
+	unsigned nin, nout;
+};
 
 /* Decode a token stream. Immediates are resolved into the instructions that
  * use them, because the decoded form carries values rather than indices.
@@ -47,5 +61,12 @@ const char *tgsi_parse_status_name(enum tgsi_parse_status st);
 enum tgsi_parse_status tgsi_parse_tokens(const uint32_t *tokens, unsigned ntok,
 					 struct tgsi_insn *out, unsigned cap,
 					 unsigned *ninsns, int *stage);
+
+/* The same, and the declarations with it. io may be NULL. */
+enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
+					    unsigned ntok,
+					    struct tgsi_insn *out, unsigned cap,
+					    unsigned *ninsns, int *stage,
+					    struct tgsi_io *io);
 
 #endif

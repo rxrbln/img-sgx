@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sgx_shader.h"
+#include "sgx_hwtcl.h"
 #include "usse.h"
 
 #include <string.h>
@@ -44,11 +45,56 @@ static int ends(const uint64_t *code, unsigned n)
 	return strstr(text, ".end") != NULL;
 }
 
+/* TGSI semantic names, transcribed rather than included: this file compiles
+ * without a Mesa tree, which is what lets the compiler be tested on its own. */
+#define SGX_SEM_POSITION	0
+#define SGX_SEM_COLOR		1
+#define SGX_SEM_GENERIC		5
+#define SGX_SEM_TEXCOORD	19
+
+/* Which record slot each vertex output belongs in: position, colour, then the
+ * coordinate sets. Returns 0 if an output has nowhere to go. */
+static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
+			    unsigned nout)
+{
+	unsigned next_tc = 2, i;
+
+	for (i = 0; i < nout && i < 16; i++) {
+		switch (io->out_semantic[i]) {
+		case SGX_SEM_POSITION:
+			slot[i] = 0;
+			break;
+		case SGX_SEM_COLOR:
+			slot[i] = 1;
+			break;
+		case SGX_SEM_GENERIC:
+		case SGX_SEM_TEXCOORD:
+			if (next_tc > 3)
+				return 0;
+			slot[i] = (unsigned char)next_tc++;
+			break;
+		default:
+			return 0;	/* nothing in the record holds it */
+		}
+	}
+	return 1;
+}
+
 enum sgx_shader_status
 sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 		     const struct tgsi_insn *insns, unsigned n,
 		     const struct uir_binding *bindings, unsigned nbindings,
 		     char *err, unsigned errn)
+{
+	return sgx_shader_from_tgsi_io(sh, stage, insns, n, bindings,
+				       nbindings, NULL, err, errn);
+}
+
+enum sgx_shader_status
+sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
+			const struct tgsi_insn *insns, unsigned n,
+			const struct uir_binding *bindings, unsigned nbindings,
+			const struct tgsi_io *io, char *err, unsigned errn)
 {
 	struct uir_shader *s;
 	struct uir_codegen_opts opts;
@@ -100,6 +146,21 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 			}
 	}
 
+	/* A vertex program's uniforms arrive as primary attributes, DMAed in
+	 * by the vertex PDS just past the vertex record - there is no
+	 * secondary PDS program on this stage to fill an sa bank. */
+	opts.vtx_uniform_pa_base = SGX_HWTCL_MAT_AO;
+	if (stage == UIR_STAGE_VERTEX && io && io->nout) {
+		if (!sgx_vs_out_slots(io, opts.vtx_out_slot, io->nout)) {
+			uir_shader_free(s);
+			if (err && errn)
+				snprintf(err, errn, "an output has no record "
+					 "slot");
+			return SGX_SHADER_TRANSLATE_FAILED;
+		}
+		opts.vtx_out_slots = 1;
+	}
+
 	opts.frag_out_packed = 1;
 	/* And the texel is delivered the same way: this frame's texture unit
 	 * samples per fragment and hands the result over as a primary
@@ -124,7 +185,7 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 	if (getenv("SGX_DEBUG")) {
 		unsigned k;
 
-		for (k = 0; k < res.ninsns && k < 16; k++) {
+		for (k = 0; k < res.ninsns && k < 64; k++) {
 			struct usse_insn in;
 			char text[256];
 

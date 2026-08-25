@@ -851,8 +851,10 @@ int main(void)
 			   (long)(mdev.last_ta % 2), 0); checks++;
 			ok("  the raster stream is not empty",
 			   (long)(mdev.last_ras > 0), 1); checks++;
+			/* one fewer: the second unit's texture is hardware
+			 * TCL's, and this frame transforms on the CPU */
 			ok("  every object the frame needs was listed",
-			   (long)mdev.last_nbo, SGX_CTX_BO_COUNT); checks++;
+			   (long)mdev.last_nbo, SGX_CTX_BO_COUNT - 1); checks++;
 			/* The objects were allocated and bound the first time a
 			 * framebuffer was set, earlier in this test, and they
 			 * persist. A frame that rebound them every time would

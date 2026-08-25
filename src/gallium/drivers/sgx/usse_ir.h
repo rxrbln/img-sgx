@@ -190,6 +190,20 @@ struct uir_codegen_opts {
 	 * the captured frame; the field exists so the driver can sweep it on
 	 * hardware rather than the number being written in twice. */
 	int frag_tex_pa_base;
+	/* Where a vertex program's uniforms live. The fragment stage reads
+	 * them out of the secondary attribute bank, which a secondary PDS
+	 * program fills; the vertex stage has no such program in the captured
+	 * frame, and the stock driver instead has the vertex PDS DMA them
+	 * into the primary attributes just past the vertex record. Non-zero
+	 * puts uniform i at pa[base + 4*i]; zero keeps the sa form. */
+	int vtx_uniform_pa_base;
+	/* Where each vertex output goes. The record the fragment stage
+	 * iterates has fixed slots - position, colour, coordinate - and a
+	 * shader's outputs are numbered in declaration order, which is not
+	 * the same thing. Output i is emitted to o[4 * vtx_out_slot[i]] when
+	 * vtx_out_slots is non-zero; otherwise output i goes to o[4 * i]. */
+	unsigned char vtx_out_slot[16];
+	int vtx_out_slots;
 };
 
 /* Literal pool. A compiled shader does not carry its constants inline: it

@@ -45,9 +45,28 @@
 #define SRC_ABS(w)	F(w, 30, 1)
 #define SRC_NEG(w)	F(w, 31, 1)
 
+/* struct tgsi_dimension - the second index of a two-dimensional register,
+ * which is what nir_to_tgsi gives every uniform: CONST[buffer][register]. */
+#define DIM_INDIRECT(w)	F(w, 0, 1)
+#define DIM_DIM(w)	F(w, 1, 1)
+#define DIM_INDEX(w)	F(w, 16, 16)
+
 /* struct tgsi_immediate */
 #define IMM_TYPE(w)	F(w, 0, 4)
 #define IMM_NRTOK(w)	F(w, 4, 14)
+
+/* struct tgsi_declaration. The optional tokens follow the range in the order
+ * Mesa's own parser reads them: dimension, interpolation, semantic. */
+#define DCL_FILE(w)	F(w, 12, 4)
+#define DCL_DIM(w)	F(w, 20, 1)
+#define DCL_SEM(w)	F(w, 21, 1)
+#define DCL_INTERP(w)	F(w, 22, 1)
+#define DCL_FIRST(w)	F(w, 0, 16)
+#define DCL_LAST(w)	F(w, 16, 16)
+#define SEM_NAME(w)	F(w, 0, 8)
+#define SEM_INDEX(w)	F(w, 8, 16)
+#define TGSI_FILE_IN	2
+#define TGSI_FILE_OUT	3
 
 #define TOKEN_DECLARATION	0
 #define TOKEN_IMMEDIATE		1
@@ -83,8 +102,48 @@ enum tgsi_parse_status tgsi_parse_tokens(const uint32_t *tokens, unsigned ntok,
 					 struct tgsi_insn *out, unsigned cap,
 					 unsigned *ninsns, int *stage)
 {
+	return tgsi_parse_tokens_io(tokens, ntok, out, cap, ninsns, stage,
+				    NULL);
+}
+
+/* Record one declaration's semantic against every register it covers. */
+static void io_note(struct tgsi_io *io, unsigned file, unsigned first,
+		    unsigned last, unsigned name, unsigned index)
+{
+	uint8_t *sem, *idx;
+	unsigned *n, r;
+
+	if (!io)
+		return;
+	if (file == TGSI_FILE_IN) {
+		sem = io->in_semantic; idx = io->in_index; n = &io->nin;
+	} else if (file == TGSI_FILE_OUT) {
+		sem = io->out_semantic; idx = io->out_index; n = &io->nout;
+	} else {
+		return;
+	}
+	for (r = first; r <= last && r < TGSI_PARSE_MAX_IO; r++) {
+		sem[r] = (uint8_t)name;
+		idx[r] = (uint8_t)(index + (r - first));
+		if (r + 1 > *n)
+			*n = r + 1;
+	}
+}
+
+enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
+					    unsigned ntok,
+					    struct tgsi_insn *out, unsigned cap,
+					    unsigned *ninsns, int *stage,
+					    struct tgsi_io *io)
+{
 	float imm[TGSI_PARSE_MAX_IMM][4];
 	unsigned nimm = 0, i = 0, n = 0;
+
+	if (io) {
+		memset(io, 0, sizeof *io);
+		memset(io->in_semantic, 0xff, sizeof io->in_semantic);
+		memset(io->out_semantic, 0xff, sizeof io->out_semantic);
+	}
 
 	if (!tokens || !out || !ninsns || ntok < 2)
 		return TGSI_PARSE_BAD_HEADER;
@@ -127,6 +186,9 @@ enum tgsi_parse_status tgsi_parse_tokens(const uint32_t *tokens, unsigned ntok,
 				at++;
 			if (ndst > 1 || nsrc > 4)
 				return TGSI_PARSE_BAD_TOKEN;
+			/* Each source may carry a dimension token of its own,
+			 * so this is the minimum, not the exact size; the
+			 * reads below are bounds-checked one at a time. */
 			if (at + ndst + nsrc > i + 1 + nrtok)
 				return TGSI_PARSE_TRUNCATED;
 
@@ -144,11 +206,30 @@ enum tgsi_parse_status tgsi_parse_tokens(const uint32_t *tokens, unsigned ntok,
 					return TGSI_PARSE_BAD_TOKEN;
 			}
 			for (k = 0; k < nsrc; k++) {
-				uint32_t sw = tokens[at++];
+				uint32_t sw;
 				struct tgsi_src *s = &o->src[k];
 
-				if (SRC_INDIRECT(sw) || SRC_DIM(sw))
+				if (at >= i + 1 + nrtok)
+					return TGSI_PARSE_TRUNCATED;
+				sw = tokens[at++];
+				if (SRC_INDIRECT(sw))
 					return TGSI_PARSE_BAD_TOKEN;
+				/* A dimension names the constant buffer. One
+				 * buffer is bound here, so buffer 0 is the
+				 * whole of what can be decoded - and it is
+				 * what every uniform in a nir_to_tgsi program
+				 * is written as, so refusing it outright
+				 * refused every shader with a uniform. */
+				if (SRC_DIM(sw)) {
+					uint32_t dim;
+
+					if (at >= i + 1 + nrtok)
+						return TGSI_PARSE_TRUNCATED;
+					dim = tokens[at++];
+					if (DIM_INDIRECT(dim) || DIM_DIM(dim) ||
+					    index_of(DIM_INDEX(dim)) != 0)
+						return TGSI_PARSE_BAD_TOKEN;
+				}
 				s->file = (enum tgsi_file)SRC_FILE(sw);
 				s->index = (unsigned)index_of(SRC_INDEX(sw));
 				s->swizzle = (unsigned char)
@@ -196,6 +277,18 @@ enum tgsi_parse_status tgsi_parse_tokens(const uint32_t *tokens, unsigned ntok,
 			 * they can at least be stepped over correctly. */
 			if (!nrtok || i + nrtok > ntok)
 				return TGSI_PARSE_TRUNCATED;
+			if (type == TOKEN_DECLARATION && io && DCL_SEM(t) &&
+			    nrtok >= 3) {
+				unsigned at = i + 2 + DCL_DIM(t) +
+					      DCL_INTERP(t);
+
+				if (at < i + nrtok)
+					io_note(io, DCL_FILE(t),
+						DCL_FIRST(tokens[i + 1]),
+						DCL_LAST(tokens[i + 1]),
+						SEM_NAME(tokens[at]),
+						SEM_INDEX(tokens[at]));
+			}
 			i += nrtok;
 			continue;
 		}

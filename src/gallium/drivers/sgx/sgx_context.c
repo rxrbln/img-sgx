@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sgx_context.h"
+#include "sgx_hwtcl.h"
 #include "sgx_cookie.h"
 #include "sgx_drm.h"
 #include "xpsb_frame.h"
@@ -31,6 +32,7 @@ static const uint32_t sgx_ctx_window[SGX_CTX_BO_COUNT] = {
 	[SGX_CTX_BO_VTX]      = SGX_VM_SCENE,
 	[SGX_CTX_BO_DEPTH]    = SGX_VM_SURFACE,
 	[SGX_CTX_BO_TEX]      = SGX_VM_SURFACE,
+	[SGX_CTX_BO_TEX2]     = SGX_VM_SURFACE,
 };
 
 /* Where each object has to sit. The heap and the shader code share a window
@@ -45,6 +47,7 @@ static const uint64_t sgx_ctx_va[SGX_CTX_BO_COUNT] = {
 	[SGX_CTX_BO_VTX]      = 0x40000000ull,
 	[SGX_CTX_BO_DEPTH]    = 0x80800000ull,
 	[SGX_CTX_BO_TEX]      = 0x81000000ull,
+	[SGX_CTX_BO_TEX2]     = 0x81800000ull,
 };
 
 /* The sizes the captured frame's buffers had; xpsb_frame_bufs carries the
@@ -55,6 +58,7 @@ static const uint64_t sgx_ctx_size[SGX_CTX_BO_COUNT] = {
 	[SGX_CTX_BO_USSE]     =  131072ull,
 	[SGX_CTX_BO_VTX]      = 4554752ull,
 	[SGX_CTX_BO_TEX]      =   98304ull,
+	[SGX_CTX_BO_TEX2]     =   98304ull,
 };
 
 int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
@@ -68,14 +72,15 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	ctx->clear_color = XPSB_CLEAR_DEFAULT;
 	ctx->blend_op = SGX_BLEND_NONE;
 	ctx->clear_on = 1;
+	ctx->vtx_floats = SGX_VTX_FLOATS;
 	/* The render target, the depth buffer and the frame's own texture have
 	 * fixed addresses in the surface window, and the frame's relocations
 	 * name them. Anything the caller allocates - a texture of its own -
 	 * has to come after them, or the first allocation is handed the render
 	 * target's address. */
 	sgx_winsys_reserve(ws, SGX_VM_SURFACE,
-			   sgx_ctx_va[SGX_CTX_BO_TEX] +
-			   sgx_ctx_size[SGX_CTX_BO_TEX] + 0xfffull);
+			   sgx_ctx_va[SGX_CTX_BO_TEX2] +
+			   sgx_ctx_size[SGX_CTX_BO_TEX2] + 0xfffull);
 	return 0;
 }
 
@@ -157,6 +162,18 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	xpsb_gen_heap(heap, (int)ctx->fb.width, (int)ctx->fb.height,
 		      ctx->stride, 1);
 	xpsb_gen_usse(use, ctx->clear_color);
+
+	/* The wide record first, then the program that reads it: installing
+	 * the uniform DMA before the record is described would have it patch
+	 * a vertex PDS program that set_ntex then rewrites. */
+	if (ctx->hwtcl) {
+		xpsb_heap_set_ntex(heap, 2);
+		ret = sgx_hwtcl_install(heap, use,
+					sgx_ctx_va[SGX_CTX_BO_HEAP],
+					SGX_HWTCL_MAT_N);
+		if (ret)
+			return ret;
+	}
 	{
 		unsigned first = ctx->clear_on ? 0u : XPSB_USER_DRAW;
 
@@ -209,7 +226,8 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	q.r = 1.0f; q.g = 1.0f; q.b = 1.0f; q.a = 1.0f;
 	if (!xpsb_gen_quad_n(vtx, idx, &q, 1, NULL))
 		return -EINVAL;
-	memcpy(v + XPSB_VTX_OFF, vtx, 4 * xpsb_vtx_stride(1) * sizeof vtx[0]);
+	memcpy(v + XPSB_VTX_OFF, vtx,
+	       4 * xpsb_vtx_stride(ctx->hwtcl ? 2u : 1u) * sizeof vtx[0]);
 	memcpy(v + XPSB_IDX_OFF, idx, sizeof idx);
 	ctx->nidx = 3;
 	*(uint32_t *)(v + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | ctx->nidx;
@@ -255,6 +273,15 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	if (!ctx->tex_bo) {
 		ret = ctx_alloc(ctx, SGX_CTX_BO_TEX,
 				sgx_ctx_size[SGX_CTX_BO_TEX]);
+		if (ret)
+			return ret;
+	}
+	/* Two sampled units are what give the fourteen-dword record, and the
+	 * second unit's descriptor is read whether or not anything samples
+	 * it, so it needs something mapped behind it. */
+	if (ctx->hwtcl) {
+		ret = ctx_alloc(ctx, SGX_CTX_BO_TEX2,
+				sgx_ctx_size[SGX_CTX_BO_TEX2]);
 		if (ret)
 			return ret;
 	}
@@ -468,7 +495,9 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	 * heap and left there is inert, which is exactly what it looked like:
 	 * the size, the wrap mode and the filter all changed and not one pixel
 	 * moved. Rebuilding the program is what makes them take. */
-	xpsb_heap_set_ntex(heap, ctx->nviews);
+	/* Hardware TCL's record is fourteen dwords whatever is sampled, and
+	 * this is where the stride is set, so it wins over the view count. */
+	xpsb_heap_set_ntex(heap, ctx->hwtcl ? 2u : ctx->nviews);
 	{
 		const char *e = getenv("SGX_HEAP_POKE_OFF");
 
@@ -614,6 +643,48 @@ int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims)
 	return 0;
 }
 
+int sgx_set_hwtcl(struct sgx_context *ctx, int on)
+{
+	if (!ctx)
+		return -EINVAL;
+	on = !!on;
+	if (ctx->hwtcl == on)
+		return 0;
+	ctx->hwtcl = on;
+	ctx->vtx_floats = on ? SGX_VTX_FLOATS_HWTCL : SGX_VTX_FLOATS;
+	/* The record's width is built into the frame - the vertex DMA's
+	 * control word and the fetch program's stride both carry it - so
+	 * changing it after a framebuffer is bound means building the frame
+	 * again. Leaving the old one is what drew nothing at all. */
+	if (ctx->cookie_valid)
+		return sgx_set_framebuffer(ctx, &ctx->fb);
+	return 0;
+}
+
+int sgx_set_vs_fixed(struct sgx_context *ctx, int on)
+{
+	if (!ctx)
+		return -EINVAL;
+	ctx->vs_fixed = !!on;
+	return 0;
+}
+
+int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n)
+{
+	if (!ctx || !v || !n)
+		return -EINVAL;
+	if (SGX_HWTCL_MAT_AO + n > 32)
+		return -EINVAL;
+	memcpy(ctx->vs_const, v, n * sizeof *v);
+	ctx->vs_const_dwords = n;
+	return 0;
+}
+
+int sgx_set_vs_matrix(struct sgx_context *ctx, const float *m)
+{
+	return sgx_set_vs_constants(ctx, m, SGX_HWTCL_MAT_N);
+}
+
 int sgx_set_vertex_buffers(struct sgx_context *ctx,
 			   const struct sgx_vertex_buffer *vb, unsigned n)
 {
@@ -643,7 +714,7 @@ int sgx_set_vertex_elements(struct sgx_context *ctx,
 		if (ve[i].vb_index >= SGX_MAX_VERTEX_ELEMENTS)
 			return -EINVAL;
 		/* the record is 11 floats and an element may not run off it */
-		if (ve[i].slot + ve[i].ncomp > SGX_VTX_FLOATS)
+		if (ve[i].slot + ve[i].ncomp > ctx->vtx_floats)
 			return -EINVAL;
 	}
 	memset(ctx->ve, 0, sizeof ctx->ve);
@@ -680,16 +751,19 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	base = ctx->vtx_uploaded;
 	if (base + count > XPSB_MAX_VTX)
 		return -ENOSPC;
-	out = (float *)(b + XPSB_VTX_OFF) + (size_t)base * SGX_VTX_FLOATS;
+	out = (float *)(b + XPSB_VTX_OFF) + (size_t)base * ctx->vtx_floats;
 	idx = (uint16_t *)(b + XPSB_IDX_OFF) + base;
 
 	for (k = 0; k < count; k++) {
-		float *o = out + (size_t)k * SGX_VTX_FLOATS;
+		float *o = out + (size_t)k * ctx->vtx_floats;
 
 		/* what the caller does not supply, the record still needs */
 		o[0] = o[1] = o[2] = 0.0f; o[3] = 1.0f;
 		o[4] = o[5] = o[6] = o[7] = 1.0f;
 		o[8] = o[9] = 0.0f; o[10] = 1.0f;
+		/* the wide record's second coordinate set */
+		for (e = 11; e < ctx->vtx_floats; e++)
+			o[e] = 0.0f;
 
 		for (e = 0; e < ctx->nve; e++) {
 			const struct sgx_vertex_element *v = &ctx->ve[e];
@@ -989,7 +1063,7 @@ static int ctx_apply_relocs(struct sgx_context *ctx,
 static const int ctx_ta_list[XPSB_FRAME_NBUF + 1] = {
 	SGX_CTX_BO_HEAP, SGX_CTX_BO_TARGET, SGX_CTX_BO_USSE,
 	SGX_CTX_BO_RASTGEOM, SGX_CTX_BO_HEAP, SGX_CTX_BO_VTX,
-	SGX_CTX_BO_DEPTH, SGX_CTX_BO_TEX, SGX_CTX_BO_TEX
+	SGX_CTX_BO_DEPTH, SGX_CTX_BO_TEX, SGX_CTX_BO_TEX2
 };
 
 /* xpsb_raster_list is { 0, -1, 2, 1, 3, 4 }; the -1 is the X-owned
@@ -1251,6 +1325,38 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	return 0;
 }
 
+/* The vertex program and the uniforms it reads. The program goes where the
+ * retargeted USE records point; the uniforms into the hole the vertex PDS
+ * DMAs from. A caller whose vertex shader did not compile still gets a frame:
+ * the built-in transform runs in its place, which is what the frame was built
+ * with. */
+static int ctx_upload_vs(struct sgx_context *ctx)
+{
+	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	uint32_t *use = ctx->bo[SGX_CTX_BO_USSE].map;
+	int ret;
+
+	if (!heap || !use)
+		return -EINVAL;
+	if (!ctx->vs_fixed && ctx->vs && ctx->vs->compiled &&
+	    ctx->vs != sgx_passthrough_vs()) {
+		ret = sgx_hwtcl_set_program(use, ctx->bo[SGX_CTX_BO_USSE].size,
+					    ctx->vs->code, ctx->vs->ninsns);
+		if (ret)
+			return ret;
+		ret = sgx_hwtcl_set_temps(heap, ctx->vs->ntemps);
+		if (ret)
+			return ret;
+	} else {
+		sgx_hwtcl_default_program(use);
+		sgx_hwtcl_set_temps(heap, 0);
+	}
+	if (!ctx->vs_const_dwords)
+		return -EINVAL;
+	return sgx_hwtcl_set_uniforms(heap, sgx_ctx_va[SGX_CTX_BO_HEAP],
+				      ctx->vs_const, ctx->vs_const_dwords);
+}
+
 int sgx_flush(struct sgx_context *ctx)
 {
 	uint32_t *cmd;
@@ -1285,6 +1391,15 @@ int sgx_flush(struct sgx_context *ctx)
 	if (ret)
 		return ret;
 
+	/* The transform's uniforms. They sit in a hole in the heap template
+	 * the vertex PDS program DMAs into the attribute bank, so they are
+	 * written per frame like any other frame content. */
+	if (ctx->hwtcl) {
+		ret = ctx_upload_vs(ctx);
+		if (ret)
+			return ret;
+	}
+
 	/* All four streams go into one command buffer at the offsets the
 	 * captured frame used, because relocations address dwords within it.
 	 * It stays on the host: the submit copies the two the kernel runs. */
@@ -1316,7 +1431,7 @@ int sgx_flush(struct sgx_context *ctx)
 
 		memset(&cfg, 0, sizeof cfg);
 		cfg.first_draw = ctx->clear_on ? 0u : XPSB_USER_DRAW;
-		cfg.ntex = 1;
+		cfg.ntex = ctx->hwtcl ? 2u : 1u;
 		nrel = xpsb_gen_ta_relocs(tarel, &cfg);
 		nrasrel = xpsb_gen_raster_relocs(rasrel, &cfg);
 		if (!nrel || !nrasrel)
@@ -1334,6 +1449,25 @@ int sgx_flush(struct sgx_context *ctx)
 				tarel[i].buffer = XPSB_BUF_VTX;
 				tarel[i].pre_add = XPSB_IDX_OFF;
 			}
+
+		/* The vertex task's entry point is three USE records against
+		 * the frame's own pass-through program. A transforming one
+		 * does not fit that 32-byte slot, so they are pointed at the
+		 * program sgx_hwtcl_install() wrote instead. */
+		if (ctx->hwtcl) {
+			unsigned patched = 0;
+
+			for (i = 0; i < nrel; i++)
+				if ((tarel[i].reloc_op == XPSB_RELOC_OP_USE_REG ||
+				     tarel[i].reloc_op == XPSB_RELOC_OP_USE_OFFSET) &&
+				    tarel[i].buffer == XPSB_BUF_USSE &&
+				    tarel[i].pre_add == XPSB_USSE_VTX_OFF) {
+					tarel[i].pre_add = SGX_HWTCL_USSE_OFF;
+					patched++;
+				}
+			if (patched != 3)
+				return -EINVAL;
+		}
 
 		memset(dstv, 0, sizeof dstv);
 		memset(dstn, 0, sizeof dstn);
@@ -1357,6 +1491,22 @@ int sgx_flush(struct sgx_context *ctx)
 				       XPSB_RAS_LIST_LEN, dstv, dstn);
 		if (ret)
 			return ret;
+
+		/* Two sampled units make the primary PDS program long enough
+		 * to run into the secondary null program that sits right
+		 * behind it, so the null one moves out of the way. It has to
+		 * happen here: the binding word is relocated, so writing it
+		 * when the frame was built would be undone, and the HALT has
+		 * to be in place before the binding points at it. */
+		if (ctx->hwtcl) {
+			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+			heap[XPSB_SEC_PDS_OFF / 4] = XPSB_PDS_HALT;
+			heap[XPSB_HEAP_PDS_SEC] =
+				(uint32_t)(((sgx_ctx_va[SGX_CTX_BO_HEAP] +
+					     XPSB_SEC_PDS_OFF) >> 4) &
+					   0x00ffffffu);
+		}
 	}
 
 	ret = ctx_emit_draw_records(ctx);

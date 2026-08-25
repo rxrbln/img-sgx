@@ -37,6 +37,7 @@ enum sgx_ctx_bo {
 	SGX_CTX_BO_VTX,		/* draw records, vertices and indices */
 	SGX_CTX_BO_DEPTH,	/* depth and stencil */
 	SGX_CTX_BO_TEX,		/* texture data */
+	SGX_CTX_BO_TEX2,	/* the second unit, which hardware TCL's record needs */
 	SGX_CTX_BO_COUNT
 };
 
@@ -78,6 +79,10 @@ struct sgx_framebuffer {
  * state rather than one per draw. */
 #define SGX_MAX_DRAWS		64
 #define SGX_VTX_FLOATS		11
+/* With the vertex program on the USSE the record grows to fourteen: the
+ * program names pa14 upwards for its uniforms, so everything below has to be
+ * the record, and two sampled units are what produce that stride. */
+#define SGX_VTX_FLOATS_HWTCL	14
 
 struct sgx_vertex_element {
 	unsigned src_offset;	/* bytes into the vertex */
@@ -136,6 +141,11 @@ struct sgx_context {
 	unsigned nvb;
 	struct sgx_vertex_element ve[SGX_MAX_VERTEX_ELEMENTS];
 	unsigned nve;
+	int hwtcl;		/* the transform runs on the USSE */
+	unsigned vtx_floats;	/* the record's stride, 11 or 14 */
+	float vs_const[32];	/* its uniforms, as the program reads them */
+	unsigned vs_const_dwords;
+	int vs_fixed;		/* run the built-in transform, not the caller's */
 	unsigned vtx_uploaded;	/* vertices written for the last draw */
 	int target_is_scanout;	/* the display owns it; do not allocate */
 	struct sgx_bo *target_bo;	/* the caller's, if it owns the target */
@@ -237,6 +247,26 @@ int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed);
 int sgx_set_clear_enable(struct sgx_context *ctx, int on);
 
 int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims);
+
+/* Move the vertex transform onto the USSE. Has to be set before the
+ * framebuffer, because it changes what the frame is built from. */
+int sgx_set_hwtcl(struct sgx_context *ctx, int on);
+
+/* The vertex program's uniforms. Under hardware TCL these are DMAed into the
+ * primary attribute bank just past the vertex record, so there are at most
+ * eighteen dwords of them. */
+int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n);
+
+/* Run the built-in transform-only program rather than the bound one. It reads
+ * a row-major matrix from the uniforms and emits window coordinates, which is
+ * the arrangement tools/baremetal/sgxtri.c proves on this part - so this is
+ * what says whether a frame that draws nothing is the frame's fault or the
+ * compiled program's. */
+int sgx_set_vs_fixed(struct sgx_context *ctx, int on);
+
+/* The transform hardware TCL applies when the caller's own vertex program is
+ * not available: sixteen dwords, row major. */
+int sgx_set_vs_matrix(struct sgx_context *ctx, const float *m);
 
 int sgx_set_vertex_buffers(struct sgx_context *ctx,
 			   const struct sgx_vertex_buffer *vb, unsigned n);

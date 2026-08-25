@@ -40,6 +40,8 @@ struct cg {
 	size_t errn;
 	int failed, allow_unlowered, fragment, frag_out_packed;
 	int frag_tex_preiterated, frag_tex_pa_base;
+	int vtx_uniform_pa_base;
+	const unsigned char *vtx_out_slot;
 
 	uint32_t *vbase, *vfirst, *vlast;
 	uint8_t *vwidth;
@@ -394,6 +396,12 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		o.base = (uint8_t)(c->tc_base + QUAD * r->index);
 		return o;
 	case UIR_REG_UNIFORM:
+		if (!c->fragment && c->vtx_uniform_pa_base) {
+			o.bank = USSE_PA;
+			o.base = (uint8_t)(c->vtx_uniform_pa_base +
+					   QUAD * r->index);
+			return o;
+		}
 		o.bank = USSE_SA;
 		o.base = (uint8_t)(QUAD * r->index);
 		return o;
@@ -402,11 +410,41 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 			o.bank = USSE_TEMP;
 			o.base = (uint8_t)c->fragout;
 		} else {
+			unsigned slot = r->index;
+
+			if (c->vtx_out_slot && slot < 16)
+				slot = c->vtx_out_slot[slot];
 			o.bank = USSE_OUT;
-			o.base = (uint8_t)(QUAD * r->index);
+			o.base = (uint8_t)(QUAD * slot);
 		}
 		return o;
 	case UIR_REG_IMM:
+		/* A vertex program cannot reach the literal pool: the pool
+		 * lives in the secondary attribute bank, and this stage has
+		 * no secondary PDS program to fill it. The two values the
+		 * hardware holds outright cover what a vertex program
+		 * actually needs - the 1.0 a position's w is set to and the
+		 * 0.0 a multiply is lowered against - and anything else has
+		 * to be refused rather than read as whatever the bank held. */
+		if (!c->fragment) {
+			int all_one = 1, all_zero = 1;
+			unsigned k;
+
+			for (k = 0; k < 4; k++) {
+				if (r->imm[k] != 1.0f)
+					all_one = 0;
+				if (r->imm[k] != 0.0f)
+					all_zero = 0;
+			}
+			if (all_one)
+				return konst(USSE_C_ONE, 0);
+			if (all_zero)
+				return konst(USSE_C_ZERO, 0);
+			fail(c, "a vertex program has no literal pool, so the "
+			     "constant %g cannot be reached", (double)r->imm[0]);
+			o.bank = USSE_TEMP;
+			return o;
+		}
 		o.bank = USSE_SA;
 		o.base = (uint8_t)pool_add(c, r->imm);
 		return o;
@@ -599,15 +637,26 @@ static int alloc_regs(struct cg *c)
 	for (i = 0; i < c->ntc; i++)
 		note_map(c, UIR_REG_TEXCOORD, i, c->tc_base + QUAD * i);
 	for (i = 0; i < c->nuni; i++)
-		note_map(c, UIR_REG_UNIFORM, i, QUAD * i);
+		note_map(c, UIR_REG_UNIFORM, i,
+			 (!c->fragment && c->vtx_uniform_pa_base) ?
+			 c->vtx_uniform_pa_base + QUAD * i : QUAD * i);
 	for (i = 0; i < c->nout; i++)
-		note_map(c, UIR_REG_OUT, i, QUAD * i);
+		note_map(c, UIR_REG_OUT, i,
+			 QUAD * ((c->vtx_out_slot && i < 16 && !c->fragment) ?
+				 c->vtx_out_slot[i] : i));
 	/* sa layout: uniforms, then one texture state block per sampler, then
 	 * the literal pool. Sampler blocks are sized at one quad; the real
 	 * descriptor width is not established, see README. */
-	for (i = 0; i < c->nsamp; i++)
-		note_map(c, UIR_REG_SAMPLER, i, QUAD * (c->nuni + i));
-	c->pool_base = QUAD * (c->nuni + c->nsamp);
+	{
+		/* Vertex uniforms that became primary attributes leave no
+		 * hole in the sa bank, so what follows starts at zero. */
+		unsigned usa = (!c->fragment && c->vtx_uniform_pa_base) ?
+			       0u : c->nuni;
+
+		for (i = 0; i < c->nsamp; i++)
+			note_map(c, UIR_REG_SAMPLER, i, QUAD * (usa + i));
+		c->pool_base = QUAD * (usa + c->nsamp);
+	}
 	if (c->lay)
 		c->lay->pool_base = c->pool_base;
 	c->nsa = c->pool_base;
@@ -1153,6 +1202,9 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.frag_tex_preiterated = opts && opts->frag_tex_preiterated;
 	c.frag_tex_pa_base = (opts && opts->frag_tex_pa_base) ?
 			     opts->frag_tex_pa_base : 1;
+	c.vtx_uniform_pa_base = opts ? opts->vtx_uniform_pa_base : 0;
+	c.vtx_out_slot = (opts && opts->vtx_out_slots) ? opts->vtx_out_slot :
+							 NULL;
 	c.moe_known = 1;	/* reset state is increment 1 on every slot */
 	if (err && errn) err[0] = 0;
 

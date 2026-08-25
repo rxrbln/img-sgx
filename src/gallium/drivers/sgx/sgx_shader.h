@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "tgsi_to_uir.h"
+#include "tgsi_parse.h"
 
 #define SGX_SHADER_MAX_CODE	512
 
@@ -60,6 +61,15 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 		     const struct tgsi_insn *insns, unsigned n,
 		     const struct uir_binding *bindings, unsigned nbindings,
 		     char *err, unsigned errn);
+
+/* The same, told what the shader's declarations said. A vertex program needs
+ * it: the record the fragment stage iterates has fixed slots, and which
+ * output goes in which is a question about semantics, not about numbering. */
+enum sgx_shader_status
+sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
+			const struct tgsi_insn *insns, unsigned n,
+			const struct uir_binding *bindings, unsigned nbindings,
+			const struct tgsi_io *io, char *err, unsigned errn);
 
 const char *sgx_shader_status_name(enum sgx_shader_status st);
 

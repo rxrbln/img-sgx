@@ -7,6 +7,7 @@ files_sgx = files(
   'sgx_screen.c',
   'sgx_context.c',
   'sgx_state.c',
+  'sgx_hwtcl.c',
   'sgx_shader.c',
   'sgx_sampler.c',
   'sgx_resource.c',
