@@ -699,7 +699,9 @@ static int alloc_regs(struct cg *c)
 		note_map(c, UIR_REG_OUT, i,
 			 QUAD * ((c->vtx_out_slot && i < 16 && !c->fragment) ?
 				 c->vtx_out_slot[i] : i));
-	/* sa layout: uniforms, then one texture state block per sampler, then
+	/* sa layout: uniforms, then one texture state block per sampler - three
+	 * dwords used of the quad reserved, {ctl, fmt, addr}, consecutive
+	 * because the sample names only the first - then
 	 * the literal pool. Sampler blocks are sized at one quad; the real
 	 * descriptor width is not established, see README. */
 	{

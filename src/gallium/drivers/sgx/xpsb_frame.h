@@ -135,12 +135,13 @@
 #define XPSB_PCK_SRC1_SHIFT  7
 #define XPSB_VID_SRC_PA      1
 
-/* The packed program's temporary-register count: DOUTU payload word 1 bits
- * [31:27], which is heap dword 0xd1 - the user draw's primary PDS ds0[1].
- * 6 << 27 is what psbBlitYUV writes there for UYVY and YUY2, transcribed. The
- * field's width and name are NOT determined: pds-dis does not decode those
- * bits and all 458 captured operands are zero (video-integration.md section 3),
- * so only this one value is known to be right. */
+/* ds0[1] of the primary PDS program: the USE task's temporary-register
+ * allocation, at [31:27]. Measured on hardware: at zero the sampler's read of
+ * a coordinate register lands nowhere, at 1 << 27 a three-register program
+ * sees r2 alias r0, and 4 << 27 samples correctly - so it is a real
+ * allocation, not a hint. The exact granularity is still open; it is finer
+ * than a quad. This is what made every earlier SMP experiment appear to show
+ * that the register file was not consulted at all. */
 #define XPSB_HEAP_USE_TEMPS  0xd1
 #define XPSB_VID_TEMPS       0x30000000u
 
