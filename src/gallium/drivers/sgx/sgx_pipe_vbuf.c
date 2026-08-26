@@ -58,7 +58,9 @@ struct sgx_vbuf {
 	unsigned gather_cap;
 	float *clip;			/* scissor-clipped triangles */
 	unsigned clip_cap;		/* in vertices */
-	unsigned have_vary;		/* floats of an iterated set */
+	const struct xpsb_attribs *attribs;	/* the sets the program reads */
+	int found[5];			/* the varying feeding each set  */
+	int nfound;
 };
 
 /* Three attributes, always, whether the shader produces them or not: the
@@ -77,7 +79,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	};
 	struct vertex_info *vi = &v->vinfo;
 	unsigned tex_mask = sgx_fs_tex_inputs(v->ctx);
-	unsigned vary = sgx_fs_vary_floats(v->ctx);
+	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
 	int found[5], nfound = 0, colour = -1, tex = -1;
 	int pos, i;
 
@@ -111,8 +113,10 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 		colour = found[0];
 
 	v->have_color = colour >= 0;
-	v->have_tex = tex >= 0 && !vary;
-	v->have_vary = (vary && found[0] >= 0) ? vary : 0;
+	v->have_tex = tex >= 0 && !at;
+	v->attribs = at;
+	v->nfound = nfound;
+	memcpy(v->found, found, sizeof found);
 	sgx_dbg("layout: %d varying(s), tex mask 0x%x -> colour %d, coord %d\n",
 		nfound, tex_mask, colour, tex);
 
@@ -123,12 +127,25 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * dword read as four floats saturates to nonsense. The record then
 	 * carries it at its own width in the third slot, and the colour slot
 	 * keeps whatever the shader put there. */
-	if (vary) {
-		draw_emit_vertex_attr(vi, EMIT_4F, colour < 0 ? 0 : colour);
-		draw_emit_vertex_attr(vi, vary >= 4 ? EMIT_4F : EMIT_3F,
-				      found[0] >= 0 ? found[0] : 0);
+	draw_emit_vertex_attr(vi, EMIT_4F, colour < 0 ? 0 : colour);
+	if (at) {
+		/* One coordinate set per fragment input, in declaration order,
+		 * each at the width the program's issue list claims. A shader
+		 * that samples and shades needs both - the texel's coordinate
+		 * and the iterated colour are different quantities and cannot
+		 * share a set. */
+		unsigned s;
+
+		for (s = 0; s < at->nset; s++) {
+			static const unsigned emit[5] = {
+				EMIT_3F, EMIT_3F, EMIT_2F, EMIT_3F, EMIT_4F
+			};
+			int src = (int)s < nfound ? found[s] : -1;
+
+			draw_emit_vertex_attr(vi, emit[at->set[s].width & 7u],
+					      src < 0 ? 0 : src);
+		}
 	} else {
-		draw_emit_vertex_attr(vi, EMIT_4F, colour < 0 ? 0 : colour);
 		draw_emit_vertex_attr(vi, EMIT_3F, tex < 0 ? 0 : tex);
 	}
 	draw_compute_vertex_size(vi);
@@ -381,13 +398,28 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			ve[n].slot = 4 + c; n++;
 		}
 	}
-	if (v->have_vary) {
-		/* An iterated varying occupies the coordinate set whole, so
-		 * every component it declares is written - unlike a texture
-		 * coordinate, whose third float the record already holds. */
-		ve[n].src_offset = 32; ve[n].vb_index = 0;
-		ve[n].ncomp = (unsigned char)v->have_vary;
-		ve[n].stride = v->vertex_size; ve[n].slot = 8; n++;
+	if (v->attribs) {
+		/* Each set at its own width, laid out behind the colour in
+		 * declaration order. A sampled set keeps the old rule that
+		 * only two of its three floats are written, because the third
+		 * is the 1.0 the record already holds. */
+		unsigned s, off = 8;
+
+		for (s = 0; s < v->attribs->nset && n < SGX_MAX_VERTEX_ELEMENTS;
+		     s++) {
+			unsigned w = v->attribs->set[s].width;
+
+			if ((int)s < v->nfound && v->found[s] >= 0) {
+				ve[n].src_offset = off * 4;
+				ve[n].vb_index = 0;
+				ve[n].ncomp = (unsigned char)
+					(v->attribs->set[s].sampled ? 2 : w);
+				ve[n].stride = v->vertex_size;
+				ve[n].slot = (unsigned char)off;
+				n++;
+			}
+			off += w;
+		}
 	}
 	if (v->have_tex) {
 		/* Two components, not three: the record's third coordinate

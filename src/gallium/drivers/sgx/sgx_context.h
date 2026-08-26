@@ -59,7 +59,15 @@ struct sgx_framebuffer {
 #define SGX_DPM_BYTES_PER_MTILE		4096u
 #define SGX_DPM_BYTES_PER_PRIM		256u
 #define SGX_DPM_PRIM_MTILE_SPREAD	4u
+/* The floor a context starts at, before the render target's own budget is
+ * worked out. */
 #define SGX_DPM_DEFAULT_MAX_PRIMS	4096u
+/* The parameter heap the kernel maps, mirrored from SGX_PARAM_BYTES in
+ * psb_sgx_render.c. Userspace does not choose it - it is fixed so that the
+ * hardware's one heap load per boot serves every client - but the driver has
+ * to know how big it is to know how many primitives a frame may bin. Keep the
+ * two in step. */
+#define SGX_PARAM_HEAP_PAGES		0x4000u	/* 64 MiB */
 /* The heap is mapped four times the estimate the kernel hands the DPM, as
  * sgxtri's dpm_param_cap() does: the tiler overruns the estimate, and without
  * mapped memory behind it that overrun is an MMU fault with no out-of-memory
@@ -395,6 +403,7 @@ const struct sgx_shader *sgx_passthrough_vs(void);
  * record has one coordinate slot and one colour slot, so whoever fills the
  * record has to know which varying belongs in which. */
 unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx);
+const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);
 void sgx_update_vtx_floats(struct sgx_context *ctx);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);

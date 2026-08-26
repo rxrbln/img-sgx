@@ -384,6 +384,43 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 		       &ctx->scene_size, &ctx->clear_start, &ctx->clear_pages);
 	ctx->cookie_valid = 1;
 
+	/* How many triangles this target may bin. The kernel hands the DPM a
+	 * quarter of the mapped heap - the ratio the heap is allocated at, so
+	 * the tiler has room to overrun - and holds SGX_DPM_RESERVE_PAGES of
+	 * that back; what is left, less the macrotile working set, is
+	 * parameter memory at SGX_DPM_BYTES_PER_PRIM per primitive per
+	 * macrotile it spreads across.
+	 *
+	 * This was a flat four thousand and ninety-six, which is a quarter of
+	 * what the heap actually holds: glmark2's models are seven thousand
+	 * triangles and every scene using one was refused outright, so the
+	 * frame was dropped and the clear was all that reached the screen. */
+	if (!getenv("SGX_MAX_PRIMS")) {
+		uint64_t avail = (uint64_t)(SGX_PARAM_HEAP_PAGES /
+					    SGX_DPM_CAP_MULTIPLIER);
+
+		if (avail > SGX_DPM_RESERVE_PAGES) {
+			uint64_t bytes = (avail - SGX_DPM_RESERVE_PAGES) << 12;
+			uint64_t mt = (uint64_t)ctx->cookie[1] *
+				      SGX_DPM_BYTES_PER_MTILE;
+
+			bytes = bytes > mt ? bytes - mt : 0;
+			/* Not multiplied by the macrotile spread. That factor
+			 * sizes the heap for the worst case, where every
+			 * primitive lands in four macrotiles; it is not what
+			 * bounds a draw, because the heap is mapped four times
+			 * the size the DPM is told and that headroom is
+			 * exactly the overrun the spread describes. Going past
+			 * what the DPM was told raises an out-of-memory event,
+			 * which the kernel recovers from; going past the
+			 * mapping is the unrecoverable one, and this stays
+			 * well inside it. */
+			bytes /= SGX_DPM_BYTES_PER_PRIM;
+			if (bytes > SGX_DPM_DEFAULT_MAX_PRIMS)
+				ctx->max_prims = (uint32_t)bytes;
+		}
+	}
+
 	/* The parameter heap is what the DPM bins into, and it is not the
 	 * scene: sizing it to scene_size gave two pages, which
 	 * sgx_ta_mem_info() refuses outright. */
@@ -546,6 +583,15 @@ static void ctx_update_sa(struct sgx_context *ctx)
 unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx)
 {
 	return (ctx && ctx->fs) ? ctx->fs->tex_inputs : 0;
+}
+
+/* What the bound fragment program needs iterated, or NULL when it reads the
+ * packed colour and nothing else. */
+const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx)
+{
+	if (!ctx || !ctx->fs || !ctx->fs->attribs.nset)
+		return NULL;
+	return &ctx->fs->attribs;
 }
 
 /* Floats the record must carry for the bound program's first iterated

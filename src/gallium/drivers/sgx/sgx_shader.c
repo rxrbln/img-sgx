@@ -270,41 +270,45 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned tex_base[XPSB_NSET_MAX] = { 0 }, i, ntex = 0, nvary = 0;
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
+		/* One set per input, in declaration order: a sampled
+		 * coordinate and an iterated colour are different quantities
+		 * and cannot share a set, which counting them separately made
+		 * them do. */
 		for (i = 0; i < io->nin && i < 16; i++) {
 			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
-			unsigned set;
+			unsigned set = nvary;
 
-			if (sampled)
-				set = ntex++;
-			else if (opts.frag_out_packed)
+			if (!sampled && opts.frag_out_packed)
 				continue;	/* it is the packed colour */
-			else
-				set = nvary++;
 			if (set >= XPSB_NSET_MAX)
 				break;
+			nvary++;
 			sh->attribs.set[set].width = sampled ? 3 : 4;
 			if (sampled)
 				sh->attribs.set[set].sampled =
 					sh->tex_units[io->in_index[i]];
 			sh->attribs.set[set].iterated |= (uint8_t)!sampled;
-			if (set + 1 > sh->attribs.nset)
-				sh->attribs.nset = set + 1;
+			sh->attribs.nset = set + 1;
+			(void)ntex;
 		}
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
 		ntex = nvary = 0;
 		for (i = 0; i < io->nin && i < 16; i++) {
 			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
 
-			if (sampled)
-				opts.frag_in_base[i] = (unsigned char)
-					tex_base[ntex < XPSB_NSET_MAX ?
-						 ntex++ : 0];
-			else if (opts.frag_out_packed)
+			if (!sampled && opts.frag_out_packed) {
 				opts.frag_in_base[i] = (unsigned char)colour;
-			else
-				opts.frag_in_base[i] = (unsigned char)
-					set_base[nvary < XPSB_NSET_MAX ?
-						 nvary++ : 0];
+				continue;
+			}
+			/* A sampled input's own register holds the coordinate
+			 * the set iterates; what the program reads for the
+			 * sample is the texel, which sits behind it. */
+			opts.frag_in_base[i] = (unsigned char)
+				set_base[nvary < XPSB_NSET_MAX ? nvary : 0];
+			if (sampled && ntex < XPSB_NSET_MAX)
+				ntex++;
+			if (nvary < XPSB_NSET_MAX)
+				nvary++;
 		}
 		opts.frag_in_bases = 1;
 		opts.frag_tex_pa_base = (int)tex_base[0];
