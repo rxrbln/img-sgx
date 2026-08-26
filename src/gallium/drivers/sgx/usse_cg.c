@@ -430,8 +430,17 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 					   QUAD * r->index);
 			return o;
 		}
+		/* Emitting the read is what makes the uniform real, so the
+		 * count is raised here rather than only in the pre-pass over
+		 * the IR. A program of one MOV from CONST[0][0] emitted
+		 * "mov r16, sa0" while reporting no uniforms at all, and that
+		 * count sizes the constant copy, the literal pool's base and
+		 * the sampler placement - so an under-count put sampler state
+		 * on top of the colour. */
 		o.bank = USSE_SA;
 		o.base = (uint8_t)(QUAD * r->index);
+		if (r->index + 1 > c->nuni)
+			c->nuni = r->index + 1;
 		return o;
 	case UIR_REG_OUT:
 		if (c->fragment) {
