@@ -467,6 +467,10 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
 /* Tell the render pass whether its background object loads the tile back or
  * clears it; goes with the RC_BG relocation. */
 void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
+
+/* Narrow the tiler and the ISP to a rectangle of tiles, first and last. */
+void xpsb_ta_raster_set_range(uint32_t *p, unsigned n, unsigned tx0,
+			      unsigned ty0, unsigned tx1, unsigned ty1);
 unsigned xpsb_gen_oom_stream(uint32_t *p);
 unsigned xpsb_gen_raster_stream(uint32_t *p, int w, int h);
 

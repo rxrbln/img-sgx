@@ -1482,6 +1482,27 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 /* The planar video route delivers its nine coefficients as hardware filter
  * taps, appended to this list; the packed route uses the secondary attributes
  * instead and appends nothing. */
+/* Narrow the tiler and the ISP to a rectangle of tiles. The stream is built
+ * for the whole surface, which is what a frame that clears needs; a frame that
+ * only touches part of an existing picture - which is most of what a display
+ * server asks for - rasters every tile of it for nothing. Registers 0x040c and
+ * 0x0410 are the first and last tile, as xpsb_gen_raster_stream() writes them
+ * for the present chunk. */
+void xpsb_ta_raster_set_range(uint32_t *p, unsigned n, unsigned tx0,
+			      unsigned ty0, unsigned tx1, unsigned ty1)
+{
+	unsigned i;
+
+	if (!p || tx1 < tx0 || ty1 < ty0)
+		return;
+	for (i = 0; i + 1 < n; i += 2) {
+		if (p[i] == 0x040c)
+			p[i + 1] = (tx0 << 16) | ty0;
+		else if (p[i] == 0x0410)
+			p[i + 1] = (tx1 << 16) | ty1;
+	}
+}
+
 /* Bit 8 of raster register 0x4bc goes with the background object: the captured
  * present chunk, whose background object is the load-back record, carries
  * 0x300 where the render chunk's clearing one carries 0x200, and the

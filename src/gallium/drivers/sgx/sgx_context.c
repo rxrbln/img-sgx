@@ -2748,6 +2748,40 @@ int sgx_flush(struct sgx_context *ctx)
 	 * clearing it. */
 	xpsb_ta_raster_set_bg_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 				   !ctx->clear_on);
+	/* A frame that only touches part of an existing picture rasters the
+	 * whole surface for nothing, which is most of what a display server
+	 * asks for. Hold the tiler and the ISP to the scissor when there is
+	 * one and the frame is not clearing - a clear has to cover the surface
+	 * it was asked for, so it keeps the full range. */
+	if (ctx->scissor_on && ctx->scissor_enable && !ctx->clear_on &&
+	    !getenv("SGX_NO_DAMAGE")) {
+		float x0 = ctx->scissor_x0, y0 = ctx->scissor_y0;
+		float x1 = ctx->scissor_x1, y1 = ctx->scissor_y1;
+		unsigned tx0, ty0, tx1, ty1;
+
+		if (x0 < 0.0f) x0 = 0.0f;
+		if (y0 < 0.0f) y0 = 0.0f;
+		if (x1 > (float)ctx->fb.width)  x1 = (float)ctx->fb.width;
+		if (y1 > (float)ctx->fb.height) y1 = (float)ctx->fb.height;
+		if (x1 > x0 && y1 > y0) {
+			tx0 = (unsigned)x0 / 16u;
+			ty0 = (unsigned)y0 / 16u;
+			tx1 = ((unsigned)(x1 + 15.0f)) / 16u;
+			ty1 = ((unsigned)(y1 + 15.0f)) / 16u;
+			if (tx1 > (ctx->fb.width + 15u) / 16u)
+				tx1 = (ctx->fb.width + 15u) / 16u;
+			if (ty1 > (ctx->fb.height + 15u) / 16u)
+				ty1 = (ctx->fb.height + 15u) / 16u;
+			xpsb_ta_raster_set_range(cmd + XPSB_TA_CMD_OFF / 4,
+						 nta_ras, tx0, ty0, tx1, ty1);
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr,
+					"sgx: damage: tiles %u,%u..%u,%u of "
+					"%u,%u\n", tx0, ty0, tx1, ty1,
+					(ctx->fb.width + 15u) / 16u,
+					(ctx->fb.height + 15u) / 16u);
+		}
+	}
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
