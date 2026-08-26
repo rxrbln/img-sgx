@@ -406,6 +406,7 @@ const struct sgx_shader *sgx_passthrough_vs(void);
  * record has one coordinate slot and one colour slot, so whoever fills the
  * record has to know which varying belongs in which. */
 unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx);
+void sgx_dump_target(struct sgx_context *ctx, const char *path);
 const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);
 void sgx_update_vtx_floats(struct sgx_context *ctx);

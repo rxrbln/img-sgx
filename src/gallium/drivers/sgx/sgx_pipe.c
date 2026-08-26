@@ -1834,6 +1834,16 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 
 		sgx_dbg("flush: %u draw(s), %u dropped, %d\n", n,
 			sgx_context_dropped(&c->ctx), ret);
+		/* A whole picture, not the one pixel a test happens to look
+		 * at: SGX_DUMP_RT names a file the colour buffer is written
+		 * to after each frame, as a binary PPM. Reasoning from a
+		 * single sampled pixel is how several evenings went. */
+		{
+			const char *path = getenv("SGX_DUMP_RT");
+
+			if (path)
+				sgx_dump_target(&c->ctx, path);
+		}
 		/* The next frame keeps what this one drew unless its caller
 		 * asks for a clear of its own. */
 		sgx_set_clear_enable(&c->ctx, 0);

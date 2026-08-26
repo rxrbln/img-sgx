@@ -580,6 +580,46 @@ static void ctx_update_sa(struct sgx_context *ctx)
 	ctx->sa_dwords = v > f ? v : f;
 }
 
+/* The colour buffer as a binary PPM, so a frame can be looked at rather than
+ * sampled. The target is A8R8G8B8 and the file is RGB. */
+void sgx_dump_target(struct sgx_context *ctx, const char *path)
+{
+	const uint32_t *px;
+	unsigned w, h, y, x;
+	FILE *f;
+
+	if (!ctx || !path)
+		return;
+	/* The colour buffer is not mapped for the CPU in normal use. */
+	if (!ctx->bo[SGX_CTX_BO_TARGET].map &&
+	    sgx_bo_map(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET])) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: dump: the target would not map\n");
+		return;
+	}
+	w = ctx->fb.width;
+	h = ctx->fb.height;
+	if (!w || !h)
+		return;
+	f = fopen(path, "wb");
+	if (!f)
+		return;
+	px = ctx->bo[SGX_CTX_BO_TARGET].map;
+	fprintf(f, "P6\n%u %u\n255\n", w, h);
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++) {
+			uint32_t v = px[y * (ctx->scanout_pitch ?
+					     ctx->scanout_pitch / 4 : w) + x];
+			unsigned char rgb[3];
+
+			rgb[0] = (unsigned char)(v >> 16);
+			rgb[1] = (unsigned char)(v >> 8);
+			rgb[2] = (unsigned char)v;
+			fwrite(rgb, 1, 3, f);
+		}
+	fclose(f);
+}
+
 unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx)
 {
 	return (ctx && ctx->fs) ? ctx->fs->tex_inputs : 0;
@@ -982,10 +1022,6 @@ static void ctx_refresh_sampler_state(struct sgx_context *ctx)
 		blk[base + 0] = w0;
 		blk[base + 1] = w1;
 		blk[base + 2] = (uint32_t)ctx->views[u].gpu_va;
-		if (getenv("SGX_DEBUG"))
-			fprintf(stderr, "sgx: sampler %u state at sa%u: "
-				"%08x %08x %08x\n", u, base, w0, w1,
-				blk[base + 2]);
 	}
 }
 

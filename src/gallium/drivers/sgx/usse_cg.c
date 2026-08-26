@@ -1431,9 +1431,24 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		if (c->fragment && c->frag_out_packed) {
 			emit_frag_tail(c);
 		} else if (c->fragment) {
-			static const struct { unsigned bm, s1, s2; } pk[2] = {
+			struct pkstep { unsigned bm, s1, s2; };
+			static const struct pkstep pk_rgb[2] = {
 				{ 0x6, 1, 0 }, { 0x9, 2, 3 }
 			};
+			static const struct pkstep pk_bgr[2] = {
+				{ 0x6, 1, 2 }, { 0x9, 0, 3 }
+			};
+			/* Which byte of the pixel each channel goes in. The
+			 * colour buffer's format decides it, and the frame is
+			 * not told that format at all - so a program that
+			 * packs its own colour writes one order and the two
+			 * targets this driver renders to want different ones.
+			 * Measured: on the 1280x720 scanout (A8R8G8B8) a red
+			 * model came out blue, and SGX_BGRA=1 makes it red.
+			 * The proper fix is to tell the pixel back end the
+			 * format; this is the knob that demonstrates it. */
+			const struct pkstep *pk =
+				getenv("SGX_BGRA") ? pk_bgr : pk_rgb;
 			static const uint16_t reset[4] = {
 				MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
 			};
