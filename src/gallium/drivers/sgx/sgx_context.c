@@ -333,9 +333,16 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	if (xpsb_heap_set_dest(heap, &dest))
 		return -EINVAL;
 
-	/* The captured fragment program samples one unit, so it needs a
-	 * texture: without one the triangle rasterises in the right shape and
-	 * shades black. A checkerboard makes it obvious the GPU drew it. */
+	/* The frame issues a texture fetch whatever the program does - ntex is
+	 * never zero and the relocation path refuses less - so the unit's
+	 * address must have something behind it or the render faults. The
+	 * context's own object is that backing and nothing more.
+	 *
+	 * It used to carry a blue and white checkerboard copied from the
+	 * bare-metal cube's own texture, which turned "no texture bound" into
+	 * plausible output rather than a failure: a moved window rendered as
+	 * that checkerboard, and it took tracing the pattern back to its own
+	 * formula to see it was ours. */
 	memset(&tex, 0, sizeof tex);
 	tex.w = 64;
 	tex.h = 64;
@@ -349,11 +356,6 @@ static int ctx_build_frame(struct sgx_context *ctx)
 		return -EINVAL;
 	heap[XPSB_TEXCTL_OFF / 4] = w0;
 	heap[XPSB_TEXSTATE_OFF / 4] = w1;
-	if (!ctx->tex_bo[0] && ctx->bo[SGX_CTX_BO_TEX].map)
-		for (i = 0; i < 64 * 64; i++)
-			((uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[i] =
-				(((i >> 3) ^ (i >> 9)) & 1) ? 0xffffffffu :
-							      0xff2060c0u;
 
 	/* One triangle from the quad generator's four vertices, the index
 	 * count cut to three. Until set_vertex_buffers is wired this is the
