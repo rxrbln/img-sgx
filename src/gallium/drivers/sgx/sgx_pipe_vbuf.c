@@ -565,6 +565,20 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 	{
 		int ret = sgx_draw(v->ctx, count);
 
+		/* One frame holds a bounded number of vertices, and a model
+		 * that outgrows it used to lose every draw past the boundary.
+		 * Submit what has accumulated and carry on into the same
+		 * target instead: the continuation loads each tile back rather
+		 * than clearing, so the earlier draws survive it. */
+		if (ret == -ENOSPC && v->ctx->draws) {
+			if (!sgx_flush(v->ctx)) {
+				sgx_set_clear_enable(v->ctx, 0);
+				if (!sgx_set_vertex_buffers(v->ctx, &vb, 1) &&
+				    !sgx_set_vertex_elements(v->ctx, ve, n))
+					ret = sgx_draw(v->ctx, count);
+				sgx_dbg("draw: split the frame, %d\n", ret);
+			}
+		}
 		sgx_dbg("draw: %u vertices, %u element(s), %d%s%s%s\n", count, n,
 			ret, v->ctx->vs ? "" : " (no vertex program)",
 			v->ctx->fs ? "" : " (no fragment program)",
