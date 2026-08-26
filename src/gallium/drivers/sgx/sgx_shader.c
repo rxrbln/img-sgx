@@ -464,7 +464,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	if (getenv("SGX_DEBUG")) {
 		unsigned k;
 
-		for (k = 0; k < res.ninsns && k < 64; k++) {
+		for (k = 0; k < res.ninsns && k < 512; k++) {
 			struct usse_insn in;
 			char text[256];
 
