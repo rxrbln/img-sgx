@@ -1115,7 +1115,18 @@ static u64 __maybe_unused sgx_window_va(struct sgx_file *sf,
 }
 
 
-#define SGX_FIRE_TIMEOUT_US	2000000u	/* as sgxtri waits: 2 s */
+/* How long a fire may take before the core is declared stuck. sgxtri waits
+ * two seconds, which is what this was; a glmark2 scene of several thousand
+ * triangles at this part's fill rate needs longer, and gave up mid-render with
+ * the progress signature still changing - "core still working". The wait only
+ * bounds how quickly a genuinely locked core is noticed, so it is cheap to be
+ * generous, and tunable for a caller that wants it tighter. */
+static unsigned int sgx_fire_timeout_ms = 10000;
+module_param_named(sgx_fire_timeout_ms, sgx_fire_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(sgx_fire_timeout_ms,
+		 "milliseconds a tiler or render fire may take (default 10000)");
+
+#define SGX_FIRE_TIMEOUT_US	(sgx_fire_timeout_ms * 1000u)
 
 /* One out-of-memory recovery: a partial render, then the tiler resumed.
  *
