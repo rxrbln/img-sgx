@@ -2798,6 +2798,17 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	}
 	sgx_dbg("draw_vbo: mode %u, %u range(s), %u instance(s), %u buffer(s)\n",
 		info->mode, num_draws, info->instance_count, c->nvb);
+	if (getenv("SGX_DEBUG")) {
+		const uint32_t *h = c->ctx.bo[SGX_CTX_BO_HEAP].map;
+
+		if (h)
+			sgx_dbg("draw_vbo: fs uni serial %u: %08x %08x %08x %08x\n",
+				c->fs_const_serial,
+				h[SGX_FS_CONST_OFF / 4 + 0],
+				h[SGX_FS_CONST_OFF / 4 + 1],
+				h[SGX_FS_CONST_OFF / 4 + 2],
+				h[SGX_FS_CONST_OFF / 4 + 3]);
+	}
 
 	/* SGX_SPLIT_EVERY starts a new draw record every N draws, with nothing
 	 * else changing between them, so that the record count is the only

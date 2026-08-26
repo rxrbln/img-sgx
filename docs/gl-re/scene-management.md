@@ -1194,6 +1194,48 @@ parameter-memory story hiding in it. It can only push more geometry through the
 same heap, and therefore OOM sooner.
 
 
+## 11. The background object, coverage versus correctness
+
+Reversed and measured on hardware, August 2026, while making X render.
+
+**The object paints the complement of its own geometry.** The captured
+triangle covers 56.2% of the surface and leaves the far side of the diagonal
+holding whatever was in memory. Collapsing the three vertices onto one point
+paints 99.9%.
+
+**That collapse is not usable for a load-back.** A zero-area triangle has no
+interpolation, so every covered pixel takes the same clamped corner texel and
+the whole surface comes back one flat colour. It read as working for a long
+time because the colour under test happened to be that texel's colour in
+every probe we had - `loadprobe` preserves the clear colour, and under X the
+preserved colour was the root fill.
+
+Measured with `/root/tmp/gen5`, which paints four distinct quadrants and then
+checks all four are still in place:
+
+| background geometry | coverage | gen3 result |
+| --- | --- | --- |
+| captured triangle | 56.2% | not measured |
+| all three vertices on one point | 99.9% | `ffff00:65280` - top-right texel, flat |
+| captured triangle translated by (w,h) | 99.9% | `ff0000:65280` - bottom-left texel, flat |
+
+The sampled texel moves when the geometry moves, and it is still one texel.
+So non-degenerate geometry is necessary and not sufficient: the source
+coordinates are not being derived from the vertices at all. Records 1 and 2
+carry two extra `1.0f` words at `+5` and `+8` that record 0 does not, written
+as `b[0x019]`/`b[0x01c]` and `b[0x405]`/`b[0x408]` in
+`xpsb_gen_rastgeom_from()`; those are the next thing to decode.
+
+**What is settled.** It is not a cache: the vendor's render kick pulses no BIF
+flush at all, `BIF_TA_FLUSH` is already pulsed on every TA kick as the vendor
+does, and forcing extra target rebinds changes nothing. It is not the clear
+program running by mistake - a `gen4` that changes `glClearColor` without
+clearing still returns the old colour, so `bg_load` and its relocation work.
+It is not `h[0x04b]` carrying width rather than stride, which is a real defect
+but never reached here, because the X screen is the only render target and
+1280 needs no padding.
+
+
 ## Corrections to `tools/xpsb-open`
 
 1. **`xpsb_hw.c:554` misattributes the OOM branch.** The comment on
