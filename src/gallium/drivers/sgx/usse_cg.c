@@ -1438,15 +1438,18 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			static const struct pkstep pk_bgr[2] = {
 				{ 0x6, 1, 2 }, { 0x9, 0, 3 }
 			};
-			/* Which byte of the pixel each channel goes in. The
-			 * colour buffer's format decides it, and the frame is
-			 * not told that format at all - so a program that
-			 * packs its own colour writes one order and the two
-			 * targets this driver renders to want different ones.
-			 * Measured: on the 1280x720 scanout (A8R8G8B8) a red
-			 * model came out blue, and SGX_BGRA=1 makes it red.
-			 * The proper fix is to tell the pixel back end the
-			 * format; this is the knob that demonstrates it. */
+			/* Which byte of the pixel each channel goes in.
+			 *
+			 * SGX_BGRA swaps them. It exists because glmark2's
+			 * shading scene looked like a red model rendered
+			 * blue - which it is not: that scene's material is
+			 * vec4(0, 0, 1, 1), the model is blue, and the word
+			 * glmark2 prints is ABGR rather than ARGB. There is
+			 * no channel-order defect. The knob is kept only
+			 * because the next person to misread a packed word
+			 * will want to rule it out in one run; the default is
+			 * correct and the feature suite fails 12 of 26 with
+			 * it set. */
 			const struct pkstep *pk =
 				getenv("SGX_BGRA") ? pk_bgr : pk_rgb;
 			static const uint16_t reset[4] = {
