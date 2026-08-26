@@ -51,11 +51,11 @@ struct sgx_vbuf {
 
 	void *verts;			/* what the draw module fills */
 	size_t verts_size;
-	unsigned vertex_size;		/* bytes, always 44 - see below */
+	unsigned vertex_size;		/* bytes; 44 without a coordinate set, 48 with */
 
 	enum mesa_prim prim;
 	float *gather;			/* indexed draws, expanded */
-	unsigned gather_cap;
+	size_t gather_size;		/* bytes, not vertices */
 	float *clip;			/* scissor-clipped triangles */
 	unsigned clip_cap;		/* in vertices */
 	unsigned clip_stride;		/* bytes per vertex it was sized for */
@@ -128,6 +128,19 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	v->have_tex = tex >= 0 && !at;
 	v->attribs = at;
 	v->nfound = nfound;
+	if (getenv("SGX_DEBUG")) {
+		unsigned q;
+
+		fprintf(stderr, "sgx: vbuf: pos %d nfound %d colour %d tex %d "
+			"attribs %d have_color %d have_tex %d\n", pos, nfound,
+			colour, tex, at ? (int)at->nset : -1, v->have_color,
+			v->have_tex);
+		for (q = 0; at && q < at->nset; q++)
+			fprintf(stderr, "sgx: vbuf: set %u width %u sampled %u"
+				" found %d\n", q, at->set[q].width,
+				at->set[q].sampled,
+				q < (unsigned)nfound ? found[q] : -1);
+	}
 	memcpy(v->found, found, sizeof found);
 	sgx_dbg("layout: %d varying(s), tex mask 0x%x -> colour %d, coord %d\n",
 		nfound, tex_mask, colour, tex);
@@ -664,12 +677,19 @@ static unsigned sgx_vbuf_tris(struct sgx_vbuf *v, unsigned nr, unsigned *out)
 	return n;
 }
 
+/* Sized from the record the draw module actually hands over, not from a fixed
+ * width. It was a hard-coded 44 bytes a vertex, which is what an untextured
+ * record measures; a program handed a varying as a coordinate set gets 48, and
+ * the gather then wrote four bytes past the buffer for every vertex it
+ * expanded. That was the heap corruption glmark2's texture scene aborted on. */
 static float *sgx_vbuf_gather_room(struct sgx_vbuf *v, unsigned verts)
 {
-	if (verts > v->gather_cap) {
+	size_t want = (size_t)verts * v->vertex_size;
+
+	if (want > v->gather_size) {
 		FREE(v->gather);
-		v->gather = MALLOC((size_t)verts * 44);
-		v->gather_cap = v->gather ? verts : 0;
+		v->gather = MALLOC(want);
+		v->gather_size = v->gather ? want : 0;
 	}
 	return v->gather;
 }
