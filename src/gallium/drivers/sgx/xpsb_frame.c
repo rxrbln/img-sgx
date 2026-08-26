@@ -912,7 +912,12 @@ void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 
 		p[0] = RAST_H0(rast_rec[r].off0);
 		p[1] = rast_rec[r].h1;
-		p[2] = 0x0c000000u | RAST_H0(rast_rec[r].offc);
+		/* (vert_count - 1) << 25 | (tri_count - 1) << 27. The capture
+		 * carries 0x0c000000 - three vertices, two triangles - so the
+		 * second triangle was always built from a fourth vertex that
+		 * was never supplied, which is what paints the complement. */
+		p[2] = (quad ? 0x0e000000u : 0x0c000000u) |
+		       RAST_H0(rast_rec[r].offc);
 		b[v - 2] = 0x00000002;		/* two coordinate dwords a vertex */
 		if (quad) {
 			/* (0,0) (1,0) (0,1) (1,1) against the four corners */
@@ -1432,13 +1437,24 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			break;
 		}
 		default:
-			out[n] = xpsb_ta_relocs[i];
-			/* record 1's header moves when it becomes a quad */
-			if (xpsb_bg_quad() && out[n].dst_buffer == 3 &&
-			    (out[n].where == 0x000014 || out[n].where == 0x000016))
-				out[n].where += 4;
-			n++;
+			out[n++] = xpsb_ta_relocs[i];
 			break;
+		}
+	}
+	/* The relocations write the background records' header word, so the
+	 * vertex count has to be applied here too or the generator's is
+	 * overwritten - and record 1 moves with its own record. Every class
+	 * reaches this, which an earlier attempt inside the switch did not. */
+	if (xpsb_bg_quad()) {
+		unsigned k;
+
+		for (k = 0; k < n; k++) {
+			if (out[k].dst_buffer != 3)
+				continue;
+			if (out[k].where == 0x000014 || out[k].where == 0x000016)
+				out[k].where += 4;
+			if (out[k].background == 0xc000000u)
+				out[k].background = 0xe000000u;
 		}
 	}
 	return n;
@@ -1454,6 +1470,9 @@ unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
 
 	for (i = 0; i < XPSB_NUM_RAS_RELOCS; i++) {
 		out[i] = xpsb_raster_relocs[i];
+		if (xpsb_bg_quad() && out[i].where == 0x000402 &&
+		    out[i].background == 0xc000000u)
+			out[i].background = 0xe000000u;
 		if (out[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
 		    out[i].where == 0x01003a && out[i].buffer == 3)
 			out[i].pre_add = c->dest_offset;
