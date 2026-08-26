@@ -918,6 +918,10 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 
 	if (!ctx || !bo)
 		return -EINVAL;
+	if (getenv("SGX_DUMP_CMD"))
+		fprintf(stderr, "sgx: target bo %p size %llu (was %p)\n",
+			(void *)bo, (unsigned long long)bo->size,
+			(void *)ctx->target_bo);
 	if (ctx->target_bo == bo)
 		return 0;
 	/* Whatever holds the target address gives it up first: the context's

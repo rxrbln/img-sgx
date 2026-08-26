@@ -2085,56 +2085,81 @@ screen against the physical framebuffer.
 The 1185 bytes of undecoded parameter-buffer structure it still embeds are exactly
 the work item in §6 row 1.
 
-## 10. Open defect: an on-screen client smaller than the screen renders black
+## 10. Open defect: with X running, a client smaller than the screen renders black
 
-A GL client under X renders correctly only when its 16-pixel tile grid is at
-least the screen's in both dimensions. On a 1280x720 screen (80x45 tiles):
+A GL client under X renders only when its 16-pixel tile grid is at least the
+screen's in both dimensions. On a 1280x720 screen (80x45 tiles) 1280x712 and
+1279x720 render, while 1280x704, 1024x608, 800x600 and 512x512 are black. This
+is what makes glmark2's default 800x600 canvas black.
 
-| client    | tiles | result  |
-|-----------|-------|---------|
-| 1280x736  | 80x46 | renders |
-| 1280x712  | 80x45 | renders |
-| 1280x704  | 80x44 | black   |
-| 800x720   | 50x45 | black   |
-| 800x600   | 50x38 | black   |
+Two properties bound it, both reproducible from a clean boot:
 
-This is what makes glmark2's default 800x600 canvas black, and what stops a
-moved window repainting: glamor copies through a window-sized temp pixmap.
+- **X is required.** The FB path renders a 256x256 scene on every fresh boot
+  (`loadprobe`, 56.2% clear coverage), so a small grid is not broken by itself.
+- **One full-grid client unlocks every size** for the rest of the power cycle.
+  A module reload does not re-lock it; a power cycle does. X's own frames do
+  not unlock it even though they are full-grid (16384-dword scenes on a fresh
+  boot) and its 2D rendering works.
 
-Measured, on hardware:
+### What the vendor does, checked against the decode
 
-- **It is not absolute geometry.** The same 800x600 client renders on an
-  800x600 screen. Shrinking a running 1280x720 server to 800x600 with xrandr
-  makes an 800x600 client render, so it is not the first submitter either.
-- **It is not the client's own frame.** With `SGX_DUMP_CMD=1`, the TA stream,
-  the TA-raster stream, every buffer's GPU address and size, and the whole
-  scene cookie are byte-identical between an 800x600 client that renders
-  off-screen and one that is black on-screen. Whatever differs is device or
-  kernel state, not what userspace builds.
-- **The tiler works.** `sgx_dpm_watch=1` reports the black client's scene
-  holding 60 live dwords, so the TA bins. The failure is at raster time.
-- **Plain multi-context concurrency is not the trigger.** Two concurrent
-  off-screen clients at 1280x720 and 800x600 both render.
-- **It is not page flipping.** With `Option "PageFlip" "false"` the screen-sized
-  client still renders, so "grid >= screen" is not a proxy for the flip path.
+- `xpsb_sgx_initialize`: our one-time init writes the same registers with the
+  same values - `BIF_CTRL2 0xc07c`, `DPM_LIMIT_A 0x5188200`, `DPM_THRESH_A
+  0x44`, `DPM_THRESH_B 0x0c`, `USE_CTRL`, `TSP_CTRL 0x7c000`, `ALLOC_MODE 0`,
+  `MTE_CTRL 0`.
+- `xpsb_scene_info`: `sgx_scene_info()` is a line-for-line port, including the
+  `pow2 x pow2` region array and `cookie[7]`.
+- `emit_scene_setup`: same five registers from the same cookie words, same
+  region base.
+- Fire flags: the vendor's clean/dirty/setup-only branches match ours.
 
-Excluded by measurement, each implemented and reverted: padding the kernel
-scene cookie to the first submitter's grid; pinning `TA_REGION_BASE` device
-wide; the DPM budget (`dp` is 4096 either way) and the once-per-boot DPM load,
-which takes only a page count and no grid; the DPM registers, cookie and
-reset; the two hardware scene contexts; the macro-tile registers, which
-`sgx_emit_scene_setup()` reprograms from the caller's cookie on every TA fire;
-the target stride, which is 800 in both the rendering and the black case;
-imported-buffer size claims; and every size-derived heap and stream field.
+Three structural differences remain, none yet implemented:
 
-`sgx_mmu_arm()` invalidates on every switch and covers both hardware contexts
-the way psb_mmu.c does, and bindings are per-file, so X importing the client's
-pixmap cannot disturb the client's own mapping.
+1. The vendor keeps a **pool of scenes per drawable** and cycles `cur_scene`;
+   we keep one scene per file.
+2. It assigns the two hardware scene contexts **LRU per scene**, so a scene
+   keeps its context; we pin one per file (the server takes 0, clients 1).
+3. It **frees and reallocates** a scene when its size changes, and re-runs the
+   INIT `ta_mem_load` whenever `force_ta_mem_load` is set - the handshake is
+   not once-per-boot by design there.
 
-Instrument note: `/dev/fb0` is not X's live scanout - a steelblue root reads
-back black through it. Use the X GetImage probe (`/root/wbuck x y w h`), which
-confirms the window is genuinely black on screen and not only in the dump.
+### Excluded by measurement
 
-What is left is RE rather than experiment: what the raster path retains
-between scenes of differing geometry, which is the one thing the identical
-frames leave open.
+A full register-file diff (0x0000-0x0ffc, skipping the event-status window)
+between the locked and unlocked states on one boot shows **no configuration
+register differs** - only live counters and the DPM allocation pointers, which
+move every frame. Whatever the full-grid scene establishes is not in the
+register file.
+
+Also excluded, each implemented and reverted: padding the kernel scene cookie
+to the screen grid; pinning `TA_REGION_BASE` device wide; a one-time
+full-screen warm-up frame (it submits, and a clear-only frame does not unlock);
+the hardware scene context (forcing every file onto context 0 changes nothing);
+depth (`SGX_NO_DEPTH=1` on a full-grid client still unlocks); page flipping
+(`Option "PageFlip" "false"`, and 1279x720 - composited, not flipped - renders
+and unlocks); a drain window after end-of-render (2 ms changes nothing); the
+DPM budget and the once-per-boot DPM load, which takes only a page count;
+imported-buffer size claims; and the target stride, which is 800 in both the
+rendering and the black case.
+
+The client's own frame is not the cause: under `SGX_DUMP_CMD=1` the TA stream,
+the TA-raster stream, every buffer address and size and the whole scene cookie
+are byte-identical between an 800x600 client that renders off-screen and one
+that is black on-screen. `sgx_dpm_watch=1` shows the black client's tiler does
+bin (60 live dwords), so the failure is at raster time.
+
+`sgx_mmu_arm()` invalidates on every switch, page directories and page tables
+are per-file, and bindings are per-file, so one client cannot disturb another's
+mappings. Adding the BIF data-cache flush that `psb_mmu_flush()` does alongside
+`INVALDC` is kept as a faithfulness fix but changes nothing here.
+
+Instrument notes: `/dev/fb0` is not X's live scanout - a steelblue root reads
+back black through it; use the X GetImage probe (`/root/wbuck x y w h`), which
+confirmed the window is genuinely black on screen. And coverage counts from
+glmark2 move with frame timing: pure CPU load with no second GPU client raises
+an 800x600 run from 9550 to 16846, so a coverage change is not evidence of
+cross-client interference.
+
+Diagnostics for continuing this: `sgx_regdump=1` dumps the register file once,
+`sgx_pte_watch=1` prints each file's page directory and the target's PTE, and
+`SGX_DUMP_CMD=1` dumps one settled frame.

@@ -128,6 +128,15 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 #define SGX_DPM_PRIM_SPREAD	4u
 #define SGX_DPM_MAX_PRIMS	4096u
 
+static bool sgx_regdump;
+module_param_named(sgx_regdump, sgx_regdump, bool, 0644);
+
+static bool sgx_bif_flush = true;
+module_param_named(sgx_bif_flush, sgx_bif_flush, bool, 0644);
+
+static bool sgx_pte_watch;
+module_param_named(sgx_pte_watch, sgx_pte_watch, bool, 0644);
+
 static bool sgx_dpm_watch;
 module_param_named(sgx_dpm_watch, sgx_dpm_watch, bool, 0644);
 MODULE_PARM_DESC(sgx_dpm_watch,
@@ -695,9 +704,16 @@ static void sgx_mmu_invalidate(struct sgx_device *sgx)
 {
 	u32 ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
 
-	writel(ctrl | SGX_CB_CTRL_INVALDC, sgx->regs + SGX_CR_BIF_CTRL);
+	/* Both bits, as psb_mmu_flush() does: INVALDC drops the directory
+	 * cache, FLUSH drops the BIF's data cache. Dropping only the directory
+	 * left a client translating through the page tables of whichever file
+	 * submitted before it. */
+	u32 bits = SGX_CB_CTRL_INVALDC |
+		   (sgx_bif_flush ? SGX_CB_CTRL_FLUSH : 0u);
+
+	writel(ctrl | bits, sgx->regs + SGX_CR_BIF_CTRL);
 	wmb();
-	writel(ctrl & ~SGX_CB_CTRL_INVALDC, sgx->regs + SGX_CR_BIF_CTRL);
+	writel(ctrl & ~bits, sgx->regs + SGX_CR_BIF_CTRL);
 	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
 }
 
@@ -1484,6 +1500,19 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		}
 	}
 
+	if (sgx_regdump) {
+		static const struct { u32 first, last; } blk[] = {
+			{ 0x0000, 0x00fc }, { 0x0150, 0x03fc },
+			{ 0x0400, 0x0bfc }, { 0x0c00, 0x0ffc },
+		};
+		unsigned int b, o;
+
+		for (b = 0; b < ARRAY_SIZE(blk); b++)
+			for (o = blk[b].first; o <= blk[b].last; o += 4)
+				drm_info(dev, "reg %04x %08x\n", o,
+					 readl(sgx->regs + o));
+		sgx_regdump = false;
+	}
 	sgx->dpm_dirty = true;
 	sgx->frames++;
 
@@ -1507,6 +1536,16 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		goto unlock;
 	}
 	sgx_mmu_arm(sgx, &sf->mmu);
+	if (sgx_pte_watch) {
+		u64 tva = sgx_windows[SGX_VM_SURFACE].start;
+		unsigned int pde = sgx_mmu_pde_of(tva);
+		u32 *pt = sf->mmu.pt[pde];
+
+		drm_info(dev,
+			 "file %p ctx %u pd 0x%08lx target va 0x%08llx -> pte 0x%08x\n",
+			 sf, sf->hw_ctx, sf->mmu.pd_phys, tva,
+			 pt ? pt[sgx_mmu_pte_of(tva)] : 0xdeadbeefu);
+	}
 	/* and this file's USE base registers, for the same reason */
 	sgx_use_arm(&sgx->scene.k, &sf->use);
 

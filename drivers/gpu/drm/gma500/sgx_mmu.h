@@ -36,6 +36,7 @@
 /* The BIF registers that point the hardware at a directory and flush it. */
 #define SGX_CR_BIF_CTRL			0x0c00
 #define SGX_CB_CTRL_INVALDC		(1u << 3)
+#define SGX_CB_CTRL_FLUSH		(1u << 2)
 #define SGX_CB_CTRL_CLEAR_FAULT		(1u << 4)
 #define SGX_CR_BIF_INT_STAT		0x0c04
 #define SGX_CR_BIF_FAULT		0x0c08
