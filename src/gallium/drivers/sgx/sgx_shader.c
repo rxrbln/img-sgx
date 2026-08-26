@@ -408,16 +408,16 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * scene that samples was refused: Mesa packs two varyings into one
 	 * input, so the coordinate reads IN[0].yzxx and the swizzle alone
 	 * disqualifies it. */
-	/* Off by default. The shader-issued sample is correct - a computed
-	 * coordinate returns the right texel - but it corrupts the caller's
-	 * heap after a few frames, bisected to the commit that turned it on,
-	 * and it costs a lot of speed: glmark2's texture scene runs at 56
-	 * frames a second on the pre-iterated path and 2 on this one. A
-	 * shader that needs it is refused instead, which loses that shader
-	 * rather than the process. SGX_SMP selects it for the work that is
-	 * finding the overrun. */
-	opts.frag_tex_preiterated = getenv("SGX_SMP") ?
-				    frag_tex_is_iterated(insns, n) : 1;
+	/* Pre-iterated wherever the coordinate is iterated, which is the fast
+	 * path - glmark2's texture scene runs at 56 frames a second on it and
+	 * 2 on the shader-issued one. The shader-issued sample is only for a
+	 * program the fast path cannot express, which was refused outright
+	 * before: glmark2's texture scenes all failed for it. The heap
+	 * corruption that forced this off has not reappeared since the frame's
+	 * draw records and fixed addresses were fixed. SGX_NO_SMP puts the
+	 * refusal back. */
+	opts.frag_tex_preiterated = getenv("SGX_NO_SMP") ?
+				    1 : frag_tex_is_iterated(insns, n);
 	{
 		const char *e = getenv("SGX_TEX_PA");
 
