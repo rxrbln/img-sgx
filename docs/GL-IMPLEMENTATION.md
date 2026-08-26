@@ -2271,3 +2271,44 @@ colour is missing" and should be the first thing reached for; `sgx_regdump=1`
 dumps the register file once; `sgx_pte_watch=1` prints each file's page
 directory and the target's PTE; and `SGX_DUMP_CMD=1` dumps one settled frame
 with its iterator configuration.
+
+## 11. Performance: the vertex path is the cost
+
+Measured at 800x600 on an idle machine (load 0.18), with the frame-split fix in:
+
+| client | FPS | frame time |
+|---|---|---|
+| glxgears | 31.5 | 32 ms |
+| pulsar | 34 | 30 ms |
+| build (7k triangles) | 1 | 1726 ms |
+| shading blinn-phong-inf | 1 | 3245 ms |
+
+Geometry-heavy scenes are two orders of magnitude off the fill-bound ones
+because **hardware transform never runs**. `sgx_pipe_compile_vs()` refuses a
+program whose uniforms do not fit the 32-deep primary attribute bank, and
+glmark2's vertex shaders need 45, so every scene falls back to the draw module
+and transforms on the CPU.
+
+Routing those uniforms elsewhere lifts it a long way:
+
+| build:use-vbo=false | FPS | frame time |
+|---|---|---|
+| software TNL (default) | 1 | 1726 ms |
+| `SGX_HWTCL=1` alone | 1 | 1724 ms (still refused, still software) |
+| `SGX_HWTCL=1 SGX_VTX_SA=1` | 1 | 1367 ms |
+| `SGX_HWTCL=1 SGX_VTX_LIMM=1` | **16** | **65 ms** |
+
+Twenty-six times on build, and seven times on blinn-phong-inf (1 to 7 FPS).
+It cannot be turned on yet: the colours come out wrong - the shading scene,
+which is blue, renders red under it - and build covers fewer pixels than the
+software path. So the win is real and the vertex path needs its correctness
+closed before it can be taken.
+
+Two other things the profiling turned up:
+
+- The `texture` scene dies with `malloc(): invalid size (unsorted)`, a heap
+  corruption in the client, both with and without hardware transform. That is
+  what the `Aborted` and `Segmentation fault` exits during a scene sweep are.
+- `shading:gouraud`, which is black under the draw module at 800x600, **does
+  render under hardware transform** (wrongly coloured, but drawn). Whatever
+  makes it black is on the draw-module path, not in the frame the kernel sees.
