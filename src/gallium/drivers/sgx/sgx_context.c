@@ -2818,11 +2818,20 @@ int sgx_flush(struct sgx_context *ctx)
 		 * records the same way. Rebuild them before they are patched,
 		 * twenty-eight dwords a frame, and both go away. */
 		if (ctx->bo[SGX_CTX_BO_VTX].map) {
-			uint32_t *dv = ctx->bo[SGX_CTX_BO_VTX].map;
-			unsigned pre = ctx_ta_prefix(ctx);
+			uint32_t *dv = (uint32_t *)ctx->bo[SGX_CTX_BO_VTX].map +
+				       ctx_ta_prefix(ctx);
+			uint32_t fresh[(XPSB_NUM_DRAW + 1) * XPSB_DRAW_STRIDE];
 
-			ctx->ndraw = xpsb_gen_draw_records_n(dv + pre, 0u, 1u);
-			ctx->draw_cmd_off = xpsb_draw_cmd_off(0u) + pre * 4;
+			/* The terminator slot alone. The records ahead of it
+			 * are the frame's own clearing pair and the caller's
+			 * relocated record, and resetting those took the clear
+			 * from 56% coverage down to 12%. */
+			if (xpsb_gen_draw_records_n(fresh, 0u, 1u))
+				memcpy(dv + (XPSB_USER_DRAW + 1) *
+					    XPSB_DRAW_STRIDE,
+				       fresh + (XPSB_USER_DRAW + 1) *
+					       XPSB_DRAW_STRIDE,
+				       XPSB_DRAW_STRIDE * 4u);
 		}
 		memset(dstv, 0, sizeof dstv);
 		memset(dstn, 0, sizeof dstn);
