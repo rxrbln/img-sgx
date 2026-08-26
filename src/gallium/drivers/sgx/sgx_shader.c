@@ -221,7 +221,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	xs = tgsi_to_uir(s, insns, n, &at);
 	if (xs != TGSI_XLAT_OK) {
 		if (err)
-			snprintf(err, errn, "instruction %u: %s", at,
+			snprintf(err, errn, "instruction %u (opcode %u): %s", at,
+				 at < n ? insns[at].opcode : 0u,
 				 tgsi_xlat_status_name(xs));
 		uir_shader_free(s);
 		return SGX_SHADER_TRANSLATE_FAILED;

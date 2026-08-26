@@ -33,6 +33,7 @@
 #define T_FLR	26
 #define T_EX2	28
 #define T_LG2	29
+#define T_POW	30
 #define T_SEQ	45
 #define T_SGT	47
 #define T_SLE	49
@@ -398,6 +399,58 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		return tgsi_insn_to_uir_ctx(s, ctx, &t);
 	}
 
+	/* POW has no instruction of its own: a^b is exp2(b * log2(a)), which
+	 * the part already has both halves of. Both are scalar, so the
+	 * intermediate is one channel of a fresh virtual register broadcast
+	 * back out. glmark2's phong and blinn-phong shading both need it, and
+	 * without it the whole fragment program was refused. */
+	if (in->opcode == T_POW) {
+		struct uir_insn *lg, *mul, *ex;
+		uint32_t t = uir_alloc_virt(s);
+
+		if (in->nsrc != 2)
+			return TGSI_XLAT_BAD_OPERANDS;
+		lg = uir_emit(s, UIR_LOG2);
+		if (!lg)
+			return TGSI_XLAT_BAD_OPERANDS;
+		lg->type = UIR_F32;
+		lg->writemask = 0x1;
+		lg->dst.cls = UIR_REG_VIRT;
+		lg->dst.index = t;
+		lg->dst.swizzle = 0xe4;
+		if (map_src(s, &in->src[0], &lg->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		lg->nsrc = 1;
+
+		mul = uir_emit(s, UIR_MUL);
+		if (!mul)
+			return TGSI_XLAT_BAD_OPERANDS;
+		mul->type = UIR_F32;
+		mul->writemask = 0x1;
+		mul->dst = lg->dst;
+		if (map_src(s, &in->src[1], &mul->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		memset(&mul->src[1], 0, sizeof(mul->src[1]));
+		mul->src[1].cls = UIR_REG_VIRT;
+		mul->src[1].index = t;
+		mul->src[1].swizzle = 0x00;	/* .xxxx */
+		mul->nsrc = 2;
+
+		ex = uir_emit(s, UIR_EXP2);
+		if (!ex)
+			return TGSI_XLAT_BAD_OPERANDS;
+		ex->type = UIR_F32;
+		if (map_dst(s, &in->dst, &ex->dst))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		ex->writemask = in->dst.writemask;
+		memset(&ex->src[0], 0, sizeof(ex->src[0]));
+		ex->src[0].cls = UIR_REG_VIRT;
+		ex->src[0].index = t;
+		ex->src[0].swizzle = 0x00;
+		ex->nsrc = 1;
+		return TGSI_XLAT_OK;
+	}
+
 	/* KILL_IF discards where src0 < 0, which is UIR_KILL exactly. The
 	 * shader has to say so: the backend keeps the depth write until after
 	 * the kill, and cannot know to do that from the instruction alone. */
@@ -448,6 +501,20 @@ enum tgsi_xlat_status tgsi_to_uir(struct uir_shader *s,
 	unsigned i;
 
 	memset(&ctx, 0, sizeof(ctx));
+	/* Claim every temporary the shader names before translating, so a
+	 * scratch register taken for a lowered opcode sits above them all.
+	 * TGSI temporaries map onto virtual registers by index, so one taken
+	 * from the middle is the same register as a TEMP the shader has not
+	 * mentioned yet. */
+	for (i = 0; i < n; i++) {
+		unsigned j;
+
+		if (insns[i].dst.file == TGSI_F_TEMPORARY)
+			ensure_virt(s, insns[i].dst.index);
+		for (j = 0; j < insns[i].nsrc; j++)
+			if (insns[i].src[j].file == TGSI_F_TEMPORARY)
+				ensure_virt(s, insns[i].src[j].index);
+	}
 	for (i = 0; i < n; i++) {
 		enum tgsi_xlat_status st =
 			tgsi_insn_to_uir_ctx(s, &ctx, &insns[i]);
