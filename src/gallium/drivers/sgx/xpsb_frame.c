@@ -1468,7 +1468,11 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 		0x0800, 0x00000000,  0x0a5c, 0x20010020,	/* relocated: buffer 0 */
 		0x0a60, 0x00000004,  0x0a64, 0x00004fff,
 	};
-	s[7] = ((uint32_t)(w / 16) << 16) | (uint32_t)(h / 16);
+	/* Rounded up, as the heap's own tile shadow at 0x05a is: a height that
+	 * is not a multiple of sixteen needs the partial tile row too, and the
+	 * two disagreed for exactly those sizes - 600 gave 37 here against 38
+	 * there. A target whose height divides by sixteen never showed it. */
+	s[7] = ((uint32_t)((w + 15) / 16) << 16) | (uint32_t)((h + 15) / 16);
 	/* 0x480: [23:16] depth format (0x45 = D24S8), [15:0] = (w-3) << 4 */
 	s[21] = 0x00450000u | ((uint32_t)((w - 3) << 4) & 0xffffu);
 	memcpy(p, s, sizeof s);
