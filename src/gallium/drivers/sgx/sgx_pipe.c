@@ -540,6 +540,12 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		w = templ->width0;
 		h = 1;
 		bind = sgx_bind_of_pipe(templ->bind);
+		/* A bind this driver does not name mapped to no window, the
+		 * create failed, and the caller was handed a resource with no
+		 * buffer behind it - every map on which failed for its whole
+		 * life, silently. A plain CPU-side buffer gets a window. */
+		if (!bind)
+			bind = SGX_BIND_VERTEX_BUFFER;
 	} else if (util_format_is_depth_or_stencil(templ->format)) {
 		fmt = SGX_FMT_NONE;
 		w = templ->width0;
@@ -559,11 +565,16 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		uint32_t nl = templ->last_level + 1u;
 		int tw = 0;
 
-		/* Only a chain needs the twiddled layout, and only a power of
-		 * two can take it. Everything else stays linear, which is the
-		 * form every size from 1 to 2048 is known to sample correctly. */
+		/* The twiddled layout is not chosen for a chain: measured, a
+		 * ten-level twiddled 512x512 stalls the render outright -
+		 * "did not finish" with BIF_INT_STAT 0, an address wrong but
+		 * still inside the buffer, so the MMU has nothing to report
+		 * and the core never retires. The same scene with the linear
+		 * layout validates and does not stall. SGX_TWIDDLE_MIPS is
+		 * for the work that fixes the layout. */
 		if (nl > 1 && templ->target != PIPE_BUFFER &&
-		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h))
+		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
+		    getenv("SGX_TWIDDLE_MIPS"))
 			tw = 1;
 		if (getenv("SGX_NO_TWIDDLE"))
 			tw = 0;
@@ -1446,16 +1457,17 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	uint32_t lstride = 0;
 	void *p = NULL;
 
-	/* Reading a surface must see the draws that were meant to be in it.
-	 * Without this a glReadPixels returned whatever the buffer held from
-	 * the frame before - which is why a scene whose model rendered
-	 * correctly still validated as black. */
-	if (usage & PIPE_MAP_READ)
-		sgx_pipe_submit_pending(c);
-
 	if (!r || sgx_resource_map_level(&r->r, c->ctx.ws, level, &p,
 					 &lstride) != SGX_RESOURCE_OK)
 		return NULL;
+	/* Reading a surface must see the draws that were meant to be in it.
+	 * Without this a glReadPixels returned whatever the buffer held from
+	 * the frame before - which is why a scene whose model rendered
+	 * correctly still validated as black. After the map, not before: a
+	 * map that cannot be served was making every frame pay a synchronous
+	 * submit for a read that never happened. */
+	if (usage & PIPE_MAP_READ)
+		sgx_pipe_submit_pending(c);
 	sgx_dbg("texmap: %ux%u bind 0x%x level %u of %u, stride %u, tw %u\n",
 		r->r.width, r->r.height, r->r.bind, level,
 		r->r.nlevels, lstride, r->r.twiddled);
