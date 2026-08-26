@@ -87,6 +87,9 @@ int sgx_hwtcl_sa_uniforms(void);
  * SGX_VTX_LIMM. */
 int sgx_hwtcl_limm_uniforms(void);
 
+/* Whether the part is to run the vertex program. Constant for a context. */
+int sgx_hwtcl_wanted(void);
+
 /* Uniforms carried in the vertex record, one copy per vertex, at the dwords
  * just past the record's own fourteen - which is where the uniform DMA used to
  * put them, so the compiled program and the epilogue are unchanged.

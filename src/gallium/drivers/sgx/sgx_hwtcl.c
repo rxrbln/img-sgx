@@ -91,6 +91,13 @@ int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords)
 	return 0;
 }
 
+int sgx_hwtcl_wanted(void)
+{
+	const char *e = getenv("SGX_HWTCL");
+
+	return e && *e && *e != '0';
+}
+
 int sgx_hwtcl_limm_uniforms(void)
 {
 	const char *e = getenv("SGX_VTX_LIMM");

@@ -39,6 +39,7 @@ struct cg {
 	char *err;
 	size_t errn;
 	int failed, allow_unlowered, fragment, frag_out_packed;
+	int frag_out_rgba;
 	int frag_tex_preiterated, frag_tex_pa_base;
 	int vtx_uniform_pa_base, vtx_no_pool, vtx_limm, frag_in_bases;
 	int vtx_imm;		/* materialise immediates as LIMM      */
@@ -1451,7 +1452,8 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			 * correct and the feature suite fails 12 of 26 with
 			 * it set. */
 			const struct pkstep *pk =
-				getenv("SGX_BGRA") ? pk_bgr : pk_rgb;
+				(c->frag_out_rgba || getenv("SGX_BGRA")) ?
+				pk_bgr : pk_rgb;
 			static const uint16_t reset[4] = {
 				MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
 			};
@@ -1554,6 +1556,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.allow_unlowered = allow_unlowered;
 	c.fragment = s->stage == UIR_STAGE_FRAGMENT;
 	c.frag_out_packed = opts && opts->frag_out_packed;
+	c.frag_out_rgba = opts && opts->frag_out_rgba;
 	c.uses_kill = c.fragment && s->uses_kill;
 	c.frag_tex_preiterated = opts && opts->frag_tex_preiterated;
 	c.frag_tex_pa_base = (opts && opts->frag_tex_pa_base) ?

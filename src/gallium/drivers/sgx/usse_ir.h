@@ -187,6 +187,10 @@ struct uir_codegen_opts {
 	 * refused rather than sampled at the wrong place.
 	 *
 	 * Zero keeps the general form: the program issues SMP itself. */
+	/* Pack the pixel red first. The record a hardware vertex program
+	 * writes carries the colour in the order the shader computed it,
+	 * where the draw module's record carries it blue first. */
+	int frag_out_rgba;
 	int frag_tex_preiterated;
 	/* Which primary attribute unit 0's texel arrives in. One, measured on
 	 * the captured frame; the field exists so the driver can sweep it on

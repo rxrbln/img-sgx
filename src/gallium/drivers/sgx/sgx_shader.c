@@ -272,6 +272,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		opts.vtx_uniform_pa_base = (sgx_hwtcl_sa_uniforms() &&
 					    !getenv("SGX_TA_PA_UNI")) ? 0 :
 					   SGX_HWTCL_MAT_AO;
+	/* A program the part runs writes the colour as the shader computed
+	 * it; the draw module's record carries it blue first. The pixel pack
+	 * has to match whichever feeds it. */
+	opts.frag_out_rgba = sgx_hwtcl_wanted();
 	opts.vtx_no_literal_pool = 1;
 	if (stage == UIR_STAGE_VERTEX && io && io->nout) {
 		if (!sgx_vs_out_slots(io, opts.vtx_out_slot, io->nout)) {
