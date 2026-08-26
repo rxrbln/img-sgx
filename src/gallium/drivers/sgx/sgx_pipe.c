@@ -62,6 +62,9 @@ struct sgx_pipe_screen {
 	struct pipe_screen base;
 	int fd;
 	struct sgx_winsys *ws;
+	/* Its contexts, so a resource being destroyed can be taken out of
+	 * whatever still names it. Single-threaded, as this driver is. */
+	struct sgx_pipe_context *ctxs;
 };
 
 struct sgx_pipe_velems;
@@ -69,6 +72,8 @@ struct sgx_pipe_velems;
 struct sgx_pipe_context {
 	struct pipe_context base;
 	struct sgx_context ctx;
+	struct sgx_pipe_screen *screen;
+	struct sgx_pipe_context *next;
 
 	/* The vertex stage: the caller's vertex shader runs here, and what
 	 * comes out is what the hardware's pass-through program expects. */
@@ -743,6 +748,33 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 	(void)ps;
 	if (!r)
 		return;
+	/* A resource still bound somewhere must be taken out of it first. A
+	 * pixmap glamor drops while it is the frame's texture left the unit's
+	 * fixed address unmapped, and the frame samples that address whatever
+	 * the program does - so every later render faulted there and X could
+	 * no longer repaint. Measured after a GL client exits: the screen kept
+	 * its last frame and xsetroot changed nothing. */
+	{
+		struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)ps;
+		struct sgx_pipe_context *c;
+
+		for (c = s ? s->ctxs : NULL; c; c = c->next) {
+			unsigned u;
+
+			for (u = 0; u < 2; u++)
+				if (c->ctx.tex_bo[u] == &r->r.bo)
+					sgx_release_texture(&c->ctx, u);
+			if (c->ctx.target_bo == &r->r.bo) {
+				c->ctx.target_bo = NULL;
+				c->ctx.target_prev_va = 0;
+				c->ctx.cookie_valid = 0;
+			}
+			if (c->cur_tex == pres)
+				c->cur_tex = NULL;
+			if (c->frame_tex == pres)
+				c->frame_tex = NULL;
+		}
+	}
 	sgx_resource_destroy(&r->r, r->ws);
 	FREE(r);
 }
@@ -789,6 +821,14 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 
 	if (!c)
 		return;
+	if (c->screen) {
+		struct sgx_pipe_context **pp = &c->screen->ctxs;
+
+		while (*pp && *pp != c)
+			pp = &(*pp)->next;
+		if (*pp)
+			*pp = c->next;
+	}
 	if (c->base.stream_uploader)
 		u_upload_destroy(c->base.stream_uploader);
 	if (c->draw)
@@ -2943,6 +2983,9 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c = calloc(1, sizeof(*c));
 	if (!c)
 		return NULL;
+	c->screen = s;
+	c->next = s->ctxs;
+	s->ctxs = c;
 	c->base.screen = screen;
 	c->base.priv = priv;
 	sgx_context_init(&c->ctx, s->ws);
