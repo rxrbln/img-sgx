@@ -2132,7 +2132,7 @@ complement of the geometry, so the primitives were binned, depth-resolved and
 masked the background. What never arrives is their shaded colour; those pixels
 keep whatever the buffer held.
 
-It is shader-dependent as well as size-dependent. At 800x600 from a clean boot,
+It is scene-dependent as well as size-dependent. At 800x600 from a clean boot,
 in the same locked state:
 
 | scene | result |
@@ -2141,10 +2141,18 @@ in the same locked state:
 | `shading:shading=blinn-phong-inf` | renders |
 | `build` | renders |
 
-Gouraud is the case whose fragment shader only reads a varying the vertex
-shader computed, which points at varying delivery rather than at the tiler.
-The same shader at 1279x720 renders, and the frame config is identical either
-way: `ntex 1 nissue 0 pri_pds 12 nset 1 hwtcl 0` in both.
+The same scene at 1279x720 renders, and the frame configuration is identical
+either way - `ntex 1 nissue 0 pri_pds 12 nset 1 hwtcl 0` - and identical again
+between gouraud and build, so the attribute plumbing is not what separates
+them. No draw is refused for the primitive budget in either case, and the
+`vs: 45 primary attributes is past the bank` message both print is the
+hardware-TCL path declining, after which both use the draw module.
+
+The failing pixels are genuinely zero, not merely dark: the dumped target is a
+single colour, `(0,0,0)`. Note that glmark2's shading scene is legitimately
+blue - `light-basic.vert` computes `diffuse * MaterialDiffuse.rgb` and the
+scene's material is blue - so a sphere of `(0,0,N)` values is correct output,
+not a channel being lost.
 
 ### Everything comparable is identical
 
@@ -2188,7 +2196,16 @@ a drain window after end-of-render (2 ms changes nothing); the DPM budget and
 the once-per-boot DPM load, which takes only a page count; and the target
 stride, which is 800 in both the rendering and the black case.
 
-Two further attempts measured null and were reverted: arming every entry of the
+Further attempts measured null and were reverted: arming every USE code base
+register rather than only the ones a file claimed, in case a frame reached into
+another client's code heap through one nobody armed - it renders unchanged and
+raises no fault, so no frame names an unclaimed register; and deriving the
+captured `0x0a64` constant from the target width as `w * 16 - 1`, which is
+exactly `0x4fff` for the captured 1280-wide frame but collapses the FB path to
+0.3% clear coverage with stalls, so that register is a constant and a 256-wide
+target is happy with it.
+
+Two more: arming every entry of the
 BIF directory list rather than the two `psb_mmu.c` names, in case a requestor
 translated through a slot no one wrote; and padding a small target's scene to
 the screen's tile grid, which produced a broken window and two stalls.
