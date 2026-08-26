@@ -117,7 +117,14 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	if (colour < 0 && tex < 0 && nfound)
 		colour = found[0];
 
-	v->have_color = colour >= 0;
+	/* Both are off on the attribs path: a varying handed over as floats in
+	 * a coordinate set must not also be emitted as the packed colour. It
+	 * was, so the record carried the same value twice, the frame's
+	 * iterator issued the packed dword into the first primary attribute,
+	 * and a program compiled to read floats there got an 8888 dword
+	 * reinterpreted as IEEE-754 - denormals near 1e-43, which write as
+	 * zero. glmark2's gouraud rendered its whole canvas black for it. */
+	v->have_color = colour >= 0 && !at;
 	v->have_tex = tex >= 0 && !at;
 	v->attribs = at;
 	v->nfound = nfound;

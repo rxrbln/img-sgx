@@ -407,7 +407,20 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	}
 	/* The colour goes on the first issue when that issue iterates nothing
 	 * of its own, and on one of its own otherwise. Without any set at all
-	 * it is the whole list - the vendor's untextured word. */
+	 * it is the whole list - the vendor's untextured word.
+	 *
+	 * But not when a set is iterated. The loop above has already built
+	 * that set's word - texissue none, useissue naming the set, unpacked,
+	 * usedim its width - which is what xpsb_pds.h's decode of the
+	 * vendor's primary emitter calls a varying. The insert below is
+	 * conditional and these three assignments were not, so the varying was
+	 * pushed to issue 1 and a packed colour nobody asked for took issue 0,
+	 * where the compiled program looks for its input. It read an 8888
+	 * dword as floats - denormals near 1e-43 - and glmark2's gouraud
+	 * rendered its whole canvas black. */
+	for (i = 0; i < a->nset; i++)
+		if (a->set[i].iterated)
+			return n;
 	if (!n || out[0].useissue != XPSB_DOUTI_NONE) {
 		if (n >= XPSB_PDS_MAX_ISSUE)
 			return 0;
