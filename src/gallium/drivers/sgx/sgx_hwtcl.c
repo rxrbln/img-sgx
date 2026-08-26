@@ -3,6 +3,7 @@
  * Copyright (C) 2026 René Rebe <rene@exactco.de>
  * SPDX-License-Identifier: MIT
  */
+#include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,6 +140,19 @@ int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
 
 	if (!use || (nlimm && !limm))
 		return -EINVAL;
+	if (getenv("SGX_DEBUG")) {
+		unsigned q, miss = 0, hi = 0;
+
+		for (q = 0; q < nlimm; q++) {
+			if (limm[q].dword >= n)
+				miss++;
+			if (limm[q].dword > hi)
+				hi = limm[q].dword;
+		}
+		fprintf(stderr, "sgx: limm: %u refs, %u supplied dwords, "
+			"highest ref %u, %u patched as zero\n", nlimm, n, hi,
+			miss);
+	}
 	for (k = 0; k < nlimm; k++) {
 		uint32_t *w = use + off / 4 + limm[k].insn * 2;
 		uint32_t bits = 0;
