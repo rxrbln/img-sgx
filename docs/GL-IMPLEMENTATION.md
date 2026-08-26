@@ -2304,6 +2304,46 @@ which is blue, renders red under it - and build covers fewer pixels than the
 software path. So the win is real and the vertex path needs its correctness
 closed before it can be taken.
 
+### The heap corruption, and what it was costing
+
+`sgx_vbuf_gather_room()` sized its buffer at a hard-coded 44 bytes a vertex - a
+record without a coordinate set - while `sgx_vbuf_draw_elements()` expanded at
+`v->vertex_size`, which is 48 when a fragment program is handed a varying as a
+coordinate set. Four bytes past the buffer for every vertex.
+
+AddressSanitizer named it exactly: a 48-byte write at the end of a 528-byte
+region. It is now sized from the record. What it was costing, measured on a
+clean boot before and after:
+
+| | before | after |
+|---|---|---|
+| glmark2 clients aborting in a sweep | 3 | 0 |
+| X surviving a sweep | no | yes |
+| stalls / MMU faults | 2 / 1 | 0 / 0 |
+
+X loads the same libgallium for glamor, so the overrun corrupted the server's
+heap as well - which is why X had been dying every few client cycles and making
+everything else hard to measure.
+
+### Hardware transform: 26x, blocked on one colour swap
+
+With `SGX_HWTCL=1 SGX_VTX_LIMM=1` the part runs the vertex program and build
+goes from 1 FPS to 16 (1726 ms to 65 ms); blinn-phong-inf goes 1 to 7. The
+geometry is right. What is wrong is the colour: the frame's iterator packs a
+varying's floats into an 8888 dword with the first float in the low byte, which
+an A8R8G8B8 target reads as blue. The draw module's record is written blue
+first for exactly that reason (`sgx_pipe_vbuf.c`), and the hardware path writes
+what the shader computed, so a blue model renders red.
+
+The swap has to happen once, on the hardware path only - the software path
+already compensates and must not be touched. Swapping the vertex program's
+output at TGSI level does not reach the emitted code: immediates are
+materialised into registers and the operands are addressed by MOE increments
+rather than per-channel swizzles, so permuting either the swizzle or the
+immediate values leaves the `fmad` that writes the output unchanged. Finding
+where that permutation does land is what stands between this and defaulting to
+hardware transform.
+
 Two other things the profiling turned up:
 
 - The `texture` scene dies with `malloc(): invalid size (unsorted)`, a heap
