@@ -124,6 +124,32 @@ static int frag_is_passthrough(const struct tgsi_insn *insns, unsigned n)
 	return moved_in;
 }
 
+/* Whether every sample in the program takes its coordinate straight from an
+ * iterated set, which is what the texture unit can do on its own. */
+static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++) {
+		const struct tgsi_src *c = &insns[i].src[0];
+
+		/* TXP and TXL carry a projection or an explicit level, which
+		 * the iterator does not apply. */
+		if (insns[i].opcode == 54 || insns[i].opcode == 72)
+			return 0;
+		if (insns[i].opcode != 52)
+			continue;
+		if (!insns[i].nsrc || c->file != TGSI_F_INPUT ||
+		    c->negate || c->absolute)
+			return 0;
+		/* Only the two channels a 2D sample reads have to be in
+		 * place; TGSI pads the rest. */
+		if ((c->swizzle & 0x0f) != (0xe4u & 0x0f))
+			return 0;
+	}
+	return 1;
+}
+
 /* Whether anything the program does with a sampled texel is more than handing
  * it straight to the output. Such a program needs the texel as four floats,
  * because a packed dword cannot be added to or multiplied by anything. */
@@ -291,6 +317,26 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			sh->attribs.nset = set + 1;
 			(void)ntex;
 		}
+		/* A program that samples for itself gets no DOUTT under the
+		 * rule recovered from the vendor - its descriptor array is
+		 * left empty. Whether the texture unit still has to be issued
+		 * for the sample to complete was inferred from a capture
+		 * rather than measured, so this keeps the issue while that is
+		 * settled on hardware. */
+		if (!opts.frag_tex_preiterated && getenv("SGX_SMP_DOUTT")) {
+			unsigned k, ns = 0;
+
+			for (k = 0; k < n; k++)
+				if ((insns[k].opcode == 52 ||
+				     insns[k].opcode == 54 ||
+				     insns[k].opcode == 72) &&
+				    insns[k].nsrc > 1 &&
+				    insns[k].src[1].file == TGSI_F_SAMPLER &&
+				    insns[k].src[1].index + 1 > ns)
+					ns = insns[k].src[1].index + 1;
+			if (ns && sh->attribs.nset)
+				sh->attribs.set[0].sampled = (uint8_t)ns;
+		}
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
 		ntex = nvary = 0;
 		for (i = 0; i < io->nin && i < 16; i++) {
@@ -321,7 +367,26 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	/* And the texel is delivered the same way: this frame's texture unit
 	 * samples per fragment and hands the result over as a primary
 	 * attribute, so a sample is a read rather than an SMP. */
-	opts.frag_tex_preiterated = 1;
+	/* The texture unit samples a whole iterated coordinate set and hands
+	 * the texel over as a primary attribute. That only works when the
+	 * coordinate *is* an iterated set: the vendor's own rule, recovered
+	 * from its compiler, is a direct input read with an identity swizzle,
+	 * no modifier and a plain TEX. Anything else - a computed coordinate,
+	 * or one Mesa packed into a corner of another varying - has to be
+	 * sampled by the program itself.
+	 *
+	 * Refusing it outright is what this did, and it is why every glmark2
+	 * scene that samples was refused: Mesa packs two varyings into one
+	 * input, so the coordinate reads IN[0].yzxx and the swizzle alone
+	 * disqualifies it. */
+	/* Off by default until the shader-issued path samples: the SMP is
+	 * emitted correctly and the state block is in place, but the dependent
+	 * read never completes, so the wait on it stalls the render. Refusing
+	 * the shader costs a dropped frame; stalling costs a core recovery,
+	 * which is worse. SGX_SMP=1 selects it for the work that is settling
+	 * why the read does not land. */
+	opts.frag_tex_preiterated = getenv("SGX_SMP") ?
+				    frag_tex_is_iterated(insns, n) : 1;
 	{
 		const char *e = getenv("SGX_TEX_PA");
 
@@ -403,6 +468,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->pool_base = res.pool_base;
 	sh->nuniform = res.nuniform;
 	sh->needs_dst = res.needs_dst;
+	sh->tex_preiterated = (unsigned)opts.frag_tex_preiterated;
 
 	if (!ends(sh->code, sh->ninsns)) {
 		if (err)

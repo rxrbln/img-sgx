@@ -1277,6 +1277,47 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			proto.src[1].num = (uint8_t)(QUAD * (c->nuni + n->src[1].index));
 			proto.syncstart = 1;
 			emit(c, &proto);
+
+			/* The sample is a dependent read: without waiting on
+			 * it the program reads the texel register before the
+			 * texture unit has written it. The vendor emits one
+			 * of these after every sample. */
+			if (!getenv("SGX_NO_WDF")) {
+				memset(&proto, 0, sizeof proto);
+				proto.op = USSE_WDF;
+				proto.smp_drc = 0;
+				emit(c, &proto);
+			}
+
+			/* What lands is one register holding the texel in the
+			 * surface's own packed form, not four floats. A
+			 * program that computes with it needs the four bytes
+			 * as floats, the same unpack the pre-iterated path
+			 * does. */
+			if (!c->frag_out_packed && d.bank == USSE_TEMP) {
+				static const uint8_t byte[4] = { 2, 1, 0, 3 };
+				unsigned k;
+				uint8_t src = d.base;
+
+				/* Back to front: the texel sits in the first
+				 * register of the quad it unpacks into, so
+				 * writing that one first would destroy the
+				 * source the other three still read. */
+				for (k = QUAD; k-- > 0; ) {
+					memset(&proto, 0, sizeof proto);
+					proto.op = USSE_UNPCKF32U8;
+					proto.mask = 1;
+					proto.scale = 1;
+					proto.bytemask = 1;
+					proto.dst.bank = USSE_TEMP;
+					proto.dst.num = (uint8_t)(d.base + k);
+					proto.src[1].bank = USSE_TEMP;
+					proto.src[1].num = src;
+					proto.src[1].comp = byte[k];
+					proto.src[2] = proto.src[1];
+					emit(c, &proto);
+				}
+			}
 		}
 		break;
 	}

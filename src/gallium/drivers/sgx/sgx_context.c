@@ -644,6 +644,8 @@ int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs)
 	return 0;
 }
 
+static void ctx_refresh_sampler_state(struct sgx_context *ctx);
+
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs)
 {
 	if (!ctx)
@@ -655,6 +657,7 @@ int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs)
 	ctx->fs = fs;
 	ctx_update_sa(ctx);
 	sgx_update_vtx_floats(ctx);
+	ctx_refresh_sampler_state(ctx);
 	return 0;
 }
 
@@ -681,6 +684,9 @@ int sgx_set_sampler_view(struct sgx_context *ctx, unsigned unit,
 	for (unsigned i = 0; i < SGX_MAX_SAMPLERS; i++)
 		if (ctx->view_bound & (1u << i))
 			ctx->nviews = i + 1;
+	/* The address a shader-issued sample reads changes when the view is
+	 * bound, not when the frame is built. */
+	ctx_refresh_sampler_state(ctx);
 	return 0;
 }
 
@@ -940,6 +946,45 @@ void sgx_request_clear(struct sgx_context *ctx)
  * program DMAs into the sa bank. Bounded by what the program actually declares
  * and by what the caller supplied, exactly as ctx_sec_pds() does when it
  * builds the block in the first place. */
+/* A shader-issued sample names three consecutive secondary attributes holding
+ * the unit's state - control, format, address - and the backend reserves a
+ * quad per sampler behind the uniforms for exactly that. Nothing wrote them,
+ * so the sampler read whatever the bank last held. The address is the bound
+ * one: the frame's relocation puts a pre-iterated unit's address in the PDS
+ * data segment, which a program sampling for itself never reads. */
+static void ctx_refresh_sampler_state(struct sgx_context *ctx)
+{
+	uint32_t *heap, *blk;
+	unsigned u;
+
+	if (!ctx || !ctx->fs || ctx->fs->tex_preiterated)
+		return;
+	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	if (!heap)
+		return;
+	blk = heap + SGX_FS_CONST_OFF / 4;
+	for (u = 0; u < ctx->nviews && u < SGX_MAX_SAMPLERS; u++) {
+		unsigned base = 4u * (ctx->fs->nuniform + u);
+		uint32_t w0 = 0, w1 = 0;
+
+		if (!(ctx->view_bound & (1u << u)))
+			continue;
+		if (SGX_FS_CONST_OFF + (base + 3u) * 4u >
+		    ctx->bo[SGX_CTX_BO_HEAP].size)
+			return;
+		if (sgx_sampler_words(&ctx->views[u], &ctx->samplers[u],
+				      &w0, &w1) != SGX_SAMPLER_OK)
+			continue;
+		blk[base + 0] = w0;
+		blk[base + 1] = w1;
+		blk[base + 2] = (uint32_t)ctx->views[u].gpu_va;
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: sampler %u state at sa%u: "
+				"%08x %08x %08x\n", u, base, w0, w1,
+				blk[base + 2]);
+	}
+}
+
 static void ctx_refresh_fs_constants(struct sgx_context *ctx)
 {
 	uint32_t *heap;
@@ -1665,9 +1710,12 @@ temps:
 		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 		unsigned t = ctx->fs ? ctx->fs->ntemps : 0;
 		unsigned n = sgx_temp_field(t);
+		const char *e = getenv("SGX_TEMPS");
 
 		if (!n && t)
 			return -ENOSPC;
+		if (e && *e)
+			n = (unsigned)atoi(e);
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: fs temps %u -> field %u\n", t, n);
 		if (heap)
@@ -1691,7 +1739,10 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	uint32_t ctl;
 	unsigned n;
 
-	if (!heap || !fs || (!fs->pool_dwords && !fs->nuniform))
+	/* Not only uniforms and constants: a program that samples for itself
+	 * reads the unit's state out of this bank too, and pool_base already
+	 * counts the quad the backend reserves for each sampler. */
+	if (!heap || !fs || (!fs->pool_dwords && !fs->nuniform && !fs->pool_base))
 		return 0;
 	/* One transfer for the whole block, from sa0: the uniforms the caller
 	 * set, whatever the frame writes over the sampler slots, and the

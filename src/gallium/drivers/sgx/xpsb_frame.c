@@ -569,6 +569,18 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a)
 	use[0] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 0)];
 	use[1] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 1)];
 	use[2] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(1, 0)];
+	/* The task's dependency bits have to match the issues it is actually
+	 * given. A program whose shader samples for itself gets no DOUTT, and
+	 * leaving the texture dependency set left the task waiting for a
+	 * texture issue that never came - a render that stalled with the
+	 * progress signature frozen. */
+	for (i = 0; i < n; i++)
+		if (issue[i].texissue != XPSB_DOUTI_NONE)
+			break;
+	if (i == n)
+		use[0] &= ~XPSB_DOUTU_TEXDEP;
+	else
+		use[0] |= XPSB_DOUTU_TEXDEP;
 	for (i = 0; i < n; i++) {
 		unsigned s;
 

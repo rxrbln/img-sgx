@@ -37,7 +37,7 @@ static const uint8_t op_srcs[USSE_OP_COUNT] = {
 	0x6, 0x6,			/* PCKU8F32 UNPCKF32U8  */
 	0x3,				/* SMP: src0 + src1     */
 	0x0, 0x0, 0x0, 0x0, 0x0, 0x0,	/* LIMM SMLSI EMIT NOP BA BR */
-	0x6				/* TEST                 */
+	0x6, 0x0			/* TEST WDF             */
 };
 
 static const char *const op_names[USSE_OP_COUNT] = {
@@ -45,7 +45,7 @@ static const char *const op_names[USSE_OP_COUNT] = {
 	"frcp", "frsq", "flog", "fexp",
 	"fdp", "fmin", "fmax",
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
-	"ba", "br", "fadd"
+	"ba", "br", "fadd", "wdf"
 };
 
 const char *usse_op_name(unsigned op)
@@ -110,6 +110,8 @@ static unsigned op_feat(unsigned op)
 		return F_SYNCS | F_END;
 	case USSE_TEST:
 		return F_PRED;
+	case USSE_WDF:
+		return 0;
 	case USSE_BA: case USSE_BR:
 		return F_PRED;
 	default:
@@ -439,6 +441,16 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		putf(&w0, 21, 21, in->emit_freep);
 		break;
 
+	/* Wait for the dependent read the sampler started. Without it the
+	 * program reads the texel register before the texture unit has
+	 * written it. */
+	case USSE_WDF:
+		putf(&w1, 31, 27, 0x1F);
+		putf(&w1, 26, 24, 1);
+		putf(&w1, 21, 20, 2);
+		putf(&w1, 1, 0, in->smp_drc & 3);
+		break;
+
 	case USSE_NOP:	/* word1 bit 23 is SyncStart here, not the end flag */
 		putf(&w1, 31, 27, 0x1F);
 		putf(&w1, 8, 6, 5);
@@ -534,7 +546,10 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		else if (getf(w1, 21, 20) == 1 && getf(w1, 26, 24) == 2) o->op = USSE_SMLSI;
 		else if (getf(w1, 21, 20) == 2 && getf(w1, 26, 24) == 4) o->op = USSE_LIMM;
 		else if (getf(w1, 21, 20) == 2 && getf(w1, 26, 24) == 3) o->op = USSE_EMIT;
-		else return -1;
+		else if (getf(w1, 21, 20) == 2 && getf(w1, 26, 24) == 1) {
+			o->op = USSE_WDF;
+			o->smp_drc = (uint8_t)getf(w1, 1, 0);
+		} else return -1;
 		break;
 	default:
 		return -1;
@@ -759,6 +774,10 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 			in->test_type == USSE_TEST_POZ ? ".testpoz" : ".test",
 			in->test_chan);
 
+	if (in->op == USSE_WDF) {
+		put(p, end, " drc%u", in->smp_drc & 3);
+		return;
+	}
 	if (in->op == USSE_NOP)
 		return;
 

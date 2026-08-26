@@ -84,6 +84,11 @@ struct xpsb_pds_tex {
 #define XPSB_DOUTI_UNPACKED	(1u << 20)	/* format is not packed 8888 */
 #define XPSB_DOUTI_FMT_DEFAULT	(3u << 26)	/* the vendor's default      */
 
+/* DOUTU word 0's dependency bits: the task waits for the issues it is told to
+ * expect, so they have to match the DOUTI/DOUTT list exactly. */
+#define XPSB_DOUTU_ITERDEP	(1u << 19)
+#define XPSB_DOUTU_TEXDEP	(1u << 20)
+
 static inline uint32_t xpsb_pds_douti(unsigned texissue, unsigned texdim,
 				      unsigned useissue, unsigned usedim,
 				      uint32_t flags)

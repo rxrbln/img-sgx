@@ -54,6 +54,7 @@ enum usse_op {
 	USSE_NOP,
 	USSE_BA, USSE_BR,
 	USSE_TEST,	/* set a predicate from an ALU result       */
+	USSE_WDF,	/* wait for a dependent read to land        */
 	USSE_OP_COUNT
 };
 

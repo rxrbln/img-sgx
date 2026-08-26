@@ -54,6 +54,10 @@ struct sgx_shader {
 	struct xpsb_attribs attribs;
 	/* How many texture units sample each input, indexed by TGSI input. */
 	unsigned char tex_units[16];
+	/* The texture unit iterates the coordinate and hands over a texel;
+	 * clear when the program samples for itself, which needs the unit's
+	 * state in the secondary attribute bank instead. */
+	unsigned tex_preiterated;
 
 	/* The literal pool, in the dword order the driver uploads. */
 	uint32_t pool[UIR_MAX_POOL * 4];
