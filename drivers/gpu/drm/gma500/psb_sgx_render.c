@@ -218,6 +218,10 @@ struct sgx_file {
 	 * sgxtri keeps one per frame object for the same reason. */
 	u32 scene_cookie[SGX_C_COOKIE_DWORDS];
 	u32 scene_w, scene_h;
+	/* Which of the two hardware scene contexts this file fires on, and
+	 * whether it has been chosen yet. */
+	unsigned int hw_ctx;
+	bool hw_ctx_set;
 	u32 scene_need, clear_start, clear_pages;
 	void *scene_cpu;	/* the scene, mapped, so it can be cleared */
 
@@ -1186,9 +1190,9 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 	}
 
 	for (pass = 0; pass < 2; pass++) {
-		ret = sgx_fire_raster(&sgx->scene, ras, ras_dwords, cookie,
-				      heap_va, oom, oom_dwords, *fire_flags,
-				      &rca);
+		ret = sgx_fire_raster(&sgx->scene, sf->hw_ctx, ras, ras_dwords,
+				      cookie, heap_va, oom, oom_dwords,
+				      *fire_flags, &rca);
 		if (ret)
 			return ret;
 		if (sgx_wait_event_no_oom(&sgx->scene.k, SGX_F_EV_END_RENDER,
@@ -1222,7 +1226,8 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 	/* The resume, reached because fire_flags still carries XHW_OOM. There
 	 * is no TA kick on this path - the tiler is let go by the closing
 	 * DPM_MODE write inside sgx_oom_partial(). */
-	ret = sgx_scene_switch_fire(&sgx->scene, *fire_flags, 0, cookie,
+	ret = sgx_scene_switch_fire(&sgx->scene, *fire_flags, sf->hw_ctx,
+				    cookie,
 				    heap_va, SGX_S_SCENE_ENGINE_TA,
 				    SGX_S_SCENE_FLAG_SETUP |
 				    SGX_S_SCENE_FLAG_SETUP_ONLY |
@@ -1336,6 +1341,20 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * Built once per geometry and kept: the fire writes scene state back
 	 * into it, and handing it a fresh one every frame is what made the DPM
 	 * allocate new parameter pages for each and never reuse any. */
+	/* One hardware scene context per file, chosen on its first submission.
+	 * There are two - sgx_scene_switch_fire() builds its base as
+	 * (alloc_mode & ~1) | ctx_bit - and every fire used nought, so every
+	 * client inherited whatever the first submitter left in it. Under X
+	 * that first submitter is always glamor at the screen size, and a
+	 * client with a smaller target then rendered nothing at all.
+	 *
+	 * X takes nought because it submits first; clients take one. */
+	if (!sf->hw_ctx_set) {
+		sf->hw_ctx = sgx->hw_ctx0_taken ? 1u : 0u;
+		sgx->hw_ctx0_taken = true;
+		sf->hw_ctx_set = true;
+	}
+
 	cookie = sf->scene_cookie;
 	if (sf->scene_w != args->width || sf->scene_h != args->height) {
 		sgx_scene_info(&caps, args->width, args->height, cookie,
@@ -1608,7 +1627,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * up as a frame that simply never finishes. */
 	wmb();
 	sgx_fault_clear(sgx);
-	ret = sgx_fire_ta(&sgx->scene, ta, args->ta_stream_count, cookie,
+	ret = sgx_fire_ta(&sgx->scene, sf->hw_ctx, ta, args->ta_stream_count,
+			  cookie,
 			  (u32)heap_va, oom, args->oom_stream_count,
 			  fire_flags, &rca);
 	if (ret)
@@ -1702,7 +1722,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 
 	if (args->raster_stream_count) {
 		wmb();
-		ret = sgx_fire_raster(&sgx->scene, ras,
+		ret = sgx_fire_raster(&sgx->scene, sf->hw_ctx, ras,
 				      args->raster_stream_count, cookie,
 				      (u32)heap_va, oom,
 				      args->oom_stream_count, fire_flags,

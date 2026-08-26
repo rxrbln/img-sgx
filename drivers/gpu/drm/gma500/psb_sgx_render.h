@@ -68,6 +68,10 @@ struct sgx_device {
 	 * per submit, so the heap the DPM holds resolves to the submitting
 	 * client's own pages. */
 	bool dpm_loaded;
+	/* Hardware scene contexts are a pair. The first file to submit takes
+	 * one and every later file takes the other, so a client does not
+	 * inherit the state X left behind. */
+	bool hw_ctx0_taken;
 	u32 dpm_pages;
 	u32 dpm_cookie[16];
 

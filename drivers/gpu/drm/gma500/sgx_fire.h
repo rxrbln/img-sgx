@@ -68,14 +68,15 @@ static inline void sgx_apply_stream(const struct sgx_kick_env *e,
  * A fresh scene arrives CLEARED and the last pass clears that bit again, so
  * SETUP is all that is left and sgx_scene_switch_fire() takes its clean-scene
  * branch. */
-static inline int sgx_fire_ta(struct sgx_scene_env *sc, const unsigned int *ta,
+static inline int sgx_fire_ta(struct sgx_scene_env *sc, unsigned int hw_context,
+			      const unsigned int *ta,
 			      unsigned int ta_dwords, unsigned int *cookie,
 			      unsigned int offset,
 			      const unsigned int *oom, unsigned int oom_dwords,
 			      unsigned int fire_flags, unsigned int *rca)
 {
 	sgx_apply_stream(&sc->k, ta, ta_dwords);
-	return sgx_scene_switch_fire(sc, fire_flags, 0,
+	return sgx_scene_switch_fire(sc, fire_flags, hw_context,
 				     cookie, offset,
 				     SGX_S_SCENE_ENGINE_TA,
 				     SGX_S_SCENE_FLAG_SETUP, oom, oom_dwords,
@@ -94,6 +95,7 @@ static inline int sgx_fire_ta(struct sgx_scene_env *sc, const unsigned int *ta,
  * rebinds a scene that is already bound and waits for an event that will not
  * come. */
 static inline int sgx_fire_raster(struct sgx_scene_env *sc,
+				  unsigned int hw_context,
 				  const unsigned int *ras,
 				  unsigned int ras_dwords, unsigned int *cookie,
 				  unsigned int offset,
@@ -108,7 +110,7 @@ static inline int sgx_fire_raster(struct sgx_scene_env *sc,
 	sgx_apply_stream(e, ras, ras_dwords);
 
 	*rca = SGX_S_RETURN;
-	return sgx_scene_switch_fire(sc, fire_flags, 0,
+	return sgx_scene_switch_fire(sc, fire_flags, hw_context,
 				     cookie, offset,
 				     SGX_S_SCENE_ENGINE_RASTER,
 				     SGX_S_SCENE_FLAG_SETUP |
