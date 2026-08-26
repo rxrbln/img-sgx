@@ -2164,8 +2164,12 @@ For the same 800x600 gouraud frame, rendering off-screen and black on-screen:
 - the kick preamble matches the vendor's decode - `TA_FLUSH`, `TA_FLUSH2`,
   `USE_CTRL | 0x10000000`, with the BIF flush on the tiler kick only.
 
-What is left to compare is the *contents* of those parameter pages, which is
-where the primitive data and its varyings live.
+The parameter pages' **contents** match too. Sampling sixteen dwords at the
+block a region record names, both cases carry the same state sequence
+(`02001040 30070004 0c001034 3f800000 ffffffff`) surrounded by float vertex
+data - `3f800000`, `3f64c3dd`, `3ed21190` and so on. Nothing about the frame,
+its addresses, its registers, its region records or its parameter data differs
+between a render that shows its geometry and one that does not.
 
 ### Excluded by measurement
 
@@ -2183,6 +2187,11 @@ depth (`SGX_NO_DEPTH=1` on a full-grid client still unlocks); page flipping
 a drain window after end-of-render (2 ms changes nothing); the DPM budget and
 the once-per-boot DPM load, which takes only a page count; and the target
 stride, which is 800 in both the rendering and the black case.
+
+Two further attempts measured null and were reverted: arming every entry of the
+BIF directory list rather than the two `psb_mmu.c` names, in case a requestor
+translated through a slot no one wrote; and padding a small target's scene to
+the screen's tile grid, which produced a broken window and two stalls.
 
 Implementing the vendor's scene model - a pool of scenes cycled per file, the
 two hardware contexts assigned LRU per scene, and a scene reallocated when its

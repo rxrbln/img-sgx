@@ -389,6 +389,7 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	if (fb->width > 4096 || fb->height > 4096)
 		return -EINVAL;
 
+
 	ctx->fb = *fb;
 	sgx_scene_info(&sgx_caps, fb->width, fb->height, ctx->cookie,
 		       &ctx->scene_size, &ctx->clear_start, &ctx->clear_pages);

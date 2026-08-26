@@ -1800,11 +1800,43 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			const u32 *p = (const u32 *)((char *)sc->cpu +
 						     ((size_t)sc->clear_start << 12));
 			size_t k, dw = (size_t)sc->clear_pages << 10;
+			struct iosys_map pm;
+			const u32 *heap = NULL;
+			unsigned int shown = 0;
 
-			for (k = 0; k < dw; k++)
-				if (p[k])
-					drm_info(dev, "rgn %u %08x\n",
-						 (unsigned)k, p[k]);
+			if (sgx->param_obj &&
+			    !drm_gem_shmem_vmap_locked(
+				    to_drm_gem_shmem_obj(sgx->param_obj), &pm))
+				heap = pm.vaddr;
+
+			for (k = 0; k < dw; k++) {
+				if (!p[k])
+					continue;
+				drm_info(dev, "rgn %u %08x\n",
+					 (unsigned)k, p[k]);
+				/* The record's low 24 bits name parameter
+				 * memory in 32-byte units; show what the ISP
+				 * reads from the block. */
+				if (heap && shown < 3) {
+					u64 at = (u64)(p[k] & 0x00ffffffu) << 5;
+					unsigned int q;
+
+					shown++;
+					if (at + 64 > sgx->param_size)
+						continue;
+					for (q = 0; q < 16; q++)
+						drm_info(dev,
+							 "par %llu+%u %08x\n",
+							 at, q * 4,
+							 heap[(at >> 2) + q]);
+				}
+			}
+			if (heap) {
+				iosys_map_set_vaddr(&pm, (void *)heap);
+				drm_gem_shmem_vunmap_locked(
+					to_drm_gem_shmem_obj(sgx->param_obj),
+					&pm);
+			}
 		}
 		if (sgx_regdump &&
 		    (!sgx_regdump_w || args->width == sgx_regdump_w)) {
