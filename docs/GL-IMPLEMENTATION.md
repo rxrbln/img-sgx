@@ -2085,21 +2085,40 @@ screen against the physical framebuffer.
 The 1185 bytes of undecoded parameter-buffer structure it still embeds are exactly
 the work item in §6 row 1.
 
-## 10. Open defect: with X running, a client smaller than the screen renders black
+## 10. Open defect: some scenes are black until a full-grid render has happened
 
-A GL client under X renders only when its 16-pixel tile grid is at least the
-screen's in both dimensions. On a 1280x720 screen (80x45 tiles) 1280x712 and
-1279x720 render, while 1280x704, 1024x608, 800x600 and 512x512 are black. This
-is what makes glmark2's default 800x600 canvas black.
+At the default 800x600 canvas on a clean boot, most of glmark2 renders. Seven
+of ten standard scenes produce output - build, texture, blinn-phong-inf,
+pulsar, desktop, conditionals and function - as does glxgears at 800x600 (its
+three gears come out with red 25318, green 33643, blue 117618) and every 2D X
+client. Three do not: `shading:shading=gouraud`, `bump` and `effect2d`.
 
-Two properties bound it, both reproducible from a clean boot:
+The two failures are different things:
 
-- **X is required.** The FB path renders a 256x256 scene on every fresh boot
-  (`loadprobe`, 56.2% clear coverage), so a small grid is not broken by itself.
-- **One full-grid client unlocks every size** for the rest of the power cycle.
-  A module reload does not re-lock it; a power cycle does. X's own frames do
-  not unlock it even though they are full-grid (16384-dword scenes on a fresh
-  boot) and its 2D rendering works.
+- **`bump` is black at every size**, 1279x720 as well as 800x600, so it is a
+  scene defect of its own and nothing to do with the canvas.
+- **`shading:gouraud` is black only as the first work after a power cycle.**
+  Once a render whose tile grid is at least the screen's has completed, it
+  renders at 800x600 too (blue 69499). Smaller renders do not confer this even
+  when they themselves succeed - build and texture both render at 800x600 and
+  gouraud stays black after them.
+
+That reframes the "small windows are black" rule recorded earlier, which was
+measured only with gouraud and generalised too far: the size threshold is on
+whatever first unlocks the device, not on each client.
+
+While it is black the frame still reaches the buffer. With
+`SGX_FORCE_CLEAR=0xff0000` the target comes out 81% red with the red dipping
+exactly where the model is - the ISP background object paints the complement of
+the geometry, so the primitives were binned and depth-resolved and only their
+shaded colour is missing. `sgx_dpm_watch=1` confirms the tiler bins (60 live
+region records).
+
+Note that glmark2's shading scene is legitimately blue: `light-basic.vert`
+computes `diffuse * MaterialDiffuse.rgb` with the material substituted as a
+literal constant, so a model of `(0,0,N)` values is correct output. Build and
+shading share `light-basic.vert`/`.frag`; what differs is the constants glmark2
+folds in, and the compiled USSE accordingly.
 
 ### What the vendor does, checked against the decode
 
