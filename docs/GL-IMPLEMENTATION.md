@@ -2344,6 +2344,39 @@ immediate values leaves the `fmad` that writes the output unchanged. Finding
 where that permutation does land is what stands between this and defaulting to
 hardware transform.
 
+### Where hardware transform still goes wrong
+
+With the pack order settled it is correct for some shaders and not others, at
+800x600 against the software path:
+
+| scene | hardware transform |
+|---|---|
+| texture | matches (152627 against 152955 covered) |
+| pulsar | matches |
+| build | sparser and saturated - 12561 covered against 42471, and 13378 pixels at 255 |
+| shading blinn-phong-inf | wrong distribution - 72210 blue against 28586 |
+
+The saturation says the lighting arithmetic is blowing up rather than the
+geometry being dropped, which points at the matrix uniforms reaching the shader
+wrong. Ruled out so far:
+
+- the vertex data path - VBOs and client arrays give the same wrong result;
+- stale uniforms - the output animates, so they are being updated;
+- uniform truncation - `SGX_VTX_LIMM` skips the 18-dword cut, and no
+  truncation is reported under it;
+- draws being dropped - all 155 hardware draws return 0;
+- the uniform-change fallback, which never triggers for these scenes.
+
+That leaves how the literal uniforms are materialised: each instruction
+re-materialises the uniforms it reads into three scratch quads
+(`usse_cg.c:832`), recording a dword index the driver patches afterwards
+(`sgx_hwtcl_patch_uniforms`). Anything past the supplied count patches as zero.
+
+Until that is settled hardware transform stays opt-in: defaulting it would take
+build and blinn-phong-inf with it, and the pack order is chosen per context
+from whether the part runs the vertex program, so a context that fell back at
+run time would carry the wrong pack.
+
 Two other things the profiling turned up:
 
 - The `texture` scene dies with `malloc(): invalid size (unsorted)`, a heap
