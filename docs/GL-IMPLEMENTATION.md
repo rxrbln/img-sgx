@@ -2227,6 +2227,19 @@ are per-file, and bindings are per-file, so one client cannot disturb another's
 mappings. Adding the BIF data-cache flush that `psb_mmu_flush()` does alongside
 `INVALDC` is kept as a faithfulness fix but changes nothing here.
 
+### Reproducibility
+
+The failure is deterministic: five consecutive 800x600 runs on one boot are all
+black, and a failing run never unlocks the device. That matters because several
+apparent fixes during investigation did not replicate - moving the window
+off-screen appeared once to make the client render (non-black 0 to 11515) and
+then failed to reproduce twice, once from a clean boot. Treat any claimed fix
+as unproven until it survives repeated trials and a power cycle.
+
+Both dimensions bound it, not one: 800x720 (grid 50x45, full height) and
+1279x600 (grid 80x38, full width) are both black, so the client's extent has to
+reach the screen's in x and y together.
+
 Instrument notes: `/dev/fb0` is not X's live scanout - a steelblue root reads
 back black through it; use the X GetImage probe (`/root/wbuck x y w h`). And
 coverage counts from glmark2 move with frame timing: pure CPU load with no
