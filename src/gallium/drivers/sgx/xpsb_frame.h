@@ -460,6 +460,12 @@ void xpsb_gen_rastgeom(uint32_t *b, int w, int h);
  * target survives. It is what a caller drawing over an existing picture
  * needs, and dropping the records instead leaves the tiler unfinished. */
 void xpsb_rastgeom_clear_none(uint32_t *b);
+
+/* Whether the ISP background object is built as a quad. Its header always
+ * declared two triangles; with three vertices the second was built from one
+ * that was never written, which is what leaves a clear painting 56% of the
+ * surface. */
+int xpsb_bg_quad(void);
 void xpsb_gen_draw_records(uint32_t *b);
 unsigned xpsb_gen_ta_stream(uint32_t *p);
 unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
