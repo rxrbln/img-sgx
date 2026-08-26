@@ -124,6 +124,34 @@ static int frag_is_passthrough(const struct tgsi_insn *insns, unsigned n)
 	return moved_in;
 }
 
+/* Whether the program's inputs can arrive as the iterated colour, one packed
+ * dword. Only a program that does nothing but move an input to the output can:
+ * anything that computes with an input - including deriving a texture
+ * coordinate from it - needs real floats, and a packed dword used as a
+ * coordinate samples the same texel everywhere.
+ *
+ * This is not the same question as whether the *output* is already packed. A
+ * program that samples into the output with a computed coordinate has a packed
+ * output and float inputs, and answering both with one flag made it read its
+ * varying out of the colour register. */
+static int frag_in_is_packed_colour(const struct tgsi_insn *insns, unsigned n)
+{
+	unsigned i;
+	int moved_in = 0;
+
+	for (i = 0; i < n; i++) {
+		const struct tgsi_insn *in = &insns[i];
+
+		if (in->dst.file != TGSI_F_OUTPUT)
+			continue;
+		if (in->opcode != 1 || in->nsrc != 1 ||
+		    in->src[0].file != TGSI_F_INPUT)
+			return 0;
+		moved_in = 1;
+	}
+	return moved_in;
+}
+
 /* Whether every sample in the program takes its coordinate straight from an
  * iterated set, which is what the texture unit can do on its own. */
 static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
@@ -294,6 +322,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	if (stage == UIR_STAGE_FRAGMENT && io) {
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
 		unsigned tex_base[XPSB_NSET_MAX] = { 0 }, i, ntex = 0, nvary = 0;
+		int in_packed = frag_in_is_packed_colour(insns, n);
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
 		/* One set per input, in declaration order: a sampled
@@ -304,7 +333,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
 			unsigned set = nvary;
 
-			if (!sampled && opts.frag_out_packed)
+			if (!sampled && in_packed)
 				continue;	/* it is the packed colour */
 			if (set >= XPSB_NSET_MAX)
 				break;
@@ -342,7 +371,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		for (i = 0; i < io->nin && i < 16; i++) {
 			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
 
-			if (!sampled && opts.frag_out_packed) {
+			if (!sampled && in_packed) {
 				opts.frag_in_base[i] = (unsigned char)colour;
 				continue;
 			}
@@ -379,14 +408,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * scene that samples was refused: Mesa packs two varyings into one
 	 * input, so the coordinate reads IN[0].yzxx and the swizzle alone
 	 * disqualifies it. */
-	/* Off by default until the shader-issued path samples: the SMP is
-	 * emitted correctly and the state block is in place, but the dependent
-	 * read never completes, so the wait on it stalls the render. Refusing
-	 * the shader costs a dropped frame; stalling costs a core recovery,
-	 * which is worse. SGX_SMP=1 selects it for the work that is settling
-	 * why the read does not land. */
-	opts.frag_tex_preiterated = getenv("SGX_SMP") ?
-				    frag_tex_is_iterated(insns, n) : 1;
+	opts.frag_tex_preiterated = frag_tex_is_iterated(insns, n);
 	{
 		const char *e = getenv("SGX_TEX_PA");
 

@@ -1586,7 +1586,10 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 			 * program now, and SGX_SHADER_MAX_CODE entries of
 			 * eight bytes is far past what a frame is worth
 			 * putting on the stack. */
-			uint64_t *code = malloc((size_t)fs->ninsns *
+			/* One past the program: a blend whose source came
+			 * from an attribute keeps the move and adds the
+			 * blend behind it. */
+			uint64_t *code = malloc((size_t)(fs->ninsns + 1u) *
 						sizeof *code);
 			unsigned n = 0, i;
 			int r;
@@ -1595,7 +1598,7 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 				return -ENOMEM;
 			r = ctx_blend_program(fs, op, ctx->blend_hi,
 					      ctx->blend_lo, ctx->blend_insn,
-					      code, fs->ninsns, &n);
+					      code, fs->ninsns + 1u, &n);
 			if (r) {
 				free(code);
 				return r;
@@ -1695,7 +1698,11 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 	 * it back returned something else. */
 	{
 		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-		unsigned n = sgx_temp_field(ctx->fs->ntemps);
+		/* One more when the draw blends: a blend whose source came
+		 * from an attribute keeps the move into a temporary one past
+		 * the program's own. */
+		unsigned n = sgx_temp_field(ctx->fs->ntemps +
+					    (ctx->blend_on ? 1u : 0u));
 
 		if (!n && ctx->fs->ntemps)
 			return -ENOSPC;
@@ -1708,7 +1715,8 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 temps:
 	{
 		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-		unsigned t = ctx->fs ? ctx->fs->ntemps : 0;
+		unsigned t = ctx->fs ? ctx->fs->ntemps +
+				       (ctx->blend_on ? 1u : 0u) : 0;
 		unsigned n = sgx_temp_field(t);
 		const char *e = getenv("SGX_TEMPS");
 
@@ -2069,9 +2077,45 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	 * rather than quietly corrupt. */
 	if (!sgx_insn_is_pixel_move(fs->code[fs->ninsns - 1]))
 		return -ENOTSUP;
+	if (fs->ninsns > cap)
+		return -EINVAL;
 	for (i = 0; i < fs->ninsns; i++)
 		out[i] = fs->code[i];
 	reg = SGX_SRC_REG((uint32_t)(out[fs->ninsns - 1] & 0xffffffffu));
+
+	/* The blend reads its source from a register, and the field it is
+	 * given carries a number without a bank - so it is only the right
+	 * register when the move it replaced took its source from a
+	 * temporary. A program that hands the iterated colour straight to the
+	 * pixel ends "mov o0, pa0", and the blend then read r0: whatever
+	 * happened to be there, which for a passthrough program is nothing.
+	 * That is a blended draw come out black.
+	 *
+	 * So the move is kept, aimed at a temporary one past the program's
+	 * own, and the blend reads that. The caller widens the task's
+	 * temporary count to cover it. */
+	{
+		uint32_t w0 = (uint32_t)(out[fs->ninsns - 1] & 0xffffffffu);
+		uint32_t w1 = (uint32_t)(out[fs->ninsns - 1] >> 32);
+		unsigned bank = ((w0 >> 30) & 3u) | (((w1 >> 17) & 1u) << 2);
+
+		if (bank != 0u) {		/* not the temporary bank */
+			if (fs->ninsns + 1u > cap)
+				return -ENOSPC;
+			if (fs->ntemps + 1u > SGX_TEMP_FIELD_MAX)
+				return -ENOSPC;
+			reg = fs->ntemps;
+			/* the same move, into that temporary: destination
+			 * bank becomes 0 and its register number `reg` */
+			w1 &= ~0x00080003u;
+			w0 = (w0 & ~0x0fe00000u) | ((reg & 0x7fu) << 21);
+			out[fs->ninsns - 1] = ((uint64_t)w1 << 32) | w0;
+			out[fs->ninsns] = ((uint64_t)hi << 32) |
+					  (lo | SGX_SRC_FIELD(reg));
+			*n = fs->ninsns + 1u;
+			return 0;
+		}
+	}
 	out[fs->ninsns - 1] = ((uint64_t)hi << 32) | (lo | SGX_SRC_FIELD(reg));
 	*n = fs->ninsns;
 	return 0;
@@ -2104,7 +2148,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 		if (ctx->range[k].blended) {
 			if (!n)
 				return -EINVAL;
-			code = malloc((size_t)n * sizeof *code);
+			code = malloc((size_t)(n + 1u) * sizeof *code);
 			if (!code)
 				return -ENOMEM;
 			rc = ctx_blend_program(ctx->range[k].fs,
@@ -2112,7 +2156,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 					       ctx->range[k].blend_hi,
 					       ctx->range[k].blend_lo,
 					       ctx->range[k].blend_insn,
-					       code, n, &n);
+					       code, n + 1u, &n);
 			if (rc) {
 				/* Only one operator is built this way so far.
 				 * An operator that is not draws unblended -
@@ -2144,7 +2188,9 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 			slot[i * 2]     = (uint32_t)(src[i] & 0xffffffffu);
 			slot[i * 2 + 1] = (uint32_t)(src[i] >> 32);
 		}
-		*ntemps = ctx->range[k].fs ? ctx->range[k].fs->ntemps : 0;
+		*ntemps = ctx->range[k].fs ?
+			  ctx->range[k].fs->ntemps +
+			  (ctx->range[k].blended ? 1u : 0u) : 0;
 		free(code);
 	}
 	return 0;

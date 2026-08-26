@@ -68,6 +68,9 @@ struct sgx_framebuffer {
  * to know how big it is to know how many primitives a frame may bin. Keep the
  * two in step. */
 #define SGX_PARAM_HEAP_PAGES		0x4000u	/* 64 MiB */
+/* The task's temporary count is five bits, so this is the largest it can
+ * describe - see sgx_temp_field(). */
+#define SGX_TEMP_FIELD_MAX		31u
 /* The heap is mapped four times the estimate the kernel hands the DPM, as
  * sgxtri's dpm_param_cap() does: the tiler overruns the estimate, and without
  * mapped memory behind it that overrun is an MMU fault with no out-of-memory

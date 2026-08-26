@@ -342,6 +342,13 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		break;
 
 	case USSE_SMP:
+		/* SyncStart on a sample deschedules the task for good - the
+		 * dependent read never lands and the wait on it never
+		 * returns. Measured; refused here so it cannot come back. */
+		if (in->syncstart) {
+			*err = "a sample cannot carry syncstart";
+			return -1;
+		}
 		putf(&w1, 31, 27, 0x1C);
 		if (in->smp_dim < 1 || in->smp_dim > 3) {
 			*err = "sample coordinate dimension must be 1, 2 or 3";

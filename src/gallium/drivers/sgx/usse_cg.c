@@ -1277,7 +1277,12 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			proto.src[0].num = coord.base;
 			proto.src[1].bank = USSE_SA;
 			proto.src[1].num = (uint8_t)(QUAD * (c->nuni + n->src[1].index));
-			proto.syncstart = 1;
+			/* No .syncs. SyncStart on a sample forces a deschedule
+			 * the task never resumes from: the read never
+			 * completes, the wait on it never returns, and the
+			 * render stalls with no fault to explain it. The
+			 * vendor's own output carries neither .syncs nor
+			 * .skipinv on a sample. */
 			emit(c, &proto);
 
 			/* The sample is a dependent read: without waiting on
