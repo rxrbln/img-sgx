@@ -907,6 +907,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	struct sgx_bo *prev = NULL;
 	uint64_t prev_va = 0;
 	unsigned u;
+	int alias = 0;
 
 	if (!ctx || !bo)
 		return -EINVAL;
@@ -931,13 +932,16 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 		prev = ctx->target_bo;
 		prev_va = ctx->target_prev_va;
 	}
-	/* glamor renders into a pixmap it is also sampling, so the incoming
-	 * target is often the object at a texture unit's address. Taking it
-	 * away without putting the context's own texture back left the frame
-	 * sampling an address nothing was mapped at. */
+	/* glamor copies a pixmap onto itself when a window moves, so the
+	 * incoming target can be the object a texture unit is already reading.
+	 * Evicting it and putting the context's own texture back made the copy
+	 * source the fallback checkerboard, which is what a moved window came
+	 * out as. One buffer can only be at one address, so instead the unit
+	 * follows it to the target's - the same buffer read and written, which
+	 * is what a self-copy is. */
 	for (u = 0; u < 2; u++)
 		if (ctx->tex_bo[u] == bo)
-			sgx_release_texture(ctx, u);
+			alias = 1;
 	ctx->target_prev_va = bo->gpu_va;
 	if (bo->gpu_va)
 		sgx_bo_unbind(ctx->ws, bo);
@@ -964,6 +968,21 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 			(unsigned long long)bo->gpu_va,
 			(void *)ctx->tex_bo[0],
 			(unsigned long long)ctx->bo[SGX_CTX_BO_TEX].gpu_va);
+	if (alias) {
+		enum sgx_ctx_bo slot;
+
+		for (u = 0; u < 2; u++) {
+			if (ctx->tex_bo[u] != bo)
+				continue;
+			slot = u ? SGX_CTX_BO_TEX2 : SGX_CTX_BO_TEX;
+			ctx->bo[slot] = *bo;
+			ctx->tex_prev_va[u] = 0;
+			if (ctx->view_bound & (1u << u)) {
+				ctx->views[u].gpu_va = (uint32_t)bo->gpu_va;
+				ctx_refresh_sampler_state(ctx);
+			}
+		}
+	}
 	ctx->target_bo = bo;
 	ctx->target_is_scanout = 0;
 	/* The relocations read the target's address out of the frame's own
