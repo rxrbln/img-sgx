@@ -335,6 +335,10 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo);
  * of its own so far; a second unit needs the two-unit frame's. */
 int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo);
 
+/* Put the context's own texture back behind a unit's fixed address when a
+ * caller's object leaves it, so the frame never samples an unmapped address. */
+int sgx_release_texture(struct sgx_context *ctx, unsigned unit);
+
 /* The colour the frame's clearing draws write. Only the low 21 bits of the
  * packed pixel reach the hardware: the clear is a USSE program whose immediate
  * is that wide, so the red channel keeps five of its eight bits. Black, and

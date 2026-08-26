@@ -51,6 +51,7 @@
 #define XPSB_VTX_STRIDE_MAX (8 + 3 * XPSB_NTEX_MAX)
 #define XPSB_DRAW_CMD_OFF 0x40
 #define XPSB_DRAW_CMD_TAG 0x81400000u
+#define XPSB_DRAW_TERM_CMD 0xc0000000u	/* word 2 of the terminator record */
 #define XPSB_DRAW_STRIDE  7		/* dwords per draw record */
 #define XPSB_NUM_DRAW     3		/* real records, terminator excluded */
 #define XPSB_USER_DRAW    2		/* the one carrying caller geometry */

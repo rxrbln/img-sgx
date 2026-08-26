@@ -903,6 +903,9 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 {
 	int ret;
+	struct sgx_bo *prev = NULL;
+	uint64_t prev_va = 0;
+	unsigned u;
 
 	if (!ctx || !bo)
 		return -EINVAL;
@@ -916,29 +919,50 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	if (ctx->bound[SGX_CTX_BO_TARGET]) {
 		sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET]);
 		ctx->bound[SGX_CTX_BO_TARGET] = 0;
-	} else if (ctx->target_bo) {
+	} else if (ctx->target_bo &&
+		   ctx->target_bo->gpu_va == sgx_ctx_va[SGX_CTX_BO_TARGET]) {
+		/* Only if it is still here. A pixmap that was the target and
+		 * has since become a texture sits at the unit's address now,
+		 * and unbinding it from there took the texture's mapping with
+		 * it - the render then faulted on the address the frame
+		 * samples every draw. */
 		sgx_bo_unbind(ctx->ws, ctx->target_bo);
-		/* Back where it was if that address is still free, and
-		 * anywhere if it is not. Ignoring the failure left the object
-		 * with no address at all, and the next draw that named it
-		 * faulted the vertex fetch at zero. */
-		if ((!ctx->target_prev_va ||
-		     sgx_bo_bind_at(ctx->ws, ctx->target_bo,
-				    sgx_ctx_window[SGX_CTX_BO_TARGET],
-				    ctx->target_prev_va)) &&
-		    sgx_bo_bind(ctx->ws, ctx->target_bo,
-				sgx_ctx_window[SGX_CTX_BO_TARGET]) &&
-		    getenv("SGX_DEBUG"))
-			fprintf(stderr, "sgx: the previous target kept no "
-				"address; a draw naming it will be refused\n");
+		prev = ctx->target_bo;
+		prev_va = ctx->target_prev_va;
 	}
+	/* glamor renders into a pixmap it is also sampling, so the incoming
+	 * target is often the object at a texture unit's address. Taking it
+	 * away without putting the context's own texture back left the frame
+	 * sampling an address nothing was mapped at. */
+	for (u = 0; u < 2; u++)
+		if (ctx->tex_bo[u] == bo)
+			sgx_release_texture(ctx, u);
 	ctx->target_prev_va = bo->gpu_va;
 	if (bo->gpu_va)
 		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
 			     sgx_ctx_va[SGX_CTX_BO_TARGET]);
+	/* Back where it was if that address is still free, and anywhere if it
+	 * is not - but only after the incoming target holds the fixed address,
+	 * because "anywhere" is free to take that one otherwise. Ignoring the
+	 * failure left the object with no address at all, and the next draw
+	 * that named it faulted the vertex fetch at zero. */
+	if (prev &&
+	    (!prev_va || sgx_bo_bind_at(ctx->ws, prev,
+					sgx_ctx_window[SGX_CTX_BO_TARGET],
+					prev_va)) &&
+	    sgx_bo_bind(ctx->ws, prev, sgx_ctx_window[SGX_CTX_BO_TARGET]) &&
+	    getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: the previous target kept no address; "
+			"a draw naming it will be refused\n");
 	if (ret)
 		return ret;
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: bind target bo %p -> 0x%llx (tex0 bo %p "
+			"at 0x%llx)\n", (void *)bo,
+			(unsigned long long)bo->gpu_va,
+			(void *)ctx->tex_bo[0],
+			(unsigned long long)ctx->bo[SGX_CTX_BO_TEX].gpu_va);
 	ctx->target_bo = bo;
 	ctx->target_is_scanout = 0;
 	/* The relocations read the target's address out of the frame's own
@@ -950,6 +974,8 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 {
 	int ret;
+	struct sgx_bo *prev = NULL;
+	uint64_t prev_va = 0;
 
 	enum sgx_ctx_bo slot;
 
@@ -967,25 +993,68 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 	if (ctx->bound[slot]) {
 		sgx_bo_free(ctx->ws, &ctx->bo[slot]);
 		ctx->bound[slot] = 0;
-	} else if (ctx->tex_bo[unit]) {
+	} else if (ctx->tex_bo[unit] &&
+		   ctx->tex_bo[unit]->gpu_va == sgx_ctx_va[slot]) {
+		/* The mirror of the same rule: a texture that has since become
+		 * the render target is no longer this unit's to move. */
 		sgx_bo_unbind(ctx->ws, ctx->tex_bo[unit]);
-		if (!ctx->tex_prev_va[unit] ||
-		    sgx_bo_bind_at(ctx->ws, ctx->tex_bo[unit],
-				   sgx_ctx_window[slot],
-				   ctx->tex_prev_va[unit]))
-			sgx_bo_bind(ctx->ws, ctx->tex_bo[unit],
-				    sgx_ctx_window[slot]);
+		prev = ctx->tex_bo[unit];
+		prev_va = ctx->tex_prev_va[unit];
 	}
 	ctx->tex_prev_va[unit] = bo->gpu_va;
 	if (bo->gpu_va)
 		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[slot],
 			     sgx_ctx_va[slot]);
+	/* The outgoing texture gets an address back only once the incoming one
+	 * holds the fixed address the frame names. Rehoming it first let
+	 * "anywhere" take that address, which made this bind fail and left the
+	 * unit unmapped - a render that faulted on the texture fetch. */
+	if (prev &&
+	    (!prev_va || sgx_bo_bind_at(ctx->ws, prev, sgx_ctx_window[slot],
+					prev_va)))
+		sgx_bo_bind(ctx->ws, prev, sgx_ctx_window[slot]);
 	if (ret)
 		return ret;
 	ctx->tex_bo[unit] = bo;
 	ctx->bo[slot] = *bo;
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: bind tex%u bo %p -> 0x%llx size %llu\n",
+			unit, (void *)bo, (unsigned long long)bo->gpu_va,
+			(unsigned long long)bo->size);
 	return 0;
+}
+
+/* Give a unit's address back to the context's own texture. The frame samples
+ * one unit whatever the program does, so an address a caller's object has
+ * vacated has to have something mapped behind it again. */
+int sgx_release_texture(struct sgx_context *ctx, unsigned unit)
+{
+	enum sgx_ctx_bo slot;
+	int ret;
+
+	if (!ctx || unit > 1)
+		return -EINVAL;
+	slot = unit ? SGX_CTX_BO_TEX2 : SGX_CTX_BO_TEX;
+	if (ctx->bound[slot] || !ctx->tex_bo[unit])
+		return 0;		/* already the context's own */
+	if (ctx->tex_bo[unit]->gpu_va == sgx_ctx_va[slot])
+		sgx_bo_unbind(ctx->ws, ctx->tex_bo[unit]);
+	ctx->tex_bo[unit] = NULL;
+	ctx->tex_prev_va[unit] = 0;
+	/* The descriptor is written from the bound view, so the view has to go
+	 * with the buffer - otherwise the frame keeps describing the object
+	 * that left. Sampling what is now the render target is undefined in
+	 * any case. */
+	sgx_set_sampler_view(ctx, unit, NULL);
+	ret = ctx_alloc(ctx, slot, sgx_ctx_size[slot]);
+	if (ret)
+		return ret;
+	/* The heap still describes the object that left - its width, height
+	 * and format - so the frame kept sampling those dimensions out of the
+	 * context's much smaller one and ran off the end of it. Rebuilding the
+	 * frame puts the descriptor back with the buffer. */
+	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
 }
 
 int sgx_set_clear_enable(struct sgx_context *ctx, int on)
@@ -1520,6 +1589,14 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: draw refused: the render target "
 				"has no address\n");
+		return -EFAULT;
+	}
+	/* The frame samples one unit whatever the program does, so the unit
+	 * has to hold an address even when nothing is bound to it. */
+	if (!ctx->bo[SGX_CTX_BO_TEX].gpu_va) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: draw refused: texture unit 0 has "
+				"no address\n");
 		return -EFAULT;
 	}
 	ctx_update_state(ctx);
@@ -2305,6 +2382,10 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	}
 	memcpy(tmpl, v + at * XPSB_DRAW_STRIDE, sizeof tmpl);
 	memcpy(term, v + (at + 1) * XPSB_DRAW_STRIDE, sizeof term);
+	/* A runaway stream stops the core rather than failing the frame, so a
+	 * terminator that is not one refuses the frame instead. */
+	if (term[2] != XPSB_DRAW_TERM_CMD)
+		return -EINVAL;
 	idx_base = tmpl[3];
 
 	for (k = 0; k < ctx->nrange; k++) {
@@ -2727,6 +2808,22 @@ int sgx_flush(struct sgx_context *ctx)
 				    tarel[i].where * 4u < XPSB_VTX_OFF)
 					tarel[i].where += ctx_ta_prefix(ctx);
 
+		/* The draw records are the relocations' destination, and
+		 * ctx_emit_draw_records() reads its template and its
+		 * terminator back out of them - so a frame of two or more
+		 * overwrites the slot the terminator comes from, and the next
+		 * frame took a draw record for its terminator, never ended the
+		 * stream, and walked the vertex fetch into page zero. A short
+		 * frame after a long one inherited the long one's trailing
+		 * records the same way. Rebuild them before they are patched,
+		 * twenty-eight dwords a frame, and both go away. */
+		if (ctx->bo[SGX_CTX_BO_VTX].map) {
+			uint32_t *dv = ctx->bo[SGX_CTX_BO_VTX].map;
+			unsigned pre = ctx_ta_prefix(ctx);
+
+			ctx->ndraw = xpsb_gen_draw_records_n(dv + pre, 0u, 1u);
+			ctx->draw_cmd_off = xpsb_draw_cmd_off(0u) + pre * 4;
+		}
 		memset(dstv, 0, sizeof dstv);
 		memset(dstn, 0, sizeof dstn);
 		dstv[XPSB_BUF_HEAP] = ctx->bo[SGX_CTX_BO_HEAP].map;
@@ -2785,6 +2882,10 @@ int sgx_flush(struct sgx_context *ctx)
 		const uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 		unsigned pre = ctx_ta_prefix(ctx), r, w;
 
+		fprintf(stderr, "sgx: tex0 va 0x%llx bound %d, target va 0x%llx\n",
+			(unsigned long long)ctx->bo[SGX_CTX_BO_TEX].gpu_va,
+			ctx->bound[SGX_CTX_BO_TEX],
+			(unsigned long long)ctx->bo[SGX_CTX_BO_TARGET].gpu_va);
 		fprintf(stderr, "sgx: clear_on %d, prefix %u, ndraw %u, "
 			"cmd_off 0x%x, ranges %u\n", ctx->clear_on, pre,
 			ctx->ndraw, ctx->draw_cmd_off, ctx->nrange);

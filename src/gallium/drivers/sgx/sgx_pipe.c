@@ -1869,6 +1869,20 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 
 		sgx_dbg("flush: %u draw(s), %u dropped, %d\n", n,
 			sgx_context_dropped(&c->ctx), ret);
+		{
+			const uint32_t *h = c->ctx.bo[SGX_CTX_BO_HEAP].map;
+
+			sgx_dbg("flush: tex0 va 0x%llx size %llu bound %d, "
+				"texstate %08x %08x ctl %08x\n",
+				(unsigned long long)
+				c->ctx.bo[SGX_CTX_BO_TEX].gpu_va,
+				(unsigned long long)
+				c->ctx.bo[SGX_CTX_BO_TEX].size,
+				c->ctx.bound[SGX_CTX_BO_TEX],
+				h ? h[XPSB_TEXSTATE_OFF / 4] : 0,
+				h ? h[XPSB_TEXSTATE_OFF / 4 + 1] : 0,
+				h ? h[XPSB_TEXCTL_OFF / 4] : 0);
+		}
 		/* A whole picture, not the one pixel a test happens to look
 		 * at: SGX_DUMP_RT names a file the colour buffer is written
 		 * to after each frame, as a binary PPM. Reasoning from a
