@@ -699,6 +699,10 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
 		ctx->samplers[unit] = *st;
 	else
 		memset(&ctx->samplers[unit], 0, sizeof(ctx->samplers[unit]));
+	/* The wrap and filter a shader-issued sample uses are in the block
+	 * too, so a filter bound after the view has to reach it - without
+	 * this, nearest and linear rendered identically. */
+	ctx_refresh_sampler_state(ctx);
 	return 0;
 }
 
