@@ -1223,12 +1223,18 @@ int xpsb_usse_composite(uint32_t *slot, int op,
 #define RC_SEC   7	/* the pixel binding's secondary PDS program */
 #define RC_PRI   8	/* the pixel binding's primary PDS program */
 #define RC_FRAG  9	/* the user draw's fragment USE task, three records */
+/* The ISP background object, raster register 0x4c4: which rastgeom record
+ * paints a tile the tiler did not bin. Record 0 clears it; record 1 loads it
+ * back from the colour buffer, which is what a frame drawing over an existing
+ * picture needs. */
+#define RC_BG    10
 
 static const struct { unsigned at, cls, arg; } ta_reloc_class[] = {
 	{  0, RC_DEST,  0 },
 	{ 11, RC_CLEAR, 0 }, { 12, RC_CLEAR, 0 },
 	{ 16, RC_DEST,  0 },
 	{ 17, RC_CLEAR, 1 }, { 18, RC_CLEAR, 1 },
+	{ 29, RC_BG,    0 },
 	{ 45, RC_DRAW,  0 }, { 46, RC_SKIP, 0 }, { 47, RC_SKIP, 0 },
 	{ 48, RC_TEX,   0 },
 	{ 49, RC_FRAG,  0 }, { 50, RC_FRAG, 0 }, { 51, RC_FRAG, 0 },
@@ -1349,6 +1355,12 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			}
 			n++;
 			break;
+		case RC_BG:
+			out[n] = xpsb_ta_relocs[i];
+			if (c->bg_load)
+				out[n].pre_add = 0x50;
+			n++;
+			break;
 		case RC_PRI:
 			out[n] = xpsb_ta_relocs[i];
 			out[n++].background =
@@ -1389,17 +1401,10 @@ unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
 		if (out[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
 		    out[i].where == 0x01003a && out[i].buffer == 3)
 			out[i].pre_add = c->dest_offset;
-		/* The ISP background object: raster register 0x4c4's value,
-		 * the fourth dword of the raster stream. The captured frame
-		 * names the record at rastgeom 0x1000; the load-back one is
-		 * at 0x50, which is what the OOM chunk points it at. */
-		if (c->bg_load && out[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
-		    out[i].where == 0x008003 && out[i].buffer == 4) {
-			out[i].pre_add = 0x50;
-			if (getenv("SGX_DEBUG"))
-				fprintf(stderr, "sgx: background object -> "
-					"the load-back record\n");
-		}
+		/* The render pass's background object is not here: this is
+		 * the present blit, whose own background object is record 2.
+		 * Retargeting it would blit at (0,0) through the wrong scene
+		 * block. The render pass is patched through RC_BG above. */
 	}
 	return XPSB_NUM_RAS_RELOCS;
 }
@@ -1448,6 +1453,25 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 /* The planar video route delivers its nine coefficients as hardware filter
  * taps, appended to this list; the packed route uses the secondary attributes
  * instead and appends nothing. */
+/* Bit 8 of raster register 0x4bc goes with the background object: the captured
+ * present chunk, whose background object is the load-back record, carries
+ * 0x300 where the render chunk's clearing one carries 0x200, and the
+ * out-of-memory chunk needed 0x300 on hardware. Found by scanning for the
+ * register rather than by index, so an edit to the stream cannot move it
+ * silently. */
+void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on)
+{
+	unsigned i;
+
+	if (!p)
+		return;
+	for (i = 0; i + 1 < n; i += 2)
+		if (p[i] == 0x04bc) {
+			p[i + 1] = (p[i + 1] & 0xffu) | (on ? 0x300u : 0x200u);
+			return;
+		}
+}
+
 unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
 					  const uint32_t *sgx_coeffs)
 {

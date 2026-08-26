@@ -307,9 +307,9 @@ static int ctx_build_frame(struct sgx_context *ctx)
 		xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
 				       (int)ctx->fb.width, (int)ctx->fb.height,
 				       first);
-		if (!ctx->clear_on)
-			xpsb_rastgeom_clear_none(
-				ctx->bo[SGX_CTX_BO_RASTGEOM].map);
+		/* Record 1 is the background object for a frame that does not
+		 * clear, so its geometry has to stay. Blanking it was what
+		 * left the load-back with nothing to paint. */
 		unsigned pre = ctx_ta_prefix(ctx);
 
 		ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v + pre,
@@ -2604,6 +2604,11 @@ int sgx_flush(struct sgx_context *ctx)
 	nta_ras = xpsb_gen_ta_raster_stream(cmd + XPSB_TA_CMD_OFF / 4,
 					    (int)ctx->fb.width,
 					    (int)ctx->fb.height);
+	/* Goes with the background object the RC_BG relocation names: a frame
+	 * that draws over an existing picture loads each tile back instead of
+	 * clearing it. */
+	xpsb_ta_raster_set_bg_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
+				   !ctx->clear_on);
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);

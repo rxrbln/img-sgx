@@ -458,6 +458,10 @@ void xpsb_rastgeom_clear_none(uint32_t *b);
 void xpsb_gen_draw_records(uint32_t *b);
 unsigned xpsb_gen_ta_stream(uint32_t *p);
 unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
+
+/* Tell the render pass whether its background object loads the tile back or
+ * clears it; goes with the RC_BG relocation. */
+void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
 unsigned xpsb_gen_oom_stream(uint32_t *p);
 unsigned xpsb_gen_raster_stream(uint32_t *p, int w, int h);
 
