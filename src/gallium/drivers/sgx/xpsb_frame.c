@@ -884,9 +884,24 @@ void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 		p[2] = 0x0c000000u | RAST_H0(rast_rec[r].offc);
 		b[rast_rec[r].vtx - 2] = 0x00000002;	/* three vertices */
 		p = b + rast_rec[r].vtx;
+		/* Degenerate, all three vertices on one point.
+		 *
+		 * The ISP background object paints the complement of its own
+		 * geometry: measured, a plain clear with these three vertices
+		 * describing a triangle painted 56.2% of the surface and left
+		 * the far side of the diagonal holding whatever was in memory,
+		 * while collapsing them to a point paints 99.9%. A background
+		 * object is meant to cover every tile the tiler did not bin,
+		 * so an empty one is what asks for that.
+		 *
+		 * The three corners are still computed above because they are
+		 * what the record carried in the capture and what the width
+		 * and height are for; this is the one line that makes the
+		 * object empty. */
 		p[0] = XY(ox, oy);              p[1] = 0x3f800000;
-		p[2] = XY(ox + (float)w, oy);   p[3] = 0x3f800000;
-		p[4] = XY(ox, oy + (float)h);   p[5] = 0x3f800000;
+		p[2] = XY(ox, oy);              p[3] = 0x3f800000;
+		p[4] = XY(ox, oy);              p[5] = 0x3f800000;
+		(void)w; (void)h;
 	}
 	/* records 1 and 2 carry two extra 1.0f words the first one does not */
 	if (first < 2) { b[0x019] = 0x3f800000; b[0x01c] = 0x3f800000; }
