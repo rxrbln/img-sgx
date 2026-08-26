@@ -1148,9 +1148,15 @@ static void ctx_refresh_fs_constants(struct sgx_context *ctx)
 	if (SGX_FS_CONST_OFF + ctx->fs_const_dwords * 4u >
 	    ctx->bo[SGX_CTX_BO_HEAP].size)
 		return;
-	nuni = ctx->fs->nuniform * 4u;
-	if (nuni > ctx->fs_const_dwords)
-		nuni = ctx->fs_const_dwords;
+	/* What the caller bound, not what the program declared: the secondary
+	 * program DMAs pool_base + pool_dwords whatever this copies, so a
+	 * program reporting no uniforms read the block's previous contents.
+	 * nuniform under-reports - four of twelve programs in a twm trace say
+	 * zero while carrying a colour. pool_base bounds it, the block being
+	 * uniforms, then sampler slots, then the literal pool. */
+	nuni = ctx->fs_const_dwords;
+	if (nuni > ctx->fs->pool_base)
+		nuni = ctx->fs->pool_base;
 	if (nuni)
 		memcpy(heap + SGX_FS_CONST_OFF / 4, ctx->fs_const,
 		       nuni * sizeof(uint32_t));
