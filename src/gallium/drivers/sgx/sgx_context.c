@@ -321,7 +321,14 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	dest.w = ctx->fb.width;
 	dest.h = ctx->fb.height;
 	dest.stride = ctx->stride * 4;
-	dest.format = XPSB_FMT_8888;
+	/* What the caller's colour buffer actually is, when it said. The
+	 * constant here ignored cbuf_format entirely, so the pixel back end
+	 * was configured for the captured frame's format whatever was bound.
+	 * XPSB_FMT_8888 and XPSB_FMT_BGR8888 are the same numbering as
+	 * SGX_FMT_A8R8G8B8 and SGX_FMT_A8B8G8R8, so it passes straight
+	 * through. */
+	dest.format = ctx->fb.cbuf_format ? ctx->fb.cbuf_format :
+		      XPSB_FMT_8888;
 	if (xpsb_heap_set_dest(heap, &dest))
 		return -EINVAL;
 
@@ -601,7 +608,16 @@ void sgx_dump_target(struct sgx_context *ctx, const char *path)
 	h = ctx->fb.height;
 	if (!w || !h)
 		return;
-	f = fopen(path, "wb");
+	{
+		/* One file per frame: a scene's frames differ, and comparing
+		 * the wrong one against what a test sampled is its own kind
+		 * of wrong answer. */
+		static unsigned seq;
+		char name[512];
+
+		snprintf(name, sizeof name, "%s.%03u", path, seq++);
+		f = fopen(name, "wb");
+	}
 	if (!f)
 		return;
 	px = ctx->bo[SGX_CTX_BO_TARGET].map;
