@@ -1587,6 +1587,12 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 		sgx_context_dump_ranges(&c->ctx);
 		ret = sgx_flush(&c->ctx);
 		sgx_dbg("readback flush: %u draw(s), %d\n", n, ret);
+		{
+			const char *path = getenv("SGX_DUMP_RT");
+
+			if (path)
+				sgx_dump_target(&c->ctx, path);
+		}
 		sgx_set_clear_enable(&c->ctx, 0);
 	}
 }
