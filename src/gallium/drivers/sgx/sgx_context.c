@@ -476,6 +476,11 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * them: stride rounded to 32, and 32 rows beyond the height. */
 	ctx->stride = ctx->target_is_scanout ? ctx->scanout_pitch / 4
 					     : ((ctx->fb.width + 31u) & ~31u);
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: stride %u for %ux%u (scanout %d, "
+			"scanout_pitch %u)\n", ctx->stride, ctx->fb.width,
+			ctx->fb.height, ctx->target_is_scanout,
+			ctx->scanout_pitch);
 	target_size = (uint64_t)ctx->stride * (ctx->fb.height + 32u) * 4;
 	ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
 	if (ret)
@@ -2972,6 +2977,29 @@ int sgx_flush(struct sgx_context *ctx)
 	}
 	if (ret)
 		return ret;
+	/* One frame's worth of what actually reaches the kernel, to diff a
+	 * case that renders against one that does not. */
+	/* One settled frame's worth of what actually reaches the kernel, to
+	 * diff a case that renders against one that does not. */
+	if (getenv("SGX_DUMP_CMD") && ctx->dumped_cmd++ == 3) {
+		unsigned k;
+
+		for (k = 0; k + 1 < nta; k += 2)
+			fprintf(stderr, "sgx: ta   %04x %08x\n",
+				cmd[XPSB_TA_TA_OFF / 4 + k],
+				cmd[XPSB_TA_TA_OFF / 4 + k + 1]);
+		for (k = 0; k + 1 < nta_ras; k += 2)
+			fprintf(stderr, "sgx: tras %04x %08x\n",
+				cmd[XPSB_TA_CMD_OFF / 4 + k],
+				cmd[XPSB_TA_CMD_OFF / 4 + k + 1]);
+		for (k = 0; k < SGX_CTX_BO_COUNT; k++)
+			fprintf(stderr, "sgx: bo %u bound %d va %08x size %llu\n",
+				k, ctx->bound[k], (unsigned)ctx->bo[k].gpu_va,
+				(unsigned long long)ctx->bo[k].size);
+		for (k = 0; k < 16; k++)
+			fprintf(stderr, "sgx: cookie[%u] %u\n", k,
+				ctx->cookie[k]);
+	}
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
 		if (ctx->bound[i])
 			bos[nh++] = &ctx->bo[i];

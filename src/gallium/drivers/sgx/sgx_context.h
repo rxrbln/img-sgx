@@ -237,6 +237,7 @@ struct sgx_context {
 	int vs_fixed;		/* run the built-in transform, not the caller's */
 	unsigned vtx_uploaded;	/* vertices written for the last draw */
 	int target_is_scanout;	/* the display owns it; do not allocate */
+	unsigned dumped_cmd;	/* SGX_DUMP_CMD frame counter */
 	struct sgx_bo *target_bo;	/* the caller's, if it owns the target */
 	uint64_t target_prev_va;	/* where it was before it became one   */
 	/* The caller's textures, one per unit the frame relocates: each is
