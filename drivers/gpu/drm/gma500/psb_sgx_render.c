@@ -135,6 +135,11 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 static bool sgx_regdump;
 module_param_named(sgx_regdump, sgx_regdump, bool, 0644);
 
+/* Only dump for a submit of this width, so the frame under test is caught
+ * rather than whichever one the server happened to fire next. */
+static unsigned int sgx_regdump_w;
+module_param_named(sgx_regdump_w, sgx_regdump_w, uint, 0644);
+
 static bool sgx_bif_flush = true;
 module_param_named(sgx_bif_flush, sgx_bif_flush, bool, 0644);
 
@@ -1531,19 +1536,6 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		}
 	}
 
-	if (sgx_regdump) {
-		static const struct { u32 first, last; } blk[] = {
-			{ 0x0000, 0x00fc }, { 0x0150, 0x03fc },
-			{ 0x0400, 0x0bfc }, { 0x0c00, 0x0ffc },
-		};
-		unsigned int b, o;
-
-		for (b = 0; b < ARRAY_SIZE(blk); b++)
-			for (o = blk[b].first; o <= blk[b].last; o += 4)
-				drm_info(dev, "reg %04x %08x\n", o,
-					 readl(sgx->regs + o));
-		sgx_regdump = false;
-	}
 	sgx->dpm_dirty = true;
 	sgx->frames++;
 
@@ -1802,6 +1794,33 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			goto unlock;
 		ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
 				     SGX_FIRE_TIMEOUT_US);
+		if (sgx_regdump &&
+		    (!sgx_regdump_w || args->width == sgx_regdump_w) &&
+		    sc->cpu) {
+			const u32 *p = (const u32 *)((char *)sc->cpu +
+						     ((size_t)sc->clear_start << 12));
+			size_t k, dw = (size_t)sc->clear_pages << 10;
+
+			for (k = 0; k < dw; k++)
+				if (p[k])
+					drm_info(dev, "rgn %u %08x\n",
+						 (unsigned)k, p[k]);
+		}
+		if (sgx_regdump &&
+		    (!sgx_regdump_w || args->width == sgx_regdump_w)) {
+			static const struct { u32 first, last; } blk[] = {
+				{ 0x0000, 0x00fc }, { 0x0150, 0x03fc },
+				{ 0x0400, 0x0bfc }, { 0x0c00, 0x0ffc },
+			};
+			unsigned int b, o;
+
+			for (b = 0; b < ARRAY_SIZE(blk); b++)
+				for (o = blk[b].first; o <= blk[b].last; o += 4)
+					drm_info(dev, "pre %04x %08x\n", o,
+						 readl(sgx->regs + o));
+			sgx_regdump = false;
+		}
+
 		if (ret) {
 			u32 ev = readl(sgx->regs + SGX_K_EVENT_STATUS);
 			u32 s1 = sgx_progress_sig(sgx), s2, s3;

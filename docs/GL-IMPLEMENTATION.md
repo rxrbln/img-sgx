@@ -2146,6 +2146,27 @@ shader computed, which points at varying delivery rather than at the tiler.
 The same shader at 1279x720 renders, and the frame config is identical either
 way: `ntex 1 nissue 0 pri_pds 12 nset 1 hwtcl 0` in both.
 
+### Everything comparable is identical
+
+For the same 800x600 gouraud frame, rendering off-screen and black on-screen:
+
+- the submitted frame is byte-identical (`SGX_DUMP_CMD=1`) - TA stream,
+  TA-raster stream, every buffer address and size, and the scene cookie;
+- the iterator configuration is identical: `ntex 1 nissue 0 pri_pds 12 nset 1`;
+- **after** the raster fire every macro-tile, extent and base register holds the
+  client's own correct values in both cases - `0208 0701c01c`, `0210 00025031`,
+  `0214 00000230` (560), `021c`/`0408 40804000`, `0248 0025731f`,
+  `0410 00320026` (50x38 tiles). Before the fire they hold whatever the server's
+  frame left, but the fire overwrites them, so that is not the defect;
+- the scene's region array holds the same 60 records at the same indices, and
+  the parameter pages they point at do not overlap the server's at all
+  (client 0x81044de0-0x81044ecb against X 0x810603b0-0x81060bc7);
+- the kick preamble matches the vendor's decode - `TA_FLUSH`, `TA_FLUSH2`,
+  `USE_CTRL | 0x10000000`, with the BIF flush on the tiler kick only.
+
+What is left to compare is the *contents* of those parameter pages, which is
+where the primitive data and its varyings live.
+
 ### Excluded by measurement
 
 A full register-file diff (0x0000-0x0ffc, skipping the event-status window)
