@@ -58,6 +58,8 @@ struct sgx_vbuf {
 	unsigned gather_cap;
 	float *clip;			/* scissor-clipped triangles */
 	unsigned clip_cap;		/* in vertices */
+	unsigned clip_stride;		/* bytes per vertex it was sized for */
+	size_t verts_used;
 	const struct xpsb_attribs *attribs;	/* the sets the program reads */
 	int found[5];			/* the varying feeding each set  */
 	int nfound;
@@ -168,10 +170,16 @@ static bool sgx_vbuf_allocate_vertices(struct vbuf_render *r,
 
 	if (want > v->verts_size) {
 		FREE(v->verts);
-		v->verts = MALLOC(want);
+		/* A guard past the end while SGX_VBUF_CANARY is set, so an
+		 * overrun of this buffer is caught here rather than as the
+		 * caller's heap failing an allocation much later. */
+		v->verts = MALLOC(want + 64u);
 		v->verts_size = v->verts ? want : 0;
 	}
+	if (v->verts && getenv("SGX_VBUF_CANARY"))
+		memset((char *)v->verts + want, 0xa5, 64u);
 	v->vertex_size = vertex_size;
+	v->verts_used = want;
 	return v->verts != NULL;
 }
 
@@ -183,6 +191,25 @@ static void *sgx_vbuf_map_vertices(struct vbuf_render *r)
 static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 				    uint16_t max)
 {
+	{
+		struct sgx_vbuf *cv = (struct sgx_vbuf *)r;
+
+		if (cv->verts && getenv("SGX_VBUF_CANARY")) {
+			const unsigned char *g =
+				(const unsigned char *)cv->verts + cv->verts_used;
+			unsigned i;
+
+			for (i = 0; i < 64u; i++)
+				if (g[i] != 0xa5) {
+					fprintf(stderr, "sgx: VERTEX BUFFER "
+						"OVERRUN at +%u (size %zu, "
+						"stride %u)\n", i,
+						cv->verts_used,
+						cv->vertex_size);
+					break;
+				}
+		}
+	}
 	(void)r; (void)min; (void)max;
 }
 
@@ -323,16 +350,26 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 		sgx_vbuf_emit_raw(v, data, count);
 		return;
 	}
-	if (count / 3u > v->clip_cap / 15u) {
+	/* The stride as well as the count: a record is as wide as the bound
+	 * program needs - eleven floats, or twelve with an iterated varying,
+	 * or more - so a buffer big enough in vertices can still be too small
+	 * in bytes. Growing on the count alone let a wider record write past
+	 * the end of it, which corrupted the caller's heap and aborted the
+	 * process a few scenes into glmark2. */
+	if (count / 3u > v->clip_cap / 15u || v->vertex_size > v->clip_stride) {
 		unsigned want = (count / 3u + 1u) * 15u;
-		float *p = realloc(v->clip, (size_t)want * v->vertex_size);
+		float *p;
 
+		if (want < v->clip_cap)
+			want = v->clip_cap;
+		p = realloc(v->clip, (size_t)want * v->vertex_size);
 		if (!p) {
 			sgx_vbuf_emit_raw(v, data, count);
 			return;
 		}
 		v->clip = p;
 		v->clip_cap = want;
+		v->clip_stride = v->vertex_size;
 	}
 	n = sgx_vbuf_scissor_tris(v, data, count, v->clip);
 	sgx_dbg("scissor: %u vertices in, %u out\n", count, n);
@@ -343,7 +380,11 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			      unsigned count)
 {
-	struct sgx_vertex_element ve[6];
+	/* Sized by what the context accepts, not by what the record used to
+	 * need: position, four colour components and one coordinate set was
+	 * exactly six, and a second iterated set made it seven - which this
+	 * wrote past the end of, corrupting the stack. */
+	struct sgx_vertex_element ve[SGX_MAX_VERTEX_ELEMENTS];
 	struct sgx_vertex_buffer vb;
 	unsigned n = 0;
 
