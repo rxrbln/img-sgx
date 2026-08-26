@@ -2123,30 +2123,57 @@ Three structural differences remain, none yet implemented:
    INIT `ta_mem_load` whenever `force_ta_mem_load` is set - the handshake is
    not once-per-boot by design there.
 
+### What is actually missing: the shaded colour, not the frame
+
+Forcing the clear colour (`SGX_FORCE_CLEAR=0xff0000`) shows the frame does
+reach the buffer. A "black" 800x600 gouraud client comes out 81% red, and the
+red dips exactly where the sphere is - the ISP background object paints the
+complement of the geometry, so the primitives were binned, depth-resolved and
+masked the background. What never arrives is their shaded colour; those pixels
+keep whatever the buffer held.
+
+It is shader-dependent as well as size-dependent. At 800x600 from a clean boot,
+in the same locked state:
+
+| scene | result |
+|---|---|
+| `shading:shading=gouraud` | geometry masks the background, no colour |
+| `shading:shading=blinn-phong-inf` | renders |
+| `build` | renders |
+
+Gouraud is the case whose fragment shader only reads a varying the vertex
+shader computed, which points at varying delivery rather than at the tiler.
+The same shader at 1279x720 renders, and the frame config is identical either
+way: `ntex 1 nissue 0 pri_pds 12 nset 1 hwtcl 0` in both.
+
 ### Excluded by measurement
 
 A full register-file diff (0x0000-0x0ffc, skipping the event-status window)
 between the locked and unlocked states on one boot shows **no configuration
 register differs** - only live counters and the DPM allocation pointers, which
-move every frame. Whatever the full-grid scene establishes is not in the
-register file.
+move every frame.
 
 Also excluded, each implemented and reverted: padding the kernel scene cookie
 to the screen grid; pinning `TA_REGION_BASE` device wide; a one-time
 full-screen warm-up frame (it submits, and a clear-only frame does not unlock);
 the hardware scene context (forcing every file onto context 0 changes nothing);
 depth (`SGX_NO_DEPTH=1` on a full-grid client still unlocks); page flipping
-(`Option "PageFlip" "false"`, and 1279x720 - composited, not flipped - renders
-and unlocks); a drain window after end-of-render (2 ms changes nothing); the
-DPM budget and the once-per-boot DPM load, which takes only a page count;
-imported-buffer size claims; and the target stride, which is 800 in both the
-rendering and the black case.
+(`Option "PageFlip" "false"`, and 1279x720 - composited, not flipped - renders);
+a drain window after end-of-render (2 ms changes nothing); the DPM budget and
+the once-per-boot DPM load, which takes only a page count; and the target
+stride, which is 800 in both the rendering and the black case.
+
+Implementing the vendor's scene model - a pool of scenes cycled per file, the
+two hardware contexts assigned LRU per scene, and a scene reallocated when its
+size changes - does **not** fix it either, though it is what psb_scene.c and
+psb_schedule.c do and it handles concurrent clients cleanly (two at once, zero
+stalls and zero faults).
 
 The client's own frame is not the cause: under `SGX_DUMP_CMD=1` the TA stream,
 the TA-raster stream, every buffer address and size and the whole scene cookie
 are byte-identical between an 800x600 client that renders off-screen and one
 that is black on-screen. `sgx_dpm_watch=1` shows the black client's tiler does
-bin (60 live dwords), so the failure is at raster time.
+bin (60 live dwords).
 
 `sgx_mmu_arm()` invalidates on every switch, page directories and page tables
 are per-file, and bindings are per-file, so one client cannot disturb another's
@@ -2154,12 +2181,14 @@ mappings. Adding the BIF data-cache flush that `psb_mmu_flush()` does alongside
 `INVALDC` is kept as a faithfulness fix but changes nothing here.
 
 Instrument notes: `/dev/fb0` is not X's live scanout - a steelblue root reads
-back black through it; use the X GetImage probe (`/root/wbuck x y w h`), which
-confirmed the window is genuinely black on screen. And coverage counts from
-glmark2 move with frame timing: pure CPU load with no second GPU client raises
-an 800x600 run from 9550 to 16846, so a coverage change is not evidence of
-cross-client interference.
+back black through it; use the X GetImage probe (`/root/wbuck x y w h`). And
+coverage counts from glmark2 move with frame timing: pure CPU load with no
+second GPU client raises an 800x600 run from 9550 to 16846, so a coverage
+change is not evidence of cross-client interference.
 
-Diagnostics for continuing this: `sgx_regdump=1` dumps the register file once,
-`sgx_pte_watch=1` prints each file's page directory and the target's PTE, and
-`SGX_DUMP_CMD=1` dumps one settled frame.
+Diagnostics for continuing this: `SGX_FORCE_CLEAR=0xrrggbb` overrides the clear
+colour, which is what separated "the frame never lands" from "only the shaded
+colour is missing" and should be the first thing reached for; `sgx_regdump=1`
+dumps the register file once; `sgx_pte_watch=1` prints each file's page
+directory and the target's PTE; and `SGX_DUMP_CMD=1` dumps one settled frame
+with its iterator configuration.

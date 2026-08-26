@@ -20,6 +20,16 @@
 #include "sgx_scene.h"
 #include "sgx_use.h"
 
+#define SGX_NUM_HW_SCENES	2
+
+struct sgx_scene;
+
+struct sgx_hw_scene {
+	struct list_head head;
+	unsigned int context_number;
+	struct sgx_scene *last_scene;
+};
+
 struct sgx_device {
 	struct drm_device *ddev;	/* gma500's, not ours */
 	void __iomem *regs;	/* the mapping gma500 published; not ours */
@@ -71,7 +81,13 @@ struct sgx_device {
 	/* Hardware scene contexts are a pair. The first file to submit takes
 	 * one and every later file takes the other, so a client does not
 	 * inherit the state X left behind. */
-	bool hw_ctx0_taken;
+	/* The two hardware scene contexts, kept on a least-recently-used list
+	 * the way psb_schedule.c does: a scene keeps the context it last fired
+	 * on if nothing took it in the meantime, and a scene that needs one
+	 * takes the least recently returned. Pinning a context per file put
+	 * the server on one and every client on the other. */
+	struct sgx_hw_scene hs[SGX_NUM_HW_SCENES];
+	struct list_head hw_scenes;
 	u32 dpm_pages;
 	u32 dpm_cookie[16];
 

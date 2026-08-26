@@ -1211,6 +1211,12 @@ int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
 	 * three fields of the instruction and xpsb_gen_usse() writes all of
 	 * them, where it used to write only the low twenty-one. */
 	packed &= 0x00ffffffu;
+	{
+		const char *f = getenv("SGX_FORCE_CLEAR");
+
+		if (f)
+			packed = (uint32_t)strtoul(f, NULL, 0) & 0x00ffffffu;
+	}
 	if (ctx->clear_color == packed)
 		return 0;
 	ctx->clear_color = packed;
@@ -2787,6 +2793,18 @@ int sgx_flush(struct sgx_context *ctx)
 			} else {
 				cfg.nissue = 0;
 			}
+		}
+		if (getenv("SGX_DUMP_CMD")) {
+			unsigned k;
+
+			fprintf(stderr,
+				"sgx: ntex %u nissue %u pri_pds %u nset %u hwtcl %d fs_use_off %u\n",
+				cfg.ntex, cfg.nissue, ctx->pri_pds_dwords,
+				ctx->fs ? ctx->fs->attribs.nset : 0,
+				ctx->hwtcl, ctx->fs_use_off);
+			for (k = 0; k < cfg.nissue; k++)
+				fprintf(stderr, "sgx: issue[%u] %u\n",
+					k, cfg.tex_issue[k]);
 		}
 		/* Where the fragment program is, so the relocation names it by
 		 * the right base register and offset rather than by the

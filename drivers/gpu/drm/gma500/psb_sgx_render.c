@@ -66,6 +66,10 @@
  * first binding at 0x20010000. */
 #define SGX_PDS_EXEC_VA		0x20000000u
 #define SGX_SCENE_VA		0x40800000ull
+/* Scenes in a file's pool sit a slot apart. A slot has to hold the largest
+ * scene the cookie can describe, which is a megabyte at 4096x4096. */
+#define SGX_SCENE_SLOT_SPAN	0x00400000ull
+#define SGX_SCENES_PER_FILE	2
 #define SGX_DPM_PT_VA		0x41000000ull
 /* The out-of-memory resume programs a page table of its own, separate from
  * both the scene and the DPM's. sgxtri puts it at the same address
@@ -215,32 +219,36 @@ static const struct {
  * This was device-wide until it was noticed; nothing in the host tests could
  * see it, because they open one file.
  */
+/* One scene of a file's pool. The cookie persists across frames because the
+ * fire path writes back into dwords 13 to 15 - the allocation context and
+ * whether headroom came back - and rebuilding it every submit threw that away,
+ * so the DPM treated each frame as a fresh scene and never reused a page.
+ *
+ * The scene and the DPM's page table are the driver's, not the caller's: the
+ * cookie is built here from the render target size, so the memory it describes
+ * belongs here too, and userspace naming them would let it name two objects
+ * the kernel has to trust. */
+struct sgx_scene {
+	u32 cookie[SGX_C_COOKIE_DWORDS];
+	u32 w, h;
+	u32 need, clear_start, clear_pages;
+	void *cpu;		/* mapped, so the region array can be cleared */
+	struct drm_gem_object *obj;
+	u64 va, size;
+	struct sgx_hw_scene *hw;	/* the context it last fired on */
+	bool cleared;			/* its region array is already zero */
+};
+
 struct sgx_file {
 	struct mutex vm_lock;
 	struct rb_root vm[ARRAY_SIZE(sgx_windows)];
 	struct sgx_mmu mmu;
 
-	/* The scene cookie persists across frames. The fire path writes back
-	 * into dwords 13 to 15 - the allocation context and whether headroom
-	 * came back - and rebuilding it every submit threw that away, so the
-	 * DPM treated each frame as a fresh scene and never reused a page.
-	 * sgxtri keeps one per frame object for the same reason. */
-	u32 scene_cookie[SGX_C_COOKIE_DWORDS];
-	u32 scene_w, scene_h;
-	/* Which of the two hardware scene contexts this file fires on, and
-	 * whether it has been chosen yet. */
-	unsigned int hw_ctx;
-	bool hw_ctx_set;
-	u32 scene_need, clear_start, clear_pages;
-	void *scene_cpu;	/* the scene, mapped, so it can be cleared */
-
-	/* The scene and the DPM's page table are the driver's, not the
-	 * caller's. The cookie that describes the scene is built here from the
-	 * render target size, so the memory it describes belongs here too -
-	 * and userspace naming them would let it name two objects the kernel
-	 * has to trust. */
-	struct drm_gem_object *scene_obj;
-	u64 scene_va, scene_size;
+	/* A pool of scenes cycled a frame at a time, as psb_scene.c does:
+	 * consecutive frames land in different scene buffers, so one is not
+	 * being rebuilt while the hardware still has the other. */
+	struct sgx_scene scenes[SGX_SCENES_PER_FILE];
+	unsigned int cur_scene;
 	/* The private table the out-of-memory resume swaps the DPM onto, and
 	 * its mapping. Both were left unset, so the resume programmed a page
 	 * table at address zero - which is the fault the recovery used to end
@@ -811,15 +819,15 @@ static void sgx_drop_object(struct sgx_file *sf, struct drm_gem_object **obj,
 /* The scene's mapping is held for as long as the object is, so it has to go
  * back before the object does or the shmem helper warns and the pages stay
  * pinned. */
-static void sgx_scene_unmap(struct sgx_file *sf)
+static void sgx_scene_unmap(struct sgx_scene *sc)
 {
 	struct iosys_map map;
 
-	if (!sf->scene_cpu || !sf->scene_obj)
+	if (!sc->cpu || !sc->obj)
 		return;
-	iosys_map_set_vaddr(&map, sf->scene_cpu);
-	drm_gem_shmem_vunmap_locked(to_drm_gem_shmem_obj(sf->scene_obj), &map);
-	sf->scene_cpu = NULL;
+	iosys_map_set_vaddr(&map, sc->cpu);
+	drm_gem_shmem_vunmap_locked(to_drm_gem_shmem_obj(sc->obj), &map);
+	sc->cpu = NULL;
 }
 
 /* Create the device's parameter heap and DPM page table if they do not exist,
@@ -888,22 +896,32 @@ static void sgx_oom_pt_unmap(struct sgx_file *sf)
 	sf->oom_pt_cpu = NULL;
 }
 
+/* psb_validate_scene_pool() drops a scene whose size changed and allocates a
+ * new one rather than keeping the buffer and re-describing it, so the macro
+ * tile array a smaller cookie now points into is never the larger scene's
+ * leftovers. */
 static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
-			    u32 scene_size)
+			    struct sgx_scene *sc, u32 scene_size)
 {
+	u64 va = SGX_SCENE_VA +
+		 (u64)(sc - sf->scenes) * SGX_SCENE_SLOT_SPAN;
 	int ret = 0;
 
-	if (!sf->scene_obj || sf->scene_size < scene_size) {
-		sgx_scene_unmap(sf);
-		sgx_drop_object(sf, &sf->scene_obj, sf->scene_va,
-				sf->scene_size);
-		ret = sgx_own_object(dev, sf, SGX_SCENE_VA,
-				     PAGE_ALIGN(scene_size), &sf->scene_obj,
-				     &sf->scene_va);
+	if (scene_size > SGX_SCENE_SLOT_SPAN) {
+		drm_err(dev, "a %u byte scene does not fit a slot\n",
+			scene_size);
+		return -ENOSPC;
+	}
+	if (!sc->obj || sc->size != PAGE_ALIGN(scene_size)) {
+		sgx_scene_unmap(sc);
+		sgx_drop_object(sf, &sc->obj, sc->va, sc->size);
+		ret = sgx_own_object(dev, sf, va, PAGE_ALIGN(scene_size),
+				     &sc->obj, &sc->va);
 		if (ret)
 			return ret;
-		sf->scene_size = PAGE_ALIGN(scene_size);
-		sf->scene_cpu = NULL;
+		sc->size = PAGE_ALIGN(scene_size);
+		sc->cpu = NULL;
+		sc->cleared = false;
 	}
 
 	return ret;
@@ -985,9 +1003,17 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 			kfree(b);
 		}
 	}
-	sgx_scene_unmap(sf);
+	for (i = 0; i < SGX_SCENES_PER_FILE; i++) {
+		struct sgx_scene *sc = &sf->scenes[i];
+
+		/* A hardware context still naming this scene would match a
+		 * later scene that reused the address. */
+		if (sc->hw && sc->hw->last_scene == sc)
+			sc->hw->last_scene = NULL;
+		sgx_scene_unmap(sc);
+		sgx_drop_object(sf, &sc->obj, sc->va, sc->size);
+	}
 	sgx_oom_pt_unmap(sf);
-	sgx_drop_object(sf, &sf->scene_obj, sf->scene_va, sf->scene_size);
 	sgx_drop_object(sf, &sf->oom_pt_obj, sf->oom_pt_va, PAGE_SIZE);
 	sgx_mmu_fini(&sf->mmu);
 	mutex_destroy(&sf->vm_lock);
@@ -1173,11 +1199,12 @@ MODULE_PARM_DESC(sgx_fire_timeout_ms,
  * because leaving it out is a divergence, not because it is known to matter.
  */
 static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
-			 struct sgx_file *sf, const u32 *ras, u32 ras_dwords,
+			 struct sgx_file *sf, struct sgx_scene *sc,
+			 const u32 *ras, u32 ras_dwords,
 			 const u32 *oom, u32 oom_dwords, u32 heap_va,
 			 u32 *fire_flags, unsigned int n)
 {
-	u32 *cookie = sf->scene_cookie;
+	u32 *cookie = sc->cookie;
 	u32 bca = 0, rca = 0, oflags = 0;
 	unsigned int pass;
 	int ret;
@@ -1206,7 +1233,8 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 	}
 
 	for (pass = 0; pass < 2; pass++) {
-		ret = sgx_fire_raster(&sgx->scene, sf->hw_ctx, ras, ras_dwords,
+		ret = sgx_fire_raster(&sgx->scene, sc->hw->context_number,
+				      ras, ras_dwords,
 				      cookie, heap_va, oom, oom_dwords,
 				      *fire_flags, &rca);
 		if (ret)
@@ -1242,7 +1270,8 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 	/* The resume, reached because fire_flags still carries XHW_OOM. There
 	 * is no TA kick on this path - the tiler is let go by the closing
 	 * DPM_MODE write inside sgx_oom_partial(). */
-	ret = sgx_scene_switch_fire(&sgx->scene, *fire_flags, sf->hw_ctx,
+	ret = sgx_scene_switch_fire(&sgx->scene, *fire_flags,
+				    sc->hw->context_number,
 				    cookie,
 				    heap_va, SGX_S_SCENE_ENGINE_TA,
 				    SGX_S_SCENE_FLAG_SETUP |
@@ -1297,6 +1326,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	struct sgx_device *sgx = psb_sgx_of(dev);
 	struct sgx_file *sf = file->driver_priv;
 	struct sgx_cookie_caps caps = { 0, 0 };	/* SGX535 rev 1.2.1 */
+	struct sgx_scene *sc;
 	u32 *cookie;
 	u32 scene_size;
 	u32 *ta = NULL, *ras = NULL, *oom = NULL;
@@ -1357,29 +1387,16 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * Built once per geometry and kept: the fire writes scene state back
 	 * into it, and handing it a fresh one every frame is what made the DPM
 	 * allocate new parameter pages for each and never reuse any. */
-	/* One hardware scene context per file, chosen on its first submission.
-	 * There are two - sgx_scene_switch_fire() builds its base as
-	 * (alloc_mode & ~1) | ctx_bit - and every fire used nought, so every
-	 * client inherited whatever the first submitter left in it. Under X
-	 * that first submitter is always glamor at the screen size, and a
-	 * client with a smaller target then rendered nothing at all.
-	 *
-	 * X takes nought because it submits first; clients take one. */
-	if (!sf->hw_ctx_set) {
-		sf->hw_ctx = sgx->hw_ctx0_taken ? 1u : 0u;
-		sgx->hw_ctx0_taken = true;
-		sf->hw_ctx_set = true;
-	}
-
-	cookie = sf->scene_cookie;
-	if (sf->scene_w != args->width || sf->scene_h != args->height) {
+	sc = &sf->scenes[sf->cur_scene];
+	cookie = sc->cookie;
+	if (sc->w != args->width || sc->h != args->height) {
 		sgx_scene_info(&caps, args->width, args->height, cookie,
-			       &sf->scene_need, &sf->clear_start,
-			       &sf->clear_pages);
-		sf->scene_w = args->width;
-		sf->scene_h = args->height;
+			       &sc->need, &sc->clear_start, &sc->clear_pages);
+		sc->w = args->width;
+		sc->h = args->height;
+		sc->cleared = false;
 	}
-	scene_size = sf->scene_need;
+	scene_size = sc->need;
 
 	ta = memdup_user(u64_to_user_ptr(args->ta_stream),
 			 args->ta_stream_count * sizeof(u32));
@@ -1423,10 +1440,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	/* The fire path's offset is the *scene*, not the parameter heap:
 	 * cookie[7] through cookie[11] are offsets into the scene, and on this
 	 * hardware the two live in different windows. */
-	ret = sgx_scene_ensure(dev, sf, scene_size);
+	ret = sgx_scene_ensure(dev, sf, sc, scene_size);
 	if (ret)
 		goto out;
-	heap_va = sf->scene_va;
+	heap_va = sc->va;
 	mutex_lock(&sgx->fire_lock);
 	/* Checked inside the lock, not before it: the mapping can go away
 	 * between the test and the first register write otherwise. */
@@ -1440,6 +1457,20 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		ret = -EIO;
 		goto out;
 	}
+	/* psb_schedule.c:150-188: a scene keeps the hardware context it last
+	 * fired on if nothing has taken it since, otherwise it takes the least
+	 * recently returned one. The context goes back on the tail when the
+	 * frame is done, so two busy clients alternate rather than one of them
+	 * owning a context for the life of the file. */
+	if (sc->hw && sc->hw->last_scene == sc) {
+		list_del_init(&sc->hw->head);
+	} else {
+		sc->hw = list_first_entry(&sgx->hw_scenes, struct sgx_hw_scene,
+					  head);
+		list_del_init(&sc->hw->head);
+		sc->hw->last_scene = sc;
+	}
+
 	/* Set before anything is programmed, not after it has worked: a submit
 	 * that fails is exactly the one that leaves the core needing a restart,
 	 * and marking it only on success meant the next client inherited the
@@ -1448,26 +1479,26 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * sgxtri does it in frame_scene_clear() and nothing here did: the
 	 * records from the frame before were still in place, and the DPM
 	 * tracks its pages through them, so it never took any back. */
-	if (sf->scene_obj && sf->clear_pages) {
-		if (!sf->scene_cpu) {
+	if (sc->obj && sc->clear_pages && !sc->cleared) {
+		if (!sc->cpu) {
 			struct iosys_map map;
 
 			ret = drm_gem_shmem_vmap_locked(
-				to_drm_gem_shmem_obj(sf->scene_obj), &map);
+				to_drm_gem_shmem_obj(sc->obj), &map);
 			if (ret) {
 				drm_err(dev, "cannot map the scene: %d\n", ret);
 				goto unlock;
 			}
-			sf->scene_cpu = map.vaddr;
+			sc->cpu = map.vaddr;
 		}
 		{
-			size_t at = (size_t)sf->clear_start << 12;
-			size_t n = (size_t)sf->clear_pages << 12;
+			size_t at = (size_t)sc->clear_start << 12;
+			size_t n = (size_t)sc->clear_pages << 12;
 
-			if (at + n > sf->scene_size) {
+			if (at + n > sc->size) {
 				drm_err(dev,
 					"scene clear %zu+%zu past a %llu byte scene\n",
-					at, n, sf->scene_size);
+					at, n, sc->size);
 				ret = -EINVAL;
 				goto unlock;
 			}
@@ -1479,7 +1510,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			 * whatever runs out is kept. */
 			if (sgx_dpm_watch) {
 				const u32 *p = (const u32 *)
-					((char *)sf->scene_cpu + at);
+					((char *)sc->cpu + at);
 				size_t i, nz = 0, dw = n / 4;
 				u32 last = 0;
 
@@ -1492,11 +1523,11 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 					 "scene: %zu of %zu dwords live, highest at %u\n",
 					 nz, dw, last);
 			}
-			memset((char *)sf->scene_cpu + at, 0, n);
+			memset((char *)sc->cpu + at, 0, n);
 			/* The scene is ordinary cached memory and the GPU
 			 * reads it without snooping, so the zeroes have to be
 			 * out of the CPU's cache before the tiler looks. */
-			drm_clflush_virt_range((char *)sf->scene_cpu + at, n);
+			drm_clflush_virt_range((char *)sc->cpu + at, n);
 		}
 	}
 
@@ -1543,7 +1574,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 
 		drm_info(dev,
 			 "file %p ctx %u pd 0x%08lx target va 0x%08llx -> pte 0x%08x\n",
-			 sf, sf->hw_ctx, sf->mmu.pd_phys, tva,
+			 sf, sc->hw->context_number, sf->mmu.pd_phys, tva,
 			 pt ? pt[sgx_mmu_pte_of(tva)] : 0xdeadbeefu);
 	}
 	/* and this file's USE base registers, for the same reason */
@@ -1666,7 +1697,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * up as a frame that simply never finishes. */
 	wmb();
 	sgx_fault_clear(sgx);
-	ret = sgx_fire_ta(&sgx->scene, sf->hw_ctx, ta, args->ta_stream_count,
+	ret = sgx_fire_ta(&sgx->scene, sc->hw->context_number, ta,
+			  args->ta_stream_count,
 			  cookie,
 			  (u32)heap_va, oom, args->oom_stream_count,
 			  fire_flags, &rca);
@@ -1697,7 +1729,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			ret = -ENOSPC;
 			break;
 		}
-		ret = sgx_oom_cycle(dev, sgx, sf, ras,
+		ret = sgx_oom_cycle(dev, sgx, sf, sc, ras,
 				    args->raster_stream_count, oom,
 				    args->oom_stream_count, (u32)heap_va,
 				    &fire_flags, noom);
@@ -1761,7 +1793,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 
 	if (args->raster_stream_count) {
 		wmb();
-		ret = sgx_fire_raster(&sgx->scene, sf->hw_ctx, ras,
+		ret = sgx_fire_raster(&sgx->scene, sc->hw->context_number, ras,
 				      args->raster_stream_count, cookie,
 				      (u32)heap_va, oom,
 				      args->oom_stream_count, fire_flags,
@@ -1832,6 +1864,14 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	sgx->stalls = 0;
 
 unlock:
+	/* Back on the tail, least recently used, and the pool moves on so the
+	 * next frame does not rebuild the scene this one just rendered from -
+	 * psb_scene.c:281 advances cur_scene on the final pass the same way.
+	 * The scene keeps its region array only if the frame got that far. */
+	if (sc->hw)
+		list_add_tail(&sc->hw->head, &sgx->hw_scenes);
+	sc->cleared = false;
+	sf->cur_scene = (sf->cur_scene + 1) % SGX_SCENES_PER_FILE;
 	mutex_unlock(&sgx->fire_lock);
 	if (ret)
 		goto out;
@@ -2132,6 +2172,7 @@ static void sgx_cold_init(struct sgx_device *sgx)
 static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 			      const char *what)
 {
+	unsigned int i;
 	struct sgx_kick_env e;
 
 	if (!sgx_recover)
@@ -2160,8 +2201,11 @@ static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 		/* The recovery's own state, which the register reset does not
 		 * reach: left set, the next frame's raster fire takes the
 		 * partial-render branch instead of the plain one. */
-		sf->scene_cookie[13] = 0;
-		sf->scene_cookie[14] = 0;
+		for (i = 0; i < SGX_SCENES_PER_FILE; i++) {
+			sf->scenes[i].cookie[13] = 0;
+			sf->scenes[i].cookie[14] = 0;
+			sf->scenes[i].cleared = false;
+		}
 	}
 	sgx->dpm_dirty = false;
 }
@@ -2211,6 +2255,18 @@ int psb_sgx_init(struct drm_device *dev)
 	spin_lock_init(&sgx->fence_lock);
 	sgx->fence_ctx = dma_fence_context_alloc(1);
 	sgx->regs = regs;
+
+	/* The hardware scene contexts, all free, as psb_scheduler_init() does. */
+	INIT_LIST_HEAD(&sgx->hw_scenes);
+	{
+		unsigned int i;
+
+		for (i = 0; i < SGX_NUM_HW_SCENES; i++) {
+			sgx->hs[i].context_number = i;
+			sgx->hs[i].last_scene = NULL;
+			list_add_tail(&sgx->hs[i].head, &sgx->hw_scenes);
+		}
+	}
 
 	/* Bring the core up before anything can submit to it. Nothing did this
 	 * until now, and a tiler kicked on an uninitialised core simply never
