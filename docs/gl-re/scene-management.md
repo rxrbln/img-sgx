@@ -1226,6 +1226,35 @@ carry two extra `1.0f` words at `+5` and `+8` that record 0 does not, written
 as `b[0x019]`/`b[0x01c]` and `b[0x405]`/`b[0x408]` in
 `xpsb_gen_rastgeom_from()`; those are the next thing to decode.
 
+**The record holds exactly three vertices, and its header's bits 25-27 are
+not counts.** Two experiments, both built and both measured on hardware, both
+negative:
+
+* Grown to a four-vertex quad - coordinate block six dwords to eight,
+  positions to `+13`, record 1 moved to `0x018` for the sixteen-byte
+  alignment, the two header relocations, the load-back `pre_add` and the
+  out-of-memory record address all following - the load-back stops
+  interpolating and ordinary drawing breaks with it: a red half of 32768
+  pixels comes back as 58139 with every corner red. `paramblock.md` derives
+  the positions' offset as `3 + 3*ntex*2 + 2 = 11` and asserts it of all three
+  records, but record 0 has **zero** textures (`h1` low field 0) and still has
+  `vtx - at == 11`. So `+11` is fixed, not computed, the six dwords at
+  `+3..+8` are a fixed three-vertex slot, and a fourth `(u,v)` pair has
+  nowhere to go.
+* `emit-layer.md` gives the header as `(vert_count-1) << 25 |
+  (tri_count-1) << 27`, and `0x0c000000` decodes exactly to three vertices and
+  two triangles - which would explain the complement as a second triangle
+  built from a vertex nobody supplied. Declaring four vertices
+  (`0x0e000000`) changes nothing; declaring one triangle (`0x04000000`)
+  changes nothing either, on the default three-vertex record. Both were
+  applied in the generator **and** in the three relocations that rewrite the
+  same word, which is what actually reaches the hardware. So that field
+  mapping does not describe this record.
+
+What remains is whether raster register `0x4c4` points at this inline record
+form at all, or at the uploaded four-vertex-plus-index structure in
+`work/vertex-pds/README.md:149`.
+
 **What is settled.** It is not a cache: the vendor's render kick pulses no BIF
 flush at all, `BIF_TA_FLUSH` is already pulsed on every TA kick as the vendor
 does, and forcing extra target rebinds changes nothing. It is not the clear

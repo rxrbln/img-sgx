@@ -151,7 +151,7 @@ const struct xpsb_reloc xpsb_ta_relocs[XPSB_NUM_TA_RELOCS] = {
 	{ XPSB_RELOC_OP_USE_OFFSET , 0x000048,  2, 0x000000f0, 0xf0004,     0x60,        0x0,  0,   0x8, 1 },
 	{ XPSB_RELOC_OP_USE_OFFSET , 0x000048,  2, 0x0007ff00, 0x40008,     0x60,        0x0,  0,   0x8, 1 },
 	{ XPSB_RELOC_OP_OFFSET     , 0x000052,  1, 0xffffffff, 0x0,      0x0,        0x0,  0,   0x0, 0 },
-	{ XPSB_RELOC_OP_OFFSET     , 0x000014,  0, 0x00ffffff, 0x40000,    0x160,        0x0,  3,   0x0, 0 },  /* record 1 header, moved by xpsb_bg_quad() */
+	{ XPSB_RELOC_OP_OFFSET     , 0x000014,  0, 0x00ffffff, 0x40000,    0x160,        0x0,  3,   0x0, 0 },
 	{ XPSB_RELOC_OP_OFFSET     , 0x000016,  0, 0x00ffffff, 0x40000,    0x120,  0xc000000,  3,   0x0, 0 },
 	{ XPSB_RELOC_OP_OFFSET     , 0x000060,  0, 0xffffffff, 0x0,    0x164,        0x0,  0,   0x0, 0 },
 	{ XPSB_RELOC_OP_USE_REG    , 0x000062,  2, 0x0000000f, 0x0,     0x80,   0x200000,  0,  0x10, 0 },
@@ -865,35 +865,13 @@ int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d)
 /* Records 0 and 1 clear the target; record 2 is the present blit. The two
  * header words are heap addresses, so off0/offc are both the placeholder the
  * record carries and the pre_add of the relocation that overwrites it. */
-/* Three vertices or four. The header's own triangle count is
- * (tri_count - 1) << 27 and it carries 0x0c000000 - two triangles - while
- * only three vertices were ever written, so the second triangle was built
- * from a fourth that does not exist. That is what leaves the captured clear
- * painting 56.2% of the surface.
- *
- * A four-vertex record is not the three-vertex one with a position appended:
- * the coordinate block grows from six dwords to eight and everything behind
- * it shifts, and the record then rounds to 24 dwords rather than 20 because
- * record starts are sixteen-byte aligned. So record 1 moves with it, and so
- * do the two relocations that write its header, the load-back relocation's
- * pre_add and the out-of-memory stream's record address. */
-static const struct { unsigned at, at4, vtx, vtx4;
-		      uint32_t h1, off0, offc, ox, oy; }
+static const struct { unsigned at, vtx; uint32_t h1, off0, offc, ox, oy; }
 rast_rec[3] = {
-	{ 0x000, 0x000, 0x00b, 0x00d, 0x00030000, 0x00100, 0x000c0, 0, 0 },
-	{ 0x014, 0x018, 0x01f, 0x025, 0x00030001, 0x00160, 0x00120, 0, 0 },
-	{ 0x400, 0x400, 0x40b, 0x40d, 0x00030001, 0x40100, 0x400c0,
+	{ 0x000, 0x00b, 0x00030000, 0x00100, 0x000c0, 0, 0 },
+	{ 0x014, 0x01f, 0x00030001, 0x00160, 0x00120, 0, 0 },
+	{ 0x400, 0x40b, 0x00030001, 0x40100, 0x400c0,
 	  XPSB_PRESENT_X, XPSB_PRESENT_Y },
 };
-
-int xpsb_bg_quad(void)
-{
-	static int on = -1;
-
-	if (on < 0)
-		on = getenv("XPSB_BG_QUAD") ? 1 : 0;
-	return on;
-}
 
 #define RAST_H0(o) (((XPSB_HEAP_ADDR + (o)) >> 4) & 0x00ffffffu)
 
@@ -901,31 +879,15 @@ void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 {
 	unsigned r;
 
-	int quad = xpsb_bg_quad();
-
 	for (r = first; r < 3; r++) {
-		unsigned at = quad ? rast_rec[r].at4 : rast_rec[r].at;
-		uint32_t *p = b + at;
+		uint32_t *p = b + rast_rec[r].at;
 		float ox = (float)rast_rec[r].ox, oy = (float)rast_rec[r].oy;
 		float fw = (float)w, fh = (float)h;
-		unsigned v = quad ? rast_rec[r].vtx4 : rast_rec[r].vtx;
-
 		p[0] = RAST_H0(rast_rec[r].off0);
 		p[1] = rast_rec[r].h1;
-		/* (vert_count - 1) << 25 | (tri_count - 1) << 27. The capture
-		 * carries 0x0c000000 - three vertices, two triangles - so the
-		 * second triangle was always built from a fourth vertex that
-		 * was never supplied, which is what paints the complement. */
-		p[2] = (quad ? 0x0e000000u : 0x0c000000u) |
-		       RAST_H0(rast_rec[r].offc);
-		b[v - 2] = 0x00000002;		/* two coordinate dwords a vertex */
-		if (quad) {
-			/* (0,0) (1,0) (0,1) (1,1) against the four corners */
-			p[5] = 0x3f800000;
-			p[8] = 0x3f800000;
-			p[9] = 0x3f800000; p[10] = 0x3f800000;
-		}
-		p = b + v;
+		p[2] = 0x0c000000u | RAST_H0(rast_rec[r].offc);
+		b[rast_rec[r].vtx - 2] = 0x00000002;	/* three vertices */
+		p = b + rast_rec[r].vtx;
 		/* The captured triangle. Its (u,v) at +3..+8 is (0,0) (1,0)
 		 * (0,1), so positions and coordinates are one affine map and
 		 * moving one without the other leaves every pixel sampling a
@@ -933,13 +895,7 @@ void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 		p[0] = XY(ox, oy);              p[1] = 0x3f800000;
 		p[2] = XY(ox + fw, oy);         p[3] = 0x3f800000;
 		p[4] = XY(ox, oy + fh);         p[5] = 0x3f800000;
-		if (quad) {
-			p[6] = XY(ox + fw, oy + fh);
-			p[7] = 0x3f800000;
-		}
 	}
-	if (quad)
-		return;
 	/* records 1 and 2 carry two extra 1.0f words the first one does not */
 	if (first < 2) { b[0x019] = 0x3f800000; b[0x01c] = 0x3f800000; }
 	b[0x405] = 0x3f800000; b[0x408] = 0x3f800000;
@@ -1410,7 +1366,7 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 		case RC_BG:
 			out[n] = xpsb_ta_relocs[i];
 			if (c->bg_load)
-				out[n].pre_add = xpsb_bg_quad() ? 0x60 : 0x50;
+				out[n].pre_add = 0x50;
 			n++;
 			break;
 		case RC_PRI:
@@ -1441,22 +1397,6 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			break;
 		}
 	}
-	/* The relocations write the background records' header word, so the
-	 * vertex count has to be applied here too or the generator's is
-	 * overwritten - and record 1 moves with its own record. Every class
-	 * reaches this, which an earlier attempt inside the switch did not. */
-	if (xpsb_bg_quad()) {
-		unsigned k;
-
-		for (k = 0; k < n; k++) {
-			if (out[k].dst_buffer != 3)
-				continue;
-			if (out[k].where == 0x000014 || out[k].where == 0x000016)
-				out[k].where += 4;
-			if (out[k].background == 0xc000000u)
-				out[k].background = 0xe000000u;
-		}
-	}
 	return n;
 }
 
@@ -1470,9 +1410,6 @@ unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
 
 	for (i = 0; i < XPSB_NUM_RAS_RELOCS; i++) {
 		out[i] = xpsb_raster_relocs[i];
-		if (xpsb_bg_quad() && out[i].where == 0x000402 &&
-		    out[i].background == 0xc000000u)
-			out[i].background = 0xe000000u;
 		if (out[i].reloc_op == XPSB_RELOC_OP_OFFSET &&
 		    out[i].where == 0x01003a && out[i].buffer == 3)
 			out[i].pre_add = c->dest_offset;
@@ -1498,8 +1435,6 @@ unsigned xpsb_gen_ta_stream(uint32_t *p)
 		0x0238, 0x40002000,			/* relocated: src buffer 5 */
 	};
 	memcpy(p, s, sizeof s);
-	if (xpsb_bg_quad())
-		p[1] += 1;		/* the record moved 16 bytes on */
 	return sizeof s / 4;			/* dwords */
 }
 
@@ -1585,7 +1520,7 @@ unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
 unsigned xpsb_gen_oom_stream(uint32_t *p)
 {
 	static const uint32_t s[] = {
-		0x04c4, 0x02008005,			/* relocated; +1 as a quad */
+		0x04c4, 0x02008005,			/* relocated */
 		0x04bc, 0x00000300,
 		0x04b8, 0x3f800000,
 	};
