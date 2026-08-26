@@ -554,7 +554,8 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 	return w;
 }
 
-int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a)
+int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
+			  unsigned *pri_dwords)
 {
 	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
 	uint32_t data[XPSB_PDS_MAX_DATA], code[XPSB_PDS_MAX_CODE], use[3];
@@ -611,6 +612,8 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a)
 			       (xpsb_pds_issue_regs(n, issue) &
 				XPSB_VARYING_MASK);
 	h[XPSB_HEAP_PDS_PRI] = (h[XPSB_HEAP_PDS_PRI] & 0x00ffffffu) | (nd << 24);
+	if (pri_dwords)
+		*pri_dwords = nd;
 
 	nfloat = xpsb_attrib_stride(a);
 	h[XPSB_VTXDMA_DW] = XPSB_DMA_CTL(nfloat);
@@ -1378,9 +1381,13 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			break;
 		case RC_PRI:
 			out[n] = xpsb_ta_relocs[i];
+			/* The issue list's own count when it built the
+			 * program: sizing three issues through the plain
+			 * generator returns zero, which declares an empty
+			 * program over a real one. */
 			out[n++].background =
-				pri_pds_dwords(c->nissue ? c->nissue :
-					       c->ntex) << 24;
+				(c->pri_pds_dwords ? c->pri_pds_dwords :
+				 pri_pds_dwords(c->ntex)) << 24;
 			break;
 		case RC_TEX: {
 			unsigned u;

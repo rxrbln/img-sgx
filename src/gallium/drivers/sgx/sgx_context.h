@@ -229,6 +229,7 @@ struct sgx_context {
 	unsigned nve;
 	int hwtcl;		/* the transform runs on the USSE */
 	unsigned vtx_floats;	/* the record's stride, 11 or 14 */
+	unsigned pri_pds_dwords;/* size of the primary program the issues built */
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];	/* its uniforms, as the program reads them */
 	unsigned vs_const_dwords;
 	int vs_fixed;		/* run the built-in transform, not the caller's */

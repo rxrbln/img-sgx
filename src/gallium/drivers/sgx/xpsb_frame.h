@@ -339,6 +339,10 @@ struct xpsb_reloc_cfg {
 	 * captured frames have. */
 	unsigned nissue;
 	unsigned char tex_issue[XPSB_MAX_TEX];
+	/* Dword count of the primary program the issue list actually built.
+	 * Zero sizes it from ntex instead, which is right only while the plain
+	 * generator is the one that built it. */
+	unsigned pri_pds_dwords;
 };
 
 /* Screen-space rectangle with its texture rectangle, drmquad.c:748-758's four
@@ -549,7 +553,8 @@ struct xpsb_attribs {
  * the primary-attribute register count, the vertex record stride and its DMA
  * descriptor, and the MTE words that tell the tiler the record's shape.
  * Returns 0, or -1 when the configuration does not fit. */
-int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a);
+int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
+			  unsigned *pri_dwords);
 
 /* Where each quantity lands in the primary attribute bank, in issue order:
  * the packed colour first, then each set's iterated floats and each sampled

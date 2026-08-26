@@ -858,8 +858,10 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	 * that computes with a varying - the varying's own coordinate set,
 	 * delivered as floats. Hardware TCL's record is fourteen dwords
 	 * whatever is sampled, so it keeps the two-unit shape. */
+	ctx->pri_pds_dwords = 0;
 	if (!ctx->hwtcl && ctx->fs && ctx->fs->attribs.nset &&
-	    !xpsb_heap_set_attribs(heap, &ctx->fs->attribs)) {
+	    !xpsb_heap_set_attribs(heap, &ctx->fs->attribs,
+				   &ctx->pri_pds_dwords)) {
 		ctx->vtx_floats = xpsb_attrib_stride(&ctx->fs->attribs);
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: attribs: %u set(s), stride %u, "
@@ -920,12 +922,15 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 		 * anywhere if it is not. Ignoring the failure left the object
 		 * with no address at all, and the next draw that named it
 		 * faulted the vertex fetch at zero. */
-		if (!ctx->target_prev_va ||
-		    sgx_bo_bind_at(ctx->ws, ctx->target_bo,
-				   sgx_ctx_window[SGX_CTX_BO_TARGET],
-				   ctx->target_prev_va))
-			sgx_bo_bind(ctx->ws, ctx->target_bo,
-				    sgx_ctx_window[SGX_CTX_BO_TARGET]);
+		if ((!ctx->target_prev_va ||
+		     sgx_bo_bind_at(ctx->ws, ctx->target_bo,
+				    sgx_ctx_window[SGX_CTX_BO_TARGET],
+				    ctx->target_prev_va)) &&
+		    sgx_bo_bind(ctx->ws, ctx->target_bo,
+				sgx_ctx_window[SGX_CTX_BO_TARGET]) &&
+		    getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: the previous target kept no "
+				"address; a draw naming it will be refused\n");
 	}
 	ctx->target_prev_va = bo->gpu_va;
 	if (bo->gpu_va)
@@ -1508,6 +1513,15 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * both programs has nothing to run. */
 	if (!ctx->vs || !ctx->fs)
 		return -EINVAL;
+	/* A buffer that lost its address reads as zero on the part, and the
+	 * vertex fetch faults there and stops the core rather than failing the
+	 * frame - which under X takes every later frame with it. */
+	if (!ctx->bo[SGX_CTX_BO_TARGET].gpu_va) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: draw refused: the render target "
+				"has no address\n");
+		return -EFAULT;
+	}
 	ctx_update_state(ctx);
 	{
 		int ret = ctx_upload_vertices(ctx, vertex_count);
@@ -2649,10 +2663,12 @@ int sgx_flush(struct sgx_context *ctx)
 							 &cfg.nissue,
 							 cfg.tex_issue);
 
-			if (nu)
+			if (nu) {
 				cfg.ntex = nu;
-			else
+				cfg.pri_pds_dwords = ctx->pri_pds_dwords;
+			} else {
 				cfg.nissue = 0;
+			}
 		}
 		/* Where the fragment program is, so the relocation names it by
 		 * the right base register and offset rather than by the
