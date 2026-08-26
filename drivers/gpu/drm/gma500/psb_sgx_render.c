@@ -1527,6 +1527,9 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			 * set the budget for every client after it. */
 			if (dp < have / SGX_DPM_CAP_MULTIPLIER)
 				dp = have / SGX_DPM_CAP_MULTIPLIER;
+			drm_info(dev, "DPM load: cookie[1] %u, have %u, dp %u (quarter %u)\n",
+				 cookie[1], have, dp,
+				 have / SGX_DPM_CAP_MULTIPLIER);
 
 			/* Refuse rather than trim. Handing the DPM fewer pages
 			 * than the scene needs does not make it bin less: the
