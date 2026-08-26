@@ -1191,17 +1191,19 @@ static void sgx_pipe_set_scissor_states(struct pipe_context *pc,
 					const struct pipe_scissor_state *sc)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
-	unsigned fbh = c->ctx.fb.height;
 
 	(void)start;
 	if (!n || !sc) {
 		c->ctx.scissor_on = 0;
 		return;
 	}
+	/* The clipper tests the emitted vertices, which are already in the
+	 * box's own space, so mirroring against the height inverted it - and
+	 * did so against a stale height when the scissor was set first. */
 	c->ctx.scissor_x0 = (float)sc[0].minx;
 	c->ctx.scissor_x1 = (float)sc[0].maxx;
-	c->ctx.scissor_y0 = (float)fbh - (float)sc[0].maxy;
-	c->ctx.scissor_y1 = (float)fbh - (float)sc[0].miny;
+	c->ctx.scissor_y0 = (float)sc[0].miny;
+	c->ctx.scissor_y1 = (float)sc[0].maxy;
 	c->ctx.scissor_on = 1;
 }
 
