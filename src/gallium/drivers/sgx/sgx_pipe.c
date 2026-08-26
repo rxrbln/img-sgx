@@ -1424,6 +1424,8 @@ static void sgx_pipe_bind_sampler_states(struct pipe_context *pc,
 
 /* --- transfers ---------------------------------------------------------- */
 
+static void sgx_pipe_submit_pending(struct sgx_pipe_context *c);
+
 static void *sgx_pipe_texture_map(struct pipe_context *pc,
 				  struct pipe_resource *pres, unsigned level,
 				  unsigned usage, const struct pipe_box *box,
@@ -1434,6 +1436,13 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	struct pipe_transfer *t;
 	uint32_t lstride = 0;
 	void *p = NULL;
+
+	/* Reading a surface must see the draws that were meant to be in it.
+	 * Without this a glReadPixels returned whatever the buffer held from
+	 * the frame before - which is why a scene whose model rendered
+	 * correctly still validated as black. */
+	if (usage & PIPE_MAP_READ)
+		sgx_pipe_submit_pending(c);
 
 	if (!r || sgx_resource_map_level(&r->r, c->ctx.ws, level, &p,
 					 &lstride) != SGX_RESOURCE_OK)
@@ -1565,10 +1574,28 @@ static void sgx_pipe_set_active_query_state(struct pipe_context *pc, bool on)
 	(void)pc; (void)on;
 }
 
+/* Submit whatever the frame has accumulated. A caller that is about to look
+ * at a surface has to see the draws that were meant to be in it. */
+static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
+{
+	if (!c->ctx.draws && !sgx_clear_pending(&c->ctx))
+		return;
+	{
+		unsigned n = c->ctx.draws;
+		int ret;
+
+		sgx_context_dump_ranges(&c->ctx);
+		ret = sgx_flush(&c->ctx);
+		sgx_dbg("readback flush: %u draw(s), %d\n", n, ret);
+		sgx_set_clear_enable(&c->ctx, 0);
+	}
+}
+
 static void sgx_pipe_flush_resource(struct pipe_context *pc,
 				    struct pipe_resource *r)
 {
-	(void)pc; (void)r;
+	(void)r;
+	sgx_pipe_submit_pending((struct sgx_pipe_context *)pc);
 }
 
 static void sgx_pipe_set_debug_callback(struct pipe_context *pc,
