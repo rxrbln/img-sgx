@@ -104,6 +104,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	 * one rectangle and expects the rest of the screen to still be there,
 	 * and instead each frame wiped the one before it. */
 	ctx->clear_on = 0;
+	ctx->line_width = 1.0f;
 	ctx->vtx_floats = SGX_VTX_FLOATS;
 	/* The render target, the depth buffer and the frame's own texture have
 	 * fixed addresses in the surface window, and the frame's relocations

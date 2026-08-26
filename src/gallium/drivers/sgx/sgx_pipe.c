@@ -928,6 +928,12 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 	/* Gallium's copy is kept as well as the translation: the draw module
 	 * is handed the state it was given, not the hardware's view of it. */
 	r->pipe = *in;
+	/* Except this: the wide-point stage reads the fragment shader out of
+	 * the draw module to find a sprite coordinate, and this driver never
+	 * registers one, so it asserted. Nothing here draws point sprites -
+	 * glamor's points are single pixels - so the plain expansion is what
+	 * is wanted anyway. */
+	r->pipe.point_quad_rasterization = 0;
 	/* Gallium's cull_face is a bitmask of faces; the hardware has one
 	 * three-valued field, so culling both is not expressible and is
 	 * reported as culling the back rather than silently culling one. */
@@ -955,6 +961,7 @@ static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 
 	/* Before the driver's own, as the draw module's note asks: it binds
 	 * its own rasterizer state and would undo this. */
+	c->ctx.line_width = r ? r->pipe.line_width : 1.0f;
 	draw_set_rasterizer_state(c->draw, r ? &r->pipe : NULL, state);
 	/* Both, or neither. Mesa unbinds by binding NULL - cso_unbind_context()
 	 * does it for every state object when a context is destroyed - so the
@@ -1867,8 +1874,9 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		sgx_context_dump_ranges(&c->ctx);
 		ret = sgx_flush(&c->ctx);
 
-		sgx_dbg("flush: %u draw(s), %u dropped, %d\n", n,
-			sgx_context_dropped(&c->ctx), ret);
+		sgx_dbg("flush: %u draw(s), %u dropped, %u primitive(s) with "
+			"no path, %d\n", n, sgx_context_dropped(&c->ctx),
+			c->ctx.prim_dropped, ret);
 		{
 			const uint32_t *h = c->ctx.bo[SGX_CTX_BO_HEAP].map;
 
@@ -2942,6 +2950,13 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 		free(c);
 		return NULL;
 	}
+	/* The part rasterises triangles only, and a point or a line reaching
+	 * the backend had no path and was dropped - which is every white thing
+	 * glamor draws for PolyPoint, PolyLine, PolySegment, PolyRectangle and
+	 * the text cursor. A zero threshold has the draw module expand them
+	 * into triangles instead. */
+	draw_wide_point_threshold(c->draw, 0.0f);
+	draw_wide_line_threshold(c->draw, 0.0f);
 	c->vbuf = sgx_vbuf_create(&c->ctx, c->draw);
 	if (!c->vbuf) {
 		draw_destroy(c->draw);

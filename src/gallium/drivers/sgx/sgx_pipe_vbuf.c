@@ -63,6 +63,9 @@ struct sgx_vbuf {
 	const struct xpsb_attribs *attribs;	/* the sets the program reads */
 	int found[5];			/* the varying feeding each set  */
 	int nfound;
+	float *line;			/* line segments widened to quads */
+	unsigned line_cap;		/* in vertices */
+	unsigned line_stride;		/* bytes per vertex it was sized for */
 };
 
 /* Three attributes, always, whether the shader produces them or not: the
@@ -230,6 +233,7 @@ static void sgx_vbuf_destroy(struct vbuf_render *r)
 	FREE(v->verts);
 	FREE(v->gather);
 	free(v->clip);
+	free(v->line);
 	FREE(v);
 }
 
@@ -340,12 +344,88 @@ static int sgx_vbuf_scissoring(const struct sgx_vbuf *v)
 static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			      unsigned count);
 
+/* Widen line segments into triangles.
+ *
+ * The draw module leaves width-one lines alone - draw_pipe_validate.c tests
+ * line_width != 1.0f - because it expects the part to rasterise them, and this
+ * one has no line rasteriser. Every point and line X draws is width one, so
+ * without this each one reached the backend as a primitive with no path and
+ * was dropped: PolyLine, PolySegment, PolyRectangle and the text cursor all
+ * disappeared.
+ *
+ * in holds 2 vertices per segment. Each becomes two triangles around the
+ * segment's own normal, the attributes taken from the endpoint each corner
+ * belongs to so anything interpolated along the line still is. */
+static unsigned sgx_vbuf_widen_lines(struct sgx_vbuf *v, const float *in,
+				     unsigned nverts, float **out)
+{
+	unsigned floats = v->vertex_size / 4;
+	unsigned seg = nverts / 2, s, m = 0;
+	float hw = v->ctx->line_width * 0.5f;
+
+	if (!seg)
+		return 0;
+	if (seg * 6u > v->line_cap || v->vertex_size > v->line_stride) {
+		float *p = realloc(v->line, (size_t)seg * 6u * v->vertex_size);
+
+		if (!p)
+			return 0;
+		v->line = p;
+		v->line_cap = seg * 6u;
+		v->line_stride = v->vertex_size;
+	}
+	if (hw < 0.5f)
+		hw = 0.5f;
+	for (s = 0; s < seg; s++) {
+		const float *a = in + (size_t)(2 * s) * floats;
+		const float *b = in + (size_t)(2 * s + 1) * floats;
+		float dx = b[0] - a[0], dy = b[1] - a[1];
+		float len = sqrtf(dx * dx + dy * dy);
+		float nx, ny;
+		unsigned k;
+		/* corner c takes its attributes from endpoint src[c] */
+		static const unsigned char src[6] = { 0, 0, 1, 0, 1, 1 };
+		static const signed char sgn[6] = { 1, -1, -1, 1, -1, 1 };
+
+		if (len < 1e-6f) {
+			nx = hw; ny = 0.0f;
+		} else {
+			nx = -dy / len * hw; ny = dx / len * hw;
+		}
+		for (k = 0; k < 6; k++) {
+			const float *e = src[k] ? b : a;
+			float *o = v->line + (size_t)m * floats;
+
+			memcpy(o, e, v->vertex_size);
+			o[0] = e[0] + nx * (float)sgn[k];
+			o[1] = e[1] + ny * (float)sgn[k];
+			m++;
+		}
+	}
+	*out = v->line;
+	return m;
+}
+
 /* Emit, clipping to the scissor rectangle first when one is in force. The
  * clip can turn one triangle into five, so the scratch is sized for that. */
+static int sgx_vbuf_is_line(const struct sgx_vbuf *v)
+{
+	return v->prim == MESA_PRIM_LINES || v->prim == MESA_PRIM_LINE_STRIP ||
+	       v->prim == MESA_PRIM_LINE_LOOP;
+}
+
 static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 {
 	unsigned n;
 
+	if (sgx_vbuf_is_line(v) && count) {
+		float *wide = NULL;
+
+		count = sgx_vbuf_widen_lines(v, data, count, &wide);
+		if (!count)
+			return;
+		data = wide;
+	}
 	if (!sgx_vbuf_scissoring(v) || !count) {
 		sgx_vbuf_emit_raw(v, data, count);
 		return;
@@ -535,7 +615,27 @@ static unsigned sgx_vbuf_tris(struct sgx_vbuf *v, unsigned nr, unsigned *out)
 			out[n++] = i;     out[n++] = i + 3; out[n++] = i + 2;
 		}
 		break;
+	/* Two indices per segment; sgx_vbuf_emit() widens them to triangles. */
+	case MESA_PRIM_LINES:
+		for (i = 0; i + 1 < nr; i += 2) {
+			out[n++] = i; out[n++] = i + 1;
+		}
+		break;
+	case MESA_PRIM_LINE_STRIP:
+		for (i = 0; i + 1 < nr; i++) {
+			out[n++] = i; out[n++] = i + 1;
+		}
+		break;
+	case MESA_PRIM_LINE_LOOP:
+		for (i = 0; i + 1 < nr; i++) {
+			out[n++] = i; out[n++] = i + 1;
+		}
+		if (nr > 2) { out[n++] = nr - 1; out[n++] = 0; }
+		break;
 	default:
+		/* Counted, not only logged: the flush reported "0 dropped"
+		 * while discarding every point and line glamor asked for. */
+		v->ctx->prim_dropped++;
 		sgx_dbg("draw: primitive %u has no path and was dropped\n",
 			v->prim);
 		break;

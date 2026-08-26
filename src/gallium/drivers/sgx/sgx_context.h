@@ -230,6 +230,8 @@ struct sgx_context {
 	int hwtcl;		/* the transform runs on the USSE */
 	unsigned vtx_floats;	/* the record's stride, 11 or 14 */
 	unsigned pri_pds_dwords;/* size of the primary program the issues built */
+	unsigned prim_dropped;	/* primitives with no path on this part */
+	float line_width;	/* what a widened line segment is drawn at */
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];	/* its uniforms, as the program reads them */
 	unsigned vs_const_dwords;
 	int vs_fixed;		/* run the built-in transform, not the caller's */
