@@ -2787,6 +2787,53 @@ transform, and a constant fragment colour so neither program needs a
 temporary. It still covers 1024 of 4096, twice running. The footprint is not
 it either.
 
+## 13b. It is not a hardware-TCL defect at all
+
+Three probes take the hardware transform out of the picture one piece at a
+time while leaving the frame as the hardware path shapes it:
+`SGX_VTX_NORETARGET` leaves the vertex task on the frame's own pass-through,
+`SGX_VTX_NOINSTALL` writes no transform and splices in no uniform DMA, and
+`SGX_VTX_SWDRAW` sends the draw through the draw module. With all three, the
+frame differs from an ordinary software frame in exactly one thing: the record
+is the fourteen-dword one `xpsb_heap_set_ntex(heap, 2)` configures.
+
+| frame | draw | vertex program | covered |
+|---|---|---|---|
+| narrow record | draw module | pass-through | **4096 of 4096** |
+| **wide record** | draw module | pass-through | **1024 of 4096**, three times |
+| wide record | hardware | installed transform | 1024 of 4096 |
+| wide record | hardware | built-in transform | 1024 of 4096 |
+
+So the eight-of-thirty-two pattern appears with **no hardware transform
+running at all**. It is not a defect in hardware TCL; it is a defect in the
+wide-record frame, which hardware TCL happens to require. Every earlier
+section of this chapter was looking in the wrong half of the problem.
+
+### A fourteen-dword record that does render
+
+`twounits` renders correctly through a fourteen-dword record - two sampled
+sets, `xpsb_attrib_stride` 8 + 3 + 3 - reached through
+`xpsb_heap_set_attribs()` with two real textures bound. Its state words are
+**identical** to the broken frame's: `0x114a` `30070003`, `0x1153` `0b001800`,
+`0x1155` `00000005`. So the width is not the problem and neither is the state;
+what differs is that its primary PDS was built around descriptors that were
+actually written.
+
+Three ways of configuring the wide record, all measured with the draw module
+supplying the vertices:
+
+- `xpsb_heap_set_ntex(heap, 2)` - two sampled units, descriptors nothing
+  wrote: **1024 of 4096**.
+- Fetch widened and the template's one-unit PDS left alone
+  (`SGX_VTX_FETCHONLY`): **nothing renders**. The PDS rebuild is load-bearing.
+- A PDS built for two *iterated* sets, no texture issue at all
+  (`SGX_VTX_ITER`): **128 of 4096**.
+
+Note also that `XPSB_HEAP_STATE_G10` is `0b` - eleven - in every case that
+renders, including the fourteen-dword one and the sgxtri reference. It counts
+what the vertex program emits, not the record it fetches, and setting it to
+fourteen makes things worse.
+
 ### A second, separate gap: the scissor
 
 The scissor is not applied on the hardware path at all - a full-surface draw

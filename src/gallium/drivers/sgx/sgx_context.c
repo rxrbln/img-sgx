@@ -291,12 +291,42 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * the uniform DMA before the record is described would have it patch
 	 * a vertex PDS program that set_ntex then rewrites. */
 	if (ctx->hwtcl) {
-		xpsb_heap_set_ntex(heap, (unsigned)sgx_hwtcl_ntex());
-		ret = sgx_hwtcl_install(heap, use,
-					sgx_ctx_va[SGX_CTX_BO_HEAP],
-					SGX_HWTCL_MAT_N);
-		if (ret)
-			return ret;
+		/* SGX_VTX_FETCHONLY widens the fetch for the record without
+		 * rebuilding the primary PDS for two texture units the frame
+		 * has not got. SGX_VTX_NORETARGET leaves the vertex task on
+		 * the frame's pass-through. Together with SGX_VTX_SWDRAW they
+		 * ask whether the two-unit fragment configuration is what
+		 * loses three quarters of every primitive. */
+		if (getenv("SGX_VTX_ITER")) {
+			/* A primary PDS built for a fourteen-dword record
+			 * whose sets are iterated rather than sampled: the
+			 * width the fetch needs, with no texture issue for a
+			 * program that samples nothing. */
+			struct xpsb_attribs a;
+
+			memset(&a, 0, sizeof a);
+			a.nset = 2;
+			a.set[0].width = a.set[1].width = 3;
+			a.set[0].iterated = a.set[1].iterated = 1;
+			if (xpsb_heap_set_attribs(heap, &a,
+						  &ctx->pri_pds_dwords))
+				return -EINVAL;
+			ret = sgx_hwtcl_set_record(heap, SGX_HWTCL_STRIDE);
+			if (ret)
+				return ret;
+		} else if (getenv("SGX_VTX_FETCHONLY")) {
+			ret = sgx_hwtcl_set_record(heap, SGX_HWTCL_STRIDE);
+			if (ret)
+				return ret;
+		} else {
+			xpsb_heap_set_ntex(heap,
+					   (unsigned)sgx_hwtcl_ntex());
+			ret = sgx_hwtcl_install(heap, use,
+						sgx_ctx_va[SGX_CTX_BO_HEAP],
+						SGX_HWTCL_MAT_N);
+			if (ret)
+				return ret;
+		}
 	}
 	{
 		/* The records are always all there: the user draw needs the
@@ -2958,7 +2988,7 @@ int sgx_flush(struct sgx_context *ctx)
 		 * the frame's own pass-through program. A transforming one
 		 * does not fit that 32-byte slot, so they are pointed at the
 		 * program sgx_hwtcl_install() wrote instead. */
-		if (ctx->hwtcl) {
+		if (ctx->hwtcl && !getenv("SGX_VTX_NORETARGET")) {
 			unsigned patched = 0;
 
 			for (i = 0; i < nrel; i++)
