@@ -354,6 +354,8 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo);
 /* Put the context's own texture back behind a unit's fixed address when a
  * caller's object leaves it, so the frame never samples an unmapped address. */
 int sgx_release_texture(struct sgx_context *ctx, unsigned unit);
+int sgx_context_frame_uses(const struct sgx_context *ctx,
+			   const struct sgx_bo *bo);
 
 /* The colour the frame's clearing draws write. Only the low 21 bits of the
  * packed pixel reach the hardware: the clear is a USSE program whose immediate

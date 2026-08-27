@@ -1142,6 +1142,27 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 /* Give a unit's address back to the context's own texture. The frame samples
  * one unit whatever the program does, so an address a caller's object has
  * vacated has to have something mapped behind it again. */
+/* Whether a draw record in the frame being built names this buffer.
+ *
+ * A record captures the texture's address when the draw is made and the frame
+ * is submitted later, so the buffer has to outlive the frame. A client that
+ * drops a texture between drawing with it and the flush - which is ordinary
+ * for one that reuses its texture objects - left the record naming memory
+ * that had gone, and the render read it. */
+int sgx_context_frame_uses(const struct sgx_context *ctx,
+			   const struct sgx_bo *bo)
+{
+	unsigned k;
+
+	if (!ctx || !bo || !bo->gpu_va || !ctx->draws)
+		return 0;
+	for (k = 0; k < ctx->nrange; k++)
+		if (ctx->range[k].has_tex &&
+		    ctx->range[k].tex_va == (uint32_t)bo->gpu_va)
+			return 1;
+	return 0;
+}
+
 int sgx_release_texture(struct sgx_context *ctx, unsigned unit)
 {
 	enum sgx_ctx_bo slot;

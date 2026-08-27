@@ -762,6 +762,15 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 		for (c = s ? s->ctxs : NULL; c; c = c->next) {
 			unsigned u;
 
+			/* Send the frame first if one of its records names
+			 * this buffer: the record carries the address, not a
+			 * reference, so the buffer cannot go until the frame
+			 * that names it has. */
+			if (sgx_context_frame_uses(&c->ctx, &r->r.bo)) {
+				sgx_dbg("resource destroy: the frame still "
+					"names this texture, sending it\n");
+				sgx_flush(&c->ctx);
+			}
 			for (u = 0; u < 2; u++)
 				if (c->ctx.tex_bo[u] == &r->r.bo)
 					sgx_release_texture(&c->ctx, u);
@@ -1355,7 +1364,22 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			 * the tiler stalled on the fetch - "tiler did not
 			 * finish, events 0", which is what left ioquake3
 			 * black on its first frame. Releasing puts the
-			 * context's own texture and descriptor back. */
+			 * context's own texture and descriptor back.
+			 *
+			 * Send the frame first, though: the draws already in
+			 * it were made against this texture and the frame
+			 * describes one, so releasing while they are still
+			 * unsent left them sampling the context's own empty
+			 * buffer - ioquake3's menu background came out black
+			 * for it. */
+			if (c->ctx.draws) {
+				unsigned nd = c->ctx.draws;
+				int fret = sgx_flush(&c->ctx);
+
+				sgx_dbg("view %u: sent %u draw(s) before the "
+					"texture was let go: %d\n",
+					start + i, nd, fret);
+			}
 			sgx_release_texture(&c->ctx, start + i);
 			continue;
 		}
