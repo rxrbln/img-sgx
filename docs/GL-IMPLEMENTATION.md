@@ -2527,3 +2527,70 @@ that fell.
 Correctness on a clean boot with it in: the FB path at 56.2%, the feature suite
 at 28 of 28, glxgears right at 640x480+137+93, xterm rendering, seven glmark2
 scenes rendering, X surviving a sweep, and no stalls or faults.
+
+## 13. Hardware TCL: where the vertex position stops being right
+
+The one goal item still unmet is defaulting to hardware TCL. Nothing here
+changes the default - it stays off - but the defect is now reproducible
+without X, and most of the candidate causes are eliminated rather than
+suspected.
+
+### The feature suite never exercised it
+
+`SGX_HWTCL=1 sgx-egl-feat` reports 28 of 28, and that number says nothing
+about the hardware path: `sgx_hwtcl_can()` refuses a draw whose vertex shader
+has no uniforms, and none of the 28 cases has any. The suite engaged the
+hardware path zero times. Three cases now do:
+
+| case | shape |
+|---|---|
+| `pixfan` | one vec2 attribute in pixel coordinates, a vec4 uniform mapping them to clip space, triangle fan - what glamor's solid fill is |
+| `ndcfan` | the same fan with the transform already done, so the uniform only tints |
+| `ndcstrip` | `ndcfan`'s geometry as a triangle strip |
+
+All three pass on the default path and fail on the hardware path. They are the
+first coverage this driver has had of the compiled vertex program running on
+the part.
+
+### What the failure looks like
+
+`ndcfan` draws the clip-space rectangle through `glViewport(8, 4, 32, 16)`, so
+the scale is 16 by 8 and the translate 24 by 12, and the box has to come out
+8,4..39,19. The hardware path draws a clean filled rectangle at 24,4..31,15 -
+axis aligned, both triangles present, wrong size and wrong place. The same
+happens for a strip, so it is not the primitive.
+
+### What has been ruled out, each by a measurement
+
+- **The record.** `0 0 0 1 | 0 0 0 0 | 16 24 8 12 0.5 0.5` - the positions and
+  the viewport the hardware is handed are exactly right.
+- **The uniform values.** `0.03125 -1 0.03125 -1` for a 64-wide target is
+  2/W and -1: what glamor asks for.
+- **How the uniforms travel.** DMA, LIMM literals and in-record copies all
+  produce the identical wrong picture, so delivery is not it.
+- **The perspective divide.** `SGX_VS_NODIV` drops it - a no-op when w is one,
+  which it is here - and the picture does not change.
+- **The viewport registers.** Replacing `pa8`..`pa13` with immediates of the
+  same values changes nothing, so the epilogue's reads are not it.
+- **The primitive corner mapping.** Fan and strip fail identically.
+- **The compiled epilogue.** It disassembles to `fmad o0, r0, pa8, pa9`,
+  `fmad o1, r1, pa10, pa11`, `fmad o2, r2, pa12, pa13` - the pairs the record
+  holds, in the right order.
+
+Everything the CPU writes is right and the program reads the right registers,
+so what is left is between the vertex program's output registers and the
+tiler: what the MTE is told a vertex is. The built-in transform emits eleven
+output dwords (`mov.repeat7 o4, pa4` for the varyings on top of `o0..o3`); a
+compiled program with no varyings emits four. That is the next thing to
+measure.
+
+### One real fix along the way
+
+The damage rectangle was being taken off the wrong coordinates. On the
+software path slot 0 holds window coordinates, so subtracting the damage
+origin from it is right; on the hardware path slot 0 holds a pre-transform
+attribute and the transform happens on the part afterwards, so the origin has
+to come off the viewport translate the vertex program applies last. It now
+does - `SGX_HWTCL_VP_AO`, one name for the slot both sides use. With X on the
+hardware path this took the glamor copy of a `glxgears` window from
+`blue=67938` to `blue=75369` against the software path's `75366`.

@@ -1532,10 +1532,20 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			p = (const unsigned char *)s->data + at;
 			for (i = 0; i < v->ncomp; i++)
 				memcpy(&o[v->slot + i], p + i * 4, 4);
-			if (is_pos && ctx->dmg_on > 0) {
+			/* The software path uploads window coordinates, so
+			 * the damage origin comes straight off them. */
+			if (is_pos && ctx->dmg_on > 0 && !ctx->hwtcl) {
 				o[0] -= (float)ctx->dmg_x0;
 				o[1] -= (float)ctx->dmg_y0;
 			}
+		}
+		/* The hardware path uploads pre-transform attributes, so the
+		 * origin has to come off the viewport translate the vertex
+		 * program applies last - taking it off the attribute shifts a
+		 * coordinate that has not been transformed yet. */
+		if (ctx->hwtcl && ctx->dmg_on > 0) {
+			o[SGX_HWTCL_VP_AO + 1] -= (float)ctx->dmg_x0;
+			o[SGX_HWTCL_VP_AO + 3] -= (float)ctx->dmg_y0;
 		}
 		idx[k] = (uint16_t)(base + k);
 	}
@@ -2715,6 +2725,17 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 	} else {
 		sgx_hwtcl_default_program(use);
 		sgx_hwtcl_set_temps(heap, 0);
+	}
+	if (getenv("SGX_DEBUG")) {
+		unsigned q;
+
+		fprintf(stderr, "sgx: vs uniforms: %u dwords, limm %u, prog %s:",
+			ctx->vs_const_dwords, ctx->vs ? ctx->vs->nlimm : 0,
+			(!ctx->vs_fixed && ctx->vs && ctx->vs->compiled &&
+			 ctx->vs != sgx_passthrough_vs()) ? "caller" : "builtin");
+		for (q = 0; q < ctx->vs_const_dwords && q < 8; q++)
+			fprintf(stderr, " %g", ctx->vs_const[q]);
+		fprintf(stderr, "\n");
 	}
 	if (!ctx->vs_const_dwords)
 		return -EINVAL;

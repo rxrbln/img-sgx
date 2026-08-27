@@ -2228,6 +2228,11 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 	else
 		return 0;
 
+	/* SGX_VS_NODIV drops the projective divide, which is a no-op for any
+	 * draw whose w is one: it tells a defect in the divide apart from one
+	 * in the viewport MADs that follow. */
+	if (getenv("SGX_VS_NODIV"))
+		goto viewport;
 	o = &insns[(*n)++];
 	memset(o, 0, sizeof *o);
 	o->opcode = 3;			/* RCP */
@@ -2247,6 +2252,7 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 	sgx_vs_src(&o->src[0], TGSI_F_TEMPORARY, pos, SWZ_ID);
 	sgx_vs_src(&o->src[1], TGSI_F_TEMPORARY, rcp, SWZ1(0));
 
+viewport:
 	/* x, y and z each scale and offset by their own pair. */
 	for (k = 0; k < 3; k++) {
 		static const unsigned char in[3] = {
@@ -2697,12 +2703,12 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 					c->viewport.translate[0],
 					c->viewport.translate[1],
 					c->viewport.translate[2]);
-			o[8]  = c->viewport.scale[0];
-			o[9]  = c->viewport.translate[0];
-			o[10] = c->viewport.scale[1];
-			o[11] = c->viewport.translate[1];
-			o[12] = c->viewport.scale[2];
-			o[13] = c->viewport.translate[2];
+			o[SGX_HWTCL_VP_AO + 0] = c->viewport.scale[0];
+			o[SGX_HWTCL_VP_AO + 1] = c->viewport.translate[0];
+			o[SGX_HWTCL_VP_AO + 2] = c->viewport.scale[1];
+			o[SGX_HWTCL_VP_AO + 3] = c->viewport.translate[1];
+			o[SGX_HWTCL_VP_AO + 4] = c->viewport.scale[2];
+			o[SGX_HWTCL_VP_AO + 5] = c->viewport.translate[2];
 			for (e = 0; e < c->velems->n; e++) {
 				const struct pipe_vertex_element *el =
 					&c->velems->el[e];

@@ -19,6 +19,9 @@
 #define SGX_HWTCL_MAT_OFF	0x0480u
 #define SGX_HWTCL_MAT_N		16u
 #define SGX_HWTCL_MAT_AO	14u	/* just past the 14-dword record */
+/* The viewport the epilogue reads, in the dwords the attributes leave free:
+ * scale x, translate x, scale y, translate y, scale z, translate z. */
+#define SGX_HWTCL_VP_AO		8u
 /* The primary attribute bank is 32 registers deep and the record occupies the
  * first fourteen, so this is every uniform dword a vertex program can have.
  * The stock driver's hardware path instead has a second PDS program put its
