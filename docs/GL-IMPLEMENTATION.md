@@ -2704,44 +2704,30 @@ Four differences were tried and none of them is it:
   units; the driver binds one whenever the fragment program has uniforms,
   which these do.
 
-### The whole pipeline works; the tile write does not
+### Small primitives are exact; large ones are partial and not repeatable
 
 `SGX_VS_NOVP` drops the viewport epilogue, so a caller that already writes
-window coordinates drives the hardware path as a pass-through - which is what
-the software path feeds the tiler. Driven that way, an **8 by 8 quad at the
-origin renders pixel-perfect on the hardware path**: right place, right size,
-right colour, and `glColorMask` on it is honoured. The record, the fetch, the
-program, the uniforms, the tiler, the ISP, the fragment task and the write all
-work.
+window coordinates drives the hardware path as a pass-through - what the
+software path feeds the tiler. Driven that way:
 
-What is wrong is which pixels get written. Writes land only in two fixed
-windows - x in `0..7` and `32..39` - on every row, whatever the surface width;
-a 128-wide surface adds `64..71` and `96..103`, so the period is an absolute
-32 pixels rather than a fraction of the surface. That is the one quarter
-coverage the fan reports as 1024 of 4096.
+- An **8 by 8 quad at the origin renders pixel-perfect**, and repeats: 64, 64,
+  64 across runs.
+- A full-height quad **8 pixels wide covers 512 of 512**, exactly.
+- A full-surface quad covers about a quarter to two thirds, and **the same run
+  repeated gives 1664, then 2048, then 2688**.
 
-**Inside those windows the rasterisation is exact.** Sweeping a full-height
-quad's right edge, with its left edge at 0:
+So the record, the fetch, the program, the uniforms, the tiler, the ISP, the
+fragment task and the write all work - a small primitive comes out right, with
+the right colour, and `glColorMask` on it is honoured. What fails is large
+primitives, non-deterministically, with **nothing in the kernel log**: no
+fault, no out-of-memory recovery, no stall.
 
-| right edge | written |
-|---|---|
-| 4 | `0..3` - correct |
-| 8 | `0..7` - correct |
-| 12, 16 | `0..7` - clipped at the window |
-| 20, 24, 28, 32 | nothing at all |
-| 36 | `0..7` and `32..35` |
-| 40, 56, 64 | `0..7` and `32..39` |
-
-A four-pixel quad writes four pixels; a quad ending at 36 writes exactly four
-pixels in the second window. The geometry is right where it is drawn at all.
-
-Two things are still unexplained and are what the next round has to answer.
-Whether a window renders is not simply whether the primitive covers it - a
-quad from 0 to 16 writes `0..7` and one from 0 to 20 writes nothing, though
-both cover that window. And a quad confined to any tile column but the first
-renders nothing at all, while a wide quad does write the second window. Both
-say the defect is in how primitives are placed into tile lists and those lists
-into memory, not in the transform or the rasteriser.
+An earlier revision of this section described the wrong output as fixed
+windows at x `0..7` and `32..39` with an exact rasterisation inside them, and
+a width sweep to go with it. That was measured on top of this
+non-determinism and should not be relied on. Coverage that changes between
+identical runs is the fact to explain, and it points at work being dropped
+rather than at any addressing law.
 
 ### A second, separate gap: the scissor
 
@@ -2799,16 +2785,53 @@ matters as much as width and neither a span-length clamp nor a fixed window
 accounts for both. Sampling a single row is what made this look like a clean
 law earlier; coverage over the whole surface does not support one.
 
-### sgxtri is not available as a reference on this boot
+### sgxtri renders hardware TCL on this machine - the recipe
 
-The obvious A/B - dump a frame from `tools/baremetal/sgxtri`, which renders a
-hardware-transformed scene correctly, and diff it against the driver's - does
-not work as things stand. With the target's `mem=880M` and the README's
-`SGXTRI_HOLE=37000000:764d000`, `sgxtri gears --offscreen` locks the GPU on
-its **software** path, before hardware TCL is even reached. So the hole
-configuration no longer matches this boot and would have to be re-established
-before sgxtri can be a reference. A `systemctl reboot -f` recovered the GPU;
-no power cycle was needed.
+`tools/baremetal/sgxtri` **does** render a hardware-transformed 1200-triangle
+scene here, in 3.38 ms at 640x400. Getting there took three things, any one of
+which missing looks like a lock-up:
+
+1. **A fresh DPM.** The parameter heap load is once per boot, so sgxtri has to
+   be the first thing to submit - reboot, unbind the framebuffer console,
+   `rmmod gma500_gfx`, then run. Anything that rendered earlier, including the
+   feature suite, takes the load and sgxtri then locks.
+2. **`SGXTRI_HOLE=37000000:764d000`**, which matches `mem=880M`. This is
+   correct and unchanged.
+3. **`SGXTRI_PDS_RELOC_SEC=1`**, which moves the secondary null program out of
+   the primary program's way after the relocations are applied. Without it the
+   two-unit primary PDS grows over it and the frame is lost. This is what a
+   first attempt missed, and the failure looked like a stale memory hole.
+
+    for v in /sys/class/vtconsole/vtcon*/bind; do
+        case "$(cat ${v%bind}name)" in *frame*) echo 0 > $v;; esac
+    done
+    rmmod gma500_gfx
+    SGXTRI_HOLE=37000000:764d000 SGXTRI_NTEX=2 SGXTRI_PDS_RELOC_SEC=1 \
+        ./sgxtri gears --hwtcl -G 3 -t 20 --offscreen -n 1 -S 1.7 \
+        -o /root/g_hw.ppm --yes-i-can-power-cycle
+
+A lock-up here recovered with `systemctl reboot -f`; no power cycle was
+needed. `SGXTRI_HEAP_DUMP_LATE=<byte off>:<count>` then dumps up to 64 heap
+dwords **after** the relocations - what the GPU actually ran.
+
+### The driver's state block matches the working reference
+
+`SGX_DUMP_STATE` reads the same words back after the submit, so both sides are
+post-relocation:
+
+| word | sgxtri, renders | driver, hardware path |
+|---|---|---|
+| `0x1147` state | `00004f41` | `00004f41` |
+| `0x1149` secondary PDS | `00001040` | `00001040` |
+| `0x114a` PDS control | `30030003` | `30070003` |
+| `0x114b` PDS primary | `10001034` | `10001034` |
+| `0x1153` record dwords | `0b001800` | `0b001800` |
+| `0x1155` group 14 | `00000005` | `00000005` |
+
+Only the secondary-attribute block count in `0x114a` differs, bits [19:18],
+and forcing it to 0, 1 or 2 changes nothing. The `0x1148` ISP word differs
+too and legitimately so - it is depth and blend state. The state block is not
+where the difference lives.
 
 ### Reading the hardware back
 

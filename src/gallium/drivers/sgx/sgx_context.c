@@ -3167,6 +3167,25 @@ int sgx_flush(struct sgx_context *ctx)
 		return ret;
 	}
 
+	if (getenv("SGX_DUMP_STATE")) {
+		const uint32_t *h = ctx->bo[SGX_CTX_BO_HEAP].map;
+		static const unsigned w[] = { 0x1147, 0x1148, XPSB_HEAP_PDS_SEC,
+					      XPSB_HEAP_PDS_CTL,
+					      XPSB_HEAP_PDS_PRI,
+					      XPSB_HEAP_STATE_G10, 0x1155 };
+		unsigned q;
+
+		/* After the submit, so the kernel's relocations are in - which
+		 * is what the hardware ran, not what the driver wrote. */
+		for (q = 0; h && q < sizeof w / sizeof w[0]; q++)
+			fprintf(stderr, "sgx: state %04x %08x\n", w[q],
+				h[w[q]]);
+		/* The vertex PDS data segment at heap+0x3a0: the record fetch,
+		 * the uniform DMA and the DOUTU that launches the program. */
+		for (q = 0; h && q < 24u; q++)
+			fprintf(stderr, "sgx: vpds +0x%03x %08x\n",
+				0x3a0u + q * 4u, h[0x3a0u / 4u + q]);
+	}
 	ctx->last_fence = fence;
 	if (dmg_off) {
 		ctx->bo[SGX_CTX_BO_TARGET].gpu_va -= dmg_off;
