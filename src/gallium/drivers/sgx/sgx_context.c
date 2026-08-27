@@ -271,8 +271,12 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * sgx_pipe.c and read nowhere - so a target with no depth attachment
 	 * still got the captured frame's depth state. The per-draw ISP word
 	 * from the depth-stencil state refines it from there. */
+	/* SGX_FORCE_DEPTH builds the frame with the depth test even when the
+	 * caller bound no depth attachment, to tell a frame that will not
+	 * rasterise without one apart from a geometry problem. */
 	xpsb_gen_heap(heap, (int)ctx->fb.width, (int)ctx->fb.height,
-		      ctx->stride, ctx->fb.has_zsbuf ? 1 : 0);
+		      ctx->stride,
+		      (ctx->fb.has_zsbuf || getenv("SGX_FORCE_DEPTH")) ? 1 : 0);
 	if (getenv("SGX_DUMP_BG")) {
 		unsigned k;
 
@@ -859,20 +863,49 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		return -EINVAL;
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 
-	for (i = 0; i < ctx->nviews && i < SGX_MAX_TEX_UNITS; i++) {
+	/* Every unit, not only the bound ones. xpsb_heap_set_attribs() clears
+	 * this region and reads these two words back to build the primary PDS
+	 * data, so a unit left undescribed goes to the hardware as a
+	 * descriptor of zeros - which the render reads at address zero, and
+	 * the core stops with the texture cache named as the requestor. A unit
+	 * with no caller texture describes the context's own, which is
+	 * allocated at a fixed address for exactly this. */
+	for (i = 0; i < SGX_MAX_TEX_UNITS; i++) {
+		enum sgx_ctx_bo slot = i ? SGX_CTX_BO_TEX2 : SGX_CTX_BO_TEX;
+		const struct sgx_sampler_view *v = &ctx->views[i];
+		const struct sgx_sampler_state *st = &ctx->samplers[i];
+		struct sgx_sampler_state dst;
+		struct sgx_sampler_view dv;
 		uint32_t w0 = 0, w1 = 0;
 		uint64_t at = XPSB_TEXCTL_OFF / 4 + (uint64_t)i * 2;
 
-		if (!(ctx->view_bound & (1u << i)) || !ctx->views[i].gpu_va)
-			continue;
-		if (sgx_sampler_words(&ctx->views[i], &ctx->samplers[i],
-				      &w0, &w1) != SGX_SAMPLER_OK)
+		if (i >= ctx->nviews || !(ctx->view_bound & (1u << i)) ||
+		    !ctx->views[i].gpu_va) {
+			if (!ctx->bo[slot].gpu_va)
+				continue;
+			memset(&dv, 0, sizeof dv);
+			memset(&dst, 0, sizeof dst);
+			dv.gpu_va = (uint32_t)ctx->bo[slot].gpu_va;
+			dv.width = SGX_CTX_TEX_DIM;
+			dv.height = SGX_CTX_TEX_DIM;
+			dv.stride = SGX_CTX_TEX_DIM * 4u;
+			dv.format = SGX_FMT_A8R8G8B8;
+			dv.nlevels = 1;
+			v = &dv;
+			st = &dst;
+		}
+		if (sgx_sampler_words(v, st, &w0, &w1) != SGX_SAMPLER_OK)
 			return -EINVAL;
 		if ((at + 2) * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
 			return -ENOSPC;
 		heap[at] = w0;
 		heap[at + 1] = w1;
 		ctx->tex_emitted++;
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: unit %u descriptor %08x %08x "
+				"(va 0x%08x, %s)\n", i, w0, w1,
+				(unsigned)v->gpu_va,
+				v == &dv ? "the context's own" : "a view");
 	}
 
 	/* The words above are not what the hardware reads. The primary PDS
@@ -1078,8 +1111,25 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 	    (!prev_va || sgx_bo_bind_at(ctx->ws, prev, sgx_ctx_window[slot],
 					prev_va)))
 		sgx_bo_bind(ctx->ws, prev, sgx_ctx_window[slot]);
-	if (ret)
+	if (ret) {
+		/* The unit has to keep something mapped behind it. The frame
+		 * names this slot's address in a relocation whether or not
+		 * anything samples it, so a slot left empty - which is what
+		 * this path did, having already freed the context's own
+		 * buffer above - put a zero there, and the render read it:
+		 * "MMU fault at 0x00000000, requestors: cache". Put the
+		 * context's own texture back and drop the view, so the draw
+		 * comes out untextured rather than stopping the core. */
+		ctx->tex_bo[unit] = NULL;
+		ctx->view_bound &= ~(1u << unit);
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: tex%u would not bind at "
+				"0x%llx (%d); the unit keeps its own\n", unit,
+				(unsigned long long)sgx_ctx_va[slot], ret);
+		if (ctx_alloc(ctx, slot, sgx_ctx_size[slot]))
+			return ret;
 		return ret;
+	}
 	ctx->tex_bo[unit] = bo;
 	ctx->bo[slot] = *bo;
 	if (getenv("SGX_DEBUG"))
@@ -2077,15 +2127,22 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 		if (nuni)
 			memcpy(heap2, src, nuni * sizeof(uint32_t));
 		n = fs->pool_base + fs->pool_dwords;
-		/* To a quad is not enough. The DMA carries at most fifteen
+		/* Rounded to a quad so the descriptor's block count has a
+		 * divisor - a prime dword count has none. */
+		n = (n + 3u) & ~3u;
+		/* A quad is not always enough: the DMA carries at most fifteen
 		 * lines of at most sixteen dwords, and 68, 76, 92 and many
 		 * other multiples of four factor into no such pair - the
 		 * control word could not be built, this returned 0, and the
-		 * frame kept the captured bare HALT, so the program's
-		 * uniforms and literal pool were never loaded and it read
-		 * whatever the bank last held. Silently. Every multiple of
-		 * sixteen up to the 240 the encoding reaches does factor. */
-		n = (n + 15u) & ~15u;
+		 * frame kept the captured bare HALT, so the program's uniforms
+		 * and literal pool were never loaded and it read whatever the
+		 * bank last held, silently. Every multiple of sixteen up to
+		 * the 240 the encoding reaches does factor, so grow to one
+		 * only when the exact size cannot be expressed - rounding
+		 * every transfer up made the four-dword one the commonest
+		 * programs use into a sixteen-dword one. */
+		if (!sgx_hwtcl_dma_ctl(n, 0))
+			n = (n + 15u) & ~15u;
 		if (n > SGX_SEC_PDS_MAX_DW || n > SGX_MAX_FS_CONST_DW) {
 			if (getenv("SGX_DEBUG"))
 				fprintf(stderr, "sgx: sec pds: %u dwords is "

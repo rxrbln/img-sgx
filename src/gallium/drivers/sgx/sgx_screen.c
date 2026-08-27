@@ -21,7 +21,13 @@ static const int sgx_caps[SGX_CAP_COUNT] = {
 	/* Two: the context has a buffer for each and sgx_use_texture()
 	 * refuses a third. Advertising eight let a caller bind views the
 	 * driver then dropped without a word. */
-	[SGX_CAP_MAX_TEXTURE_UNITS]	= SGX_MAX_TEX_UNITS,
+	/* What the GL frontend needs, not what the frame can issue. The
+	 * hardware path serves SGX_MAX_TEX_UNITS and sgx_use_texture()
+	 * refuses a view above that with a diagnostic - but reporting the
+	 * smaller number here drops the GL version Mesa exposes far enough
+	 * that glamor picks a path this driver has no format for, and the X
+	 * server does not start at all. */
+	[SGX_CAP_MAX_TEXTURE_UNITS]	= 8,
 	[SGX_CAP_MAX_VERTEX_ATTRIBS]	=
 		(SGX_PA_BANK_DWORDS - SGX_UNIFORM_DWORDS) / 4,
 	[SGX_CAP_MAX_VERTEX_UNIFORMS]	= SGX_UNIFORM_DWORDS,

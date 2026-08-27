@@ -131,6 +131,9 @@ struct sgx_vertex_buffer {
 /* The longest transfer one DOUTD control word describes: fifteen lines
  * of sixteen dwords. */
 #define SGX_SEC_PDS_MAX_DW	240u
+/* The square the context's own texture buffer is described as when a unit has
+ * no caller texture. It has to fit sgx_ctx_size[SGX_CTX_BO_TEX]. */
+#define SGX_CTX_TEX_DIM		64u
 /* Distinct fragment-uniform sets one frame may carry. The uniforms live in a
  * block the secondary PDS reads, and a record that renders with different ones
  * needs its own block. The store grows as a frame asks for more: a fixed

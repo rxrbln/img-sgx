@@ -783,8 +783,14 @@ static void sgx_mmu_arm(struct sgx_device *sgx, struct sgx_mmu *m)
 		u32 back = readl(sgx->regs + SGX_CR_BIF_DIR_LIST_BASE0);
 		u32 ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
 
+		/* The tiler's addresses and the render's: the target, the
+		 * depth buffer and the two texture units sit at fixed
+		 * addresses the frame names in every relocation, so a render
+		 * that faults is most often one of them not being mapped. */
 		static const u32 probe[] = { 0x20010000, 0x20800000, 0x30000000,
-					     0x30100000, 0x40000000, 0x40800000 };
+					     0x30100000, 0x40000000, 0x40800000,
+					     0x80000000, 0x81200000, 0x82400000,
+					     0x83a00000 };
 		unsigned int q;
 
 		drm_info(sgx->ddev,
@@ -1880,6 +1886,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 
 	if (args->raster_stream_count) {
 		wmb();
+		/* The fault register latches, and the tiler phase above may
+		 * have left one in it - so without this the render's fault
+		 * report names an address the render never asked for. */
+		sgx_fault_clear(sgx);
 		ret = sgx_fire_raster(&sgx->scene, sc->hw->context_number, ras,
 				      args->raster_stream_count, cookie,
 				      (u32)heap_va, oom,
