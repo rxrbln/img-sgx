@@ -2748,6 +2748,21 @@ confirms it at two surface sizes. The variation is GPU state drifting across
 back-to-back runs, the same hazard the DPM note describes, and measurements
 here have to be taken close to a boot to be worth anything.
 
+### The frame is fine; only a hardware-vertex draw is patterned
+
+Running the whole suite with `SGX_HWTCL=1` gives **25 passed, 12 failed**. That
+split is the isolation. `sgx_hwtcl_can()` refuses any draw whose vertex shader
+has no uniforms, so the 25 that pass build a hardware-TCL frame - the wide
+record, the installed transform, the uniform DMA, the two-unit primary PDS -
+and then take the software vertex path for the draw itself. Clear, scissor,
+colour mask, depth, blend, texture, mipmaps and the rest all come out right in
+that frame.
+
+Everything that fails is a draw that actually runs the vertex program on the
+part. So the clear, the raster setup, the render target, the tile walk and the
+pixel back end are all sound in a hardware-TCL frame; what the eight-of-
+thirty-two pattern belongs to is the hardware vertex draw alone.
+
 ### A second, separate gap: the scissor
 
 The scissor is not applied on the hardware path at all - a full-surface draw
