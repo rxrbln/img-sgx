@@ -2413,6 +2413,21 @@ Turning it on today would take back scenes that render correctly now, so it
 stays opt-in until those are closed. What it is worth when they are: 26 times
 on build.
 
+Defaulting it was tried rather than assumed. With `c->hwtcl` on unless asked
+otherwise - so the part runs any shader that fits its bank and
+`sgx_pipe_compile_vs()` refuses the rest - a clean boot gives:
+
+| | default off | default on |
+|---|---|---|
+| FB path, feature suite | 56.2%, 28 of 28 | 56.2%, 28 of 28 |
+| X's root fill | steelblue | **black** |
+| glmark2 at 800x600 | 10 of 10 | 9 of 10 (`function` black) |
+
+The server's own 2D shaders are small enough to fit, so they are exactly the
+ones that engage it, and they render wrong. That is the answer to whether it
+can be defaulted where possible: not today, and the thing it breaks first is
+the desktop.
+
 Until that is settled hardware transform stays opt-in: defaulting it would take
 build and blinn-phong-inf with it, and the pack order is chosen per context
 from whether the part runs the vertex program, so a context that fell back at
