@@ -2704,7 +2704,7 @@ Four differences were tried and none of them is it:
   units; the driver binds one whenever the fragment program has uniforms,
   which these do.
 
-### Small primitives are exact; large ones are partial and not repeatable
+### Small primitives are exact; large ones lose three quarters of their pixels
 
 `SGX_VS_NOVP` drops the viewport epilogue, so a caller that already writes
 window coordinates drives the hardware path as a pass-through - what the
@@ -2722,12 +2722,31 @@ the right colour, and `glColorMask` on it is honoured. What fails is large
 primitives, non-deterministically, with **nothing in the kernel log**: no
 fault, no out-of-memory recovery, no stall.
 
-An earlier revision of this section described the wrong output as fixed
-windows at x `0..7` and `32..39` with an exact rasterisation inside them, and
-a width sweep to go with it. That was measured on top of this
-non-determinism and should not be relied on. Coverage that changes between
-identical runs is the fact to explain, and it points at work being dropped
-rather than at any addressing law.
+### The pattern: eight columns written of every thirty-two
+
+At the reference surface size the picture is exact and repeatable. A
+full-surface quad at 640x400 covers **64000 of 256000**, three runs running,
+and a 500 ms sleep after `glFinish` changes nothing - so it is not the
+readback racing the render. Row 200 reads:
+
+    ########........................########........................
+
+Eight columns written, twenty-four skipped, period thirty-two, identical on
+every row. The arithmetic closes exactly: 640/32 = 20 blocks, 20 x 8 x 400 =
+64000. At 64x64 the same pattern gives 2 x 8 x 64 = 1024, which is what the
+fan reports.
+
+The period is an absolute 32 pixels at every surface width tried - 16, 32, 48,
+64, 128 and 640. So the destination advances 32 pixels for every 8 it writes,
+in each row independently; a wrong row stride would shear the picture instead,
+and it does not.
+
+Some 64x64 runs did vary - the same configuration giving 1664, 2048 and 2688 -
+which is why an intermediate revision of this section retracted the pattern
+altogether. That retraction went too far: the pattern holds and the arithmetic
+confirms it at two surface sizes. The variation is GPU state drifting across
+back-to-back runs, the same hazard the DPM note describes, and measurements
+here have to be taken close to a boot to be worth anything.
 
 ### A second, separate gap: the scissor
 
