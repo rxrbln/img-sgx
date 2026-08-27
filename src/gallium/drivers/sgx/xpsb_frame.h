@@ -113,6 +113,10 @@
  * when no burst size divides it. */
 uint32_t xpsb_dma_ctl(unsigned d, unsigned ao);
 
+/* Describe the vertex record as nfloat floats wide, in every field that says
+ * so. */
+int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
+
 /* Per-draw ISP word. Bits 24:22 are the depth compare function and bit 20 the
  * depth write-disable; bit 25 enables blending. */
 #define XPSB_HEAP_ISP     0x1148

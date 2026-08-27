@@ -592,6 +592,26 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 	return w;
 }
 
+/* The record's width, in the three places that describe it: the vertex DMA's
+ * dword count, the byte stride the fetch walks and the group-10 field the MTE
+ * reads. They have to name one width, and a caller that writes its vertices
+ * at a wider record than its attributes need says so here. */
+int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
+{
+	uint32_t ctl = xpsb_dma_ctl(nfloat, 0);
+
+	if (!h || !ctl) {
+		errno = EINVAL;
+		return -1;
+	}
+	h[XPSB_VTXDMA_DW] = ctl;
+	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
+	h[XPSB_HEAP_STATE_G10] = (h[XPSB_HEAP_STATE_G10] & ~XPSB_STATE_G10_DW) |
+				 ((nfloat << XPSB_STATE_G10_SHIFT) &
+				  XPSB_STATE_G10_DW);
+	return 0;
+}
+
 int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			  unsigned *pri_dwords)
 {
@@ -656,15 +676,8 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		*pri_dwords = nd;
 
 	nfloat = xpsb_attrib_stride(a);
-	if (!xpsb_dma_ctl(nfloat, 0)) {
-		errno = EINVAL;
+	if (xpsb_heap_set_record_width(h, nfloat))
 		return -1;
-	}
-	h[XPSB_VTXDMA_DW] = xpsb_dma_ctl(nfloat, 0);
-	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
-	h[XPSB_HEAP_STATE_G10] = (h[XPSB_HEAP_STATE_G10] & ~XPSB_STATE_G10_DW) |
-				 ((nfloat << XPSB_STATE_G10_SHIFT) &
-				  XPSB_STATE_G10_DW);
 	cull = (h[XPSB_HEAP_STATE] & XPSB_STATE_CULL_BIT) ? 1u : 0u;
 	h[XPSB_HEAP_STATE_G14 + cull] = attrib_tcset_word(a);
 	return 0;
