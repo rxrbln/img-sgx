@@ -268,11 +268,13 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 		need |= SGX_FMT_BIND_SAMPLER;
 	if (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET |
 		    PIPE_BIND_SCANOUT)) {
-		/* The hardware can render either channel order - the format
-		 * table says so - but this driver's frame does not program the
-		 * target's pixel-format field, so what comes out is always the
-		 * order the captured frame used. Offering the other one makes
-		 * mesa/st choose it and every red pixel comes out blue. */
+		/* The frame programs the target's pixel-format field now, so
+		 * the depth the caller asks for is the depth that comes out.
+		 * The other channel order is still withheld: offering it makes
+		 * mesa/st choose it and every red pixel comes out blue, which
+		 * is a separate thing from the depth.
+		 *
+		 */
 		if (format != PIPE_FORMAT_B8G8R8A8_UNORM &&
 		    format != PIPE_FORMAT_B8G8R8X8_UNORM &&
 		    format != PIPE_FORMAT_B5G6R5_UNORM &&

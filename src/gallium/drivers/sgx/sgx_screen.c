@@ -71,6 +71,10 @@ static const struct {
 	unsigned bind;
 	unsigned bytes;
 } sgx_formats[] = {
+	/* Sampled only. Rendering to it was tried for the X server's glyph
+	 * masks, which are eight bits deep - but a GLES 2 context does not
+	 * allow an alpha texture as a colour attachment whatever the driver
+	 * answers, so the claim bought nothing and is not made. */
 	{ SGX_FMT_A8,       SGX_FMT_BIND_SAMPLER, 1 },
 	{ SGX_FMT_A1R5G5B5, SGX_FMT_BIND_SAMPLER | SGX_FMT_BIND_RENDER |
 			    SGX_FMT_BIND_DISPLAY, 2 },

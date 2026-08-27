@@ -329,7 +329,8 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	memset(&dest, 0, sizeof dest);
 	dest.w = ctx->fb.width;
 	dest.h = ctx->fb.height;
-	dest.stride = ctx->stride * 4;
+	/* Filled in below, once the format says how wide a pixel is. */
+	dest.stride = 0;
 	/* What the caller's colour buffer actually is, when it said. The
 	 * constant here ignored cbuf_format entirely, so the pixel back end
 	 * was configured for the captured frame's format whatever was bound.
@@ -338,6 +339,17 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * through. */
 	dest.format = ctx->fb.cbuf_format ? ctx->fb.cbuf_format :
 		      XPSB_FMT_8888;
+	{
+		unsigned bpp = xpsb_format_bpp(dest.format);
+
+		if (!bpp)
+			return -EINVAL;
+		/* At the target's own depth. The stride is kept in pixels and
+		 * was turned into bytes as though every target were four of
+		 * them, so an eight-bit one - a glyph mask - was described
+		 * four times too wide. */
+		dest.stride = ctx->stride * bpp;
+	}
 	if (xpsb_heap_set_dest(heap, &dest))
 		return -EINVAL;
 
