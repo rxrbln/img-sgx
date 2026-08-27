@@ -2752,6 +2752,33 @@ driver applies it by clipping the geometry in `sgx_vbuf_scissor_tris()`, and
 the hardware path does not go through the vbuf module. Hardware TCL needs its
 own clip before it can be correct, independently of the write pattern above.
 
+### The tiler bins identically; its primitive blocks do not
+
+`sgx_regdump` dumps the region array and the parameter memory it points at,
+but only for a scene the kernel has mapped - which an offscreen test frame is
+not, so this has to be run under X against a glamor fill, with `SGX_NO_DAMAGE`
+so both paths submit a whole surface.
+
+The **region array is structurally identical**: 80 entries, the same tile
+indices in the same order, differing only in the base address the lists sit
+at. Whatever else is wrong, the tiler bins the primitives into the same tiles
+on both paths.
+
+The **primitive blocks differ**. The header dword's low half is `0701` on the
+software path and `0b02` on the hardware one, and the vertex data behind it is
+laid out differently - the software path repeats a clean eight-dword pattern
+(`0 0 1.0 1.0`, a packed colour, `0 0 1.0`), the hardware one a two-dword one
+where every other dword is a float just under 1.0 and the dword between it is
+large.
+
+That is the first time this defect has been visible in the hardware's own
+output rather than inferred from pixels. It is **not yet evidence of a bug**:
+the two paths hand the tiler genuinely different vertex layouts, so different
+packing is expected, and floats just under 1.0 are plausible normalised
+coordinates for a fill near the right edge of a 1280-wide screen. What it
+gives is a place to look with a known-good and known-bad pair in hand, which
+is what decoding the block format needs.
+
 ### Reading the hardware back
 
 `sgx_regdump` dumped either side of the same draw, twice per path, separates
