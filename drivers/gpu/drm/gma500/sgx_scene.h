@@ -84,6 +84,7 @@
 struct sgx_scene_env {
 	struct sgx_kick_env k;
 	unsigned int alloc_mode;
+	int isp_reset;		/* reset the ISP before each render */
 	unsigned int oom_page_table;	/* GPU address of the private DPM table */
 	unsigned int (*regions)[2];	/* its CPU mapping, 17 records, or NULL */
 };

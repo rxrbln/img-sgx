@@ -132,6 +132,20 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 #define SGX_DPM_PRIM_SPREAD	4u
 #define SGX_DPM_MAX_PRIMS	4096u
 
+/* Time the parts of a submit and report the average every 64 frames. */
+/* Reset the ISP before every render. A ZLS format change needs one; doing it
+ * per frame is what this measures. */
+/* Map the scanout cached for the GPU, as it always was. Off-screen buffers are
+ * mapped uncached, and rendering into them is an order of magnitude quicker. */
+static bool sgx_scanout_cached = true;
+module_param_named(sgx_scanout_cached, sgx_scanout_cached, bool, 0644);
+
+static bool sgx_isp_reset = true;
+module_param_named(sgx_isp_reset, sgx_isp_reset, bool, 0644);
+
+static bool sgx_timing;
+module_param_named(sgx_timing, sgx_timing, bool, 0644);
+
 static bool sgx_regdump;
 module_param_named(sgx_regdump, sgx_regdump, bool, 0644);
 
@@ -557,7 +571,8 @@ static int sgx_mmu_bind_phys(struct sgx_mmu *m, u64 gpu_va, phys_addr_t phys,
 		if (!pt)
 			return -ENOMEM;
 		pt[idx] = sgx_mmu_pte((u32)((phys >> SGX_PTE_SHIFT) + i),
-				      SGX_PTE_VALID | SGX_PTE_CACHED);
+				      SGX_PTE_VALID |
+				      (sgx_scanout_cached ? SGX_PTE_CACHED : 0));
 		sgx_mmu_flush_range(&pt[idx], sizeof(pt[idx]));
 	}
 	return 0;
@@ -1332,6 +1347,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	struct sgx_file *sf = file->driver_priv;
 	struct sgx_cookie_caps caps = { 0, 0 };	/* SGX535 rev 1.2.1 */
 	struct sgx_scene *sc;
+	ktime_t t_in = ktime_get(), t_ta = 0, t_ras = 0;
 	u32 *cookie;
 	u32 scene_size;
 	u32 *ta = NULL, *ras = NULL, *oom = NULL;
@@ -1546,6 +1562,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * a frame the hardware will never finish must fail, not spin. */
 	ret = 0;
 	sgx_kick_env_init(&sgx->scene.k, sgx, sgx->use_ctrl);
+	sgx->scene.isp_reset = sgx_isp_reset;
 	/* Point the hardware at this file's address space. Every submit does
 	 * it: another file may have run in between, and its directory is not
 	 * this one. */
@@ -1689,6 +1706,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * up as a frame that simply never finishes. */
 	wmb();
 	sgx_fault_clear(sgx);
+	t_ta = ktime_get();
 	ret = sgx_fire_ta(&sgx->scene, sc->hw->context_number, ta,
 			  args->ta_stream_count,
 			  cookie,
@@ -1792,8 +1810,25 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				      &rca);
 		if (ret)
 			goto unlock;
+		t_ras = ktime_get();
 		ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
 				     SGX_FIRE_TIMEOUT_US);
+		if (sgx_timing) {
+			ktime_t now = ktime_get();
+
+			sgx->t_pre += ktime_us_delta(t_ta, t_in);
+			sgx->t_ta += ktime_us_delta(t_ras, t_ta);
+			sgx->t_ras += ktime_us_delta(now, t_ras);
+			if (++sgx->t_n >= 64) {
+				drm_info(dev,
+					 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us\n",
+					 sgx->t_n, div_u64(sgx->t_pre, sgx->t_n),
+					 div_u64(sgx->t_ta, sgx->t_n),
+					 div_u64(sgx->t_ras, sgx->t_n));
+				sgx->t_pre = sgx->t_ta = sgx->t_ras = 0;
+				sgx->t_n = 0;
+			}
+		}
 		if (sgx_regdump &&
 		    (!sgx_regdump_w || args->width == sgx_regdump_w) &&
 		    sc->cpu) {

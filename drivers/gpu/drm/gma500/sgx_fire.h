@@ -105,8 +105,10 @@ static inline int sgx_fire_raster(struct sgx_scene_env *sc,
 {
 	const struct sgx_kick_env *e = &sc->k;
 
-	e->wr(e->priv, SGX_F_SOFT_RESET, SGX_F_RESET_ISP);
-	e->wr(e->priv, SGX_F_SOFT_RESET, 0);
+	if (sc->isp_reset) {
+		e->wr(e->priv, SGX_F_SOFT_RESET, SGX_F_RESET_ISP);
+		e->wr(e->priv, SGX_F_SOFT_RESET, 0);
+	}
 	sgx_apply_stream(e, ras, ras_dwords);
 
 	*rca = SGX_S_RETURN;

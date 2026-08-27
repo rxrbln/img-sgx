@@ -2394,3 +2394,34 @@ Two other things the profiling turned up:
 - `shading:gouraud`, which is black under the draw module at 800x600, **does
   render under hardware transform** (wrongly coloured, but drawn). Whatever
   makes it black is on the draw-module path, not in the frame the kernel sees.
+
+## 12. Where a frame's time goes
+
+Timed in the kernel around the two fires (`sgx_timing=1`), drawing 32x32 fills
+one flush at a time with `xdmg`:
+
+| target | setup | tiler | render |
+|---|---|---|---|
+| the 1280x720 screen pixmap | 85 us | 1000 us | **9481 us** |
+| a 256x256 off-screen pixmap | 21 us | 119 us | **451 us** |
+
+A frame costs about 10.5 ms whatever it draws - 16x16, 32x32 and 128x128 fills
+all land within 2% of each other, and only a 512x512 fill adds anything
+(13.3 ms). The render pass is 85% of it, and that pass is the wait for
+end-of-render, not the kick.
+
+What it scales with is the **target**, not the damage. Fourteen times the
+surface costs twenty-one times the render. Holding the tiler and the ISP to the
+scissor does reach the hardware - registers 0x040c and 0x0410 read back as a
+4x4 tile window during a small fill, with the background object in load-back
+mode - and changes the time by about 3%, which is noise. Narrowing the render
+chunk's copy of the range as well changes nothing either.
+
+Ruled out as the fixed cost: the per-frame ISP reset in `sgx_fire_raster()`
+(skipping it is within noise and the feature suite still passes 28 of 28), and
+the scanout being mapped `SGX_PTE_CACHED` where GEM pages are mapped uncached
+(5%).
+
+So the lever for X is not the damaged area. It is the number of frames, or the
+size of the surface each one is bound to: glamor gives every operation the
+whole screen pixmap, and each of those costs ~10 ms whatever it touches.

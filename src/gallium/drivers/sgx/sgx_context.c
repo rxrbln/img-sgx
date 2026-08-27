@@ -2748,6 +2748,9 @@ int sgx_flush(struct sgx_context *ctx)
 	 * clearing it. */
 	xpsb_ta_raster_set_bg_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 				   !ctx->clear_on);
+	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
+					 (int)ctx->fb.width,
+					 (int)ctx->fb.height);
 	/* A frame that only touches part of an existing picture rasters the
 	 * whole surface for nothing, which is most of what a display server
 	 * asks for. Hold the tiler and the ISP to the scissor when there is
@@ -2782,9 +2785,6 @@ int sgx_flush(struct sgx_context *ctx)
 					(ctx->fb.height + 15u) / 16u);
 		}
 	}
-	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
-					 (int)ctx->fb.width,
-					 (int)ctx->fb.height);
 	noom = xpsb_gen_oom_stream(cmd + XPSB_TA_OOM_OFF / 4);
 	if (!nta || !nta_ras || !nras)
 		return -EINVAL;

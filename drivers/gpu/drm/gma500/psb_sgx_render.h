@@ -88,6 +88,10 @@ struct sgx_device {
 	 * the server on one and every client on the other. */
 	struct sgx_hw_scene hs[SGX_NUM_HW_SCENES];
 	struct list_head hw_scenes;
+	/* Submit timing, averaged over a run of frames. */
+	u64 t_pre, t_ta, t_ras;
+	unsigned int t_n;
+
 	u32 dpm_pages;
 	u32 dpm_cookie[16];
 
