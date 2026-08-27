@@ -1182,7 +1182,18 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 
+	/* Against the fire, not only against other binds.
+	 *
+	 * A bind rewrites page-table entries and pulses the BIF's invalidate,
+	 * and the submit holds fire_lock across the whole tiler-and-render
+	 * sequence without taking vm_lock - so a client rebinding a texture
+	 * at the fixed address the frame names could move the translation
+	 * out from under a render already reading it. Ordinary for a client
+	 * that changes texture between frames, which is why the one that does
+	 * it constantly is the one whose renders did not finish. Nothing
+	 * takes fire_lock and then vm_lock, so this order is the only one. */
 	mutex_lock(&sf->vm_lock);
+	mutex_lock(&sgx->fire_lock);
 	if (args->flags & SGX_BIND_UNBIND) {
 		b = sgx_vm_find(&sf->vm[args->window], args->gpu_va, args->size);
 		if (!b || b->obj != obj) {
@@ -1236,6 +1247,7 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 	 * that used to be there. */
 	if (!ret)
 		sgx_mmu_invalidate(sgx);
+	mutex_unlock(&sgx->fire_lock);
 	mutex_unlock(&sf->vm_lock);
 	drm_gem_object_put(obj);
 	return ret;
@@ -1996,8 +2008,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 					"stalled" : "still working",
 					s1, s2, s3);
 			drm_err(dev,
-				"  frame %llu; DPM free 0x%08x state 0x%08x, TA state 0x%08x, ISP ctrl 0x%08x\n",
-				sgx->frames,
+				"  frame %llu for %s[%d]; DPM free 0x%08x state 0x%08x, TA state 0x%08x, ISP ctrl 0x%08x\n",
+				sgx->frames, current->comm, current->pid,
 				readl(sgx->regs + SGX_S_DPM_FREE),
 				readl(sgx->regs + SGX_S_DPM_STATE),
 				readl(sgx->regs + SGX_S_TA_STATE),
@@ -2150,7 +2162,9 @@ static int sgx_ioctl_scanout(struct drm_device *dev, void *data,
 		return -ENOSPC;
 
 	mutex_lock(&sf->vm_lock);
+	mutex_lock(&psb_sgx_of(dev)->fire_lock);
 	ret = sgx_mmu_bind_phys(&sf->mmu, va, phys, size);
+	mutex_unlock(&psb_sgx_of(dev)->fire_lock);
 	mutex_unlock(&sf->vm_lock);
 	if (ret)
 		return ret;
