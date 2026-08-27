@@ -2381,6 +2381,38 @@ program has to be selectable per frame - two compiled variants, chosen at
 flush - before the pack can follow it. Until then the pack stays on the draw
 module's order, which is what every path that renders correctly today uses.
 
+### Why it cannot be defaulted yet
+
+Measured with everything else in place, at 800x600. Note first that a scene
+"matching" the software path proves nothing unless it actually ran on the part -
+`texture` and `desktop` and `effect2d` never engage it at all, so their match is
+the draw module's:
+
+| scene | hardware draws | result |
+|---|---|---|
+| texture, desktop, effect2d | 0 | never engages |
+| pulsar | 6 | close, animated so hard to call |
+| build | many | sparse - 12576 covered against 42469 |
+| blinn-phong-inf | many | 3313 against 58634 |
+| function | 295 | **entirely black** |
+
+Three separate gaps, each a defined piece of work:
+
+- shaders with a **second vertex attribute** render wrong. build and
+  blinn-phong-inf both carry position and normal, and their lighting is what
+  comes out wrong, which reads as sparse because a grey model going dark falls
+  under a black threshold;
+- **gl_FragCoord is not fed on that path**. It is fed from the vertex record the
+  draw module writes, and the hardware path builds its own record, so `function`
+  draws nothing;
+- the **pixel pack cannot be chosen statically**, proved above: keying it on
+  whether hardware transform was asked for reverses every fragment a context
+  that falls back draws.
+
+Turning it on today would take back scenes that render correctly now, so it
+stays opt-in until those are closed. What it is worth when they are: 26 times
+on build.
+
 Until that is settled hardware transform stays opt-in: defaulting it would take
 build and blinn-phong-inf with it, and the pack order is chosen per context
 from whether the part runs the vertex program, so a context that fell back at
