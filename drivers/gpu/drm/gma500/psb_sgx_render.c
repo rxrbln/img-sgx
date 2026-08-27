@@ -213,7 +213,13 @@ static const struct {
 	 * 0x40000000 is where the scene window starts, so nothing is lost. */
 	[SGX_VM_PARAM]    = { 0x31000000ull, 0x0ee00000ull, "parameter heap" },
 	[SGX_VM_PDS]      = { 0x20010000ull, 0x00ff0000ull, "heap, USSE, PDS" },
-	[SGX_VM_SURFACE]  = { 0x80000000ull, 0x08000000ull, "render targets" },
+	/* The fixed context objects - target, depth and the two texture units
+	 * - sit at the bottom of this window and reserve eighty megabytes of
+	 * it between them, so only the top forty-eight were left for
+	 * everything a client allocates. Quake 3 ran out of textures there.
+	 * Nothing sits above this window, and the addresses are only ever
+	 * reached through BIF_TWOD_REQ_BASE, so it can simply be longer. */
+	[SGX_VM_SURFACE]  = { 0x80000000ull, 0x20000000ull, "render targets" },
 	/* Sixteen megabytes, which is what the 24-bit offset fields the
 	 * relocations write can reach from BIF_3D_REQ_BASE. It was one, and a
 	 * megabyte is also the size of a single display-list buffer, so a GL
@@ -421,6 +427,20 @@ static int sgx_vm_insert(struct rb_root *root, struct sgx_binding *ins)
 
 /* ---- ioctls ---- */
 
+/* Every object here is mapped write-combining, and set_pages_array_wc() can
+ * only change the attributes of pages the kernel keeps in its direct map. On
+ * 32-bit, anything above the lowmem boundary is highmem and has none, so as
+ * soon as shmem handed out a high page the change faulted in
+ * __cpa_process_fault() - a NULL dereference inside drm_gem_shmem_pin(). It
+ * only showed on a full-RAM boot; mem=880M leaves no highmem to hand out.
+ * Ask shmem for lowmem, the same way gem.c does for the legacy objects. */
+static void sgx_shmem_lowmem(struct drm_gem_shmem_object *shmem)
+{
+	if (!IS_ERR_OR_NULL(shmem) && shmem->base.filp)
+		mapping_set_gfp_mask(shmem->base.filp->f_mapping,
+				     GFP_KERNEL | __GFP_DMA32);
+}
+
 static int sgx_ioctl_gem_new(struct drm_device *dev, void *data,
 			     struct drm_file *file)
 {
@@ -455,6 +475,7 @@ static int sgx_ioctl_gem_new(struct drm_device *dev, void *data,
 	shmem = drm_gem_shmem_create(dev, args->size);
 	if (IS_ERR(shmem))
 		return PTR_ERR(shmem);
+	sgx_shmem_lowmem(shmem);
 
 	/* The parameter heap is read by the DPM without snooping, so a cached
 	 * mapping there is a correctness bug rather than a performance choice.
@@ -806,6 +827,7 @@ static int sgx_own_object(struct drm_device *dev, struct sgx_file *sf,
 	shmem = drm_gem_shmem_create(dev, size);
 	if (IS_ERR(shmem))
 		return PTR_ERR(shmem);
+	sgx_shmem_lowmem(shmem);
 	ret = drm_gem_shmem_pin(shmem);
 	if (ret) {
 		drm_gem_object_put(&shmem->base);
@@ -867,6 +889,7 @@ static int sgx_shared_bind(struct drm_device *dev, struct sgx_device *sgx,
 		shmem = drm_gem_shmem_create(dev, SGX_PARAM_BYTES);
 		if (IS_ERR(shmem))
 			return PTR_ERR(shmem);
+		sgx_shmem_lowmem(shmem);
 		ret = drm_gem_shmem_pin(shmem);
 		if (ret) {
 			drm_gem_object_put(&shmem->base);
@@ -882,6 +905,7 @@ static int sgx_shared_bind(struct drm_device *dev, struct sgx_device *sgx,
 		shmem = drm_gem_shmem_create(dev, pt_size);
 		if (IS_ERR(shmem))
 			return PTR_ERR(shmem);
+		sgx_shmem_lowmem(shmem);
 		ret = drm_gem_shmem_pin(shmem);
 		if (ret) {
 			drm_gem_object_put(&shmem->base);

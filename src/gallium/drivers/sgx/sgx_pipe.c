@@ -862,13 +862,18 @@ static void sgx_pipe_screen_destroy(struct pipe_screen *ps)
 struct pipe_screen *sgx_screen_create(int fd)
 {
 	struct sgx_winsys *ws = NULL;
+	struct pipe_screen *ps;
 
 	if (fd >= 0) {
 		ws = sgx_winsys_create_drm(fd);
-		if (!ws)
+		if (!ws) {
+			sgx_dbg("screen: no winsys for fd %d\n", fd);
 			return NULL;
+		}
 	}
-	return sgx_screen_create_ws(ws);
+	ps = sgx_screen_create_ws(ws);
+	sgx_dbg("screen: fd %d -> %s\n", fd, ps ? "created" : "NULL");
+	return ps;
 }
 
 struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws)
