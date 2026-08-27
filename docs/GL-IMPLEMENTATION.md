@@ -2748,20 +2748,22 @@ confirms it at two surface sizes. The variation is GPU state drifting across
 back-to-back runs, the same hazard the DPM note describes, and measurements
 here have to be taken close to a boot to be worth anything.
 
-### The frame is fine; only a hardware-vertex draw is patterned
+### What the suite with SGX_HWTCL=1 does *not* show
 
-Running the whole suite with `SGX_HWTCL=1` gives **25 passed, 12 failed**. That
-split is the isolation. `sgx_hwtcl_can()` refuses any draw whose vertex shader
-has no uniforms, so the 25 that pass build a hardware-TCL frame - the wide
-record, the installed transform, the uniform DMA, the two-unit primary PDS -
-and then take the software vertex path for the draw itself. Clear, scissor,
-colour mask, depth, blend, texture, mipmaps and the rest all come out right in
-that frame.
+Running the whole suite with `SGX_HWTCL=1` gives 25 passed, 12 failed, and it
+is tempting to read the 25 as hardware-TCL frames whose draws merely fell back
+- which would place the defect in the draw rather than the frame. **It does not
+show that.** `sgx_pipe_draw_vbo()` does not only refuse the draw when
+`sgx_hwtcl_can()` says no; it calls `sgx_set_hwtcl(&c->ctx, 0)` and puts the
+whole frame back to the narrow record. Checked directly: `t_solid` under
+`SGX_HWTCL=1` prints `bind vs: on the part` but never reaches
+`ctx_upload_vs()`, so no hardware-TCL frame is built at all.
 
-Everything that fails is a draw that actually runs the vertex program on the
-part. So the clear, the raster setup, the render target, the tile walk and the
-pixel back end are all sound in a hardware-TCL frame; what the eight-of-
-thirty-two pattern belongs to is the hardware vertex draw alone.
+The 25 that pass are ordinary software frames. Nothing about the hardware-TCL
+frame's clear, raster setup or pixel back end follows from them, and an
+earlier revision of this section that claimed otherwise is wrong. This is the
+same trap as the suite never engaging the path in the first place: a pass that
+measured something other than what it looked like.
 
 ### A second, separate gap: the scissor
 
