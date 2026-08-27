@@ -83,6 +83,7 @@ struct sgx_pipe_context {
 	struct pipe_framebuffer_state fb;
 	struct pipe_viewport_state viewport;
 	void *vs;			/* struct sgx_pipe_vs * */
+	int hwtcl_ok;			/* both programs suit the part */
 
 	struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
 	unsigned nvb;
@@ -2383,6 +2384,26 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 	return v;
 }
 
+/* Whether this pair of programs can run the transform on the part. Both binds
+ * settle it, because the record's width is built into the frame and switching
+ * it once a frame has content loses the geometry already in it. A fragment
+ * program that iterates - a varying, a sampled coordinate set - cannot: the
+ * record's slots 8..13 carry the viewport, which is where its second
+ * coordinate set would go. */
+static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
+{
+	const struct sgx_shader *fs = c->cur_fs;
+	const struct sgx_pipe_vs *v = c->vs;
+	/* nprimattr, not just the coordinate sets: a fragment program that
+	 * reads an interpolated colour has no coordinate set of its own and
+	 * would slip past a test on those alone. */
+	int on = c->hwtcl && v && v->hw &&
+		 !(fs && (fs->attribs.nset || fs->nprimattr));
+
+	c->hwtcl_ok = on;
+	sgx_set_hwtcl(&c->ctx, on);
+}
+
 static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
@@ -2390,6 +2411,7 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 	sgx_dbg("bind fs: %s\n", state ? "a compiled program" : "none");
 	c->cur_fs = state;
 	sgx_bind_fs(&c->ctx, (const struct sgx_shader *)state);
+	sgx_pipe_settle_hwtcl(c);
 }
 
 static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
@@ -2402,7 +2424,7 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 	/* The frame is built for one record width, so whether the part runs
 	 * the transform is settled here, before any draw. A shader with no
 	 * hardware program puts the frame back to the narrow record. */
-	sgx_set_hwtcl(&c->ctx, c->hwtcl && v && v->hw);
+	sgx_pipe_settle_hwtcl(c);
 	/* Under hardware transform the part runs the caller's own program;
 	 * otherwise it runs the frame's pass-through, because what reaches it
 	 * has already been through the draw module. The context refuses a draw
@@ -2525,7 +2547,9 @@ static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
  * The hardware's draw record is a triangle list, so anything else has to be
  * expanded into one here. That is index arithmetic, not vertex processing:
  * no attribute is read, computed or transformed on the CPU. */
-#define SGX_HWTCL_MAX_IN	2
+/* One, for now: a draw with a second vertex attribute does not come out
+ * right on this path, and glmark2's build scene is the case that shows it. */
+#define SGX_HWTCL_MAX_IN	1
 
 static int sgx_hwtcl_prim_ok(unsigned mode)
 {
@@ -2589,7 +2613,7 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	const struct sgx_pipe_vs *v = c->vs;
 	unsigned i;
 
-	if (!c->hwtcl || !v || !v->hw || !c->velems || !c->nvb)
+	if (!c->hwtcl || !c->hwtcl_ok || !v || !v->hw || !c->velems || !c->nvb)
 		return 0;
 	if (info->instance_count > 1 || info->index_size > 4)
 		return 0;
@@ -2599,6 +2623,7 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	 * rides in. See sgx_vs_add_epilogue(). */
 	if (c->velems->n > SGX_HWTCL_MAX_IN)
 		return 0;
+
 	if (c->vs_const_n > (sgx_hwtcl_limm_uniforms() ?
 			     SGX_HWTCL_MAX_UNI_LIMM : SGX_HWTCL_MAX_UNI))
 		return 0;
@@ -2613,6 +2638,12 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	if (!sgx_hwtcl_inrec_uniforms() && sgx_vs_constants_changed(&c->ctx)) {
 		sgx_dbg("hwtcl: the uniforms changed inside a frame; the draw "
 			"module takes it from here\n");
+		/* Send what the frame already holds before changing its
+		 * record width. sgx_set_hwtcl() rebuilds the frame, so
+		 * switching with geometry still in it threw that geometry
+		 * away - which is what left every X client window black. */
+		if (sgx_flush(&c->ctx))
+			return 0;
 		c->hwtcl = 0;
 		sgx_set_hwtcl(&c->ctx, 0);
 		return 0;
@@ -2935,8 +2966,11 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	 * or all draw module: a draw that falls back into a frame the part
 	 * shaped writes eleven-float records where fourteen are read, and what
 	 * comes out is neither path's picture. So the first draw that cannot
-	 * go to the part takes the whole context back to the draw module. */
+	 * go to the part takes the whole context back to the draw module -
+	 * after the frame it already holds has gone, because changing the
+	 * width rebuilds the frame and would throw that geometry away. */
 	if (c->hwtcl) {
+		sgx_flush(&c->ctx);
 		sgx_dbg("draw_vbo: mode %u cannot go to the part, so the draw "
 			"module takes the context from here\n", info->mode);
 		c->hwtcl = 0;
@@ -3027,13 +3061,14 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.priv = priv;
 	sgx_context_init(&c->ctx, s->ws);
 
-	/* Hardware transform, while the fallbacks it still needs are being
-	 * removed. Off by default so a regression here cannot cost anyone a
-	 * frame that works today. */
+	/* Hardware transform, on by default. This only says the driver may
+	 * try; sgx_pipe_settle_hwtcl() decides per program pair whether the
+	 * part can actually run the transform, and anything it cannot goes
+	 * back through the draw module. SGX_HWTCL=0 turns it off outright. */
 	{
-		const char *e = getenv("SGX_HWTCL");
+		const char *e;
 
-		c->hwtcl = e && *e && *e != '0';
+		c->hwtcl = sgx_hwtcl_wanted();
 		e = getenv("SGX_SPLIT_EVERY");
 		c->split_every = (e && *e) ? (unsigned)atoi(e) : 0;
 	}

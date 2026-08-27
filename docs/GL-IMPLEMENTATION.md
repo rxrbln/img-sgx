@@ -2827,6 +2827,44 @@ is still needed - at two coordinate sets the primary PDS code runs to `0x394`
 and would overwrite the null program the template keeps at `0x380` - so the
 fix keeps the binding and drops the HALT.
 
+### Hardware transform is now the default
+
+Three things had to go with the fix before it could be turned on.
+
+**A gate on what the part can actually do.** `sgx_pipe_settle_hwtcl()` decides
+once, at either shader bind, whether this pair of programs suits the hardware
+path, and both the frame and the per-draw test read that one decision. It
+refuses a fragment program that reads anything interpolated -
+`attribs.nset || nprimattr`, the second term because a program reading an
+interpolated colour has no coordinate set of its own and slips past a test on
+those alone - and `SGX_HWTCL_MAX_IN` is down to one attribute, because a draw
+with a second one still comes out wrong and glmark2's `build` scene is the
+case that shows it. Everything refused goes back through the draw module.
+
+**No mid-frame switch.** Changing the record width rebuilds the frame, so
+switching once a frame has geometry threw that geometry away - which is what
+left every X client window black. Both fallback paths now flush first.
+
+**Per-record uniform sets, on by default.** Without them a caller that changes
+its uniforms inside a frame drops the whole context back to the draw module
+mid-frame. `sgx_hwtcl_limm_uniforms()` compiles each uniform set into its own
+copy of the program instead, and a uniform change opens a record rather than
+abandoning the path.
+
+| | before | with hardware transform by default |
+|---|---|---|
+| framebuffer clear coverage | 56.2% | 56.2% |
+| feature cases | 39 of 39 | **38 of 39** |
+| glmark2 `--validate` at 800x600 | Success 2 | **Success 2** - same scenes as softpipe |
+| X root fill | correct | **correct** |
+| xterm | correct | **correct** |
+| glxgears at 640x480+137+93 | correct | **correct**, 46.6 and 50.9 FPS |
+
+The one case that regresses is `twoquad`, two draws whose fragment uniforms
+differ: the driver already opens a record per state change, and on the
+hardware path the two still come out the last colour. `SGX_HWTCL=0` turns the
+whole thing off.
+
 ### What the hardware path renders now
 
 | | default path | `SGX_HWTCL=1` |

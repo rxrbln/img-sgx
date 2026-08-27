@@ -102,18 +102,25 @@ int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords)
 	return 0;
 }
 
+/* On by default. sgx_pipe_settle_hwtcl() decides per program pair whether the
+ * part can actually run the transform, so this only says the driver may try.
+ * SGX_HWTCL=0 turns it off outright. */
 int sgx_hwtcl_wanted(void)
 {
 	const char *e = getenv("SGX_HWTCL");
 
-	return e && *e && *e != '0';
+	return !(e && *e == '0');
 }
 
+/* On by default, and hardware TCL needs it: without a copy of the program per
+ * uniform set, a caller that changes its uniforms inside a frame drops the
+ * whole context back to the draw module mid-frame, which is what left every X
+ * client window black. */
 int sgx_hwtcl_limm_uniforms(void)
 {
 	const char *e = getenv("SGX_VTX_LIMM");
 
-	return e && *e && *e != '0';
+	return !(e && *e == '0');
 }
 
 /* LIMM splits its 32 bits across word0[20:0], word1[8:4] and word1[17:12] -
