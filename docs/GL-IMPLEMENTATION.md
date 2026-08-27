@@ -2422,6 +2422,17 @@ Ruled out as the fixed cost: the per-frame ISP reset in `sgx_fire_raster()`
 the scanout being mapped `SGX_PTE_CACHED` where GEM pages are mapped uncached
 (5%).
 
-So the lever for X is not the damaged area. It is the number of frames, or the
-size of the surface each one is bound to: glamor gives every operation the
-whole screen pixmap, and each of those costs ~10 ms whatever it touches.
+Both passes scale with the scene, and the scene is built from the target: the
+tiler goes 119 us to 1000 us and the render 451 us to 9481 us for the same
+drawing when the target grows from 256x256 to 1280x720. Nothing that narrows
+the *work within* that scene moves it - the tile range in either chunk (3%),
+the pixel extent at 0x0248 (8%), the load-back, the depth buffer, the ISP reset
+and the scanout's cached mapping were each measured and are each noise.
+
+So the lever for X is not the damaged area within a full-screen scene. It is
+the scene itself: glamor binds every operation to the whole screen pixmap, and
+a frame costs what its target costs. Cutting it means building the frame for
+the damage rectangle - the cookie, the target base offset by the rectangle's
+origin, and the viewport moved with it - so the scene is small rather than the
+work inside a large one. That is a real change to how a frame is built, not a
+register to narrow, and it is where the ten milliseconds actually are.
