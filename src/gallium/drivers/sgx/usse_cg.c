@@ -127,7 +127,14 @@ static void emit(struct cg *c, struct usse_insn *in)
 
 	if (c->failed)
 		return;
-	in->skipinv = 1;
+	/* Every instruction but a sample. .skipinv drops the instruction for
+	 * the invalid pixels of a quad, so a sample carrying it never issues
+	 * its dependent read for those lanes while the wdf that follows still
+	 * waits on the counter - the task never resumes and the render stalls
+	 * with no fault to explain it. The vendor's own output carries no
+	 * .skipinv on a sample either. */
+	if (in->op != USSE_SMP)
+		in->skipinv = 1;
 
 	slots = usse_op_srcs(in->op);
 	if (in->repeat)
@@ -1234,7 +1241,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		}
 		if (n->op == UIR_TEXPROJ) {
 			struct usse_insn p2;
-			struct opnd ps[3], q = temp(c->scratch + QUAD);
+			struct opnd ps[3], qd, q = temp(c->scratch + QUAD);
 
 			memset(&p2, 0, sizeof p2);
 			memset(ps, 0, sizeof ps);
@@ -1247,8 +1254,14 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			ps[1] = q;
 			ps[1].swz = UIR_SWZ_XXXX;
 			ps[2] = konst(USSE_C_ZERO, 1);
-			emit_vec(c, USSE_MAD, &q, 3, ps, 0x7, &p2);
-			coord = q;
+			/* Not back into q: the multiply iterates over the
+			 * components while reading the reciprocal from q.x, so
+			 * writing the first result there left every later
+			 * component multiplied by the first quotient instead
+			 * of by 1/w. */
+			qd = temp(c->scratch + QUAD * 3);
+			emit_vec(c, USSE_MAD, &qd, 3, ps, 0x7, &p2);
+			coord = qd;
 		}
 		/* The sample form reads consecutive registers and carries no
 		 * source modifiers, so anything else is copied to scratch. */
@@ -1265,17 +1278,38 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		}
 		{
 			uint16_t want[4] = { MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1 };
+			struct opnd cf = temp(c->scratch + QUAD * 2);
 
 			set_moe(c, want);
+			/* The unit reads the coordinate as an f16 pair out of
+			 * one register, not as two floats out of two. Handing
+			 * it f32 registers sampled a coordinate built from
+			 * their bit patterns - the low half of an f32 whose
+			 * fraction is exact is zero, so one axis was pinned to
+			 * zero and only two texels of a four-texel image were
+			 * ever reached. */
+			memset(&proto, 0, sizeof proto);
+			proto.op = USSE_PCKF16F32;
+			proto.mask = 1;
+			proto.bytemask = 0xF;
+			proto.dst.bank = USSE_TEMP;
+			proto.dst.num = (uint8_t)cf.base;
+			proto.src[1].bank = coord.bank;
+			proto.src[1].num = coord.base;
+			proto.src[2].bank = coord.bank;
+			proto.src[2].num = (uint8_t)(coord.base + 1);
+			emit(c, &proto);
+
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_SMP;
 			proto.smp_dim = 2;
 			proto.smp_drc = 0;
+			proto.smp_f16 = 1;
 			proto.mask = 1;
 			proto.dst.bank = d.bank;
 			proto.dst.num = d.base;
-			proto.src[0].bank = coord.bank;
-			proto.src[0].num = coord.base;
+			proto.src[0].bank = USSE_TEMP;
+			proto.src[0].num = (uint8_t)cf.base;
 			proto.src[1].bank = USSE_SA;
 			proto.src[1].num = (uint8_t)(QUAD * (c->nuni + n->src[1].index));
 			/* No .syncs. SyncStart on a sample forces a deschedule
