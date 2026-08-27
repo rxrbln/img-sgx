@@ -167,6 +167,12 @@ struct sgx_context {
 	/* The scissor rectangle, already in the screen space the vertex
 	 * records use - y downward, pixels. Applied by clipping geometry,
 	 * because this part has no scissor register anyone has found. */
+	/* The frame is built for this rectangle rather than the whole surface:
+	 * the scene, the extent and the target base all follow it, and the
+	 * geometry is moved into it as the record is written. */
+	unsigned dmg_x0, dmg_y0, dmg_w, dmg_h;
+	int dmg_on;
+
 	int scissor_on;		/* a rectangle has been set */
 	int scissor_enable;	/* and the rasterizer asks for it */
 	float scissor_x0, scissor_y0, scissor_x1, scissor_y1;

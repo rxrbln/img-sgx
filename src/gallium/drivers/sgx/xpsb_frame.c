@@ -1482,6 +1482,18 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 /* The planar video route delivers its nine coefficients as hardware filter
  * taps, appended to this list; the packed route uses the secondary attributes
  * instead and appends nothing. */
+/* The pixel extent the ISP iterates, as (h-1)<<12 | (w-1). */
+void xpsb_ta_raster_set_extent(uint32_t *p, unsigned n, unsigned w, unsigned h)
+{
+	unsigned i;
+
+	if (!p || !w || !h)
+		return;
+	for (i = 0; i + 1 < n; i += 2)
+		if (p[i] == 0x0248)
+			p[i + 1] = ((h - 1u) << 12) | (w - 1u);
+}
+
 /* Narrow the tiler and the ISP to a rectangle of tiles. The stream is built
  * for the whole surface, which is what a frame that clears needs; a frame that
  * only touches part of an existing picture - which is most of what a display

@@ -1509,6 +1509,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		for (e = 0; e < ctx->nve; e++) {
 			const struct sgx_vertex_element *v = &ctx->ve[e];
 			const struct sgx_vertex_buffer *s = &ctx->vb[v->vb_index];
+			int is_pos = v->slot == 0;
 			const unsigned char *p;
 			uint64_t at;
 			unsigned i;
@@ -1524,6 +1525,10 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			p = (const unsigned char *)s->data + at;
 			for (i = 0; i < v->ncomp; i++)
 				memcpy(&o[v->slot + i], p + i * 4, 4);
+			if (is_pos && ctx->dmg_on > 0) {
+				o[0] -= (float)ctx->dmg_x0;
+				o[1] -= (float)ctx->dmg_y0;
+			}
 		}
 		idx[k] = (uint16_t)(base + k);
 	}
@@ -1622,6 +1627,44 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 				(ctx->nidx + vertex_count) / 3u, ctx->max_prims);
 		return -ENOSPC;
 	}
+	/* The rectangle this frame is built for, taken from the first draw
+	 * that has one. A later draw wanting a different one gives it up and
+	 * the frame goes back to the whole surface, because the geometry
+	 * already written was moved into the first. */
+	if (ctx->scissor_on && ctx->scissor_enable && !ctx->clear_on &&
+	    !getenv("SGX_NO_DAMAGE")) {
+		unsigned x0 = (unsigned)(ctx->scissor_x0 < 0.0f ? 0.0f :
+					 ctx->scissor_x0) / 16u * 16u;
+		unsigned y0 = (unsigned)(ctx->scissor_y0 < 0.0f ? 0.0f :
+					 ctx->scissor_y0) / 16u * 16u;
+		float fx1 = ctx->scissor_x1, fy1 = ctx->scissor_y1;
+		unsigned x1, y1;
+
+		if (fx1 > (float)ctx->fb.width)  fx1 = (float)ctx->fb.width;
+		if (fy1 > (float)ctx->fb.height) fy1 = (float)ctx->fb.height;
+		x1 = (((unsigned)fx1 + 15u) / 16u) * 16u;
+		y1 = (((unsigned)fy1 + 15u) / 16u) * 16u;
+		if (x1 > ctx->fb.width)  x1 = ctx->fb.width;
+		if (y1 > ctx->fb.height) y1 = ctx->fb.height;
+		if (x1 > x0 && y1 > y0) {
+			if (!ctx->dmg_on) {
+				ctx->dmg_on = 1;
+				ctx->dmg_x0 = x0;
+				ctx->dmg_y0 = y0;
+				ctx->dmg_w = x1 - x0;
+				ctx->dmg_h = y1 - y0;
+			} else if (ctx->dmg_x0 != x0 || ctx->dmg_y0 != y0 ||
+				   ctx->dmg_w != x1 - x0 ||
+				   ctx->dmg_h != y1 - y0) {
+				ctx->dmg_on = -1;	/* mixed; give it up */
+			}
+		} else {
+			ctx->dmg_on = -1;
+		}
+	} else if (ctx->nrange || ctx->draws) {
+		ctx->dmg_on = -1;
+	}
+
 	/* No fixed-function path exists on this hardware, so a draw without
 	 * both programs has nothing to run. */
 	if (!ctx->vs || !ctx->fs)
@@ -2680,6 +2723,8 @@ int sgx_flush(struct sgx_context *ctx)
 {
 	uint32_t *cmd;
 	unsigned nta, nta_ras, nras, noom;
+	unsigned sub_w, sub_h;
+	uint64_t dmg_off = 0;
 	struct sgx_bo *bos[SGX_CTX_BO_COUNT];
 	unsigned nh = 0, i;
 	int fence = -1;
@@ -2739,6 +2784,8 @@ int sgx_flush(struct sgx_context *ctx)
 			return -ENOMEM;
 	}
 	cmd = ctx->cmd;
+	sub_w = ctx->fb.width;
+	sub_h = ctx->fb.height;
 	nta     = xpsb_gen_ta_stream(cmd + XPSB_TA_TA_OFF / 4);
 	nta_ras = xpsb_gen_ta_raster_stream(cmd + XPSB_TA_CMD_OFF / 4,
 					    (int)ctx->fb.width,
@@ -2751,39 +2798,37 @@ int sgx_flush(struct sgx_context *ctx)
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
-	/* A frame that only touches part of an existing picture rasters the
-	 * whole surface for nothing, which is most of what a display server
-	 * asks for. Hold the tiler and the ISP to the scissor when there is
-	 * one and the frame is not clearing - a clear has to cover the surface
-	 * it was asked for, so it keeps the full range. */
-	if (ctx->scissor_on && ctx->scissor_enable && !ctx->clear_on &&
-	    !getenv("SGX_NO_DAMAGE")) {
-		float x0 = ctx->scissor_x0, y0 = ctx->scissor_y0;
-		float x1 = ctx->scissor_x1, y1 = ctx->scissor_y1;
-		unsigned tx0, ty0, tx1, ty1;
+	/* A frame that only touches part of an existing picture is built for
+	 * that rectangle rather than for the whole surface: the scene, the
+	 * extent and the tile range all come from it, and the target and depth
+	 * addresses move to its origin. The geometry was moved into it as the
+	 * record was written.
+	 *
+	 * This is what the ten milliseconds a frame were: the cost follows the
+	 * scene, not the drawing inside it - the same fills cost 973 us of
+	 * tiler and 10198 us of render in a screen-sized scene, and 60 us and
+	 * 31 us in one sized to the damage. */
+	if (ctx->dmg_on > 0 && !ctx->clear_on) {
+		unsigned tw = (ctx->dmg_w + 15u) / 16u;
+		unsigned th = (ctx->dmg_h + 15u) / 16u;
 
-		if (x0 < 0.0f) x0 = 0.0f;
-		if (y0 < 0.0f) y0 = 0.0f;
-		if (x1 > (float)ctx->fb.width)  x1 = (float)ctx->fb.width;
-		if (y1 > (float)ctx->fb.height) y1 = (float)ctx->fb.height;
-		if (x1 > x0 && y1 > y0) {
-			tx0 = (unsigned)x0 / 16u;
-			ty0 = (unsigned)y0 / 16u;
-			tx1 = ((unsigned)(x1 + 15.0f)) / 16u;
-			ty1 = ((unsigned)(y1 + 15.0f)) / 16u;
-			if (tx1 > (ctx->fb.width + 15u) / 16u)
-				tx1 = (ctx->fb.width + 15u) / 16u;
-			if (ty1 > (ctx->fb.height + 15u) / 16u)
-				ty1 = (ctx->fb.height + 15u) / 16u;
-			xpsb_ta_raster_set_range(cmd + XPSB_TA_CMD_OFF / 4,
-						 nta_ras, tx0, ty0, tx1, ty1);
-			if (getenv("SGX_DEBUG"))
-				fprintf(stderr,
-					"sgx: damage: tiles %u,%u..%u,%u of "
-					"%u,%u\n", tx0, ty0, tx1, ty1,
-					(ctx->fb.width + 15u) / 16u,
-					(ctx->fb.height + 15u) / 16u);
-		}
+		xpsb_ta_raster_set_extent(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
+					  ctx->dmg_w, ctx->dmg_h);
+		xpsb_ta_raster_set_range(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
+					 0, 0, tw, th);
+		sub_w = ctx->dmg_w;
+		sub_h = ctx->dmg_h;
+		/* Both surfaces start at the rectangle's origin. Restored
+		 * below, because the addresses belong to the objects. */
+		dmg_off = ((uint64_t)ctx->dmg_y0 * ctx->stride +
+			   ctx->dmg_x0) * 4u;
+		ctx->bo[SGX_CTX_BO_TARGET].gpu_va += dmg_off;
+		ctx->bo[SGX_CTX_BO_DEPTH].gpu_va += dmg_off;
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr,
+				"sgx: damage: %ux%u at %u,%u of %ux%u\n",
+				ctx->dmg_w, ctx->dmg_h, ctx->dmg_x0,
+				ctx->dmg_y0, ctx->fb.width, ctx->fb.height);
 	}
 	noom = xpsb_gen_oom_stream(cmd + XPSB_TA_OOM_OFF / 4);
 	if (!nta || !nta_ras || !nras)
@@ -3066,19 +3111,29 @@ int sgx_flush(struct sgx_context *ctx)
 	ret = sgx_submit_oom(ctx->ws, cmd + XPSB_TA_TA_OFF / 4, nta,
 			     cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 			     cmd + XPSB_TA_OOM_OFF / 4, noom, bos, nh,
-			     ctx->fb.width, ctx->fb.height, &fence);
+			     sub_w, sub_h, &fence);
 	if (ret) {
 		/* The frame is gone either way, so it must not stay in the
 		 * context. Leaving it there meant the next frame appended to
 		 * a frame that was never submitted, and the one after that to
 		 * both - so a single refusal grew without bound until
 		 * something malformed reached the hardware. */
+		if (dmg_off) {
+			ctx->bo[SGX_CTX_BO_TARGET].gpu_va -= dmg_off;
+			ctx->bo[SGX_CTX_BO_DEPTH].gpu_va -= dmg_off;
+		}
+		ctx->dmg_on = 0;
 		sgx_context_drop_frame(ctx);
 		ctx->submits_off = 1;
 		return ret;
 	}
 
 	ctx->last_fence = fence;
+	if (dmg_off) {
+		ctx->bo[SGX_CTX_BO_TARGET].gpu_va -= dmg_off;
+		ctx->bo[SGX_CTX_BO_DEPTH].gpu_va -= dmg_off;
+	}
+	ctx->dmg_on = 0;
 	sgx_context_drop_frame(ctx);
 	ctx->flushes++;
 	return 0;

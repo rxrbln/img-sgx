@@ -468,6 +468,10 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
  * clears it; goes with the RC_BG relocation. */
 void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
 
+/* The pixel extent the ISP iterates. */
+void xpsb_ta_raster_set_extent(uint32_t *p, unsigned n, unsigned w,
+			      unsigned h);
+
 /* Narrow the tiler and the ISP to a rectangle of tiles, first and last. */
 void xpsb_ta_raster_set_range(uint32_t *p, unsigned n, unsigned tx0,
 			      unsigned ty0, unsigned tx1, unsigned ty1);
