@@ -659,6 +659,13 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx)
 	return &ctx->fs->attribs;
 }
 
+/* Which coordinate set carries gl_FragCoord, or -1 when the program does not
+ * read it. */
+int sgx_fs_fragcoord_set(const struct sgx_context *ctx)
+{
+	return (ctx && ctx->fs) ? ctx->fs->fragcoord_set : -1;
+}
+
 /* Floats the record must carry for the bound program's first iterated
  * coordinate set, or zero when it reads the packed colour instead. */
 /* The record the bound programs need. A program handed a varying as floats

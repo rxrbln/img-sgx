@@ -86,6 +86,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	unsigned tex_mask = sgx_fs_tex_inputs(v->ctx);
 	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
 	int found[5], nfound = 0, colour = -1, tex = -1;
+	int fcset = sgx_fs_fragcoord_set(v->ctx);
 	int pos, i;
 
 	pos = draw_find_shader_output(v->draw, TGSI_SEMANTIC_POSITION, 0);
@@ -167,6 +168,12 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 			};
 			int src = (int)s < nfound ? found[s] : -1;
 
+			/* gl_FragCoord is fed from the position the epilogue
+			 * already put in the record: interpolated across the
+			 * triangle it is the window coordinate, which is what
+			 * the fragment program is asking for. */
+			if ((int)s == fcset)
+				src = pos;
 			draw_emit_vertex_attr(vi, emit[at->set[s].width & 7u],
 					      src < 0 ? 0 : src);
 		}
@@ -550,7 +557,8 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		     s++) {
 			unsigned w = v->attribs->set[s].width;
 
-			if ((int)s < v->nfound && v->found[s] >= 0) {
+			if (((int)s < v->nfound && v->found[s] >= 0) ||
+			    (int)s == sgx_fs_fragcoord_set(v->ctx)) {
 				ve[n].src_offset = off * 4;
 				ve[n].vb_index = 0;
 				ve[n].ncomp = (unsigned char)

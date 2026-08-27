@@ -52,6 +52,7 @@ struct sgx_shader {
 	/* What the frame must iterate for this program: which coordinate sets
 	 * the record carries, how wide they are, and which are sampled. */
 	struct xpsb_attribs attribs;
+	int fragcoord_set;	/* which set carries gl_FragCoord, or -1 */
 	/* How many texture units sample each input, indexed by TGSI input. */
 	unsigned char tex_units[16];
 	/* The texture unit iterates the coordinate and hands over a texel;

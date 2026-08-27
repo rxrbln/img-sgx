@@ -334,6 +334,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		int in_packed = frag_in_is_packed_colour(insns, n);
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
+		sh->fragcoord_set = -1;
 		/* One set per input, in declaration order: a sampled
 		 * coordinate and an iterated colour are different quantities
 		 * and cannot share a set, which counting them separately made
@@ -352,6 +353,12 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				sh->attribs.set[set].sampled =
 					sh->tex_units[io->in_index[i]];
 			sh->attribs.set[set].iterated |= (uint8_t)!sampled;
+			/* gl_FragCoord: an input with the position semantic,
+			 * which no vertex program writes as a varying. The
+			 * record already carries the window position the
+			 * epilogue computed, so the set is fed from that. */
+			if (io->in_semantic[i] == SGX_SEM_POSITION)
+				sh->fragcoord_set = (int)set;
 			sh->attribs.nset = set + 1;
 			(void)ntex;
 		}
