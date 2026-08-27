@@ -291,42 +291,12 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * the uniform DMA before the record is described would have it patch
 	 * a vertex PDS program that set_ntex then rewrites. */
 	if (ctx->hwtcl) {
-		/* SGX_VTX_FETCHONLY widens the fetch for the record without
-		 * rebuilding the primary PDS for two texture units the frame
-		 * has not got. SGX_VTX_NORETARGET leaves the vertex task on
-		 * the frame's pass-through. Together with SGX_VTX_SWDRAW they
-		 * ask whether the two-unit fragment configuration is what
-		 * loses three quarters of every primitive. */
-		if (getenv("SGX_VTX_ITER")) {
-			/* A primary PDS built for a fourteen-dword record
-			 * whose sets are iterated rather than sampled: the
-			 * width the fetch needs, with no texture issue for a
-			 * program that samples nothing. */
-			struct xpsb_attribs a;
-
-			memset(&a, 0, sizeof a);
-			a.nset = 2;
-			a.set[0].width = a.set[1].width = 3;
-			a.set[0].iterated = a.set[1].iterated = 1;
-			if (xpsb_heap_set_attribs(heap, &a,
-						  &ctx->pri_pds_dwords))
-				return -EINVAL;
-			ret = sgx_hwtcl_set_record(heap, SGX_HWTCL_STRIDE);
-			if (ret)
-				return ret;
-		} else if (getenv("SGX_VTX_FETCHONLY")) {
-			ret = sgx_hwtcl_set_record(heap, SGX_HWTCL_STRIDE);
-			if (ret)
-				return ret;
-		} else {
-			xpsb_heap_set_ntex(heap,
-					   (unsigned)sgx_hwtcl_ntex());
-			ret = sgx_hwtcl_install(heap, use,
-						sgx_ctx_va[SGX_CTX_BO_HEAP],
-						SGX_HWTCL_MAT_N);
-			if (ret)
-				return ret;
-		}
+		xpsb_heap_set_ntex(heap, (unsigned)sgx_hwtcl_ntex());
+		ret = sgx_hwtcl_install(heap, use,
+					sgx_ctx_va[SGX_CTX_BO_HEAP],
+					SGX_HWTCL_MAT_N);
+		if (ret)
+			return ret;
 	}
 	{
 		/* The records are always all there: the user draw needs the
@@ -2988,7 +2958,7 @@ int sgx_flush(struct sgx_context *ctx)
 		 * the frame's own pass-through program. A transforming one
 		 * does not fit that 32-byte slot, so they are pointed at the
 		 * program sgx_hwtcl_install() wrote instead. */
-		if (ctx->hwtcl && !getenv("SGX_VTX_NORETARGET")) {
+		if (ctx->hwtcl) {
 			unsigned patched = 0;
 
 			for (i = 0; i < nrel; i++)
@@ -3082,7 +3052,19 @@ int sgx_flush(struct sgx_context *ctx)
 		if (ctx->hwtcl) {
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 
-			heap[XPSB_SEC_PDS_OFF / 4] = XPSB_PDS_HALT;
+			/* Bind the secondary program at heap+0x400, where the
+			 * primary cannot reach it: at two coordinate sets the
+			 * primary's code runs to 0x394 and would otherwise
+			 * overwrite the null program the template keeps at
+			 * 0x380.
+			 *
+			 * Only the binding. sgxtri writes a bare HALT here as
+			 * well, because on bare metal nothing else is at
+			 * 0x400 - but in this driver that is where
+			 * ctx_sec_pds() has already built the real secondary
+			 * program, whose DOUTD feeds the fragment task its
+			 * constants. Stamping a HALT over its first word cost
+			 * three quarters of every primitive's pixels. */
 			heap[XPSB_HEAP_PDS_SEC] =
 				(uint32_t)(((sgx_ctx_va[SGX_CTX_BO_HEAP] +
 					     XPSB_SEC_PDS_OFF) >> 4) &
@@ -3210,11 +3192,19 @@ int sgx_flush(struct sgx_context *ctx)
 		for (q = 0; h && q < sizeof w / sizeof w[0]; q++)
 			fprintf(stderr, "sgx: state %04x %08x\n", w[q],
 				h[w[q]]);
-		/* The vertex PDS data segment at heap+0x3a0: the record fetch,
-		 * the uniform DMA and the DOUTU that launches the program. */
-		for (q = 0; h && q < 24u; q++)
-			fprintf(stderr, "sgx: vpds +0x%03x %08x\n",
-				0x3a0u + q * 4u, h[0x3a0u / 4u + q]);
+		/* SGX_DUMP_STATE=<hex byte off>:<count> dumps any heap window
+		 * after the submit; the default is the vertex PDS data
+		 * segment. */
+		{
+			unsigned off = 0x3a0u, cnt = 24u;
+
+			sscanf(getenv("SGX_DUMP_STATE"), "%x:%u", &off, &cnt);
+			if (cnt > 256u)
+				cnt = 256u;
+			for (q = 0; h && q < cnt; q++)
+				fprintf(stderr, "sgx: heap +0x%03x %08x\n",
+					off + q * 4u, h[off / 4u + q]);
+		}
 	}
 	ctx->last_fence = fence;
 	if (dmg_off) {

@@ -2787,52 +2787,58 @@ transform, and a constant fragment colour so neither program needs a
 temporary. It still covers 1024 of 4096, twice running. The footprint is not
 it either.
 
-## 13b. It is not a hardware-TCL defect at all
+## 13b. The defect: a HALT written over the secondary PDS program
 
 Three probes take the hardware transform out of the picture one piece at a
-time while leaving the frame as the hardware path shapes it:
-`SGX_VTX_NORETARGET` leaves the vertex task on the frame's own pass-through,
-`SGX_VTX_NOINSTALL` writes no transform and splices in no uniform DMA, and
-`SGX_VTX_SWDRAW` sends the draw through the draw module. With all three, the
-frame differs from an ordinary software frame in exactly one thing: the record
-is the fourteen-dword one `xpsb_heap_set_ntex(heap, 2)` configures.
+time while leaving the frame as the hardware path shapes it - the vertex task
+on the frame's own pass-through, no transform installed, and the draw through
+the draw module. With all three the frame differs from an ordinary software
+frame only in what the hardware path does to the heap, and the steps can be
+added back one at a time:
 
-| frame | draw | vertex program | covered |
-|---|---|---|---|
-| narrow record | draw module | pass-through | **4096 of 4096** |
-| **wide record** | draw module | pass-through | **1024 of 4096**, three times |
-| wide record | hardware | installed transform | 1024 of 4096 |
-| wide record | hardware | built-in transform | 1024 of 4096 |
+| frame | covered |
+|---|---|
+| plain software | **4096 of 4096** |
+| \+ the wide fourteen-dword record | **4096 of 4096** |
+| \+ the secondary PDS move | **1024 of 4096** |
+| \+ the transform and its uniform DMA | 1024 of 4096 |
+| \+ `ctx_upload_vs()` | 1024 of 4096 |
 
-So the eight-of-thirty-two pattern appears with **no hardware transform
-running at all**. It is not a defect in hardware TCL; it is a defect in the
-wide-record frame, which hardware TCL happens to require. Every earlier
-section of this chapter was looking in the wrong half of the problem.
+The wide record was never the problem. Splitting the secondary PDS move into
+its two writes settles it: binding the secondary program at `heap+0x400`
+renders 4096, and writing a bare `XPSB_PDS_HALT` at `heap+0x400` renders 1024.
 
-### A fourteen-dword record that does render
+**heap+0x400 already holds a real secondary PDS program.** Dumped with the
+move suppressed:
 
-`twounits` renders correctly through a fourteen-dword record - two sampled
-sets, `xpsb_attrib_stride` 8 + 3 + 3 - reached through
-`xpsb_heap_set_attribs()` with two real textures bound. Its state words are
-**identical** to the broken frame's: `0x114a` `30070003`, `0x1153` `0b001800`,
-`0x1155` `00000005`. So the width is not the problem and neither is the state;
-what differs is that its primary PDS was built around descriptors that were
-actually written.
+    +0x400 20010600   the DOUTD's source, heap+0x600
+    +0x404 80600003   its DMA control, four dwords
+    +0x408 07030223   the DOUTD itself
+    +0x40c af000000   its own HALT
 
-Three ways of configuring the wide record, all measured with the draw module
-supplying the vertices:
+`ctx_sec_pds()` builds it, and its DOUTD feeds the fragment task its
+constants. The hardware path stamped a HALT over its first word, so the
+fragment task started on a halt instruction, and three quarters of every
+primitive's pixels were lost.
 
-- `xpsb_heap_set_ntex(heap, 2)` - two sampled units, descriptors nothing
-  wrote: **1024 of 4096**.
-- Fetch widened and the template's one-unit PDS left alone
-  (`SGX_VTX_FETCHONLY`): **nothing renders**. The PDS rebuild is load-bearing.
-- A PDS built for two *iterated* sets, no texture issue at all
-  (`SGX_VTX_ITER`): **128 of 4096**.
+`sgxtri` writes that HALT because on bare metal nothing else is at `0x400`;
+the driver inherited the write along with the rest of the recipe. The binding
+is still needed - at two coordinate sets the primary PDS code runs to `0x394`
+and would overwrite the null program the template keeps at `0x380` - so the
+fix keeps the binding and drops the HALT.
 
-Note also that `XPSB_HEAP_STATE_G10` is `0b` - eleven - in every case that
-renders, including the fourteen-dword one and the sgxtri reference. It counts
-what the vertex program emits, not the record it fetches, and setting it to
-fourteen makes things worse.
+### What the hardware path renders now
+
+| | default path | `SGX_HWTCL=1` |
+|---|---|---|
+| feature cases | 39 of 39 | **34 of 39** |
+
+Every case that exercises the hardware vertex program directly now passes:
+`pixfan` and `mat4flat` at 4096 of 4096, `ndcfan`, `ndcstrip` and `mat4fan`
+with the exact box, `tri3` at 256. What still fails under `SGX_HWTCL=1` is
+varyings and texturing - `varying`, `twounits`, `discard`, `mat4tex` - which
+is the gap section 13 opened with, and an ordinary feature gap rather than a
+mystery.
 
 ### A second, separate gap: the scissor
 

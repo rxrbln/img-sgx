@@ -2921,16 +2921,6 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	 * a shader whose uniforms outgrow the primary attribute bank, a
 	 * primitive the draw record cannot express - goes back through the
 	 * draw module, and says so rather than silently costing frames. */
-	/* SGX_VTX_SWDRAW sends the draw through the draw module while leaving
-	 * the frame shaped for the part. It is the one combination the driver
-	 * refuses on purpose, and the only way to ask whether the wide-record
-	 * frame or the record the hardware path builds is at fault. */
-	if (getenv("SGX_VTX_SWDRAW")) {
-		draw_vbo(c->draw, info, drawid_offset, indirect, draws,
-			 num_draws, 0);
-		draw_flush(c->draw);
-		return;
-	}
 	if (sgx_hwtcl_can(c, info)) {
 		int ret = 0;
 
