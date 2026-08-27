@@ -2577,12 +2577,32 @@ happens for a strip, so it is not the primitive.
   `fmad o1, r1, pa10, pa11`, `fmad o2, r2, pa12, pa13` - the pairs the record
   holds, in the right order.
 
-Everything the CPU writes is right and the program reads the right registers,
-so what is left is between the vertex program's output registers and the
-tiler: what the MTE is told a vertex is. The built-in transform emits eleven
-output dwords (`mov.repeat7 o4, pa4` for the varyings on top of `o0..o3`); a
-compiled program with no varyings emits four. That is the next thing to
-measure.
+- **The MTE's record-dword field.** `XPSB_HEAP_STATE_G10` bits [28:24] are
+  never written on the hardware path - `xpsb_heap_set_ntex()` sizes the fetch
+  and nothing else, so that field keeps the template's eleven while a compiled
+  program with no varyings emits four. Forcing it to 4, 8, 11 and 14 in turn
+  changes nothing, so it is not what the tiler is reading.
+- **A second launch of the program.** `SGX_VTX_ONE_LAUNCH` halts the draw
+  record's program after the fetch; the picture does not change, so the shader
+  was only being launched once. `SGX_TA_HALT` binds a program that does
+  nothing and then nothing renders at all, which says the launch comes from
+  the input-state record's DOUTU.
+- **Which bank the uniforms land in.** `SGX_TA_PA_UNI` aims that DMA at the
+  primary bank instead; no change.
+
+### It is not a misread of correct vertices
+
+`SGX_TEST_SCALE` shrinks the rectangle and changes nothing else. The software
+path follows it exactly - 8,4..39,19 at 1.0, 16,8..31,15 at 0.5, 20,10..27,13
+at 0.25. The hardware path draws its wrong 8 by 12 box at 1.0 and **nothing at
+all** at 0.5 and 0.25. An affine misreading of correct vertices would shrink
+with the input; vanishing means the vertex stream itself is being read wrong,
+not the transform applied to it.
+
+That puts the next measurement in parameter memory: decode what the tiler
+actually received for a six-corner draw and compare it against the six
+positions the epilogue computes. Everything on this side of the kick is
+accounted for.
 
 ### One real fix along the way
 
