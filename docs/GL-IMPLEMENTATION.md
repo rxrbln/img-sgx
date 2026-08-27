@@ -2765,6 +2765,28 @@ earlier revision of this section that claimed otherwise is wrong. This is the
 same trap as the suite never engaging the path in the first place: a pass that
 measured something other than what it looked like.
 
+### The primary PDS matches too, and the register footprint is not it
+
+Dumped post-relocation from both sides at `heap+0x340`, the primary PDS data
+segment agrees on every word that is not a consequence of running different
+programs. Two apparent differences went the same way as the rest:
+
+- **The second texture unit's descriptor.** The reference bakes two pairs into
+  the program (`0x348/0x34c` and `0x350/0x354`); the driver had one and zeros,
+  because it binds no texture and `heap_set_pri_pds()` bakes in whatever the
+  heap's unit slots hold. Filling the second pair in makes the dump match and
+  changes the picture not at all.
+- **`0x344`**, `a0000000` against `0`. Bits [31:27] are a temporary count: 20,
+  which is exactly what the fragment program uses (`r16..r19`). The reference's
+  fragment program uses none.
+
+That second one suggested the combined register footprint - the reference runs
+0 vertex and 0 fragment temporaries, the driver 12 and 20. `mat4flat` takes
+that away: a mat4 vertex uniform so `SGX_HWTCL_FIXED` can swap in the built-in
+transform, and a constant fragment colour so neither program needs a
+temporary. It still covers 1024 of 4096, twice running. The footprint is not
+it either.
+
 ### A second, separate gap: the scissor
 
 The scissor is not applied on the hardware path at all - a full-surface draw
