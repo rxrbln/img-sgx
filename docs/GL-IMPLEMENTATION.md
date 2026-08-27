@@ -2779,6 +2779,37 @@ coordinates for a fill near the right edge of a 1280-wide screen. What it
 gives is a place to look with a known-good and known-bad pair in hand, which
 is what decoding the block format needs.
 
+### An eight-pixel-wide quad renders perfectly
+
+Sweeping a full-height quad's width at x 0, with the pass-through epilogue:
+
+| width | covered |
+|---|---|
+| 6 | 384 of 384 |
+| 7 | 448 of 448 |
+| 8 | **512 of 512** |
+| 9 | 512 of 576 |
+| 10, 12, 14, 16 | 512 of whatever is asked |
+
+Up to eight pixels wide the hardware path is exact; past that it writes 512
+pixels and no more, which is eight columns times the full height. That is not
+a general law though - moving the same eight-wide quad along x gives 512 at
+x 0, 256 at x 4, nothing at x 8, 128 at x 16 and nothing at x 32, so position
+matters as much as width and neither a span-length clamp nor a fixed window
+accounts for both. Sampling a single row is what made this look like a clean
+law earlier; coverage over the whole surface does not support one.
+
+### sgxtri is not available as a reference on this boot
+
+The obvious A/B - dump a frame from `tools/baremetal/sgxtri`, which renders a
+hardware-transformed scene correctly, and diff it against the driver's - does
+not work as things stand. With the target's `mem=880M` and the README's
+`SGXTRI_HOLE=37000000:764d000`, `sgxtri gears --offscreen` locks the GPU on
+its **software** path, before hardware TCL is even reached. So the hole
+configuration no longer matches this boot and would have to be re-established
+before sgxtri can be a reference. A `systemctl reboot -f` recovered the GPU;
+no power cycle was needed.
+
 ### Reading the hardware back
 
 `sgx_regdump` dumped either side of the same draw, twice per path, separates
