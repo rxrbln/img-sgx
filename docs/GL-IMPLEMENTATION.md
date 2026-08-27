@@ -2710,27 +2710,34 @@ right colour, and `glColorMask` on it is honoured. The record, the fetch, the
 program, the uniforms, the tiler, the ISP, the fragment task and the write all
 work.
 
-What is wrong is which pixels get written. Sweeping the surface width gives a
-law that predicts every case seen so far:
+What is wrong is which pixels get written. Writes land only in two fixed
+windows - x in `0..7` and `32..39` - on every row, whatever the surface width;
+a 128-wide surface adds `64..71` and `96..103`, so the period is an absolute
+32 pixels rather than a fraction of the surface. That is the one quarter
+coverage the fan reports as 1024 of 4096.
 
-> Each 16-pixel tile writes only its **left 8 pixels**, and writes them at
-> destination x = **tile index times 32** instead of times 16.
+**Inside those windows the rasterisation is exact.** Sweeping a full-height
+quad's right edge, with its left edge at 0:
 
-| surface | blocks written |
+| right edge | written |
 |---|---|
-| 16 wide | `0..7` |
-| 32 wide | `0..7` (tile 1's block lands at 32, off the surface) |
-| 64 wide | `0..7`, `32..39` |
-| 128 wide | `0..7`, `32..39`, `64..71`, `96..103` |
+| 4 | `0..3` - correct |
+| 8 | `0..7` - correct |
+| 12, 16 | `0..7` - clipped at the window |
+| 20, 24, 28, 32 | nothing at all |
+| 36 | `0..7` and `32..35` |
+| 40, 56, 64 | `0..7` and `32..39` |
 
-The period is an absolute 32 pixels, not a fraction of the surface, and it is
-the same on every row. Coverage is therefore exactly one quarter, which is the
-1024 of 4096 the fan reports. It also explains everything that looked like bad
-geometry: a small quad vanishes when it falls in the three quarters that are
-never written, and a large one comes out as stripes.
+A four-pixel quad writes four pixels; a quad ending at 36 writes exactly four
+pixels in the second window. The geometry is right where it is drawn at all.
 
-So the destination x is doubled and the written width halved. Both are pixel
-addressing, downstream of everything this section eliminated.
+Two things are still unexplained and are what the next round has to answer.
+Whether a window renders is not simply whether the primitive covers it - a
+quad from 0 to 16 writes `0..7` and one from 0 to 20 writes nothing, though
+both cover that window. And a quad confined to any tile column but the first
+renders nothing at all, while a wide quad does write the second window. Both
+say the defect is in how primitives are placed into tile lists and those lists
+into memory, not in the transform or the rasteriser.
 
 ### A second, separate gap: the scissor
 
