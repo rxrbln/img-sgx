@@ -1555,11 +1555,6 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		ret = -ENODEV;
 		goto out;
 	}
-	if (sgx->submits_off) {
-		mutex_unlock(&sgx->fire_lock);
-		ret = -EIO;
-		goto out;
-	}
 	/* psb_schedule.c:150-188: a scene keeps the hardware context it last
 	 * fired on if nothing has taken it since, otherwise it takes the least
 	 * recently returned one. The context goes back on the tail when the
@@ -2348,15 +2343,14 @@ static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 
 	if (!sgx_recover)
 		return;
-	if (sgx->submits_off)
-		return;
-	if (++sgx->stalls > sgx_max_stalls) {
-		sgx->submits_off = true;
-		drm_err(sgx->ddev,
-			"%u frames in a row did not finish; refusing further submits until every client has gone\n",
-			sgx->stalls - 1);
-		return;
-	}
+	/* Counted and reported, not acted on: one frame that did not finish
+	 * says nothing about the next one, and refusing every submit after it
+	 * left a client rendering nothing for the rest of its life over a
+	 * single bad frame. The core is recovered each time instead. */
+	if (++sgx->stalls > sgx_max_stalls)
+		drm_warn_once(sgx->ddev,
+			      "%u frames in a row did not finish; the core is recovered each time\n",
+			      sgx->stalls - 1);
 	drm_warn(sgx->ddev, "recovering the core after %s\n", what);
 	sgx_spank(sgx);
 	sgx_kick_env_init(&e, sgx, 0);
@@ -2400,7 +2394,6 @@ static void sgx_core_restart(struct sgx_device *sgx)
 	sgx->alloc_mode0 = sgx->scene.alloc_mode;
 	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
 	sgx->stalls = 0;
-	sgx->submits_off = false;
 }
 
 /* Bring the 3D core up. Called from psb_driver_load() once gma500 has mapped

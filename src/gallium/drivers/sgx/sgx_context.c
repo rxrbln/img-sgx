@@ -863,7 +863,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		uint32_t w0 = 0, w1 = 0;
 		uint64_t at = XPSB_TEXCTL_OFF / 4 + (uint64_t)i * 2;
 
-		if (!(ctx->view_bound & (1u << i)))
+		if (!(ctx->view_bound & (1u << i)) || !ctx->views[i].gpu_va)
 			continue;
 		if (sgx_sampler_words(&ctx->views[i], &ctx->samplers[i],
 				      &w0, &w1) != SGX_SAMPLER_OK)
@@ -1165,7 +1165,7 @@ static void ctx_refresh_sampler_state(struct sgx_context *ctx)
 		unsigned base = 4u * (ctx->fs->nuniform + u);
 		uint32_t w0 = 0, w1 = 0;
 
-		if (!(ctx->view_bound & (1u << u)))
+		if (!(ctx->view_bound & (1u << u)) || !ctx->views[u].gpu_va)
 			continue;
 		if (SGX_FS_CONST_OFF + (base + 3u) * 4u >
 		    ctx->bo[SGX_CTX_BO_HEAP].size)
@@ -1634,7 +1634,13 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			ctx->blend_on ? ctx->blend_insn : 0;
 		ctx->range[ctx->nrange].blended = ctx->blend_on;
 		ctx->range[ctx->nrange].has_tex = 0;
-		if (ctx->view_bound & 1u) {
+		/* A bound view with no address is not a texture. The words
+		 * describe the format and the size and say nothing about the
+		 * base, so a view whose buffer never bound was issued as a
+		 * descriptor pointing at zero - and the render faulted there
+		 * with the texture cache as the requestor, which stopped the
+		 * core and refused every submit after it. */
+		if ((ctx->view_bound & 1u) && ctx->views[0].gpu_va) {
 			uint32_t w0 = 0, w1 = 0;
 
 			if (sgx_sampler_words(&ctx->views[0], &ctx->samplers[0],
@@ -1663,8 +1669,6 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 {
 	if (!ctx || !vertex_count)
 		return -EINVAL;
-	if (ctx->submits_off)
-		return -EIO;		/* a frame already failed; see below */
 	if (!ctx->cookie_valid)
 		return -EINVAL;		/* no framebuffer bound */
 	/* The parameter heap is sized for max_prims triangles and the DPM is
@@ -2049,11 +2053,29 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	{
 		unsigned nuni = fs->nuniform * 4u;
 		uint32_t *heap2 = heap + SGX_FS_CONST_OFF / 4;
+		const uint32_t *src = ctx->fs_const;
+		unsigned ndw = ctx->fs_const_dwords;
 
-		if (nuni > ctx->fs_const_dwords)
-			nuni = ctx->fs_const_dwords;
+		/* Record 0's uniforms, not whatever the caller has bound now.
+		 * The frame serves record 0 and the records behind it get
+		 * copies of their own, so loading this block from the current
+		 * binding gave the first record the last draw's uniforms -
+		 * two quads of different colours both came out the second
+		 * colour, and a client that draws thousands of records left
+		 * every one of them reading the final state. */
+		if (ctx->nrange && ctx->fs_uni_set &&
+		    ctx->range[0].fs_uni < ctx->nfs_uni_set) {
+			unsigned set = ctx->range[0].fs_uni;
+
+			if (ctx->fs_uni_set_dwords[set]) {
+				src = ctx->fs_uni_set[set];
+				ndw = ctx->fs_uni_set_dwords[set];
+			}
+		}
+		if (nuni > ndw)
+			nuni = ndw;
 		if (nuni)
-			memcpy(heap2, ctx->fs_const, nuni * sizeof(uint32_t));
+			memcpy(heap2, src, nuni * sizeof(uint32_t));
 		n = fs->pool_base + fs->pool_dwords;
 		/* To a quad is not enough. The DMA carries at most fifteen
 		 * lines of at most sixteen dwords, and 68, 76, 92 and many
@@ -2740,6 +2762,22 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						  SGX_STATE_PDS_SEC);
 				*ws = ((ctx->sec_pds_dwords & 0xffu) << 24) |
 				      (uint32_t)(((va + sp) >> 4) & 0x00ffffffu);
+				if (getenv("SGX_DEBUG"))
+					fprintf(stderr, "sgx: record %u: uni "
+						"set %u, %u dword(s), first "
+						"%08x, sec pds at 0x%x size "
+						"%u\n", k, set,
+						ctx->fs_uni_set_dwords[set],
+						ctx->fs_uni_set[set][0], sp,
+						ctx->sec_pds_dwords);
+			} else if (getenv("SGX_DEBUG")) {
+				fprintf(stderr, "sgx: record %u: no uniforms "
+					"of its own (set %u of %u, %u dword(s))"
+					"\n", k, ctx->range[k].fs_uni,
+					ctx->nfs_uni_set,
+					ctx->range[k].fs_uni < ctx->nfs_uni_set &&
+					ctx->fs_uni_set_dwords ?
+					ctx->fs_uni_set_dwords[ctx->range[k].fs_uni] : 0);
 			}
 			r[0] = (tmpl[0] & ~0x0fffffffu) |
 			       (uint32_t)(((va + off + SGX_STATE_IN_WINDOW) >> 4) &
@@ -2836,6 +2874,7 @@ int sgx_flush(struct sgx_context *ctx)
 	unsigned sub_w, sub_h;
 	uint64_t dmg_off = 0;
 	struct sgx_bo *bos[SGX_CTX_BO_COUNT];
+	const struct sgx_shader *frame_fs;
 	unsigned nh = 0, i;
 	int fence = -1;
 	int ret;
@@ -2877,7 +2916,8 @@ int sgx_flush(struct sgx_context *ctx)
 	 * fragment programs configured the two from different shaders and the
 	 * fragment task waited on an issue the PDS never made. The frame
 	 * serves record 0; the records behind it carry their own. */
-	ret = ctx_emit_samplers(ctx, sgx_frame_fs(ctx));
+	frame_fs = sgx_frame_fs(ctx);
+	ret = ctx_emit_samplers(ctx, frame_fs);
 	if (ret)
 		goto drop;
 	/* The vertex program emits the record, so its emit count is part of
@@ -2991,8 +3031,13 @@ int sgx_flush(struct sgx_context *ctx)
 		 * neither follows the record width the way this once assumed. */
 		cfg.ntex = ctx->hwtcl ? 2u : 1u;
 		cfg.nissue = 0;
-		if (!ctx->hwtcl && ctx->fs && ctx->fs->attribs.nset) {
-			unsigned nu = xpsb_attrib_issues(&ctx->fs->attribs,
+		/* The frame's program, the one whose code is in the slot -
+		 * building the issue list from the program last bound named
+		 * units the code never samples and left the frame's own
+		 * texture slot unfilled, which the render then read at
+		 * address zero. */
+		if (!ctx->hwtcl && frame_fs && frame_fs->attribs.nset) {
+			unsigned nu = xpsb_attrib_issues(&frame_fs->attribs,
 							 &cfg.nissue,
 							 cfg.tex_issue);
 
@@ -3009,7 +3054,7 @@ int sgx_flush(struct sgx_context *ctx)
 			fprintf(stderr,
 				"sgx: ntex %u nissue %u pri_pds %u nset %u hwtcl %d fs_use_off %u\n",
 				cfg.ntex, cfg.nissue, ctx->pri_pds_dwords,
-				ctx->fs ? ctx->fs->attribs.nset : 0,
+				frame_fs ? frame_fs->attribs.nset : 0,
 				ctx->hwtcl, ctx->fs_use_off);
 			for (k = 0; k < cfg.nissue; k++)
 				fprintf(stderr, "sgx: issue[%u] %u\n",
@@ -3265,7 +3310,13 @@ int sgx_flush(struct sgx_context *ctx)
 		}
 		ctx->dmg_on = 0;
 		sgx_context_drop_frame(ctx);
-		ctx->submits_off = 1;
+		/* The frame is gone and the next one is built from scratch,
+		 * which is the whole of what a failed submit means here.
+		 * Refusing every draw after it turned one bad frame into a
+		 * client that stayed black for the rest of its life. */
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: submit failed with %d; the next "
+				"frame is built from scratch\n", ret);
 		return ret;
 	}
 	if (0) {

@@ -67,7 +67,6 @@ struct sgx_device {
 	 * exhausts parameter memory every frame provokes - locks the machine
 	 * hard. Count consecutive failures and stop submitting instead. */
 	unsigned int stalls;
-	bool submits_off;
 	u64 recoveries;		/* partial renders since the core came up */
 
 	/* The DPM's heap load is device-wide, not per file. It is a handshake

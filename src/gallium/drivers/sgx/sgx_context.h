@@ -166,7 +166,7 @@ struct sgx_context {
 	 * malformed frame - the core stops and the machine goes with it - so
 	 * once one frame has been refused the context stops offering more
 	 * rather than resubmitting into it every frame. */
-	int submits_off;
+
 	/* The scissor rectangle, already in the screen space the vertex
 	 * records use - y downward, pixels. Applied by clipping geometry,
 	 * because this part has no scissor register anyone has found. */
