@@ -1978,6 +1978,21 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 				h ? h[XPSB_TEXSTATE_OFF / 4] : 0,
 				h ? h[XPSB_TEXSTATE_OFF / 4 + 1] : 0,
 				h ? h[XPSB_TEXCTL_OFF / 4] : 0);
+			if (h) {
+				const uint32_t *b = h + SGX_FS_CONST_OFF / 4;
+				unsigned q;
+
+				fprintf(stderr, "sgx: flush: sa bank");
+				for (q = 0; q < 12; q++)
+					fprintf(stderr, " %s%08x",
+						q % 4 ? "" : "| ", b[q]);
+				fprintf(stderr, " (preiter %d, nuni %u, "
+					"pool_base %u)\n",
+					c->ctx.fs ?
+					(int)c->ctx.fs->tex_preiterated : -1,
+					c->ctx.fs ? c->ctx.fs->nuniform : 0,
+					c->ctx.fs ? c->ctx.fs->pool_base : 0);
+			}
 		}
 		/* A whole picture, not the one pixel a test happens to look
 		 * at: SGX_DUMP_RT names a file the colour buffer is written

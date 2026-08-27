@@ -1191,9 +1191,22 @@ static void ctx_refresh_fs_constants(struct sgx_context *ctx)
 	nuni = ctx->fs_const_dwords;
 	if (nuni > ctx->fs->pool_base)
 		nuni = ctx->fs->pool_base;
+	/* pool_base spans the sampler slots as well, so bounding by it alone
+	 * let a caller's constants run over the descriptor a self-sampling
+	 * program reads. The sample then issued against constant data and
+	 * never completed, and the tiler waited for a texel that never came:
+	 * ioquake3's first textured frame stalled the core for it. The
+	 * program's own uniform count is what the backend laid the bank out
+	 * with, so that is the bound here. */
+	if (!ctx->fs->tex_preiterated && ctx->fs->nuniform &&
+	    nuni > ctx->fs->nuniform * 4u)
+		nuni = ctx->fs->nuniform * 4u;
 	if (nuni)
 		memcpy(heap + SGX_FS_CONST_OFF / 4, ctx->fs_const,
 		       nuni * sizeof(uint32_t));
+	/* Constants and sampler slots share the block, and the caller sets
+	 * them in either order; the descriptor has to survive both. */
+	ctx_refresh_sampler_state(ctx);
 }
 
 int sgx_set_fs_constants(struct sgx_context *ctx, const uint32_t *v,

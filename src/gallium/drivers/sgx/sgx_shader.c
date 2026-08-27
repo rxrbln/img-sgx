@@ -193,6 +193,18 @@ static int frag_computes_with_tex(const struct tgsi_insn *insns, unsigned n)
 	return 0;
 }
 
+/* Which shader inputs reach an operand: the input itself, or everything that
+ * flowed into the temporary it names. */
+static unsigned tgsi_src_inputs(const struct tgsi_src *src,
+				const unsigned *temp_in, unsigned ntemp)
+{
+	if (src->file == TGSI_F_INPUT)
+		return 1u << src->index;
+	if (src->file == TGSI_F_TEMPORARY && temp_in && src->index < ntemp)
+		return temp_in[src->index];
+	return 0;
+}
+
 enum sgx_shader_status
 sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			const struct tgsi_insn *insns, unsigned n,
@@ -203,7 +215,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	struct uir_codegen_opts opts;
 	struct uir_codegen_result res;
 	char cgerr[256] = "";
-	unsigned at = 0, i, d = 0, has_tex = 0;
+	unsigned at = 0, i, d = 0, has_tex = 0, ntemp = 0;
+	unsigned *temp_in;
 	enum tgsi_xlat_status xs;
 	int rc = -1;
 
@@ -237,19 +250,51 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * dword, so ending a fragment program is a move. Packing it as four
 	 * floats produced a flat colour on hardware. */
 	/* Note the coordinate operands before translation: after it the sample
-	 * is a register read and the coordinate is gone. */
+	 * is a register read and the coordinate is gone.
+	 *
+	 * The coordinate is rarely the input itself. The state tracker emits
+	 * MOV TEMP, IN[n].xyxw ahead of a TXP to build the projective
+	 * coordinate, so a sample's own operands name a temporary and reading
+	 * only those found no input at all: nothing was marked sampled, the
+	 * frame iterated no coordinate set, and the sample read a register
+	 * that was never written - the tiler then waited for a texel that
+	 * never arrived. Follow the inputs forward into the temporaries they
+	 * reach instead, and take the coordinate's own operand from that. */
 	for (i = 0; i < n; i++) {
 		unsigned k;
 
-		/* TEX, TXP and TXL, in Mesa's opcode numbering. */
-		if (insns[i].opcode != 52 && insns[i].opcode != 54 &&
-		    insns[i].opcode != 72)
-			continue;
-		has_tex = 1;
+		if (insns[i].dst.file == TGSI_F_TEMPORARY &&
+		    insns[i].dst.index + 1 > ntemp)
+			ntemp = insns[i].dst.index + 1;
 		for (k = 0; k < insns[i].nsrc; k++)
-			if (insns[i].src[k].file == TGSI_F_INPUT) {
-				unsigned in = insns[i].src[k].index;
+			if (insns[i].src[k].file == TGSI_F_TEMPORARY &&
+			    insns[i].src[k].index + 1 > ntemp)
+				ntemp = insns[i].src[k].index + 1;
+	}
+	/* Without it the walk below degrades to the sample's own operands,
+	 * which is what the driver did before. */
+	temp_in = ntemp ? calloc(ntemp, sizeof *temp_in) : NULL;
 
+	for (i = 0; i < n; i++) {
+		unsigned k, reach = 0;
+
+		for (k = 0; k < insns[i].nsrc; k++)
+			reach |= tgsi_src_inputs(&insns[i].src[k], temp_in,
+						 ntemp);
+
+		/* TEX, TXP and TXL, in Mesa's opcode numbering. */
+		if (insns[i].opcode == 52 || insns[i].opcode == 54 ||
+		    insns[i].opcode == 72) {
+			has_tex = 1;
+			for (k = 0; k < insns[i].nsrc; k++) {
+				unsigned m = tgsi_src_inputs(&insns[i].src[k],
+							     temp_in, ntemp);
+				unsigned in = 0;
+
+				if (!m)
+					continue;
+				while (!(m & (1u << in)))
+					in++;
 				sh->tex_inputs |= 1u << in;
 				/* Two samplers may read one coordinate set,
 				 * and each still needs its own issue and its
@@ -259,7 +304,14 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 					sh->tex_units[in]++;
 				break;
 			}
+		}
+
+		if (insns[i].dst.file == TGSI_F_TEMPORARY && temp_in &&
+		    insns[i].dst.index < ntemp)
+			temp_in[insns[i].dst.index] |= reach;
 	}
+	free(temp_in);
+	temp_in = NULL;
 
 	/* A vertex program's uniforms arrive as primary attributes, DMAed in
 	 * by the vertex PDS just past the vertex record - there is no
@@ -328,6 +380,13 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * has. Anything else holds real floats, and a packed dword read as
 	 * four floats is what made a computed varying come out black, so its
 	 * inputs are iterated into coordinate sets instead. */
+	/* SGX_FORCE_SMP puts a program the iterator could have served onto the
+	 * shader-issued path, so a case with a known-correct result can
+	 * exercise it. */
+	opts.frag_tex_preiterated = getenv("SGX_NO_SMP") ? 1 :
+				    getenv("SGX_FORCE_SMP") ? 0 :
+				    frag_tex_is_iterated(insns, n);
+
 	if (stage == UIR_STAGE_FRAGMENT && io) {
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
 		unsigned tex_base[XPSB_NSET_MAX] = { 0 }, i, ntex = 0, nvary = 0;
@@ -341,6 +400,14 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * them do. */
 		for (i = 0; i < io->nin && i < 16; i++) {
 			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
+			/* Only the iterator's own fetch makes the set a
+			 * texture unit's. A program that samples for itself
+			 * needs the coordinate iterated and nothing else:
+			 * marking the set sampled issued the unit as well, so
+			 * the register the program read held the texel the
+			 * frame had fetched and the sample used its bit
+			 * pattern as a coordinate. */
+			int issue = sampled && opts.frag_tex_preiterated;
 			unsigned set = nvary;
 
 			if (!sampled && in_packed)
@@ -348,11 +415,16 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			if (set >= XPSB_NSET_MAX)
 				break;
 			nvary++;
-			sh->attribs.set[set].width = sampled ? 3 : 4;
-			if (sampled)
+			/* Three registers is the texture unit's own coordinate
+			 * form. A varying the program samples with itself is
+			 * an ordinary four-component one - a projective
+			 * sample divides by its w, and iterating only three
+			 * left that read off the end of the set. */
+			sh->attribs.set[set].width = issue ? 3 : 4;
+			if (issue)
 				sh->attribs.set[set].sampled =
 					sh->tex_units[io->in_index[i]];
-			sh->attribs.set[set].iterated |= (uint8_t)!sampled;
+			sh->attribs.set[set].iterated |= (uint8_t)!issue;
 			/* gl_FragCoord: an input with the position semantic,
 			 * which no vertex program writes as a varying. The
 			 * record already carries the window position the
@@ -432,8 +504,6 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * corruption that forced this off has not reappeared since the frame's
 	 * draw records and fixed addresses were fixed. SGX_NO_SMP puts the
 	 * refusal back. */
-	opts.frag_tex_preiterated = getenv("SGX_NO_SMP") ?
-				    1 : frag_tex_is_iterated(insns, n);
 	{
 		const char *e = getenv("SGX_TEX_PA");
 
