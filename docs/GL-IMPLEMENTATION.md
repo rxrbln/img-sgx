@@ -2666,10 +2666,42 @@ fast: the full-screen fan gives two 8 by 64 stripes, at three quarters one 8 by
 8 block, at half nothing at all.
 
 So the tiler is receiving the primitive and placing fragments, but into the
-wrong parts of the wrong tiles. The next measurement is parameter memory -
-decode what the tiler received for a six-corner draw and compare it against
-the six positions the transform computes. Everything on the CPU side of the
-kick is now accounted for, dword by dword.
+wrong parts of the wrong tiles.
+
+### Against sgxtri, which does render
+
+`tools/baremetal/sgxtri` renders a hardware-transformed triangle correctly and
+`xpsb_frame_set_ntex()` shows what a change of record width has to carry with
+it. Comparing the two, point by point, the driver already does: the two-set
+14-dword record, the built-in transform installed at `USSE+0x280`, the uniform
+DMA to `pa14`, the row-major matrix with the viewport folded in, and - checked
+here, in `sgx_context.c` - the three USE relocations retargeted from
+`XPSB_USSE_VTX_OFF` to `SGX_HWTCL_USSE_OFF`, without which the pass-through
+would run instead.
+
+Four differences were tried and none of them is it:
+
+- **Describing the record to the tiler.** `ctx_emit_samplers()` returns early
+  when nothing is sampled and no varying is read, so on these programs the
+  tiler keeps the template's one-set 11-dword description while the fetch is
+  14. Letting the hardware path through and describing the real two-set shape
+  gives `g10 0e001800`, `g14 0000001b` - 14 dwords, two three-float sets - and
+  the picture gets *worse*, 128 covered rather than 1024. sgxtri leaves that
+  field at 11 as well, which is what its program emits.
+- **Sizing only the fetch.** Replacing `xpsb_heap_set_ntex(heap, 2)` with
+  `sgx_hwtcl_set_record()` so the record's width stops dragging the fragment
+  side to two texture units renders nothing at all: the primary PDS rebuild is
+  load-bearing.
+- **The second unit's descriptor.** sgxtri writes one before going to two
+  units and the driver never does. Writing it changes nothing.
+- **The secondary PDS.** `frame_write_sec_pds()` forces a program at two
+  units; the driver binds one whenever the fragment program has uniforms,
+  which these do.
+
+The next measurement is parameter memory - decode what the tiler received for
+a six-corner draw and compare it against the six positions the transform
+computes. Everything on the CPU side of the kick is now accounted for, dword
+by dword.
 
 ### One real fix along the way
 
