@@ -45,7 +45,7 @@ static const char *const op_names[USSE_OP_COUNT] = {
 	"frcp", "frsq", "flog", "fexp",
 	"fdp", "fmin", "fmax",
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
-	"ba", "br", "fadd", "wdf"
+	"ba", "br", "fadd", "wdf", "pckf16f32"
 };
 
 const char *usse_op_name(unsigned op)
@@ -98,7 +98,7 @@ static unsigned op_feat(unsigned op)
 	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
 	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
 	case USSE_DP: case USSE_MIN: case USSE_MAX: case USSE_PCKU8F32:
-	case USSE_UNPCKF32U8:
+	case USSE_UNPCKF32U8: case USSE_PCKF16F32:
 		return F_MASK | F_SYNCS | F_NOSCH | F_END | F_PRED;
 	case USSE_SMP:
 		return F_MASK | F_SYNCS | F_PRED;
@@ -317,11 +317,14 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 
 	case USSE_UNPCKF32U8:
 	case USSE_PCKU8F32:
+	case USSE_PCKF16F32:
 		putf(&w1, 31, 27, 0x08);
 		/* The two format fields name the destination and the source;
-		 * unpacking is the same instruction with them swapped. */
-		putf(&w1, 8, 6, in->op == USSE_PCKU8F32 ? 0 : 6);
-		putf(&w1, 11, 9, in->op == USSE_PCKU8F32 ? 6 : 0);
+		 * unpacking is the same instruction with them swapped.
+		 * u8 is 0, f16 is 5 and f32 is 6. */
+		putf(&w1, 8, 6, in->op == USSE_PCKU8F32 ? 0 :
+				in->op == USSE_PCKF16F32 ? 5 : 6);
+		putf(&w1, 11, 9, in->op == USSE_UNPCKF32U8 ? 0 : 6);
 		putf(&w1, 5, 2, in->bytemask);
 		putf(&w0, 18, 18, in->scale);
 		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err))
@@ -356,6 +359,10 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		}
 		putf(&w1, 11, 10, in->smp_dim - 1);
 		putf(&w1, 1, 0, in->smp_drc & 3);
+		/* The coordinate's format. The unit reads an f16 pair out of
+		 * one register when this is set, and two f32 registers when
+		 * it is not. */
+		putf(&w1, 3, 3, in->smp_f16 ? 1 : 0);
 		if (in->dst.bank != USSE_TEMP && in->dst.bank != USSE_PA) {
 			*err = "sample destination must be a temporary or primary attribute";
 			return -1;
@@ -609,6 +616,7 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		o->pred = getf(w1, 26, 24);
 		if (getf(w1, 21, 21)) o->repeat = getf(w1, 15, 12) + 1;
 		else o->mask = getf(w1, 15, 12);
+		o->smp_f16 = getf(w1, 3, 3);
 		return 0;
 	case USSE_PCKU8F32:
 		o->dst.num = getf(w0, 27, 21);
@@ -696,7 +704,7 @@ static char *put_dst(char *p, char *end, const struct usse_insn *in)
 	unsigned i;
 
 	p = put_reg(p, end, in->dst.bank, in->dst.num);
-	if (in->op == USSE_PCKU8F32)
+	if (in->op == USSE_PCKU8F32 || in->op == USSE_PCKF16F32)
 		p = put(p, end, ".bytemask%u%u%u%u", (in->bytemask >> 3) & 1,
 			(in->bytemask >> 2) & 1, (in->bytemask >> 1) & 1,
 			in->bytemask & 1);

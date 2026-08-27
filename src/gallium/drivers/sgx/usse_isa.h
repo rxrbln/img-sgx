@@ -55,6 +55,7 @@ enum usse_op {
 	USSE_BA, USSE_BR,
 	USSE_TEST,	/* set a predicate from an ALU result       */
 	USSE_WDF,	/* wait for a dependent read to land        */
+	USSE_PCKF16F32,	/* two floats to an f16 pair in one register */
 	USSE_OP_COUNT
 };
 
@@ -97,6 +98,7 @@ struct usse_insn {
 	uint8_t test_pdst;	/* TEST: predicate written, p0..p3       */
 	uint8_t smp_dim;	/* 1,2,3 */
 	uint8_t smp_drc;
+	uint8_t smp_f16;	/* coordinate is an f16 pair, w1[3]      */
 	uint8_t bytemask;	/* PCK destination byte mask             */
 	uint8_t scale;		/* PCK: scale f32 [0,1] to the byte range */
 	uint8_t emit_target;
