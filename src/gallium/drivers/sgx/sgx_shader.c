@@ -399,7 +399,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * and cannot share a set, which counting them separately made
 		 * them do. */
 		for (i = 0; i < io->nin && i < 16; i++) {
-			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
+			/* By register number, which is what the loop counts
+			 * and what tex_inputs and tex_units are keyed by.
+			 * in_index[] is indexed by register but holds the
+			 * *semantic* index, so shifting by it tested the
+			 * wrong bit for every program whose sampled varying
+			 * is not its first: "IN[0] COLOR, IN[1] TEXCOORD[0]"
+			 * marked neither input sampled, and the draw came out
+			 * untextured. */
+			int sampled = (sh->tex_inputs >> i) & 1;
 			/* Only the iterator's own fetch makes the set a
 			 * texture unit's. A program that samples for itself
 			 * needs the coordinate iterated and nothing else:
@@ -412,8 +420,19 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 			if (!sampled && in_packed)
 				continue;	/* it is the packed colour */
-			if (set >= XPSB_NSET_MAX)
-				break;
+			/* The frame describes two coordinate sets. A third
+			 * varying used to be given set 0's base and read the
+			 * wrong register, which is a shader that renders
+			 * wrongly with nothing said - so it is refused. */
+			if (set >= XPSB_NSET_MAX) {
+				if (getenv("SGX_DEBUG"))
+					fprintf(stderr, "sgx: notsup: %u "
+						"varyings, the frame carries "
+						"%u\n", io->nin,
+						(unsigned)XPSB_NSET_MAX);
+				uir_shader_free(s);
+				return SGX_SHADER_TRANSLATE_FAILED;
+			}
 			nvary++;
 			/* Three registers is the texture unit's own coordinate
 			 * form. A varying the program samples with itself is
@@ -423,7 +442,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			sh->attribs.set[set].width = issue ? 3 : 4;
 			if (issue)
 				sh->attribs.set[set].sampled =
-					sh->tex_units[io->in_index[i]];
+					sh->tex_units[i];
 			sh->attribs.set[set].iterated |= (uint8_t)!issue;
 			/* gl_FragCoord: an input with the position semantic,
 			 * which no vertex program writes as a varying. The
@@ -457,7 +476,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
 		ntex = nvary = 0;
 		for (i = 0; i < io->nin && i < 16; i++) {
-			int sampled = (sh->tex_inputs >> io->in_index[i]) & 1;
+			int sampled = (sh->tex_inputs >> i) & 1;
 
 			if (!sampled && in_packed) {
 				opts.frag_in_base[i] = (unsigned char)colour;
@@ -466,8 +485,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			/* A sampled input's own register holds the coordinate
 			 * the set iterates; what the program reads for the
 			 * sample is the texel, which sits behind it. */
-			opts.frag_in_base[i] = (unsigned char)
-				set_base[nvary < XPSB_NSET_MAX ? nvary : 0];
+			opts.frag_in_base[i] = (unsigned char)set_base[nvary];
 			if (sampled && ntex < XPSB_NSET_MAX)
 				ntex++;
 			if (nvary < XPSB_NSET_MAX)

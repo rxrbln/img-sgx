@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sgx_screen.h"
+#include "sgx_sampler.h"
 
 /* The vertex primary-attribute bank is 32 dwords per instance, measured by
  * walking a DOUTD past the end until the frame changed. Four dwords per
@@ -17,7 +18,10 @@ static const int sgx_caps[SGX_CAP_COUNT] = {
 	[SGX_CAP_MAX_RENDER_WIDTH]	= 4096,
 	[SGX_CAP_MAX_RENDER_HEIGHT]	= 4096,
 	[SGX_CAP_MAX_TEXTURE_SIZE]	= 2048,
-	[SGX_CAP_MAX_TEXTURE_UNITS]	= 8,
+	/* Two: the context has a buffer for each and sgx_use_texture()
+	 * refuses a third. Advertising eight let a caller bind views the
+	 * driver then dropped without a word. */
+	[SGX_CAP_MAX_TEXTURE_UNITS]	= SGX_MAX_TEX_UNITS,
 	[SGX_CAP_MAX_VERTEX_ATTRIBS]	=
 		(SGX_PA_BANK_DWORDS - SGX_UNIFORM_DWORDS) / 4,
 	[SGX_CAP_MAX_VERTEX_UNIFORMS]	= SGX_UNIFORM_DWORDS,

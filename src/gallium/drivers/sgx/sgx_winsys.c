@@ -61,8 +61,15 @@ void sgx_winsys_set_fd(struct sgx_winsys *ws, int fd)
 		ws->fd = fd;
 }
 
-uint64_t sgx_window_start(uint32_t w) { return w < 4 ? win[w].start : 0; }
-uint64_t sgx_window_size(uint32_t w)  { return w < 4 ? win[w].size  : 0; }
+uint64_t sgx_window_start(uint32_t w)
+{
+	return w < SGX_VM_COUNT ? win[w].start : 0;
+}
+
+uint64_t sgx_window_size(uint32_t w)
+{
+	return w < SGX_VM_COUNT ? win[w].size : 0;
+}
 
 static void range_drop(struct sgx_winsys *ws, uint32_t window, uint64_t va);
 static int range_add(struct sgx_winsys *ws, uint32_t window, uint64_t va,

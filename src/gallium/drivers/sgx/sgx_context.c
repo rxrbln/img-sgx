@@ -444,8 +444,6 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * memory for every client - a per-context heap gave the second client
 	 * different pages behind the same address and a page table the load
 	 * never filled. The kernel binds its own into this address space. */
-	if (ret)
-		return ret;
 	ret = ctx_alloc(ctx, SGX_CTX_BO_HEAP, sgx_ctx_size[SGX_CTX_BO_HEAP]);
 	if (ret)
 		return ret;
@@ -835,7 +833,19 @@ static int ctx_emit_state(struct sgx_context *ctx)
 	return 0;
 }
 
-static int ctx_emit_samplers(struct sgx_context *ctx)
+/* The program the frame itself runs. Records past the first carry their own,
+ * built by ctx_put_program(); everything the frame configures - the iterator,
+ * the texture issues, the code in the slot and the secondary program that
+ * feeds it - has to describe this one. */
+static const struct sgx_shader *sgx_frame_fs(const struct sgx_context *ctx)
+{
+	if (ctx->nrange && ctx->range[0].fs)
+		return ctx->range[0].fs;
+	return ctx->fs;
+}
+
+static int ctx_emit_samplers(struct sgx_context *ctx,
+			     const struct sgx_shader *fs)
 {
 	uint32_t *heap;
 	unsigned i;
@@ -843,13 +853,13 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	/* Not only when something is sampled: an untextured program that reads
 	 * a varying still needs the frame's iterator configured for it, and
 	 * this is where that is written. */
-	if (!ctx->nviews && !(ctx->fs && ctx->fs->attribs.nset))
+	if (!ctx->nviews && !(fs && fs->attribs.nset))
 		return 0;
 	if (!ctx->bo[SGX_CTX_BO_HEAP].map)
 		return -EINVAL;
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 
-	for (i = 0; i < ctx->nviews; i++) {
+	for (i = 0; i < ctx->nviews && i < SGX_MAX_TEX_UNITS; i++) {
 		uint32_t w0 = 0, w1 = 0;
 		uint64_t at = XPSB_TEXCTL_OFF / 4 + (uint64_t)i * 2;
 
@@ -883,14 +893,14 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	 * Driving both from a fixed two-unit shape left the fragment task
 	 * waiting on texture issues its program never asked for. */
 	ctx->pri_pds_dwords = 0;
-	if (ctx->fs && ctx->fs->attribs.nset &&
-	    !xpsb_heap_set_attribs(heap, &ctx->fs->attribs,
+	if (fs && fs->attribs.nset &&
+	    !xpsb_heap_set_attribs(heap, &fs->attribs,
 				   &ctx->pri_pds_dwords)) {
-		ctx->vtx_floats = xpsb_attrib_stride(&ctx->fs->attribs);
+		ctx->vtx_floats = xpsb_attrib_stride(&fs->attribs);
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: attribs: %u set(s), stride %u, "
 				"regs %u, g10 %08x, g14 %08x, itr %08x\n",
-				ctx->fs->attribs.nset, ctx->vtx_floats,
+				fs->attribs.nset, ctx->vtx_floats,
 				heap[XPSB_HEAP_PDS_CTL] & XPSB_VARYING_MASK,
 				heap[XPSB_HEAP_STATE_G10],
 				heap[XPSB_HEAP_STATE_G14 +
@@ -1087,7 +1097,7 @@ int sgx_release_texture(struct sgx_context *ctx, unsigned unit)
 	enum sgx_ctx_bo slot;
 	int ret;
 
-	if (!ctx || unit > 1)
+	if (!ctx || unit >= SGX_MAX_TEX_UNITS)
 		return -EINVAL;
 	slot = unit ? SGX_CTX_BO_TEX2 : SGX_CTX_BO_TEX;
 	if (ctx->bound[slot] || !ctx->tex_bo[unit])
@@ -1846,19 +1856,63 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			     uint64_t *out, unsigned cap, unsigned *n,
 			     unsigned *ntemps);
 
+/* Write a fragment program into the USSE buffer, in the inline slot when it
+ * fits and in the long region when it does not.
+ *
+ * The captured frame's fragment slot ends where the vertex program begins,
+ * which leaves room for eight instructions. A blended program was written
+ * there unconditionally and without a length check, so a program of any real
+ * size ran off the end of the slot and over the vertex program behind it - and
+ * a blended draw whose fragment program also sampled did exactly that. */
+static int ctx_write_fs_code(struct sgx_context *ctx, const uint64_t *code,
+			     unsigned n)
+{
+	unsigned small = (XPSB_USSE_VTX_OFF - XPSB_USSE_FRAG_OFF) / 4;
+	uint32_t uo = XPSB_USSE_FRAG_OFF;
+	unsigned room = small, i;
+	uint32_t *slot;
+
+	if (n * 2u > small || getenv("SGX_FS_FORCE_LONG")) {
+		uo = SGX_USSE_FRAG_LONG;
+		room = (SGX_USSE_FRAG_LONG_END - SGX_USSE_FRAG_LONG) / 4;
+		if (n * 2u > room)
+			return -ENOSPC;
+	}
+	if (uo + room * 4u > ctx->bo[SGX_CTX_BO_USSE].size)
+		return -ENOSPC;
+	slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map + uo);
+	memset(slot, 0, room * 4);
+	for (i = 0; i < n; i++) {
+		slot[i * 2]     = (uint32_t)(code[i] & 0xffffffffu);
+		slot[i * 2 + 1] = (uint32_t)(code[i] >> 32);
+	}
+	/* Where it ended up, for the relocation to name it by.
+	 *
+	 * ctx_apply_relocs() runs after this and rebuilds the dword for offset
+	 * 0x100 unconditionally, so patching the word here achieved nothing
+	 * and the frame went on executing the captured program - which is why
+	 * a shader too long for the inline slot came back as a texel of the
+	 * default texture. The frame generator relocates the fragment program
+	 * from frag_use_off; it was simply never given a value. */
+	ctx->fs_use_off = (uo != XPSB_USSE_FRAG_OFF) ? uo : 0u;
+	ctx->fs_use_size = ctx->fs_use_off ? n * 8u : 0u;
+	return 0;
+}
+
 static int ctx_upload_fs(struct sgx_context *ctx)
 {
 	uint32_t *slot;
 	unsigned i;
+	/* The first group's, not the last state bound: the groups after it
+	 * carry their own program, and this one is theirs. Held locally -
+	 * assigning it to ctx->fs left the caller's bound program replaced by
+	 * record 0's for every frame that followed. */
+	const struct sgx_shader *fs = sgx_frame_fs(ctx);
 
 	if (!ctx->bo[SGX_CTX_BO_USSE].map)
 		return -EINVAL;
 
-	/* The first group's, not the last state bound: the groups after it
-	 * carry their own program, and this one is theirs. */
 	{
-		const struct sgx_shader *fs = ctx->nrange ? ctx->range[0].fs :
-							   ctx->fs;
 		enum sgx_blend_op op = ctx->nrange ? ctx->range[0].blend :
 				       (ctx->blend_on ? ctx->blend_op :
 							SGX_BLEND_NONE);
@@ -1890,20 +1944,14 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 				free(code);
 				return r;
 			}
-			slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map +
-					    XPSB_USSE_FRAG_OFF);
-			memset(slot, 0, XPSB_USSE_SLOT_DW * 4);
-			for (i = 0; i < n; i++) {
-				slot[i * 2]     = (uint32_t)(code[i] & 0xffffffffu);
-				slot[i * 2 + 1] = (uint32_t)(code[i] >> 32);
-			}
+			r = ctx_write_fs_code(ctx, code, n);
+			free(code);
+			if (r)
+				return r;
 			ctx->fs_uploaded = n;
 			ctx->fs_ntemps = nt;
-			ctx->fs = fs;
-			free(code);
 			goto temps;
 		}
-		ctx->fs = fs;
 	}
 
 	if (0) {
@@ -1922,7 +1970,7 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 		return 0;
 	}
 
-	if (!ctx->fs || !ctx->fs->compiled)
+	if (!fs || !fs->compiled)
 		return 0;
 	/* The captured frame's fragment slot ends where the vertex program
 	 * begins, which leaves room for eight instructions. That is enough for
@@ -1931,25 +1979,10 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 	 * image instead and the PDS word that names it is rewritten to point
 	 * there. The short case keeps the captured layout untouched. */
 	{
-		unsigned small = (XPSB_USSE_VTX_OFF - XPSB_USSE_FRAG_OFF) / 4;
-		uint32_t uo = XPSB_USSE_FRAG_OFF;
-		unsigned room = small;
+		int r = ctx_write_fs_code(ctx, fs->code, fs->ninsns);
 
-		/* Force even a short program to the long region, to tell an
-		 * address problem apart from a length one. */
-		if (ctx->fs->ninsns * 2 > small || getenv("SGX_FS_FORCE_LONG")) {
-			uo = SGX_USSE_FRAG_LONG;
-			room = (SGX_USSE_FRAG_LONG_END -
-				SGX_USSE_FRAG_LONG) / 4;
-			if (ctx->fs->ninsns * 2 > room)
-				return -ENOSPC;
-		}
-		slot = (uint32_t *)((char *)ctx->bo[SGX_CTX_BO_USSE].map + uo);
-		memset(slot, 0, room * 4);
-		for (i = 0; i < ctx->fs->ninsns; i++) {
-			slot[i * 2]     = (uint32_t)(ctx->fs->code[i] & 0xffffffffu);
-			slot[i * 2 + 1] = (uint32_t)(ctx->fs->code[i] >> 32);
-		}
+		if (r)
+			return r;
 		if (getenv("SGX_DEBUG")) {
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 			uint32_t w0 = 0, w1 = 0;
@@ -1961,28 +1994,10 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 				"0x%08x\n", heap ? heap[XPSB_PRI_PDS_DW] : 0,
 				XPSB_USSE_FRAG_OFF, w0, SGX_USSE_FRAG_LONG, w1);
 		}
-		/* Where the program ended up, for the relocation to name it by.
-		 *
-		 * Writing the word here achieved nothing: ctx_apply_relocs()
-		 * runs after this and rebuilds the same dword unconditionally
-		 * for offset 0x100, so the patch was always discarded and the
-		 * frame went on executing the captured program - which is why
-		 * a shader too long for the inline slot came back as a texel
-		 * of the default texture. The frame generator already relocates
-		 * the fragment program from frag_use_off, exactly as it does the
-		 * vertex program; it was simply never given a value.
-		 *
-		 * No invariant is asserted against the word the frame carries
-		 * either: that is the unrelocated template, holding the capture
-		 * host's base register and window offset, so a word computed
-		 * here can never equal it. */
-		ctx->fs_use_off = (uo != XPSB_USSE_FRAG_OFF) ? uo : 0u;
-		ctx->fs_use_size = ctx->fs_use_off ?
-				   ctx->fs->ninsns * 8u : 0u;
 	}
-	ctx->fs_uploaded = ctx->fs->ninsns;
+	ctx->fs_uploaded = fs->ninsns;
 	/* Nothing was appended, so what the codegen counted is what runs. */
-	ctx->fs_ntemps = ctx->fs->ntemps;
+	ctx->fs_ntemps = fs->ntemps;
 temps:
 	{
 		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
@@ -1991,7 +2006,7 @@ temps:
 		 * whether or not the blend appended anything, and adding it
 		 * again to a program that was never blended, was a guess in
 		 * both directions. */
-		unsigned t = ctx->fs ? ctx->fs_ntemps : 0;
+		unsigned t = fs ? ctx->fs_ntemps : 0;
 		unsigned n = sgx_temp_field(t);
 		const char *e = getenv("SGX_TEMPS");
 
@@ -2018,7 +2033,7 @@ temps:
 static unsigned ctx_sec_pds(struct sgx_context *ctx)
 {
 	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-	const struct sgx_shader *fs = ctx->fs;
+	const struct sgx_shader *fs = sgx_frame_fs(ctx);
 	uint32_t ctl;
 	unsigned n;
 
@@ -2040,9 +2055,21 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 		if (nuni)
 			memcpy(heap2, ctx->fs_const, nuni * sizeof(uint32_t));
 		n = fs->pool_base + fs->pool_dwords;
-		n = (n + 3u) & ~3u;
-		if (n > SGX_MAX_FS_CONST_DW)
+		/* To a quad is not enough. The DMA carries at most fifteen
+		 * lines of at most sixteen dwords, and 68, 76, 92 and many
+		 * other multiples of four factor into no such pair - the
+		 * control word could not be built, this returned 0, and the
+		 * frame kept the captured bare HALT, so the program's
+		 * uniforms and literal pool were never loaded and it read
+		 * whatever the bank last held. Silently. Every multiple of
+		 * sixteen up to the 240 the encoding reaches does factor. */
+		n = (n + 15u) & ~15u;
+		if (n > SGX_SEC_PDS_MAX_DW || n > SGX_MAX_FS_CONST_DW) {
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr, "sgx: sec pds: %u dwords is "
+					"past what one transfer describes\n", n);
 			return 0;
+		}
 	}
 	ctl = sgx_hwtcl_dma_ctl(n, 0);
 	if (!ctl)
@@ -2540,6 +2567,13 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		memcpy(r, tmpl, sizeof tmpl);
 		r[2] = XPSB_DRAW_CMD_TAG | ctx->range[k].count;
 		r[3] = idx_base + ctx->range[k].first * 2u;
+		/* Word 6 counts the vertex record in four-dword granules. The
+		 * template carries the count the frame was built with, which
+		 * is fixed before any fragment program is bound, while the
+		 * record's real width is settled at flush - so a program
+		 * whose attributes widened the record left every draw
+		 * describing the narrower one. */
+		r[6] = XPSB_DRAW_KIND((ctx->vtx_floats + 3u) / 4u);
 
 		/* SGX_VTX_COPY0 binds every record, the first included, to a
 		 * copy of the vertex PDS program rather than to the frame's
@@ -2620,7 +2654,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					uint32_t uo = SGX_USSE_GROUP_OFF +
 						      k * SGX_USSE_GROUP_STEP;
 					uint32_t uw = 0;
-					unsigned nt = 0;
+					unsigned nt = 0, tf;
 					int r2 = ctx_put_program(ctx, k, uo, &nt);
 
 					if (r2)
@@ -2629,8 +2663,14 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					if (r2)
 						return r2;
 					d[0] = uw;
+					/* Refused rather than masked: the
+					 * field is five bits, so a program
+					 * needing 32 wrapped to none at all. */
+					tf = sgx_temp_field(nt);
+					if (!tf && nt)
+						return -ENOSPC;
 					d[1] = (d[1] & ~0xf8000000u) |
-					       ((nt & 0x1fu) << 27);
+					       (tf << 27);
 				}
 
 				w = (uint32_t *)((char *)heap + off +
@@ -2825,16 +2865,32 @@ int sgx_flush(struct sgx_context *ctx)
 	 * draws with the same shaders cost one upload. */
 	ret = ctx_upload_pools(ctx);
 	if (ret)
-		return ret;
+		goto drop;
 	ret = ctx_emit_state(ctx);
 	if (ret)
-		return ret;
-	ret = ctx_emit_samplers(ctx);
+		goto drop;
+	/* One program for the whole frame build.
+	 *
+	 * The iterator and the texture issues were derived from the program
+	 * last bound while the code in the slot, and the secondary program
+	 * that feeds it, were the first record's - so a frame carrying two
+	 * fragment programs configured the two from different shaders and the
+	 * fragment task waited on an issue the PDS never made. The frame
+	 * serves record 0; the records behind it carry their own. */
+	ret = ctx_emit_samplers(ctx, sgx_frame_fs(ctx));
 	if (ret)
-		return ret;
+		goto drop;
+	/* The vertex program emits the record, so its emit count is part of
+	 * the record's width. The DMA, the byte stride and the group-10 field
+	 * were all reprogrammed from the live width and this was not, so the
+	 * captured program went on emitting eleven dwords into a record the
+	 * hardware fetched at another stride. */
+	if (ctx->bo[SGX_CTX_BO_USSE].map && ctx->vtx_floats)
+		xpsb_usse_set_vtx_dwords(ctx->bo[SGX_CTX_BO_USSE].map,
+					 ctx->vtx_floats);
 	ret = ctx_upload_fs(ctx);
 	if (ret)
-		return ret;
+		goto drop;
 
 	/* The transform's uniforms. They sit in a hole in the heap template
 	 * the vertex PDS program DMAs into the attribute bank, so they are
@@ -2842,7 +2898,7 @@ int sgx_flush(struct sgx_context *ctx)
 	if (ctx->hwtcl) {
 		ret = ctx_upload_vs(ctx);
 		if (ret)
-			return ret;
+			goto drop;
 	}
 
 	/* All four streams go into one command buffer at the offsets the
@@ -2851,7 +2907,7 @@ int sgx_flush(struct sgx_context *ctx)
 	if (!ctx->cmd) {
 		ctx->cmd = calloc(1, SGX_CMD_BYTES);
 		if (!ctx->cmd)
-			return -ENOMEM;
+			{ ret = -ENOMEM; goto drop; }
 	}
 	cmd = ctx->cmd;
 	sub_w = ctx->fb.width;
@@ -2882,8 +2938,11 @@ int sgx_flush(struct sgx_context *ctx)
 		unsigned tw = (ctx->dmg_w + 15u) / 16u;
 		unsigned th = (ctx->dmg_h + 15u) / 16u;
 
-		xpsb_ta_raster_set_extent(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
-					  ctx->dmg_w, ctx->dmg_h);
+		/* Only the tile range is in this stream. The pixel extent is
+		 * SGX_S_TA_PIXEL_EXTENT, which the kernel programs from the
+		 * scene cookie - so it follows sub_w/sub_h below, and the
+		 * patcher that used to be called here scanned for an opcode
+		 * the stream never carries and quietly did nothing. */
 		xpsb_ta_raster_set_range(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 					 0, 0, tw, th);
 		sub_w = ctx->dmg_w;
@@ -2902,7 +2961,7 @@ int sgx_flush(struct sgx_context *ctx)
 	}
 	noom = xpsb_gen_oom_stream(cmd + XPSB_TA_OOM_OFF / 4);
 	if (!nta || !nta_ras || !nras)
-		return -EINVAL;
+		{ ret = -EINVAL; goto drop; }
 
 	/* Every address in those streams is a placeholder until this runs. */
 	{
@@ -2970,7 +3029,7 @@ int sgx_flush(struct sgx_context *ctx)
 		nrel = xpsb_gen_ta_relocs(tarel, &cfg);
 		nrasrel = xpsb_gen_raster_relocs(rasrel, &cfg);
 		if (!nrel || !nrasrel)
-			return -EINVAL;
+			{ ret = -EINVAL; goto drop; }
 
 		/* The indices do not fit the fourteen dwords the heap holds,
 		 * so the one relocation that produces their address is
@@ -3001,7 +3060,7 @@ int sgx_flush(struct sgx_context *ctx)
 					patched++;
 				}
 			if (patched != 3)
-				return -EINVAL;
+				{ ret = -EINVAL; goto drop; }
 		}
 
 		/* The draw records moved, so every relocation that writes
@@ -3055,11 +3114,11 @@ int sgx_flush(struct sgx_context *ctx)
 		ret = ctx_apply_relocs(ctx, tarel, nrel, ctx_ta_list,
 				       XPSB_FRAME_NBUF + 1, dstv, dstn);
 		if (ret)
-			return ret;
+			goto drop;
 		ret = ctx_apply_relocs(ctx, rasrel, nrasrel, ctx_ras_list,
 				       XPSB_RAS_LIST_LEN, dstv, dstn);
 		if (ret)
-			return ret;
+			goto drop;
 
 		/* Two sampled units make the primary PDS program long enough
 		 * to run into the secondary null program that sits right
@@ -3077,7 +3136,7 @@ int sgx_flush(struct sgx_context *ctx)
 				ctx->bo[SGX_CTX_BO_VTX].map,
 				ctx->vs_const, ctx->vs_const_dwords);
 			if (ret)
-				return ret;
+				goto drop;
 		}
 
 		if (ctx->hwtcl) {
@@ -3207,6 +3266,15 @@ int sgx_flush(struct sgx_context *ctx)
 		ctx->dmg_on = 0;
 		sgx_context_drop_frame(ctx);
 		ctx->submits_off = 1;
+		return ret;
+	}
+	if (0) {
+		/* Anything that failed while the frame was being built leaves
+		 * records that no longer describe the geometry, and the next
+		 * flush used to append to them - the submit-failure path above
+		 * already drops the frame for exactly that reason. */
+drop:
+		sgx_context_drop_frame(ctx);
 		return ret;
 	}
 

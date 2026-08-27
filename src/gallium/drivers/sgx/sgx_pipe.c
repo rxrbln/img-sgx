@@ -1316,9 +1316,13 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 	 * which the secondary PDS program loads; nothing carried them before
 	 * and a shader whose colour is a uniform painted with whatever was
 	 * there. */
-	if (stage == MESA_SHADER_FRAGMENT && index == 0)
+	if (stage == MESA_SHADER_FRAGMENT && index == 0) {
 		sgx_set_fs_constants(&c->ctx, p, p ? size / 4 : 0);
+		/* Inside the test: the serial opens a new draw record when it
+		 * moves, and bumping it for a vertex-stage upload too started
+		 * one per object. */
 		c->fs_const_serial++;
+	}
 	/* The draw module runs the vertex stage and the stages that feed it,
 	 * and asserts on anything else - the fragment stage's constants are
 	 * the frame's business, not its. */
@@ -2851,8 +2855,10 @@ attribs:
 	 * vertex buffer was not. */
 	memset(se, 0, sizeof se);
 	nel = (stride_dw + 3u) / 4u;
-	if (nel > SGX_MAX_VERTEX_ELEMENTS)
+	if (nel > SGX_MAX_VERTEX_ELEMENTS) {
+		free(rec);
 		return -ENOSPC;
+	}
 	for (e = 0; e < nel; e++) {
 		unsigned left = stride_dw - e * 4u;
 

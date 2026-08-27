@@ -128,6 +128,9 @@ struct sgx_vertex_buffer {
 /* How much of that block the driver will fill: the uniforms, the sampler
  * state blocks between them and the literal pool, and the pool itself. */
 #define SGX_MAX_FS_CONST_DW	256u
+/* The longest transfer one DOUTD control word describes: fifteen lines
+ * of sixteen dwords. */
+#define SGX_SEC_PDS_MAX_DW	240u
 /* Distinct fragment-uniform sets one frame may carry. The uniforms live in a
  * block the secondary PDS reads, and a record that renders with different ones
  * needs its own block. The store grows as a frame asks for more: a fixed

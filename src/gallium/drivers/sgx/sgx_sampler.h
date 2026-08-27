@@ -22,6 +22,11 @@
  * xpsb_frame_set_ntex(). More can be described, which is how the tables were
  * checked, so the limit is on submitting rather than on binding. */
 #define SGX_MAX_SAMPLERS	8
+/* What the hardware path actually serves: the context carries one buffer per
+ * unit and there are two of them, so a view bound above this is dropped. The
+ * screen advertised eight and the driver then discarded six of them without
+ * a word. */
+#define SGX_MAX_TEX_UNITS	2
 #define SGX_MAX_SUBMITTABLE_SAMPLERS	1
 
 /* pipe_sampler_state, reduced to what the hardware has a field for. */
