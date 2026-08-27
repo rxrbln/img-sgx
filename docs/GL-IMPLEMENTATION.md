@@ -2395,6 +2395,29 @@ Two other things the profiling turned up:
   render under hardware transform** (wrongly coloured, but drawn). Whatever
   makes it black is on the draw-module path, not in the frame the kernel sees.
 
+## 11b. What glmark2 still needs: gl_FragCoord
+
+At 800x600 on a clean boot eight of ten standard scenes render. The two that do
+not, `conditionals` and `function`, are the two whose fragment shader computes
+its colour from `gl_FragCoord`:
+
+    vec2 FragCoord = gl_FragCoord.xy;
+    float d = fract(FragCoord.x * FragCoord.y * 0.0001);
+    gl_FragColor = vec4(d, d, d, 1.0);
+
+Nothing supplies it on the Mesa path. The GLSL front-end in tools/usse-cc binds
+`gl_FragCoord` as an ordinary input attribute (`glsl/lower.c:480`), which leaves
+the driver to fill it; through nir_to_tgsi the fragment program declares an
+input with POSITION semantic and the driver treats it as a varying the vertex
+program never wrote, so it reads zero and `d` with it. Both scenes draw - one
+element, position only, and the draws return 0 - they just draw black.
+
+Lowering it is the way in: the vertex epilogue already computes the window
+position for OUT[0], so a copy of it in a spare varying, with the fragment
+program's POSITION input renamed to that varying, is `gl_FragCoord`. What makes
+it more than a rewrite is that the two stages are compiled apart and would have
+to agree on which varying carries it, and the record has four slots.
+
 ## 12. Where a frame's time goes
 
 Timed in the kernel around the two fires (`sgx_timing=1`), drawing 32x32 fills
