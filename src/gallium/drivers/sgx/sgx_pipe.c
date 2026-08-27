@@ -2703,12 +2703,18 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 					c->viewport.translate[0],
 					c->viewport.translate[1],
 					c->viewport.translate[2]);
+			/* A record too narrow to hold it belongs to the
+			 * built-in transform, which reads the viewport out
+			 * of its matrix instead. */
+			if (stride_dw < SGX_HWTCL_VP_AO + 6)
+				goto attribs;
 			o[SGX_HWTCL_VP_AO + 0] = c->viewport.scale[0];
 			o[SGX_HWTCL_VP_AO + 1] = c->viewport.translate[0];
 			o[SGX_HWTCL_VP_AO + 2] = c->viewport.scale[1];
 			o[SGX_HWTCL_VP_AO + 3] = c->viewport.translate[1];
 			o[SGX_HWTCL_VP_AO + 4] = c->viewport.scale[2];
 			o[SGX_HWTCL_VP_AO + 5] = c->viewport.translate[2];
+attribs:
 			for (e = 0; e < c->velems->n; e++) {
 				const struct pipe_vertex_element *el =
 					&c->velems->el[e];

@@ -2547,6 +2547,7 @@ hardware path zero times. Three cases now do:
 | `pixfan` | one vec2 attribute in pixel coordinates, a vec4 uniform mapping them to clip space, triangle fan - what glamor's solid fill is |
 | `ndcfan` | the same fan with the transform already done, so the uniform only tints |
 | `ndcstrip` | `ndcfan`'s geometry as a triangle strip |
+| `mat4fan` | the same through a mat4 uniform, the shape `SGX_HWTCL_FIXED` needs |
 
 All three pass on the default path and fail on the hardware path. They are the
 first coverage this driver has had of the compiled vertex program running on
@@ -2599,10 +2600,34 @@ all** at 0.5 and 0.25. An affine misreading of correct vertices would shrink
 with the input; vanishing means the vertex stream itself is being read wrong,
 not the transform applied to it.
 
-That puts the next measurement in parameter memory: decode what the tiler
-actually received for a six-corner draw and compare it against the six
-positions the epilogue computes. Everything on this side of the kick is
-accounted for.
+### It is the frame, not the vertex program
+
+`mat4fan` draws the same rectangle through a `mat4` uniform, which is the shape
+`SGX_HWTCL_FIXED` needs: that swaps the compiled program for the built-in
+transform, the one `sgxtri` renders correctly with, and folds the viewport into
+its matrix - `16 0 0 24 | 0 8 0 12 | ...` for the same viewport, which is right.
+It draws **the identical wrong box**, 24,4..31,15.
+
+So the compiled vertex program is not at fault. Every hardware-path draw lands
+in the same place whatever program runs, whichever primitive it is, and whether
+the shader works in pixel space or clip space. What is wrong is the frame the
+hardware path builds around the program.
+
+Two of that frame's differences from a working one are now measured:
+
+- **The record's width.** `SGX_VTX_NTEX` narrows it from the two-set 14-dword
+  shape to the one-set 11-dword shape the built-in transform can run on, since
+  that one reads its viewport out of the matrix rather than the record. Nothing
+  renders at all, so the wide record is not simply misconfigured.
+- **The draw record's granule count.** It was generated with `ntex` 1 - an
+  11-dword vertex - while `xpsb_heap_set_ntex()` sized the fetch at 14. The two
+  now agree, which is right on principle, but it changes nothing on its own.
+
+What is left is the rest of the hardware-path frame: `sgx_hwtcl_install()`'s
+PDS wiring and the input-state record the TA prefix carries. The next
+measurement is parameter memory - decode what the tiler received for a
+six-corner draw and compare it against the six positions the transform
+computes. Everything on the CPU side of the kick is accounted for.
 
 ### One real fix along the way
 

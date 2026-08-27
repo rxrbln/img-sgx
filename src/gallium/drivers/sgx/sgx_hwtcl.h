@@ -106,6 +106,10 @@ int sgx_hwtcl_wanted(void);
  * fourteen, so this holds the same eighteen dwords the DMA did. SGX_VTX_INREC.
  */
 int sgx_hwtcl_inrec_uniforms(void);
+/* Coordinate sets the hardware path's record carries, and so its width.
+ * SGX_VTX_NTEX overrides it: the built-in transform reads its viewport from
+ * the uniforms rather than the record, so it runs on the narrow shape too. */
+int sgx_hwtcl_ntex(void);
 
 /* The record's width in dwords when it carries n uniform dwords. */
 unsigned sgx_hwtcl_record_dwords(unsigned n);

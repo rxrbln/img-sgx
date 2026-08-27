@@ -291,7 +291,7 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * the uniform DMA before the record is described would have it patch
 	 * a vertex PDS program that set_ntex then rewrites. */
 	if (ctx->hwtcl) {
-		xpsb_heap_set_ntex(heap, 2);
+		xpsb_heap_set_ntex(heap, (unsigned)sgx_hwtcl_ntex());
 		ret = sgx_hwtcl_install(heap, use,
 					sgx_ctx_va[SGX_CTX_BO_HEAP],
 					SGX_HWTCL_MAT_N);
@@ -313,8 +313,12 @@ static int ctx_build_frame(struct sgx_context *ctx)
 		 * left the load-back with nothing to paint. */
 		unsigned pre = ctx_ta_prefix(ctx);
 
+		/* The same shape set_ntex just gave the fetch: the record's
+		 * granule count and the DMA have to describe one width. */
 		ctx->ndraw = xpsb_gen_draw_records_n((uint32_t *)v + pre,
-						     first, 1);
+						     first,
+						     ctx->hwtcl ?
+						     (unsigned)sgx_hwtcl_ntex() : 1u);
 		ctx->draw_cmd_off = xpsb_draw_cmd_off(first) + pre * 4;
 	}
 

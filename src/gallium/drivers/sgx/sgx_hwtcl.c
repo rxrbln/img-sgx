@@ -64,13 +64,23 @@ int sgx_hwtcl_inrec_uniforms(void)
 	return e && *e && *e != '0';
 }
 
+int sgx_hwtcl_ntex(void)
+{
+	const char *e = getenv("SGX_VTX_NTEX");
+	unsigned v = e && *e ? (unsigned)strtoul(e, NULL, 0) : 2u;
+
+	return (v >= 1u && v <= XPSB_NTEX_MAX) ? (int)v : 2;
+}
+
 unsigned sgx_hwtcl_record_dwords(unsigned n)
 {
+	unsigned base = xpsb_vtx_stride((unsigned)sgx_hwtcl_ntex());
+
 	if (!sgx_hwtcl_inrec_uniforms())
-		return SGX_HWTCL_STRIDE;
+		return base;
 	if (n > SGX_HWTCL_MAX_UNI)
 		n = SGX_HWTCL_MAX_UNI;
-	return SGX_HWTCL_STRIDE + n;
+	return base + n;
 }
 
 /* The vertex fetch's DMA control counts dwords and the fetch program
