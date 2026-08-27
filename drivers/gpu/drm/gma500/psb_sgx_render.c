@@ -2019,6 +2019,12 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		 * underneath it. A fire that answered RASTER frees nothing, so
 		 * that case is skipped - psb_schedule.c:718-720 synthesises it
 		 * rather than waiting. */
+		if (sgx_dpm_watch)
+			drm_info(dev,
+				 "frame %llu ended: DPM free 0x%08x state 0x%08x\n",
+				 sgx->frames,
+				 readl(sgx->regs + SGX_S_DPM_FREE),
+				 readl(sgx->regs + SGX_S_DPM_STATE));
 		if (rca != SGX_S_RASTER) {
 			ret = sgx_wait_event(&sgx->scene.k,
 					     SGX_F_EV_DPM_3D_MEM_FREE,

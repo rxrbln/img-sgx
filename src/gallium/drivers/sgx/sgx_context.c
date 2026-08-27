@@ -3349,6 +3349,14 @@ int sgx_flush(struct sgx_context *ctx)
 		if (ctx->bound[i])
 			bos[nh++] = &ctx->bo[i];
 
+	/* Everything the frame is built from - the heap, the vertex records,
+	 * the shader code - is written through write-combining mappings, and
+	 * a write-combining buffer is drained by a store fence on the CPU that
+	 * filled it. The kernel fences before it fires, but by then the thread
+	 * may be on another CPU and the buffer that holds the last of the
+	 * frame is on the one it left. Fencing here, on the CPU that wrote it,
+	 * is what makes the frame whole before the ioctl. */
+	__builtin_ia32_sfence();
 	/* The kernel's "raster" stream is the TA-raster one: it programs the
 	 * ISP and the pixel back end for the render the tiler feeds. */
 	ret = sgx_submit_oom(ctx->ws, cmd + XPSB_TA_TA_OFF / 4, nta,
