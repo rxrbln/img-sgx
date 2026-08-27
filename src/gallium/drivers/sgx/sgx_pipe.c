@@ -769,9 +769,13 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 			 * reference, so the buffer cannot go until the frame
 			 * that names it has. */
 			if (sgx_context_frame_uses(&c->ctx, &r->r.bo)) {
+				unsigned nd_destroy = c->ctx.draws;
+
 				sgx_dbg("resource destroy: the frame still "
 					"names this texture, sending it\n");
 				sgx_flush(&c->ctx);
+				if (nd_destroy)
+					sgx_set_clear_enable(&c->ctx, 0);
 			}
 			for (u = 0; u < 2; u++)
 				if (c->ctx.tex_bo[u] == &r->r.bo)
@@ -1381,6 +1385,14 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				sgx_dbg("view %u: sent %u draw(s) before the "
 					"texture was let go: %d\n",
 					start + i, nd, fret);
+				/* What was just sent has to survive the frame
+				 * that follows, so that one does not clear.
+				 * A flush the caller did not ask for is a
+				 * continuation, not a new picture - without
+				 * this every state change threw away the
+				 * draws before it and only the last of them
+				 * reached the screen. */
+				sgx_set_clear_enable(&c->ctx, 0);
 			}
 			sgx_release_texture(&c->ctx, start + i);
 			continue;
@@ -1413,6 +1425,14 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				sgx_dbg("view %u: flushed %u draw(s) before a "
 					"new texture: %d\n", start + i, nd,
 					fret);
+				/* What was just sent has to survive the frame
+				 * that follows, so that one does not clear.
+				 * A flush the caller did not ask for is a
+				 * continuation, not a new picture - without
+				 * this every state change threw away the
+				 * draws before it and only the last of them
+				 * reached the screen. */
+				sgx_set_clear_enable(&c->ctx, 0);
 			}
 			if (sgx_use_texture(&c->ctx, start + i, &r->r.bo)) {
 				sgx_dbg("view %u: the texture would not take "
@@ -3052,7 +3072,14 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	 * after the frame it already holds has gone, because changing the
 	 * width rebuilds the frame and would throw that geometry away. */
 	if (c->hwtcl) {
+		unsigned nd = c->ctx.draws;
+
 		sgx_flush(&c->ctx);
+		/* Only when something went: a flush with nothing in it leaves
+		 * the caller's pending clear pending, and turning clearing off
+		 * then loses it. */
+		if (nd)
+			sgx_set_clear_enable(&c->ctx, 0);
 		sgx_dbg("draw_vbo: mode %u cannot go to the part, so the draw "
 			"module takes the context from here\n", info->mode);
 		c->hwtcl = 0;
