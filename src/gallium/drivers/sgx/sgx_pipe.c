@@ -1343,7 +1343,16 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 		struct sgx_sampler_view v;
 
 		if (!pv || !pv->texture) {
-			sgx_set_sampler_view(&c->ctx, start + i, NULL);
+			/* Not just the view: the caller's buffer is still
+			 * bound at the unit's address, and the frame issues
+			 * the unit's fetch whether or not anything is
+			 * described there. Clearing the view alone left the
+			 * descriptor all zeroes with a buffer behind it, and
+			 * the tiler stalled on the fetch - "tiler did not
+			 * finish, events 0", which is what left ioquake3
+			 * black on its first frame. Releasing puts the
+			 * context's own texture and descriptor back. */
+			sgx_release_texture(&c->ctx, start + i);
 			continue;
 		}
 		{
