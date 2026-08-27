@@ -2550,6 +2550,8 @@ hardware path zero times. Three cases now do:
 | `mat4fan` | the same through a mat4 uniform, the shape `SGX_HWTCL_FIXED` needs |
 | `ndczw` | a vec4 attribute whose z and w the shader never reads |
 | `tri3` | one bare triangle, no fan or strip expansion |
+| `winfan` | corners already in window coordinates, for `SGX_VS_NOVP` |
+| `twoquad` | two flat quads, to place the written pixels without interpolation |
 
 All three pass on the default path and fail on the hardware path. They are the
 first coverage this driver has had of the compiled vertex program running on
@@ -2698,10 +2700,54 @@ Four differences were tried and none of them is it:
   units; the driver binds one whenever the fragment program has uniforms,
   which these do.
 
-The next measurement is parameter memory - decode what the tiler received for
-a six-corner draw and compare it against the six positions the transform
-computes. Everything on the CPU side of the kick is now accounted for, dword
-by dword.
+### The whole pipeline works; the tile write does not
+
+`SGX_VS_NOVP` drops the viewport epilogue, so a caller that already writes
+window coordinates drives the hardware path as a pass-through - which is what
+the software path feeds the tiler. Driven that way, an **8 by 8 quad at the
+origin renders pixel-perfect on the hardware path**: right place, right size,
+right colour, and `glColorMask` on it is honoured. The record, the fetch, the
+program, the uniforms, the tiler, the ISP, the fragment task and the write all
+work.
+
+What is wrong is which pixels get written. Sweeping the surface width gives a
+law that predicts every case seen so far:
+
+> Each 16-pixel tile writes only its **left 8 pixels**, and writes them at
+> destination x = **tile index times 32** instead of times 16.
+
+| surface | blocks written |
+|---|---|
+| 16 wide | `0..7` |
+| 32 wide | `0..7` (tile 1's block lands at 32, off the surface) |
+| 64 wide | `0..7`, `32..39` |
+| 128 wide | `0..7`, `32..39`, `64..71`, `96..103` |
+
+The period is an absolute 32 pixels, not a fraction of the surface, and it is
+the same on every row. Coverage is therefore exactly one quarter, which is the
+1024 of 4096 the fan reports. It also explains everything that looked like bad
+geometry: a small quad vanishes when it falls in the three quarters that are
+never written, and a large one comes out as stripes.
+
+So the destination x is doubled and the written width halved. Both are pixel
+addressing, downstream of everything this section eliminated.
+
+### A second, separate gap: the scissor
+
+The scissor is not applied on the hardware path at all - a full-surface draw
+with `glScissor(32, 0, 32, 64)` still writes the block at x 0. It is not a
+mystery: nothing in the reverse-engineered register set is a scissor, so the
+driver applies it by clipping the geometry in `sgx_vbuf_scissor_tris()`, and
+the hardware path does not go through the vbuf module. Hardware TCL needs its
+own clip before it can be correct, independently of the write pattern above.
+
+### Reading the hardware back
+
+`sgx_regdump` dumped either side of the same draw, twice per path, separates
+the 23 registers that vary run to run from those that differ because of the
+path. What is left is small: `0x0254` 7 against 6, and `0x0338` and `0x034c`
+both 9 against 6. Those three are the next thing to identify - there is no
+register map for them yet, which is what the next round has to build.
 
 ### One real fix along the way
 

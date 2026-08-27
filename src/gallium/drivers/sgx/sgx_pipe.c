@@ -2253,6 +2253,21 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 	sgx_vs_src(&o->src[1], TGSI_F_TEMPORARY, rcp, SWZ1(0));
 
 viewport:
+	/* SGX_VS_NOVP leaves the position where the shader put it instead of
+	 * running it through the viewport, so a caller that already writes
+	 * window coordinates drives the hardware path as a pass-through -
+	 * which is what the software path does, and that renders. */
+	if (getenv("SGX_VS_NOVP")) {
+		o = &insns[(*n)++];
+		memset(o, 0, sizeof *o);
+		o->opcode = 1;			/* MOV */
+		o->dst.file = TGSI_F_OUTPUT;
+		o->dst.index = 0;
+		o->dst.writemask = 0x7;
+		o->nsrc = 1;
+		sgx_vs_src(&o->src[0], TGSI_F_TEMPORARY, pos, SWZ_ID);
+		goto wdone;
+	}
 	/* x, y and z each scale and offset by their own pair. */
 	for (k = 0; k < 3; k++) {
 		static const unsigned char in[3] = {
@@ -2273,6 +2288,7 @@ viewport:
 		sgx_vs_src(&o->src[2], TGSI_F_INPUT, in[k], SWZ1(tr[k]));
 	}
 
+wdone:
 	/* w is spent - the divide has already happened. */
 	o = &insns[(*n)++];
 	memset(o, 0, sizeof *o);
