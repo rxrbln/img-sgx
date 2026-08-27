@@ -119,6 +119,7 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err);
 /* Decode. Returns 0 when the word is one of the forms modelled here, -1 when
  * the opcode is outside that subset (not an error, just unmodelled). */
 int usse_decode(uint64_t word, struct usse_insn *out);
+int usse_op_has_dst(unsigned op);
 
 /* Render in Imagination's disassembly syntax, for oracle comparison. */
 void usse_text(const struct usse_insn *in, char *buf, size_t n);

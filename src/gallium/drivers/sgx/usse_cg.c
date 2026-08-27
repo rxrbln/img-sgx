@@ -119,6 +119,36 @@ static void note_use(struct cg *c, const struct usse_operand *o)
 	}
 }
 
+static unsigned chan(unsigned swz, unsigned k);
+
+/* How far above its base register an operand reaches over `span` iterations.
+ *
+ * The MOE slot the instruction runs under decides the step, and adding
+ * span - 1 regardless assumed every slot was increment-1: an operand held at
+ * increment-0 was reported three registers too high, and one in swizzle mode
+ * was reported by its iteration count rather than by the channels the swizzle
+ * actually selects - "mov r0.xy, r4" under swizzle(zwzw) reads r6 and r7 and
+ * was counted as reaching r5. slot 0 is the destination, 1..3 the sources. */
+static unsigned moe_reach(const struct cg *c, unsigned slot, unsigned span)
+{
+	unsigned i, top = 0;
+	uint16_t m;
+
+	if (!span)
+		return 0;
+	if (!c->moe_known || slot > 3)
+		return span - 1u;
+	m = c->moe[slot];
+	if (m == MOE_INC0)
+		return 0;
+	if (!(m & 0x100))
+		return span - 1u;
+	for (i = 0; i < span && i < 4; i++)
+		if (chan(m & 0xFFu, i) > top)
+			top = chan(m & 0xFFu, i);
+	return top;
+}
+
 static void emit(struct cg *c, struct usse_insn *in)
 {
 	const char *e = NULL;
@@ -142,10 +172,17 @@ static void emit(struct cg *c, struct usse_insn *in)
 	else	/* mask mode stops after the highest enabled iteration */
 		span = in->mask & 8 ? 4 : (in->mask & 4 ? 3 :
 			(in->mask & 2 ? 2 : (in->mask & 1 ? 1 : 0)));
+	/* An instruction with neither a repeat nor a mask still names its
+	 * registers once. LIMM carries neither, so every literal a vertex
+	 * program loads was counted as touching no register at all - the
+	 * quad was reported only as far as whatever read it back happened to
+	 * reach, up to three registers short. */
+	if (!span && usse_op_has_dst(in->op))
+		span = 1;
 	if (span) {
 		struct usse_operand o = in->dst;
 
-		o.num = (uint8_t)(o.num + span - 1);
+		o.num = (uint8_t)(o.num + moe_reach(c, 0, span));
 		note_use(c, &o);
 		note_use(c, &in->dst);
 		for (i = 0; i < 3; i++) {
@@ -153,7 +190,7 @@ static void emit(struct cg *c, struct usse_insn *in)
 				continue;
 			note_use(c, &in->src[i]);
 			o = in->src[i];
-			o.num = (uint8_t)(o.num + span - 1);
+			o.num = (uint8_t)(o.num + moe_reach(c, i + 1u, span));
 			note_use(c, &o);
 		}
 	}

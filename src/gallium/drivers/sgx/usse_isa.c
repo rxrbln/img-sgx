@@ -91,6 +91,23 @@ int usse_op_has_srcmod(unsigned op)
 #define F_END	0x08
 #define F_PRED	0x10
 
+/* Whether the opcode names a destination register. Not the same question as
+ * F_MASK: LIMM and TEST carry no write mask and still write one. */
+int usse_op_has_dst(unsigned op)
+{
+	switch (op) {
+	case USSE_MOV: case USSE_MOVC:
+	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
+	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
+	case USSE_DP: case USSE_MIN: case USSE_MAX:
+	case USSE_PCKU8F32: case USSE_UNPCKF32U8: case USSE_PCKF16F32:
+	case USSE_SMP: case USSE_LIMM: case USSE_TEST:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 static unsigned op_feat(unsigned op)
 {
 	switch (op) {
