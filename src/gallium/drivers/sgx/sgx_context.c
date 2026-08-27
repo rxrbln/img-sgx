@@ -1843,7 +1843,8 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
  * the slot runs in its place. */
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			     uint32_t hi, uint32_t lo, int have_insn,
-			     uint64_t *out, unsigned cap, unsigned *n);
+			     uint64_t *out, unsigned cap, unsigned *n,
+			     unsigned *ntemps);
 
 static int ctx_upload_fs(struct sgx_context *ctx)
 {
@@ -1876,14 +1877,15 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 			 * blend behind it. */
 			uint64_t *code = malloc((size_t)(fs->ninsns + 1u) *
 						sizeof *code);
-			unsigned n = 0, i;
+			unsigned n = 0, nt = 0, i;
 			int r;
 
 			if (!code)
 				return -ENOMEM;
 			r = ctx_blend_program(fs, op, ctx->blend_hi,
 					      ctx->blend_lo, ctx->blend_insn,
-					      code, fs->ninsns + 1u, &n);
+					      code, fs->ninsns + 1u, &n,
+					      &nt);
 			if (r) {
 				free(code);
 				return r;
@@ -1896,6 +1898,7 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 				slot[i * 2 + 1] = (uint32_t)(code[i] >> 32);
 			}
 			ctx->fs_uploaded = n;
+			ctx->fs_ntemps = nt;
 			ctx->fs = fs;
 			free(code);
 			goto temps;
@@ -1977,31 +1980,18 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 		ctx->fs_use_size = ctx->fs_use_off ?
 				   ctx->fs->ninsns * 8u : 0u;
 	}
-	/* The task's temporary-register count: heap dword 0xd1, bits [31:27]
-	 * of the primary PDS DOUTU payload. The captured program used none, so
-	 * a compiled one writing r16 wrote out of range and the move that read
-	 * it back returned something else. */
-	{
-		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-		/* One more when the draw blends: a blend whose source came
-		 * from an attribute keeps the move into a temporary one past
-		 * the program's own. */
-		unsigned n = sgx_temp_field(ctx->fs->ntemps +
-					    (ctx->blend_on ? 1u : 0u));
-
-		if (!n && ctx->fs->ntemps)
-			return -ENOSPC;
-		if (heap)
-			heap[XPSB_HEAP_USE_TEMPS] =
-				(heap[XPSB_HEAP_USE_TEMPS] & ~0xf8000000u) |
-				((uint32_t)n << 27);
-	}
 	ctx->fs_uploaded = ctx->fs->ninsns;
+	/* Nothing was appended, so what the codegen counted is what runs. */
+	ctx->fs_ntemps = ctx->fs->ntemps;
 temps:
 	{
 		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-		unsigned t = ctx->fs ? ctx->fs->ntemps +
-				       (ctx->blend_on ? 1u : 0u) : 0;
+		/* The task is given what the code in the slot references,
+		 * counted while it was generated. Adding one for a blend
+		 * whether or not the blend appended anything, and adding it
+		 * again to a program that was never blended, was a guess in
+		 * both directions. */
+		unsigned t = ctx->fs ? ctx->fs_ntemps : 0;
 		unsigned n = sgx_temp_field(t);
 		const char *e = getenv("SGX_TEMPS");
 
@@ -2336,7 +2326,8 @@ static int sgx_insn_is_pixel_move(uint64_t insn)
 
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			     uint32_t hi, uint32_t lo, int have_insn,
-			     uint64_t *out, unsigned cap, unsigned *n)
+			     uint64_t *out, unsigned cap, unsigned *n,
+			     unsigned *ntemps)
 {
 	unsigned i, reg;
 
@@ -2406,11 +2397,17 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			out[fs->ninsns] = ((uint64_t)hi << 32) |
 					  (lo | SGX_SRC_FIELD(reg));
 			*n = fs->ninsns + 1u;
+			/* The register just written is the highest the code
+			 * touches, so the program needs one past it. */
+			*ntemps = reg + 1u;
 			return 0;
 		}
 	}
 	out[fs->ninsns - 1] = ((uint64_t)hi << 32) | (lo | SGX_SRC_FIELD(reg));
 	*n = fs->ninsns;
+	/* The blend replaced the move and reads the register it already read,
+	 * so the program needs no more than it did. */
+	*ntemps = fs->ntemps;
 	return 0;
 }
 
@@ -2430,6 +2427,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 		uint64_t *code = NULL;
 		const uint64_t *src = ctx->range[k].fs ? ctx->range[k].fs->code : NULL;
 		unsigned n = ctx->range[k].fs ? ctx->range[k].fs->ninsns : 0;
+		unsigned nt = ctx->range[k].fs ? ctx->range[k].fs->ntemps : 0;
 		int rc = 0;
 
 		/* Gated on whether the record blends, not on whether its
@@ -2449,7 +2447,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 					       ctx->range[k].blend_hi,
 					       ctx->range[k].blend_lo,
 					       ctx->range[k].blend_insn,
-					       code, n + 1u, &n);
+					       code, n + 1u, &n, &nt);
 			if (rc) {
 				/* Only one operator is built this way so far.
 				 * An operator that is not draws unblended -
@@ -2459,6 +2457,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 				free(code);
 				code = NULL;
 				n = ctx->range[k].fs->ninsns;
+				nt = ctx->range[k].fs->ntemps;
 				src = ctx->range[k].fs->code;
 				if (getenv("SGX_DEBUG"))
 					fprintf(stderr, "sgx: blend operator %d "
@@ -2481,9 +2480,10 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 			slot[i * 2]     = (uint32_t)(src[i] & 0xffffffffu);
 			slot[i * 2 + 1] = (uint32_t)(src[i] >> 32);
 		}
-		*ntemps = ctx->range[k].fs ?
-			  ctx->range[k].fs->ntemps +
-			  (ctx->range[k].blended ? 1u : 0u) : 0;
+		/* What the code written into the slot references, not the
+		 * program's count with one added for a blend that may not
+		 * have appended anything. */
+		*ntemps = nt;
 		free(code);
 	}
 	return 0;
