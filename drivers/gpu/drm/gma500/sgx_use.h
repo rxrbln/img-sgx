@@ -53,7 +53,8 @@ static inline int sgx_use_grab(struct sgx_use_regs *u, u32 base, u32 size,
 			continue;
 		}
 		if (u->dm[i] == dm && u->base[i] <= base &&
-		    u->base[i] + SGX_USE_OFFSET_SIZE > base + size) {
+		    base - u->base[i] < SGX_USE_OFFSET_SIZE &&
+		    size < SGX_USE_OFFSET_SIZE - (base - u->base[i])) {
 			*reg = SGX_USE_REG_FIRST + i;
 			*offset = base - u->base[i];
 			return 0;
@@ -66,9 +67,11 @@ static inline int sgx_use_grab(struct sgx_use_regs *u, u32 base, u32 size,
 	u->base[i] = base & ~SGX_USE_OFFSET_MASK;
 	/* A range that straddles the 512 KiB window cannot be covered by one
 	 * register, and silently returning the wrong one would fetch the
-	 * wrong code. */
+	 * wrong code. Written as a subtraction because base + size is u32
+	 * arithmetic: a size near 2^32 wrapped and passed both tests. */
 	if (!(u->base[i] <= base &&
-	      u->base[i] + SGX_USE_OFFSET_SIZE > base + size))
+	      base - u->base[i] < SGX_USE_OFFSET_SIZE &&
+	      size < SGX_USE_OFFSET_SIZE - (base - u->base[i])))
 		return -22;			/* -EINVAL */
 	u->used[i] = 1;
 	u->dm[i] = (u8)dm;

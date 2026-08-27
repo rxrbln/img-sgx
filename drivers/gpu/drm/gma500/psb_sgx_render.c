@@ -92,6 +92,11 @@
  * plus page count, times the entry width. A table larger than the heap gives
  * the DPM entries for pages that do not exist, and the tiler then faults on a
  * page index of 0xffff. */
+/* Sizing it any larger is not harmless: the table's extent is what bounds the
+ * DPM, so a table with room for pages the heap does not have gets them
+ * allocated, and the tiler then writes past the end of the heap with nothing
+ * mapped there and no out-of-memory event - the DPM believed it had the room.
+ * sgxtri's frame_ta_mem_load() sizes it the same way. */
 #define SGX_DPM_PT_ENTRY_BYTES	32u
 #define SGX_DPM_PT_REGION_MASK	0x0fffffffull
 
@@ -101,17 +106,6 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 
 	return PAGE_ALIGN((first + mapped_pages) * SGX_DPM_PT_ENTRY_BYTES);
 }
-
-/* The DPM's page table is indexed by the heap page's index inside its 256 MiB
- * region, not by its offset within the heap, so it has to reach the last page
- * the heap occupies rather than merely hold one entry per page. Sizing it any
- * larger is not harmless: the table's extent is what bounds the DPM, so a
- * table with room for pages the heap does not have gets them allocated, and
- * the tiler then writes past the end of the heap with nothing mapped there and
- * no out-of-memory event - the DPM believed it had the room.
- * sgxtri's frame_ta_mem_load() sizes it the same way. */
-#define SGX_DPM_PT_ENTRY_BYTES	32u
-#define SGX_DPM_PT_REGION_MASK	0x0fffffffull
 
 /* What the DPM is told it has, which is not the whole bound heap.
  *
@@ -591,9 +585,14 @@ static int sgx_mmu_bind_phys(struct sgx_mmu *m, u64 gpu_va, phys_addr_t phys,
 
 		if (!pt)
 			return -ENOMEM;
+		/* The PSB_MMU_* type encoding, not the entry bits: cached is
+		 * bit 0 there and SGX_PTE_CACHED is 0x8, so passing the entry
+		 * bits set cached unconditionally - through SGX_PTE_VALID,
+		 * which is bit 0 - and discarded the flag the parameter was
+		 * meant to carry. sgx_scanout_cached produced the same page
+		 * table either way. */
 		pt[idx] = sgx_mmu_pte((u32)((phys >> SGX_PTE_SHIFT) + i),
-				      SGX_PTE_VALID |
-				      (sgx_scanout_cached ? SGX_PTE_CACHED : 0));
+				      sgx_scanout_cached ? 1 : 0);
 		sgx_mmu_flush_range(&pt[idx], sizeof(pt[idx]));
 	}
 	return 0;
@@ -817,6 +816,49 @@ static void sgx_mmu_enable_requestors(struct sgx_device *sgx)
  * address. Fixed rather than allocated because these are the addresses the
  * bare-metal implementation uses, and the DPM's own tables sit at known
  * offsets from them. */
+/* Record a range the driver owns, so a client cannot bind over it.
+ *
+ * The overlap test consults sf->vm[] alone, and the scene, the DPM's page
+ * table, the parameter heap and the scanout were bound straight through the
+ * MMU without ever appearing there - so a VM_BIND at any of their addresses
+ * was accepted and replaced their entries, which the uapi header says is
+ * refused. A reservation carries no object; the unbind path refuses to drop
+ * one and the teardown does not put it. */
+static int sgx_vm_reserve(struct sgx_file *sf, u64 va, u64 size)
+{
+	struct sgx_binding *b;
+	unsigned int w;
+
+	for (w = 0; w < SGX_VM_COUNT; w++)
+		if (sgx_in_window(va, size, sgx_windows[w].start,
+				  sgx_windows[w].size))
+			break;
+	/* Outside every window there is nothing a client could bind. */
+	if (w == SGX_VM_COUNT)
+		return 0;
+	mutex_lock(&sf->vm_lock);
+	if (sgx_vm_find(&sf->vm[w], va, size)) {
+		mutex_unlock(&sf->vm_lock);
+		return 0;		/* already reserved */
+	}
+	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	if (!b) {
+		mutex_unlock(&sf->vm_lock);
+		return -ENOMEM;
+	}
+	b->gpu_va = va;
+	b->size = size;
+	b->obj = NULL;
+	b->window = w;
+	if (sgx_vm_insert(&sf->vm[w], b)) {
+		kfree(b);
+		mutex_unlock(&sf->vm_lock);
+		return -EBUSY;
+	}
+	mutex_unlock(&sf->vm_lock);
+	return 0;
+}
+
 static int sgx_own_object(struct drm_device *dev, struct sgx_file *sf,
 			  u64 va, u64 size, struct drm_gem_object **out,
 			  u64 *out_va)
@@ -841,7 +883,7 @@ static int sgx_own_object(struct drm_device *dev, struct sgx_file *sf,
 	}
 	*out = &shmem->base;
 	*out_va = va;
-	return 0;
+	return sgx_vm_reserve(sf, va, size);
 }
 
 static void sgx_drop_object(struct sgx_file *sf, struct drm_gem_object **obj,
@@ -923,6 +965,12 @@ static int sgx_shared_bind(struct drm_device *dev, struct sgx_device *sgx,
 		return ret;
 	ret = sgx_mmu_bind(&sf->mmu, sgx->dpm_pt_obj, SGX_DPM_PT_VA, 0,
 			   sgx->dpm_pt_size, false);
+	if (ret)
+		return ret;
+	ret = sgx_vm_reserve(sf, SGX_PARAM_VA, sgx->param_size);
+	if (ret)
+		return ret;
+	ret = sgx_vm_reserve(sf, SGX_DPM_PT_VA, sgx->dpm_pt_size);
 	if (ret)
 		return ret;
 	sf->shared_bound = true;
@@ -1039,11 +1087,16 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 				rb_entry(n, struct sgx_binding, node);
 
 			n = rb_next(n);
-			sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0, b->size,
-				     true);
-			sgx_obj_unpin(b->obj);
+			/* A reservation carries no object: the driver's own
+			 * mapping is torn down with the objects it owns. */
+			if (b->obj) {
+				sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0,
+					     b->size, true);
+				sgx_obj_unpin(b->obj);
+			}
 			rb_erase(&b->node, &sf->vm[i]);
-			drm_gem_object_put(b->obj);
+			if (b->obj)
+				drm_gem_object_put(b->obj);
 			kfree(b);
 		}
 	}
@@ -1108,7 +1161,12 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 	obj = drm_gem_object_lookup(file, args->handle);
 	if (!obj)
 		return -ENOENT;
-	if (args->offset + args->size > obj->size) {
+	/* By subtraction: both are u64 from userspace and only the alignment
+	 * of the offset is checked, so the sum wraps and a range far past the
+	 * object passes. sgx_mmu_bind() then walks the page array from that
+	 * offset. */
+	if (args->offset > obj->size ||
+	    args->size > obj->size - args->offset) {
 		drm_gem_object_put(obj);
 		return -EINVAL;
 	}
@@ -2083,6 +2141,9 @@ static int sgx_ioctl_scanout(struct drm_device *dev, void *data,
 	mutex_lock(&sf->vm_lock);
 	ret = sgx_mmu_bind_phys(&sf->mmu, va, phys, size);
 	mutex_unlock(&sf->vm_lock);
+	if (ret)
+		return ret;
+	ret = sgx_vm_reserve(sf, va, size);
 	if (ret)
 		return ret;
 
