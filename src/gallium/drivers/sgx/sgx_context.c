@@ -871,15 +871,19 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 	 * heap and left there is inert, which is exactly what it looked like:
 	 * the size, the wrap mode and the filter all changed and not one pixel
 	 * moved. Rebuilding the program is what makes them take. */
-	/* Hardware TCL's record is fourteen dwords whatever is sampled, and
-	 * this is where the stride is set, so it wins over the view count. */
 	/* The bound fragment program says what has to be iterated: the packed
 	 * colour and one texel per sampled unit as before, or - for a program
 	 * that computes with a varying - the varying's own coordinate set,
-	 * delivered as floats. Hardware TCL's record is fourteen dwords
-	 * whatever is sampled, so it keeps the two-unit shape. */
+	 * delivered as floats.
+	 *
+	 * This describes what the vertex program emits and what the fragment
+	 * task is fed, which is the same on both paths. What the hardware path
+	 * changes is only the record it fetches: that carries the viewport on
+	 * top of the attributes, so it is wider, and it is re-sized below.
+	 * Driving both from a fixed two-unit shape left the fragment task
+	 * waiting on texture issues its program never asked for. */
 	ctx->pri_pds_dwords = 0;
-	if (!ctx->hwtcl && ctx->fs && ctx->fs->attribs.nset &&
+	if (ctx->fs && ctx->fs->attribs.nset &&
 	    !xpsb_heap_set_attribs(heap, &ctx->fs->attribs,
 				   &ctx->pri_pds_dwords)) {
 		ctx->vtx_floats = xpsb_attrib_stride(&ctx->fs->attribs);
@@ -894,14 +898,17 @@ static int ctx_emit_samplers(struct sgx_context *ctx)
 				       XPSB_STATE_CULL_BIT) ? 1u : 0u)],
 				heap[XPSB_PRI_PDS_DW + 8 + 1]);
 	} else {
-		xpsb_heap_set_ntex(heap, ctx->hwtcl ? 2u : ctx->nviews);
+		xpsb_heap_set_ntex(heap, ctx->hwtcl ?
+					 (unsigned)sgx_hwtcl_ntex() :
+					 ctx->nviews);
 	}
-	/* set_ntex sizes the fetch for the record alone; when the record also
-	 * carries the uniforms it is wider than that, and this is the last
-	 * place either is written. */
-	if (ctx->hwtcl && sgx_hwtcl_inrec_uniforms()) {
-		int r = sgx_hwtcl_set_record(heap, ctx->vtx_floats);
+	/* The fetch, last, because both branches above sized it for what the
+	 * program emits rather than for what the record holds. */
+	if (ctx->hwtcl) {
+		int r;
 
+		ctx->vtx_floats = sgx_hwtcl_record_dwords(ctx->vs_const_dwords);
+		r = sgx_hwtcl_set_record(heap, ctx->vtx_floats);
 		if (r)
 			return r;
 	}

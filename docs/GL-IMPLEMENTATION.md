@@ -2548,6 +2548,8 @@ hardware path zero times. Three cases now do:
 | `ndcfan` | the same fan with the transform already done, so the uniform only tints |
 | `ndcstrip` | `ndcfan`'s geometry as a triangle strip |
 | `mat4fan` | the same through a mat4 uniform, the shape `SGX_HWTCL_FIXED` needs |
+| `ndczw` | a vec4 attribute whose z and w the shader never reads |
+| `tri3` | one bare triangle, no fan or strip expansion |
 
 All three pass on the default path and fail on the hardware path. They are the
 first coverage this driver has had of the compiled vertex program running on
@@ -2623,11 +2625,51 @@ Two of that frame's differences from a working one are now measured:
   11-dword vertex - while `xpsb_heap_set_ntex()` sized the fetch at 14. The two
   now agree, which is right on principle, but it changes nothing on its own.
 
-What is left is the rest of the hardware-path frame: `sgx_hwtcl_install()`'s
-PDS wiring and the input-state record the TA prefix carries. The next
-measurement is parameter memory - decode what the tiler received for a
-six-corner draw and compare it against the six positions the transform
-computes. Everything on the CPU side of the kick is accounted for.
+### The program runs, and everything the CPU writes is right
+
+Two things settle what is not wrong. `SGX_TEST_XF` shifts the rectangle
+through the uniform the vertex program adds; the hardware picture moves with
+it, so the program runs and its uniform reaches it. And a dword-level dump of
+the frame as it is kicked - `SGX_DUMP_FRAME` - shows the heap, the vertex DMA
+control and stride, the draw record and the vertex and index data all exactly
+right:
+
+    vtx 0000 -1   -1   0    1
+    vtx 0004  0    0   0    0
+    vtx 0008 32   32  32   32
+    vtx 000c  0.5  0.5
+
+against a 56-byte fetch, `XPSB_DMA_CTL(14)` = `81a0000d`, and a draw record
+naming three indices. Diffed against the software path's frame, all 42
+differing dwords are accounted for by the wider record and the uniform DMA -
+there is no unexplained word.
+
+Three more candidates fall:
+
+- **Which program the record names.** Binding every hardware-path record to a
+  copy of the vertex PDS program aimed at the installed transform produces a
+  byte-identical picture, so the frame's own program was already reaching it.
+- **The fragment side.** It was being built from a fixed two-unit shape
+  instead of from the bound fragment program, which left the fragment task's
+  texture dependency set for issues its program never asks for. That is now
+  driven by the program on both paths and the fetch re-sized afterwards for
+  the wider record - correct, and no change to the picture.
+- **A stall or a fault.** The kernel log is clean across a hardware-path
+  frame.
+
+### What the wrong picture actually looks like
+
+Not a displaced rectangle. It is built of **8-pixel-wide vertical blocks**, and
+for the bare triangle they sit at x 0, 16 and 32 - 16 apart, half a tile wide -
+each covering a different band of rows. Shrinking the geometry collapses it
+fast: the full-screen fan gives two 8 by 64 stripes, at three quarters one 8 by
+8 block, at half nothing at all.
+
+So the tiler is receiving the primitive and placing fragments, but into the
+wrong parts of the wrong tiles. The next measurement is parameter memory -
+decode what the tiler received for a six-corner draw and compare it against
+the six positions the transform computes. Everything on the CPU side of the
+kick is now accounted for, dword by dword.
 
 ### One real fix along the way
 
