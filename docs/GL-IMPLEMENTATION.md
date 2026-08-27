@@ -2431,8 +2431,29 @@ and the scanout's cached mapping were each measured and are each noise.
 
 So the lever for X is not the damaged area within a full-screen scene. It is
 the scene itself: glamor binds every operation to the whole screen pixmap, and
-a frame costs what its target costs. Cutting it means building the frame for
-the damage rectangle - the cookie, the target base offset by the rectangle's
-origin, and the viewport moved with it - so the scene is small rather than the
-work inside a large one. That is a real change to how a frame is built, not a
-register to narrow, and it is where the ten milliseconds actually are.
+a frame costs what its target costs.
+
+### Building the frame for the damage rectangle
+
+That is what the driver now does. The first draw carrying a scissor fixes the
+rectangle for the frame; the geometry is moved into it as the vertex record is
+written; and the scene handed to the kernel, the pixel extent, the tile range
+and the target and depth addresses all follow it. A frame that clears keeps the
+whole surface, because a clear has to cover what it was asked for, and so does
+one whose draws want different rectangles - the geometry already written was
+moved into the first.
+
+| | per fill | setup | tiler | render |
+|---|---|---|---|---|
+| whole surface | 11.76 ms | 86 us | 973 us | 10198 us |
+| damage rectangle | **0.694 ms** | 30 us | 72 us | **191 us** |
+
+Seventeen times, and the render pass fifty. What that is worth end to end
+depends on the workload: glxgears in a 320x240 window goes from 67.8 to 74.3
+frames a second, and `xrate` does not move at all, because those are bound by
+the client and by round trips rather than by the frame. It is the submit cost
+that fell.
+
+Correctness on a clean boot with it in: the FB path at 56.2%, the feature suite
+at 28 of 28, glxgears right at 640x480+137+93, xterm rendering, seven glmark2
+scenes rendering, X surviving a sweep, and no stalls or faults.
