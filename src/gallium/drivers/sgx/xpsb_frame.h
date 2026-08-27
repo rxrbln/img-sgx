@@ -66,7 +66,19 @@
  * built from it is overwritten by a relocation. */
 #define XPSB_HEAP_ADDR    0x20010000u
 #define XPSB_IDX_OFF      0x300000
-#define XPSB_MAX_VTX      ((XPSB_IDX_OFF - XPSB_VTX_OFF) / (XPSB_VTX_STRIDE * 4))
+/* How many vertices of a given record width fit before the index buffer.
+ *
+ * The unparameterised form derived this from the captured eleven-float record
+ * while the live record is 8 + 3n floats, or the attribute stride - so a mesh
+ * that passed the test still ran its vertex records over the indices at two
+ * sampled units. Callers that know their stride should use the parameterised
+ * form; XPSB_MAX_VTX now assumes the widest record the frame can describe and
+ * is therefore safe for any of them. */
+#define XPSB_MAX_VTX_AT(stride) \
+	((XPSB_IDX_OFF - XPSB_VTX_OFF) / ((unsigned)(stride) * 4u))
+/* Eight fixed floats plus the widest coordinate sets the frame can carry. */
+#define XPSB_VTX_STRIDE_WIDEST (8 + XPSB_NSET_MAX * 4)
+#define XPSB_MAX_VTX      XPSB_MAX_VTX_AT(XPSB_VTX_STRIDE_WIDEST)
 
 /* Texture state words in the heap: +0x348 filter and wrap, +0x34c format and
  * size. Unit n sits 8 bytes further on, matching the 0x368/0x370/0x378 address
@@ -83,12 +95,23 @@
  *
  * The control word carries dwords - 1 twice, in bits [7:0] and bits [30:21];
  * every DOUTD descriptor in tools/isa-pds/pds_corpus.txt obeys that, and it is
- * the same word xpsb_vidshader_emit_sa_pds() already builds. */
+ * the same word xpsb_vidshader_emit_sa_pds() already builds.
+ *
+ * This form describes ONE line and is only valid up to sixteen dwords: the
+ * burst-size field is four bits, so seventeen and above wrap silently -
+ * twenty came out as burst 4 over two lines and the DMA delivered nothing
+ * usable (measured, see tools/baremetal/sgxtri.c). Use xpsb_dma_ctl() for a
+ * count that may exceed sixteen. */
 #define XPSB_TEXADDR_DW   0xda
 #define XPSB_VTXDMA_DW    0xe9
 #define XPSB_VTXSTRIDE_DW 0xf0
 #define XPSB_DMA_CTL(n)   (0x80000000u | ((uint32_t)((n) - 1) << 21) | \
 			   ((uint32_t)((n) - 1) & 0xffu))
+
+/* A DOUTD control word for d dwords at attribute offset ao, splitting the
+ * transfer into lines when it is longer than one burst can carry. Returns 0
+ * when no burst size divides it. */
+uint32_t xpsb_dma_ctl(unsigned d, unsigned ao);
 
 /* Per-draw ISP word. Bits 24:22 are the depth compare function and bit 20 the
  * depth write-disable; bit 25 enables blending. */
@@ -115,6 +138,8 @@
  * of room for the composite shader's two. */
 #define XPSB_USSE_FRAG_OFF   0x0100
 #define XPSB_USSE_SLOT_DW    8
+/* What xpsb_composite_shader() builds: two instructions. */
+#define XPSB_COMPOSITE_DW    4
 #define XPSB_USSE_DW         (0x2060 / 4)
 #define XPSB_USSE_NSLOT      16
 #define XPSB_FRAG_DEFAULT_LO 0xa0000080u
@@ -468,9 +493,10 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
  * clears it; goes with the RC_BG relocation. */
 void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
 
-/* The pixel extent the ISP iterates. */
-void xpsb_ta_raster_set_extent(uint32_t *p, unsigned n, unsigned w,
-			      unsigned h);
+/* The pixel extent the ISP iterates is SGX_S_TA_PIXEL_EXTENT (0x0248), which
+ * the kernel programs from the scene cookie - it is not in this stream, so
+ * there is nothing here to patch. It follows the width and height the submit
+ * carries. */
 
 /* Narrow the tiler and the ISP to a rectangle of tiles, first and last. */
 void xpsb_ta_raster_set_range(uint32_t *p, unsigned n, unsigned tx0,

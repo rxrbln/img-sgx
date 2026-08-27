@@ -533,12 +533,37 @@ static void heap_set_pri_pds(uint32_t *h, unsigned ntex)
 /* The vertex-fetch DMA descriptor's control word counts dwords, and the stride
  * the fetch program multiplies the index by is in bytes. Both are derived from
  * the record the caller writes, so they cannot drift from it. */
+/* A DOUTD control word for d dwords into attribute offset ao.
+ *
+ * The burst-size field is four bits, so the single-line XPSB_DMA_CTL() wraps
+ * silently past sixteen dwords. This is the divisor search the stock driver
+ * runs at psb_dri.so:0x381c5 - the largest burst below sixteen that divides
+ * the transfer - giving a contiguous multi-line descriptor instead. */
+uint32_t xpsb_dma_ctl(unsigned d, unsigned ao)
+{
+	unsigned bs = d, i;
+
+	if (!d)
+		return 0;
+	if (d > 16) {
+		for (i = 15; i > 1; i--)
+			if (d % i == 0 && d / i <= 16)
+				break;
+		if (i <= 1)
+			return 0;
+		bs = i;
+	}
+	return 0x80000000u | ((bs - 1u) << 21) | (((d / bs) - 1u) << 4) |
+	       (bs - 1u) | (ao << 8);
+}
+
 void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex)
 {
 	unsigned nfloat = xpsb_vtx_stride(ntex);
+	uint32_t ctl = xpsb_dma_ctl(nfloat, 0);
 
-	if (ntex < 1 || ntex > XPSB_NTEX_MAX) return;
-	h[XPSB_VTXDMA_DW] = XPSB_DMA_CTL(nfloat);
+	if (ntex < 1 || ntex > XPSB_NTEX_MAX || !ctl) return;
+	h[XPSB_VTXDMA_DW] = ctl;
 	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
 	heap_set_pri_pds(h, ntex);
 }
@@ -610,8 +635,10 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 					&off))
 		return -1;
 	/* The code segment must stay clear of the vertex PDS program's data
-	 * at heap+0x3a0, which is what caps the issue list. */
-	if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_VTXDMA_DW * 4)
+	 * at heap+0x3a0, which is what caps the issue list. Bounded against
+	 * that offset and not against XPSB_VTXDMA_DW * 4, which is one dword
+	 * past it and let the code overwrite the descriptor's first word. */
+	if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF)
 		return -1;
 
 	memset(h + XPSB_PRI_PDS_DW, 0,
@@ -629,7 +656,11 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		*pri_dwords = nd;
 
 	nfloat = xpsb_attrib_stride(a);
-	h[XPSB_VTXDMA_DW] = XPSB_DMA_CTL(nfloat);
+	if (!xpsb_dma_ctl(nfloat, 0)) {
+		errno = EINVAL;
+		return -1;
+	}
+	h[XPSB_VTXDMA_DW] = xpsb_dma_ctl(nfloat, 0);
 	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
 	h[XPSB_HEAP_STATE_G10] = (h[XPSB_HEAP_STATE_G10] & ~XPSB_STATE_G10_DW) |
 				 ((nfloat << XPSB_STATE_G10_SHIFT) &
@@ -1483,17 +1514,6 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
  * taps, appended to this list; the packed route uses the secondary attributes
  * instead and appends nothing. */
 /* The pixel extent the ISP iterates, as (h-1)<<12 | (w-1). */
-void xpsb_ta_raster_set_extent(uint32_t *p, unsigned n, unsigned w, unsigned h)
-{
-	unsigned i;
-
-	if (!p || !w || !h)
-		return;
-	for (i = 0; i + 1 < n; i += 2)
-		if (p[i] == 0x0248)
-			p[i + 1] = ((h - 1u) << 12) | (w - 1u);
-}
-
 /* Narrow the tiler and the ISP to a rectangle of tiles. The stream is built
  * for the whole surface, which is what a frame that clears needs; a frame that
  * only touches part of an existing picture - which is most of what a display
@@ -2045,6 +2065,11 @@ int xpsb_frame_set_composite(struct xpsb_frame *f, int op,
 
 	if (xpsb_usse_composite(slot, op, fl)) return -1;
 	if (frame_write_frag(f, slot)) return -1;
+	/* Two instructions, which is what xpsb_composite_shader() builds. The
+	 * reservation was never set here at all, so it kept the captured
+	 * one-instruction size while the program behind it was twice that. */
+	f->rcfg.frag_use_off = XPSB_USSE_FRAG_OFF;
+	f->rcfg.frag_use_size = XPSB_COMPOSITE_DW * 4u;
 
 	if (xpsb_frame_map(f, XPSB_BUF_HEAP)) return -1;
 	xpsb_heap_set_blend(f->bo[XPSB_BUF_HEAP].cpu, 1);
@@ -2095,6 +2120,7 @@ int xpsb_frame_set_video(struct xpsb_frame *f, uint32_t fourcc,
 			 const float *conv)
 {
 	int prev = f->video_on, ret;
+	unsigned vid_dw = 0;
 	uint32_t *h;
 
 	if (!fourcc && !f->video_on)
@@ -2113,7 +2139,8 @@ int xpsb_frame_set_video(struct xpsb_frame *f, uint32_t fourcc,
 
 	if (f->video_on) {
 		if (xpsb_frame_map(f, XPSB_BUF_USSE)) goto fail;
-		ret = !xpsb_usse_video(f->bo[XPSB_BUF_USSE].cpu, fourcc) ||
+		vid_dw = xpsb_usse_video(f->bo[XPSB_BUF_USSE].cpu, fourcc);
+		ret = !vid_dw ||
 		      xpsb_usse_video_pa(f->bo[XPSB_BUF_USSE].cpu, fourcc,
 					 XPSB_VID_SRC_PA);
 		xpsb_frame_unmap(f, XPSB_BUF_USSE);
@@ -2129,7 +2156,11 @@ int xpsb_frame_set_video(struct xpsb_frame *f, uint32_t fourcc,
 	if (ret) goto fail;
 
 	f->rcfg.frag_use_off = f->video_on ? XPSB_USSE_VID_OFF : 0;
-	f->rcfg.frag_use_size = f->video_on ? XPSB_USSE_VID_SLOT * 4 : 0;
+	/* What the emitter wrote, which it reports, rather than the whole
+	 * slot: the reservation names the program the USE register has to
+	 * cover, and reserving the slot claimed more of the window than the
+	 * program occupies. */
+	f->rcfg.frag_use_size = f->video_on ? vid_dw * 4u : 0;
 	return write_relocs(f);
 fail:
 	ret = errno;
