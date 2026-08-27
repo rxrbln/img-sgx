@@ -2585,8 +2585,12 @@ happens for a strip, so it is not the primitive.
 - **The MTE's record-dword field.** `XPSB_HEAP_STATE_G10` bits [28:24] are
   never written on the hardware path - `xpsb_heap_set_ntex()` sizes the fetch
   and nothing else, so that field keeps the template's eleven while a compiled
-  program with no varyings emits four. Forcing it to 4, 8, 11 and 14 in turn
-  changes nothing, so it is not what the tiler is reading.
+  program with no varyings emits four. Swept through 4, 8, 11, 12, 14 and 16
+  from `ctx_build_frame()`, where the write certainly runs: everything from 8
+  up is identical to the default and 4 renders nothing. It is not what the
+  tiler is reading. (The first attempt at this sweep was written into
+  `ctx_emit_samplers()`, which returns before it for a program that samples
+  nothing and reads no varying - so that sweep never ran at all.)
 - **A second launch of the program.** `SGX_VTX_ONE_LAUNCH` halts the draw
   record's program after the fetch; the picture does not change, so the shader
   was only being launched once. `SGX_TA_HALT` binds a program that does
