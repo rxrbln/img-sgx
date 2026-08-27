@@ -2372,6 +2372,15 @@ re-materialises the uniforms it reads into three scratch quads
 (`usse_cg.c:832`), recording a dword index the driver patches afterwards
 (`sgx_hwtcl_patch_uniforms`). Anything past the supplied count patches as zero.
 
+The pack order cannot be settled when a program is compiled. Keying it on
+whether hardware transform was *asked for* reversed every fragment a context
+that fell back had drawn - the feature suite caught it at 14 of 28, with the
+wanted and got words byte-reversed (`bf4c40` against `404ec0`). Whether the
+draw module or the part fed a frame is a per-frame decision, so the fragment
+program has to be selectable per frame - two compiled variants, chosen at
+flush - before the pack can follow it. Until then the pack stays on the draw
+module's order, which is what every path that renders correctly today uses.
+
 Until that is settled hardware transform stays opt-in: defaulting it would take
 build and blinn-phong-inf with it, and the pack order is chosen per context
 from whether the part runs the vertex program, so a context that fell back at

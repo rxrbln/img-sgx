@@ -1452,8 +1452,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			 * correct and the feature suite fails 12 of 26 with
 			 * it set. */
 			const struct pkstep *pk =
-				(c->frag_out_rgba || getenv("SGX_BGRA")) ?
-				pk_bgr : pk_rgb;
+				getenv("SGX_BGRA") ? pk_bgr : pk_rgb;
 			static const uint16_t reset[4] = {
 				MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
 			};
