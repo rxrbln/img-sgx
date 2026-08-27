@@ -1036,8 +1036,12 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 		slot = SGX_CTX_BO_TEX;
 	else if (unit == 1)
 		slot = SGX_CTX_BO_TEX2;
-	else
+	else {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: notsup: texture unit %u\n",
+				unit);
 		return -ENOTSUP;
+	}
 	if (ctx->tex_bo[unit] == bo)
 		return 0;
 	if (ctx->bound[slot]) {
@@ -2324,8 +2328,12 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	unsigned i, reg;
 
 	if (!have_insn) {
-		if (op != SGX_BLEND_OVER)
+		if (op != SGX_BLEND_OVER) {
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr, "sgx: notsup: blend op %d "
+					"without an insn\n", (int)op);
 			return -ENOTSUP;
+		}
 		hi = SGX_SOP2_OVER_HI;
 		lo = SGX_SOP2_OVER_LO;
 	}
@@ -2343,8 +2351,12 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	 * blending on, its first act is to stop the program writing o0.
 	 * Refusing here degrades to an unblended draw, which is visibly wrong
 	 * rather than quietly corrupt. */
-	if (!sgx_insn_is_pixel_move(fs->code[fs->ninsns - 1]))
+	if (!sgx_insn_is_pixel_move(fs->code[fs->ninsns - 1])) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: notsup: last insn is not a "
+				"pixel move\n");
 		return -ENOTSUP;
+	}
 	if (fs->ninsns > cap)
 		return -EINVAL;
 	for (i = 0; i < fs->ninsns; i++)

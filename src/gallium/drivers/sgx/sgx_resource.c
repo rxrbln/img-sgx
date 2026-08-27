@@ -323,6 +323,19 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 			 (bind & SGX_BIND_SCANOUT) ? SGX_BO_SCANOUT : 0);
 	if (ret)
 		return SGX_RESOURCE_NOMEM;
+	/* Vertex and index data never reach the part through an address of
+	 * their own: the context reads them with the CPU and copies what a
+	 * draw needs into the frame's own vertex object. Binding them anyway
+	 * spent the raster-geometry window, which the 24-bit offsets the
+	 * relocations carry hold to sixteen megabytes - Quake 3 ran out of
+	 * buffers there after fifteen and three quarters. An object with no
+	 * address still maps, which is all these need. */
+	if (window == SGX_VM_RASTGEOM &&
+	    !(bind & (SGX_BIND_SAMPLER_VIEW | SGX_BIND_RENDER_TARGET |
+		      SGX_BIND_DEPTH_STENCIL | SGX_BIND_SCANOUT))) {
+		r->bound = 0;
+		return SGX_RESOURCE_OK;
+	}
 	ret = sgx_bo_bind(ws, &r->bo, (uint32_t)window);
 	if (ret) {
 		/* The object exists even though the bind failed, so it has to
