@@ -2688,6 +2688,15 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 
 			/* The viewport, in the dwords the attributes leave
 			 * free, where the epilogue reads it from. */
+			if (getenv("SGX_DEBUG") && src == 0)
+				fprintf(stderr, "sgx: hwtcl viewport: scale "
+					"%g %g %g translate %g %g %g\n",
+					c->viewport.scale[0],
+					c->viewport.scale[1],
+					c->viewport.scale[2],
+					c->viewport.translate[0],
+					c->viewport.translate[1],
+					c->viewport.translate[2]);
 			o[8]  = c->viewport.scale[0];
 			o[9]  = c->viewport.translate[0];
 			o[10] = c->viewport.scale[1];
