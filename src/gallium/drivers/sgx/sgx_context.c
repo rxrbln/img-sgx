@@ -1659,8 +1659,14 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * that has one. A later draw wanting a different one gives it up and
 	 * the frame goes back to the whole surface, because the geometry
 	 * already written was moved into the first. */
+	/* Off by default: building the frame for the damage rectangle is worth
+	 * twenty times on small fills, but a rectangle whose origin is not
+	 * 0,0 currently draws its content at pos minus that origin - the
+	 * geometry is moved into the rectangle and the surface address the
+	 * hardware ends up with is not, so an xterm at +200+300 lands near
+	 * the top-left corner. SGX_DAMAGE=1 turns it on. */
 	if (ctx->scissor_on && ctx->scissor_enable && !ctx->clear_on &&
-	    !getenv("SGX_NO_DAMAGE")) {
+	    getenv("SGX_DAMAGE")) {
 		unsigned x0 = (unsigned)(ctx->scissor_x0 < 0.0f ? 0.0f :
 					 ctx->scissor_x0) / 16u * 16u;
 		unsigned y0 = (unsigned)(ctx->scissor_y0 < 0.0f ? 0.0f :

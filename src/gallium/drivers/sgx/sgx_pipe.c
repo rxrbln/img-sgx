@@ -1351,8 +1351,26 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			 * were allocated at and are named by the copy of the
 			 * PDS data their draw record carries, which is what
 			 * lets one frame sample more than one texture. */
-			if (!c->ctx.draws &&
-			    sgx_use_texture(&c->ctx, start + i, &r->r.bo)) {
+			/* The frame relocates its first texture's address out
+			 * of one object, so a texture that arrives once the
+			 * frame has draws in it cannot become that object:
+			 * the draws already there would sample the new one.
+			 * Skipping the rebind instead left the frame sampling
+			 * whatever was bound before - for a copy through a
+			 * scratch pixmap, the destination itself, which is
+			 * why a moved window came out in the root colour.
+			 * Send what the frame holds first, exactly as a
+			 * change of render target does. */
+			if (c->ctx.draws && start + i < 2 &&
+			    c->ctx.tex_bo[start + i] != &r->r.bo) {
+				unsigned nd = c->ctx.draws;
+				int fret = sgx_flush(&c->ctx);
+
+				sgx_dbg("view %u: flushed %u draw(s) before a "
+					"new texture: %d\n", start + i, nd,
+					fret);
+			}
+			if (sgx_use_texture(&c->ctx, start + i, &r->r.bo)) {
 				sgx_dbg("view %u: the texture would not take "
 					"the unit's address\n", start + i);
 				continue;
@@ -1509,9 +1527,11 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	 * submit for a read that never happened. */
 	if (usage & PIPE_MAP_READ)
 		sgx_pipe_submit_pending(c);
-	sgx_dbg("texmap: %ux%u bind 0x%x level %u of %u, stride %u, tw %u\n",
+	sgx_dbg("texmap: %ux%u bind 0x%x level %u of %u, stride %u, tw %u, "
+		"box %dx%d at %d,%d, usage 0x%x\n",
 		r->r.width, r->r.height, r->r.bind, level,
-		r->r.nlevels, lstride, r->r.twiddled);
+		r->r.nlevels, lstride, r->r.twiddled,
+		box->width, box->height, box->x, box->y, usage);
 	t = CALLOC_STRUCT(pipe_transfer);
 	if (!t) {
 		sgx_resource_unmap_level(&r->r);
@@ -1726,9 +1746,10 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	(void)dstz;
 	dp = sgx_pipe_map_res_level(c, dst, dst_level, &ds, &df);
 	sp = sgx_pipe_map_res_level(c, src, src_level, &ss, &sf);
-	sgx_dbg("copy: level %u->%u, %dx%d at %u,%u, stride %u->%u\n",
-		src_level, dst_level, box->width, box->height, dstx, dsty,
-		ss, ds);
+	sgx_dbg("copy: level %u->%u, %dx%d from %d,%d to %u,%u, stride %u->%u, "
+		"%s res\n", src_level, dst_level, box->width, box->height,
+		box->x, box->y, dstx, dsty, ss, ds,
+		src == dst ? "same" : "two");
 	if (!dp || !sp) {
 		sgx_dbg("copy: a resource would not map\n");
 		goto out;
