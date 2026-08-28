@@ -226,6 +226,37 @@ static void *sgx_vbuf_map_vertices(struct vbuf_render *r)
  * so that set is filled with the two components the coordinate is actually in
  * and a divisor of one. The set behind it holds the same varying untouched,
  * which is what the program's own reads are based on. */
+/* Every sampled set's divisor.
+ *
+ * A set the texture unit samples is three floats and the unit divides by the
+ * third - attrib_issues() asks for texdim 3, and asking for two stalls the
+ * render. A two-component texture coordinate only writes x and y, so that
+ * third float is whatever the vertex output register happened to hold: the
+ * coordinate came out divided by rubbish and the unit read past the end of the
+ * texture, which is an MMU fault with the cache as the requestor. A plain
+ * sample has no projection of its own - a projected one is TXP, which the
+ * iterated path refuses - so the divisor is one. */
+static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
+				     uint16_t max)
+{
+	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
+	unsigned off = 8, s, i;
+
+	if (!at || !v->verts || !v->vertex_size || getenv("SGX_NO_DIVISOR"))
+		return;
+	for (s = 0; s < at->nset; s++) {
+		unsigned w = at->set[s].width & 7u;
+
+		if (at->set[s].sampled && w >= 3 &&
+		    off + 3u <= v->vertex_size / 4u)
+			for (i = min; i <= max; i++)
+				*((float *)((char *)v->verts +
+					    (size_t)i * v->vertex_size) +
+				  off + 2u) = 1.0f;
+		off += w;
+	}
+}
+
 static void sgx_vbuf_split_coord(struct sgx_vbuf *v, uint16_t min,
 				 uint16_t max)
 {
@@ -259,6 +290,7 @@ static void sgx_vbuf_split_coord(struct sgx_vbuf *v, uint16_t min,
 static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 				    uint16_t max)
 {
+	sgx_vbuf_sampled_divisor((struct sgx_vbuf *)r, min, max);
 	sgx_vbuf_split_coord((struct sgx_vbuf *)r, min, max);
 	{
 		struct sgx_vbuf *cv = (struct sgx_vbuf *)r;

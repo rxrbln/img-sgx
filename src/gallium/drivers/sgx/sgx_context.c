@@ -943,6 +943,30 @@ static const struct sgx_shader *sgx_frame_fs(const struct sgx_context *ctx)
 #define SGX_PDS_TEX_FMT		3u
 #define SGX_PDS_TEX_ADDR	10u	/* ds bank 1, index 2 */
 
+/* Which issue of the primary program a texture unit rides on, times the two
+ * dwords each issue takes in the PDS data.
+ *
+ * The unit is issue u only while every issue samples. A frame that iterates a
+ * varying has an issue that does not, so the unit sits one further along and
+ * its control, format and address live two dwords further into the block.
+ * Patching the fixed offsets left the sample reading the template's address -
+ * the context's own texture, ninety-six kilobytes, described as the caller's
+ * 512x512 - and the render faulted just past the end of it. */
+static unsigned ctx_tex_ds(const struct sgx_context *ctx, unsigned unit)
+{
+	const struct sgx_shader *fs = sgx_frame_fs(ctx);
+	unsigned char issue_of[XPSB_MAX_TEX];
+	unsigned nissue = 0, nu;
+
+	if (!fs || !fs->attribs.nset)
+		return unit * 2u;
+	memset(issue_of, 0, sizeof issue_of);
+	nu = xpsb_attrib_issues(&fs->attribs, &nissue, issue_of);
+	if (!nu || unit >= nu || unit >= XPSB_MAX_TEX)
+		return unit * 2u;
+	return (unsigned)issue_of[unit] * 2u;
+}
+
 /* Group 8 of the MTE state block: six floats, offset then scale per axis,
  * at heap dwords 0x114c..0x1151. xpsb_gen_heap() fills them from the render
  * size, which is only right when the viewport covers the whole target. */
@@ -3258,9 +3282,14 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				memcpy(d, (char *)heap + SGX_PDS_DATA_OFF,
 				       SGX_PDS_COPY_BYTES);
 				if (ctx->range[k].has_tex) {
-					d[SGX_PDS_TEX_CTL] = ctx->range[k].tex_w0;
-					d[SGX_PDS_TEX_FMT] = ctx->range[k].tex_w1;
-					d[SGX_PDS_TEX_ADDR] = ctx->range[k].tex_va;
+					unsigned t0 = ctx_tex_ds(ctx, 0);
+
+					d[SGX_PDS_TEX_CTL + t0] =
+						ctx->range[k].tex_w0;
+					d[SGX_PDS_TEX_FMT + t0] =
+						ctx->range[k].tex_w1;
+					d[SGX_PDS_TEX_ADDR + t0] =
+						ctx->range[k].tex_va;
 				}
 				if (getenv("SGX_DUMP_PDS")) {
 					const uint32_t *fr = (const uint32_t *)
@@ -3297,7 +3326,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * was rather than leaving the fault report to
 				 * name only the address. */
 				if (getenv("SGX_CHECK_TEX") &&
-				    !d[SGX_PDS_TEX_ADDR])
+				    !d[SGX_PDS_TEX_ADDR + ctx_tex_ds(ctx, 0)])
 					fprintf(stderr,
 						"sgx: record %u: zero texture address (has_tex %d, tex_va %08x, nviews %u)\n",
 						k, ctx->range[k].has_tex,
@@ -3319,11 +3348,13 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (ctx->range[k].has_tex1 &&
 				    ctx->range[k].tex1_va !=
 				    (uint32_t)ctx->bo[SGX_CTX_BO_TEX2].gpu_va) {
-					d[SGX_PDS_TEX_CTL + 2u] =
+					unsigned t1 = ctx_tex_ds(ctx, 1);
+
+					d[SGX_PDS_TEX_CTL + t1] =
 						ctx->range[k].tex1_w0;
-					d[SGX_PDS_TEX_FMT + 2u] =
+					d[SGX_PDS_TEX_FMT + t1] =
 						ctx->range[k].tex1_w1;
-					d[SGX_PDS_TEX_ADDR + 2u] =
+					d[SGX_PDS_TEX_ADDR + t1] =
 						ctx->range[k].tex1_va;
 				}
 				{
@@ -3688,7 +3719,7 @@ static void ctx_check_tex_addrs(struct sgx_context *ctx)
 	if (ntex > SGX_MAX_TEX_UNITS)
 		ntex = SGX_MAX_TEX_UNITS;
 	for (u = 0; u < ntex; u++)
-		if (!d[SGX_PDS_TEX_ADDR + u * 2u])
+		if (!d[SGX_PDS_TEX_ADDR + ctx_tex_ds(ctx, u)])
 			fprintf(stderr, "sgx: frame pds: unit %u has a zero "
 				"texture address (nviews %u, bound 0x%x, "
 				"ctx tex2 va 0x%llx bound %d, tex_bo1 %p va 0x%llx, "
