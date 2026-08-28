@@ -67,14 +67,14 @@ struct sgx_shader {
 	 * varying has to serve as both the unit's coordinate and a value the
 	 * program reads. A sampled set is three floats projected - its third
 	 * component is the divisor - so the two cannot share one set. The
-	 * varying gets two: a sampled one carrying the coordinate and a
-	 * divisor of one, and an iterated one carrying the varying itself.
-	 * coord_split_in is the input, coord_c the two components the
-	 * coordinate is in, coord_split_set the sampled set's index. -1 when
+	 * varying is given one four-float set that is both sampled and
+	 * iterated: the record carries the coordinate, then the one component
+	 * the program reads, then a divisor of one. coord_c names the three
+	 * original components in that order, coord_split_set the set. -1 when
 	 * the varying is a coordinate and nothing else. */
 	int coord_split_in;
 	int coord_split_set;
-	unsigned char coord_c[2];
+	unsigned char coord_c[3];
 
 	/* The literal pool, in the dword order the driver uploads. */
 	uint32_t pool[UIR_MAX_POOL * 4];

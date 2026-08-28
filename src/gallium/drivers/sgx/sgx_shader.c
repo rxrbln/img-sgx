@@ -567,9 +567,19 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * established, and xpsb_attrib_bases() models it as if
 			 * it followed in issue order, which these two sweeps
 			 * say it does not. SGX_COORD_SPLIT=1 to carry it on. */
+			/* Off: the frame cannot express it. A varying the unit
+			 * samples and the program reads needs a coordinate, a
+			 * divisor and a value out of one set. The unit wants a
+			 * three-component coordinate - texdim 2 stalls the
+			 * render - so the third float is the divisor, and a
+			 * set four wide delivers only three registers to the
+			 * program, so the fourth never arrives. Two sets do
+			 * not work either: with the iterated one first the
+			 * texel appears nowhere in the bank, with the sampled
+			 * one first nothing renders. Each of those was built
+			 * and measured; SGX_COORD_SPLIT=1 to take it up. */
 			int split = issue && frag_input_used(insns, n, i) &&
 				    getenv("SGX_COORD_SPLIT") &&
-				    set + 1u < XPSB_NSET_MAX &&
 				    frag_coord_comps(insns, n, i, &c0, &c1);
 
 			/* A varying the unit samples and the program also
@@ -586,17 +596,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * order the primary emitter lays the bank out in: the
 			 * iterated values, then the texels. */
 			if (split) {
+				/* One set, four floats, both sampled and
+				 * iterated: the unit takes the coordinate off
+				 * the front and the program is handed the same
+				 * four registers, so the component it reads
+				 * arrives with them. Three floats cannot do
+				 * this - that set is projected, and the
+				 * divisor has the third. */
 				sh->coord_split_in = (int)i;
 				sh->coord_split_set = (int)set;
-				sh->coord_c[0] = c0;
-				sh->coord_c[1] = c1;
-				sh->attribs.set[set].width = 3;
-				sh->attribs.set[set].sampled = sh->tex_units[i];
-				sh->attribs.set[set].iterated = 0;
-				nvary++;
-				set++;
 				sh->attribs.set[set].width = 4;
-				sh->attribs.set[set].sampled = 0;
+				sh->attribs.set[set].sampled = sh->tex_units[i];
 				sh->attribs.set[set].iterated = 1;
 			} else {
 				sh->attribs.set[set].width = issue ? 3 : 4;
@@ -649,18 +659,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * the set iterates; what the program reads for the
 			 * sample is the texel, which sits behind it. */
 			opts.frag_in_base[i] = (unsigned char)set_base[nvary];
-			/* The reads come from the iterated set, the second of
-			 * the pair. */
-			if (sh->coord_split_in == (int)i &&
-			    nvary + 1u < XPSB_NSET_MAX)
-				opts.frag_in_base[i] =
-					(unsigned char)set_base[nvary + 1u];
 			if (sampled && ntex < XPSB_NSET_MAX)
 				ntex++;
 			if (nvary < XPSB_NSET_MAX)
-				nvary++;
-			if (sh->coord_split_in == (int)i &&
-			    nvary < XPSB_NSET_MAX)
 				nvary++;
 		}
 		opts.frag_in_bases = 1;

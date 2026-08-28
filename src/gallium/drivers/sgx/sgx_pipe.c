@@ -2341,6 +2341,105 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 	return writes ? in : -1;
 }
 
+
+/* Lay a sampled varying out as the record will carry it.
+ *
+ * A varying the unit samples and the program also reads is given one set of
+ * four floats: the coordinate, then the one component the program reads, then
+ * a divisor of one. The unit takes the coordinate off the front and the
+ * program is handed the same four registers, so both arrive. The program's
+ * reads are rewritten to the new positions here and sgx_pipe_vbuf.c fills the
+ * record from the same order, so the two cannot disagree.
+ *
+ * Returns 1 when it laid one out, with c[] naming the three original
+ * components in record order. */
+static int sgx_fs_lay_coord(struct tgsi_insn *insns, unsigned n, int *in_out,
+			    unsigned char *c)
+{
+	unsigned char c0 = 0, c1 = 0, used = 0, inv[4], keep = 0;
+	int in = -1;
+	unsigned i, k, j;
+
+	*in_out = -1;
+	/* The same switch the set description is built under: this rewrites
+	 * the program's reads, and doing it while the record is written the
+	 * other way round leaves the two disagreeing - the cube renders black
+	 * and reports sixty frames a second doing it. */
+	if (!getenv("SGX_COORD_SPLIT"))
+		return 0;
+	for (i = 0; i < n; i++) {
+		unsigned char a = 0, b = 0;
+		int t;
+
+		if (insns[i].opcode != 52 || !insns[i].nsrc)
+			continue;
+		t = sgx_fs_coord_src(insns, i, &a, &b);
+		if (t < 0)
+			return 0;
+		if (in >= 0 && (in != t || a != c0 || b != c1))
+			return 0;
+		in = t;
+		c0 = a;
+		c1 = b;
+	}
+	if (in < 0 || c0 == c1)
+		return 0;
+	/* What the program reads of it besides the coordinate. */
+	for (i = 0; i < n; i++)
+		for (k = 0; k < insns[i].nsrc; k++) {
+			const struct tgsi_src *sr = &insns[i].src[k];
+
+			if (k == 0 && insns[i].opcode == 52)
+				continue;
+			if (sr->file != TGSI_F_INPUT ||
+			    sr->index != (unsigned)in)
+				continue;
+			for (j = 0; j < 4; j++)
+				used |= (unsigned char)
+					(1u << ((sr->swizzle >> (2u * j)) & 3u));
+		}
+	used &= (unsigned char)~((1u << c0) | (1u << c1));
+	if (!used)
+		return 0;		/* a coordinate and nothing else */
+	/* One spare slot, so one component besides the coordinate. */
+	for (j = 0; j < 4; j++)
+		if (used & (1u << j)) {
+			if (used & ~(unsigned char)(1u << j))
+				return 0;
+			keep = (unsigned char)j;
+		}
+	/* The coordinate, then what the program reads. A set this wide is
+	 * sampled with texdim 2, so nothing is a divisor and the third float
+	 * is free; the fourth is not delivered. */
+	c[0] = c0;
+	c[1] = c1;
+	c[2] = keep;
+	inv[c0] = 0;
+	inv[c1] = 1;
+	inv[keep] = 2;
+	for (j = 0; j < 4; j++)
+		if (j != c0 && j != c1 && j != keep)
+			inv[j] = 3;
+	for (i = 0; i < n; i++)
+		for (k = 0; k < insns[i].nsrc; k++) {
+			struct tgsi_src *sr = &insns[i].src[k];
+			unsigned char sw = 0;
+
+			if (sr->file != TGSI_F_INPUT ||
+			    sr->index != (unsigned)in)
+				continue;
+			for (j = 0; j < 4; j++)
+				sw |= (unsigned char)
+					(inv[(sr->swizzle >> (2u * j)) & 3u] <<
+					 (2u * j));
+			sr->swizzle = sw;
+		}
+	*in_out = in;
+	sgx_dbg("coord: varying %d laid out %u%u%u\n", in, c[0], c[1],
+		c[2]);
+	return 1;
+}
+
 /* Name the varying the sample's coordinate comes from, rather than the
  * temporary nir_to_tgsi moved it through.
  *
@@ -2366,12 +2465,14 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 		in = sgx_fs_coord_src(insns, i, &c0, &c1);
 		if (in < 0)
 			continue;
-		/* Only a coordinate that already leads its varying. Naming
-		 * one Mesa packed behind a scalar lets the iterator serve a
-		 * program it cannot: the set is three floats projected, so it
-		 * would divide the coordinate by that scalar. Those keep
-		 * sampling for themselves, which is slower and right. */
-		if ((c0 != 0 || c1 != 1) && !getenv("SGX_COORD_SPLIT"))
+		/* Only a coordinate that leads its varying. One Mesa packed
+		 * behind a scalar has been laid out to lead by
+		 * sgx_fs_lay_coord() already; one that has not cannot be
+		 * served by the iterator, because the set it would name is
+		 * three floats projected and the coordinate would be divided
+		 * by whatever shares it. Those keep sampling for themselves,
+		 * which is slower and right. */
+		if (c0 != 0 || c1 != 1)
 			continue;
 		memset(&insns[i].src[0], 0, sizeof insns[i].src[0]);
 		insns[i].src[0].file = TGSI_F_INPUT;
@@ -2514,8 +2615,13 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		free(insns);
 		return NULL;
 	}
-	if (stage == UIR_STAGE_FRAGMENT)
+	unsigned char coord_c[3] = { 0, 1, 2 };
+	int coord_in = -1;
+
+	if (stage == UIR_STAGE_FRAGMENT) {
+		(void)sgx_fs_lay_coord(insns, n, &coord_in, coord_c);
 		sgx_fs_fold_coord(insns, n);
+	}
 	/* What the backend is handed, which is what its refusals name. The
 	 * TGSI Mesa prints is not this: the driver parses it into its own
 	 * form, and a coordinate the iterator could serve or not is decided on
@@ -2613,6 +2719,12 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			free(insns);
 			return NULL;
 		}
+	}
+	if (sh->coord_split_in >= 0) {
+		unsigned q;
+
+		for (q = 0; q < 3; q++)
+			sh->coord_c[q] = coord_c[q];
 	}
 	/* One texture unit works on the shader-issued path and two do not:
 	 * the second comes back as whatever the first held, which draws a

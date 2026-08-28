@@ -160,24 +160,13 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 		 * that samples and shades needs both - the texel's coordinate
 		 * and the iterated colour are different quantities and cannot
 		 * share a set. */
-		unsigned s, vary = 0;
-		int split_set = -1;
-		int split_in = sgx_fs_coord_split(v->ctx, &split_set, NULL);
+		unsigned s;
 
 		for (s = 0; s < at->nset; s++) {
 			static const unsigned emit[5] = {
 				EMIT_3F, EMIT_3F, EMIT_2F, EMIT_3F, EMIT_4F
 			};
-			int src = (int)vary < nfound ? found[vary] : -1;
-
-			/* A split varying feeds two sets - the one the unit
-			 * samples and the one the program reads - so it is
-			 * emitted twice and the next varying only starts
-			 * after both. */
-			if (split_in >= 0 && (int)s == split_set)
-				;		/* the same varying again next */
-			else
-				vary++;
+			int src = (int)s < nfound ? found[s] : -1;
 
 			/* gl_FragCoord is fed from the position the epilogue
 			 * already put in the record: interpolated across the
@@ -240,7 +229,7 @@ static void *sgx_vbuf_map_vertices(struct vbuf_render *r)
 static void sgx_vbuf_split_coord(struct sgx_vbuf *v, uint16_t min,
 				 uint16_t max)
 {
-	unsigned char c[2];
+	unsigned char c[3];
 	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
 	unsigned off = 8, s, i, w;
 	int split_set = -1;
@@ -250,20 +239,20 @@ static void sgx_vbuf_split_coord(struct sgx_vbuf *v, uint16_t min,
 		return;
 	if ((unsigned)split_set >= at->nset)
 		return;
-	/* The unit's set is the first of the pair. */
 	for (s = 0; (int)s < split_set; s++)
 		off += at->set[s].width & 7u;
 	w = at->set[split_set].width & 7u;
-	if (w < 3 || off + w > v->vertex_size / 4u)
+	if (w < 4 || off + w > v->vertex_size / 4u)
 		return;
 	for (i = min; i <= max; i++) {
 		float *o = (float *)((char *)v->verts +
 				     (size_t)i * v->vertex_size) + off;
-		float u = o[c[0]], t = o[c[1]];
+		float a = o[c[0]], b = o[c[1]], k = o[c[2]];
 
-		o[0] = u;
-		o[1] = t;
-		o[2] = 1.0f;
+		o[0] = a;
+		o[1] = b;
+		o[2] = k;
+		o[3] = 1.0f;
 	}
 }
 

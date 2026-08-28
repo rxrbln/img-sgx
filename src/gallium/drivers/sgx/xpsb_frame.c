@@ -402,6 +402,10 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			memset(&out[n], 0, sizeof out[n]);
 			out[n].texissue = a->set[i].sampled ? (uint8_t)i :
 					  XPSB_DOUTI_NONE;
+			/* Three, always. Asking for two - so that a set four
+			 * wide could keep a value in its third float rather
+			 * than a divisor - stalls the render: the unit wants a
+			 * three-component coordinate and waits for it. */
 			out[n].texdim = 3;
 			if (a->set[i].iterated && !u) {
 				out[n].useissue = (uint8_t)i;
@@ -588,7 +592,11 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 	for (i = 0; i < a->nset; i++) {
 		unsigned v;
 
-		if (a->set[i].sampled)
+		/* Four floats when the set is that wide, sampled or not: a
+		 * three-float sampled set is projected, so its third component
+		 * is the divisor and nothing else fits there. A varying the
+		 * program reads as well as samples needs a fourth. */
+		if (a->set[i].sampled && a->set[i].width < 4)
 			v = 5;
 		else if (a->set[i].width >= 4)
 			v = 7;
