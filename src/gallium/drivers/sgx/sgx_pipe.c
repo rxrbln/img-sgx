@@ -593,6 +593,19 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
 		    getenv("SGX_TWIDDLE_MIPS"))
 			tw = 1;
+		/* A single level was never twiddled either, so every sample of
+		 * an ordinary texture reads a linear surface - which is the
+		 * layout this part is worst at. The chain case stalls for a
+		 * reason of its own; one level has no chain to get wrong. */
+		if (nl == 1 && templ->target != PIPE_BUFFER &&
+		    fmt != SGX_FMT_NONE &&
+		    sgx_resource_can_twiddle(w, h) && getenv("SGX_TWIDDLE_1")) {
+			tw = 1;
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr, "sgx: twiddling %ux%u level "
+					"texture, bind 0x%x\n", w, h,
+					templ->bind);
+		}
 		if (getenv("SGX_NO_TWIDDLE"))
 			tw = 0;
 		if (nl > 1 || tw) {
