@@ -22,6 +22,10 @@
 #ifndef _SGX_KICK_H_
 #define _SGX_KICK_H_
 
+#ifdef __KERNEL__
+#include <linux/delay.h>
+#endif
+
 #define SGX_K_USE_CTRL		0x0804
 #define SGX_K_PDS_CTRL		0x0a08
 /* Named from the vendor's own SGX535 register header, which is in the tree at
@@ -76,15 +80,21 @@ static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
 			       unsigned int timeout_us)
 {
 	unsigned long long start = e->now_us(e->priv);
-#ifdef __KERNEL__
 	unsigned int spins = 0;
-#endif
 
 	for (;;) {
 		if ((e->rd(e->priv, off) & mask) == val)
 			return 0;
-		if (e->now_us(e->priv) - start >= timeout_us)
+		/* The clock is an uncached HPET read on this platform, and one
+		 * per pass dominated the machine: a quarter of all CPU time
+		 * while a frame rendered. The deadlines here are milliseconds,
+		 * so checking once per batch is as good and costs nothing.
+		 * Every pass once the wait is a sleeping one, where it is
+		 * cheap beside the sleep. */
+		if ((spins >= 4096u || (spins & 0xffu) == 0u) &&
+		    e->now_us(e->priv) - start >= timeout_us)
 			return -16;	/* -EBUSY */
+		spins++;
 		/* Poulsbo is a single core and the long waits here are entered
 		 * under the device-wide fire lock with a two-second budget.
 		 * Spinning one out uninterrupted starves everything else on
@@ -97,8 +107,12 @@ static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
 		 * on every pass made the DPM's heap load fail outright. */
 #ifdef __KERNEL__
 		cpu_relax();
-		if (++spins >= 4096u) {
-			spins = 0;
+		/* Clearly a long wait by now - a render takes hundreds of
+		 * milliseconds - so give the core up instead of spinning it
+		 * out. Yielding without sleeping still charged the wait to
+		 * this task and left nothing for the X server to draw with. */
+		if (spins >= 4096u) {
+			usleep_range(50, 200);
 			cond_resched();
 		}
 #endif

@@ -22,6 +22,10 @@
 #ifndef _SGX_FIRE_H_
 #define _SGX_FIRE_H_
 
+#ifdef __KERNEL__
+#include <linux/delay.h>
+#endif
+
 #include "sgx_scene.h"
 
 #define SGX_F_SOFT_RESET	0x0080
@@ -160,6 +164,7 @@ static inline int sgx_wait_event_oom(const struct sgx_kick_env *e,
 				     unsigned int ev, unsigned int timeout_us)
 {
 	unsigned long long start = e->now_us(e->priv);
+	unsigned int spins = 0;
 
 	for (;;) {
 		unsigned int st = e->rd(e->priv, SGX_K_EVENT_STATUS);
@@ -179,10 +184,17 @@ static inline int sgx_wait_event_oom(const struct sgx_kick_env *e,
 		if (st & SGX_F_EV_DPM_MEM_THRESH)
 			e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR,
 			      SGX_F_EV_DPM_MEM_THRESH);
-		if (e->now_us(e->priv) - start >= timeout_us)
+		/* Batched for the same reason as sgx_poll_reg(): the clock is
+		 * an uncached HPET read and one per pass cost more than the
+		 * wait. */
+		if ((spins >= 4096u || (spins & 0xffu) == 0u) &&
+		    e->now_us(e->priv) - start >= timeout_us)
 			return -16;	/* -EBUSY */
+		spins++;
 #ifdef __KERNEL__
 		cpu_relax();
+		if (spins >= 4096u)
+			usleep_range(50, 200);
 		cond_resched();
 #endif
 	}
