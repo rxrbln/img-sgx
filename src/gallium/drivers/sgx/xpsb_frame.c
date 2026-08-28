@@ -418,6 +418,30 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			n++;
 		}
 	}
+	/* A frame that issues no texture at all renders many times slower than
+	 * one that does, for the same geometry and the same pixels: an
+	 * iterated set on its own costs 106 ms where the same scene beside a
+	 * sampled set costs 5.7. Every captured frame issues a texture, and
+	 * the shapes this driver runs fast are the ones that do. A program
+	 * that samples for itself asks for no DOUTT, so give the first issue
+	 * one anyway - the texel it fetches is simply not read.
+	 *
+	 * Measured on glmark2's textured cube, which is exactly this shape:
+	 * 226 ms a frame to 17.4, render 106 ms to 6.6. The feature suite is
+	 * unchanged at 58 of 63 with no faults, the textured cases among them,
+	 * and the cube's brightness and coverage match the frame it drew
+	 * before. SGX_NO_DUMMY_TEX puts it back. */
+	if (n && !getenv("SGX_NO_DUMMY_TEX")) {
+		unsigned q;
+
+		for (q = 0; q < n; q++)
+			if (out[q].texissue != XPSB_DOUTI_NONE)
+				break;
+		if (q == n) {
+			out[0].texissue = 0;
+			out[0].texdim = 3;
+		}
+	}
 	/* An issue that iterates and one that samples, merged into the one
 	 * issue the part is ever given. Every captured frame's issues carry a
 	 * texture - the two-unit word pair is 0fc0a200, 0c00fa01, the first of
