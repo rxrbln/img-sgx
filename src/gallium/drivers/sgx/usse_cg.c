@@ -64,6 +64,8 @@ struct cg {
 
 	uint32_t nin, ntc, nuni, nout, nsamp;
 	uint32_t tc_base;		/* pa base of the first texcoord set */
+	/* Quad of temporaries each packed input is unpacked into, or NOREG. */
+	uint32_t in_unpack[16];
 	uint32_t ntemps, npa, nsa;
 
 	struct uir_literal pool[UIR_MAX_POOL];
@@ -516,6 +518,12 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		o.base = (uint8_t)c->vbase[r->index];
 		return o;
 	case UIR_REG_IN:
+		/* Unpacked at entry, so the program reads floats. */
+		if (r->index < 16 && c->in_unpack[r->index] != NOREG) {
+			o.bank = USSE_TEMP;
+			o.base = (uint8_t)c->in_unpack[r->index];
+			return o;
+		}
 		o.bank = USSE_PA;
 		o.base = (uint8_t)(c->frag_in_bases && r->index < 16 ?
 				   c->opts.frag_in_base[r->index] :
@@ -825,6 +833,15 @@ static int alloc_regs(struct cg *c)
 		c->uni_temp = peak;
 		peak += QUAD * UIR_MAX_SRC;
 	}
+	/* A quad per packed input, unpacked into at entry. */
+	for (i = 0; i < 16; i++)
+		c->in_unpack[i] = NOREG;
+	if (c->fragment && c->opts.frag_in_packed)
+		for (i = 0; i < c->nin && i < 16; i++)
+			if (c->opts.frag_in_packed & (1u << i)) {
+				c->in_unpack[i] = peak;
+				peak += QUAD;
+			}
 	c->scratch = peak;
 	peak += c->scratch_regs;
 	if (c->fragment) { c->fragout = peak; peak += QUAD; }
@@ -866,6 +883,47 @@ static int alloc_regs(struct cg *c)
 		c->lay->pool_base = c->pool_base;
 	c->nsa = c->pool_base;
 	return 0;
+}
+
+
+/* Unpack every packed input into its quad, before the program runs.
+ *
+ * The frame can hand a varying over as one packed 8888 dword in a primary
+ * attribute instead of iterating it as a coordinate set, and it is far cheaper
+ * that way - the same scene renders in 5 ms against 106. A program that only
+ * moves the value to the output can read the dword as it stands; one that
+ * computes with it needs the four bytes as floats, which is the same unpack
+ * the pre-iterated texel gets. */
+static void emit_in_unpack(struct cg *c)
+{
+	static const uint8_t byte[4] = { 2, 1, 0, 3 };
+	struct usse_insn proto;
+	unsigned i, k;
+
+	if (!c->fragment || !c->opts.frag_in_packed)
+		return;
+	for (i = 0; i < c->nin && i < 16; i++) {
+		uint8_t src;
+
+		if (c->in_unpack[i] == NOREG)
+			continue;
+		src = (uint8_t)(c->frag_in_bases ?
+				c->opts.frag_in_base[i] : QUAD * i);
+		for (k = 0; k < QUAD; k++) {
+			memset(&proto, 0, sizeof proto);
+			proto.op = USSE_UNPCKF32U8;
+			proto.mask = 1;
+			proto.scale = 1;
+			proto.bytemask = 1;
+			proto.dst.bank = USSE_TEMP;
+			proto.dst.num = (uint8_t)(c->in_unpack[i] + k);
+			proto.src[1].bank = USSE_PA;
+			proto.src[1].num = src;
+			proto.src[1].comp = byte[k];
+			proto.src[2] = proto.src[1];
+			emit(c, &proto);
+		}
+	}
 }
 
 /* --- lowering ---------------------------------------------------------- */
@@ -1867,6 +1925,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		if (pass)
 			reset_emit(&c);
 		alloc_regs(&c);
+		emit_in_unpack(&c);
 		for (i = 0; i < s->ninsns && !c.failed; i++)
 			lower_insn(&c, &s->insns[i], i);
 		if (c.failed || c.scratch_used >= c.scratch_regs)

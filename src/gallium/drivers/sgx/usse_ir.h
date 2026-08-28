@@ -196,6 +196,13 @@ struct uir_codegen_opts {
 	 * the captured frame; the field exists so the driver can sweep it on
 	 * hardware rather than the number being written in twice. */
 	int frag_tex_pa_base;
+	/* Inputs delivered as one packed 8888 dword rather than four floats,
+	 * by index. The frame hands a varying over that way for a good deal
+	 * less than it costs to iterate it as a coordinate set - measured, the
+	 * same scene renders in 5 ms against 106 - but a program that computes
+	 * with the value needs floats, so each one is unpacked into a quad of
+	 * temporaries at entry and read from there. */
+	unsigned frag_in_packed;
 	/* Where each fragment input sits in the primary attribute bank. The
 	 * default is four registers per input, which is right when every
 	 * input is an iterated vector; it is wrong the moment the frame

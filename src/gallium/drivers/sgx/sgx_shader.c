@@ -499,6 +499,19 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
 		unsigned tex_base[XPSB_NSET_MAX] = { 0 }, i, ntex = 0, nvary = 0;
 		int in_packed = frag_in_is_packed_colour(insns, n);
+		/* A varying the program computes with can come over packed as
+		 * well, and be unpacked at entry. Iterating one as a
+		 * coordinate set instead is what the frame spends its time on:
+		 * the same scene renders in 5 ms delivered packed and 106
+		 * iterated. Only a varying nothing samples - a coordinate has
+		 * to be a set, that is how the unit reads it. */
+		/* Off by default: the packed form is four bytes, so a varying
+		 * carrying anything but a colour in [0,1] loses range and
+		 * precision to it, and which varyings those are is not
+		 * something the program says. A pass-through is safe because
+		 * the value was already an 8888 colour on its way to the
+		 * output, which is what in_packed covers. */
+		int unpack_in = !in_packed && getenv("SGX_IN_UNPACK") != NULL;
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
 		sh->fragcoord_set = -1;
@@ -534,6 +547,12 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 			if (!sampled && in_packed)
 				continue;	/* it is the packed colour */
+			/* Packed and unpacked at entry, so it costs the
+			 * colour register rather than a set. */
+			if (!sampled && unpack_in) {
+				opts.frag_in_packed |= 1u << i;
+				continue;
+			}
 			/* The frame describes two coordinate sets. A third
 			 * varying used to be given set 0's base and read the
 			 * wrong register, which is a shader that renders
@@ -680,7 +699,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		for (i = 0; i < io->nin && i < 16; i++) {
 			int sampled = (sh->tex_inputs >> i) & 1;
 
-			if (!sampled && in_packed) {
+			if (!sampled && (in_packed ||
+					 (opts.frag_in_packed & (1u << i)))) {
 				opts.frag_in_base[i] = (unsigned char)colour;
 				continue;
 			}
