@@ -200,6 +200,26 @@ void sgx_shader_prefer_preiterated(int on)
 	sgx_preiter_pref = on;
 }
 
+/* Which two components of an input a sample takes its coordinate from. The
+ * fold in sgx_pipe.c put them in the sample's own swizzle. */
+static int frag_coord_comps(const struct tgsi_insn *insns, unsigned n,
+			    unsigned in, unsigned char *c0, unsigned char *c1)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++) {
+		const struct tgsi_src *sr = &insns[i].src[0];
+
+		if (insns[i].opcode != 52 || !insns[i].nsrc ||
+		    sr->file != TGSI_F_INPUT || sr->index != in)
+			continue;
+		*c0 = (unsigned char)(sr->swizzle & 3u);
+		*c1 = (unsigned char)((sr->swizzle >> 2) & 3u);
+		return *c0 != *c1;
+	}
+	return 0;
+}
+
 /* Which components of an input the program reads for something other than a
  * sample's coordinate. */
 static unsigned frag_input_used(const struct tgsi_insn *insns, unsigned n,
@@ -297,6 +317,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sgx_shader_fini(sh);
 	memset(sh, 0, sizeof(*sh));
 	sh->stage = stage;
+	sh->coord_split_in = -1;
+	sh->coord_split_set = -1;
 
 	s = uir_shader_new((enum uir_stage)stage);
 	if (!s)
@@ -480,6 +502,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
 		sh->fragcoord_set = -1;
+		sh->coord_split_in = -1;
+		sh->coord_split_set = -1;
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: fs inputs: %u, tex_inputs 0x%x, "
 				"packed colour %d\n", io->nin,
@@ -529,19 +553,60 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * an ordinary four-component one - a projective
 			 * sample divides by its w, and iterating only three
 			 * left that read off the end of the set. */
-			sh->attribs.set[set].width = issue ? 3 : 4;
-			if (issue)
-				sh->attribs.set[set].sampled =
-					sh->tex_units[i];
-			sh->attribs.set[set].iterated |= (uint8_t)!issue;
-			/* A sampled set whose varying the program also reads
-			 * has to be iterated as well: Mesa packs a scalar in
-			 * with the coordinate, and delivering only the texel
-			 * left that scalar undefined - the textured cube came
-			 * out black. The primary emitter carries both on the
-			 * set's first issue. */
-			if (issue && frag_input_used(insns, n, i))
+			{
+			unsigned char c0 = 0, c1 = 1;
+			/* Off by default: it is not right yet. Built, and the
+			 * encoding it produces is correct - g14 names a
+			 * three-float projected set and a four-float one - but
+			 * the texel never reaches the program. Sweeping
+			 * SGX_TEX_PA over the whole bank with the iterated set
+			 * first finds the varying at 0..2 and nothing at 3..5;
+			 * with the sampled set first nothing renders at all.
+			 * Where the primary emitter puts a texel for a sampled
+			 * set that shares a frame with an iterated one is not
+			 * established, and xpsb_attrib_bases() models it as if
+			 * it followed in issue order, which these two sweeps
+			 * say it does not. SGX_COORD_SPLIT=1 to carry it on. */
+			int split = issue && frag_input_used(insns, n, i) &&
+				    getenv("SGX_COORD_SPLIT") &&
+				    set + 1u < XPSB_NSET_MAX &&
+				    frag_coord_comps(insns, n, i, &c0, &c1);
+
+			/* A varying the unit samples and the program also
+			 * reads cannot be one set: a sampled set is three
+			 * floats projected, so its third component is the
+			 * divisor, and a scalar Mesa packed in there would be
+			 * divided into the coordinate. It gets two - an
+			 * iterated one carrying the varying as it stands,
+			 * which the program's reads are based on, and a
+			 * sampled one behind it that the record fills with the
+			 * coordinate and a divisor of one.
+			 *
+			 * The iterated one comes first because that is the
+			 * order the primary emitter lays the bank out in: the
+			 * iterated values, then the texels. */
+			if (split) {
+				sh->coord_split_in = (int)i;
+				sh->coord_split_set = (int)set;
+				sh->coord_c[0] = c0;
+				sh->coord_c[1] = c1;
+				sh->attribs.set[set].width = 3;
+				sh->attribs.set[set].sampled = sh->tex_units[i];
+				sh->attribs.set[set].iterated = 0;
+				nvary++;
+				set++;
+				sh->attribs.set[set].width = 4;
+				sh->attribs.set[set].sampled = 0;
 				sh->attribs.set[set].iterated = 1;
+			} else {
+				sh->attribs.set[set].width = issue ? 3 : 4;
+				if (issue)
+					sh->attribs.set[set].sampled =
+						sh->tex_units[i];
+				sh->attribs.set[set].iterated |=
+					(uint8_t)!issue;
+			}
+			}
 			/* gl_FragCoord: an input with the position semantic,
 			 * which no vertex program writes as a varying. The
 			 * record already carries the window position the
@@ -584,9 +649,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * the set iterates; what the program reads for the
 			 * sample is the texel, which sits behind it. */
 			opts.frag_in_base[i] = (unsigned char)set_base[nvary];
+			/* The reads come from the iterated set, the second of
+			 * the pair. */
+			if (sh->coord_split_in == (int)i &&
+			    nvary + 1u < XPSB_NSET_MAX)
+				opts.frag_in_base[i] =
+					(unsigned char)set_base[nvary + 1u];
 			if (sampled && ntex < XPSB_NSET_MAX)
 				ntex++;
 			if (nvary < XPSB_NSET_MAX)
+				nvary++;
+			if (sh->coord_split_in == (int)i &&
+			    nvary < XPSB_NSET_MAX)
 				nvary++;
 		}
 		opts.frag_in_bases = 1;

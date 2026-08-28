@@ -2364,107 +2364,27 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 		    insns[i].src[0].file != TGSI_F_TEMPORARY)
 			continue;
 		in = sgx_fs_coord_src(insns, i, &c0, &c1);
-		if (in < 0 || c0 != 0 || c1 != 1)
+		if (in < 0)
+			continue;
+		/* Only a coordinate that already leads its varying. Naming
+		 * one Mesa packed behind a scalar lets the iterator serve a
+		 * program it cannot: the set is three floats projected, so it
+		 * would divide the coordinate by that scalar. Those keep
+		 * sampling for themselves, which is slower and right. */
+		if ((c0 != 0 || c1 != 1) && !getenv("SGX_COORD_SPLIT"))
 			continue;
 		memset(&insns[i].src[0], 0, sizeof insns[i].src[0]);
 		insns[i].src[0].file = TGSI_F_INPUT;
 		insns[i].src[0].index = (unsigned)in;
-		insns[i].src[0].swizzle = 0xe4;
-		sgx_dbg("coord: sample %u reads varying %d directly\n", i, in);
+		/* The components the coordinate is in, kept: the shader-issued
+		 * path samples with them, and the iterated path reads them off
+		 * this operand to know which two of the varying the unit's own
+		 * set has to carry. */
+		insns[i].src[0].swizzle = (unsigned char)(c0 | (c1 << 2) |
+							  (c1 << 4) | (c1 << 6));
+		sgx_dbg("coord: sample %u reads varying %d.%u%u directly\n", i,
+			in, c0, c1);
 	}
-}
-
-/* Put a sampled coordinate at the start of its varying.
- *
- * The texture unit iterates a whole coordinate set and samples from the front
- * of it, so a coordinate Mesa packed behind another varying cannot be served
- * by the iterator and the program has to sample for itself - which is the slow
- * path by a wide margin. Rotating the varying so the coordinate leads puts it
- * back on the fast one. The program's reads of that input are rewritten here;
- * sgx_pipe_vbuf.c writes the record the same way round from the rotation
- * recorded on the shader, so the two cannot disagree.
- *
- * Returns 1 when it rotated. */
-static int sgx_fs_lead_coord(struct tgsi_insn *insns, unsigned n, int *in_out,
-			     unsigned char *rot)
-{
-	unsigned char c0 = 0, c1 = 0, used = 0, lead = 0, inv[4];
-	int in = -1;
-	unsigned i, k, j;
-
-	*in_out = -1;
-	/* Off by default, and it renders wrongly on: a sampled set of three
-	 * floats is projective, so its third component is the divisor the
-	 * unit divides by. Rotating a packed scalar into that slot makes the
-	 * coordinate wrong - glmark2's crate comes out flat grey, correctly
-	 * lit and untextured. Carrying the coordinate and the scalar needs
-	 * two sets, a two-float sampled one and an iterated one, which is
-	 * more than the one-set-per-input the frame is built with. Kept
-	 * because the rest of the path is right and measured: with the
-	 * coordinate leading, the cube runs at 59 frames a second against 5.
-	 * SGX_COORD_ROT=1 turns it on to carry that work forward. */
-	if (!getenv("SGX_COORD_ROT"))
-		return 0;
-	for (i = 0; i < n; i++) {
-		unsigned char a = 0, b = 0;
-		int t;
-
-		if (insns[i].opcode != 52 || !insns[i].nsrc)
-			continue;
-		t = sgx_fs_coord_src(insns, i, &a, &b);
-		if (t < 0)
-			return 0;
-		/* One sampled varying only: two would each want to lead. */
-		if (in >= 0 && (in != t || a != c0 || b != c1))
-			return 0;
-		in = t;
-		c0 = a;
-		c1 = b;
-	}
-	if (in < 0 || c0 == c1 || (c0 == 0 && c1 == 1))
-		return 0;
-	for (i = 0; i < n; i++)
-		for (k = 0; k < insns[i].nsrc; k++) {
-			const struct tgsi_src *sr = &insns[i].src[k];
-
-			if (sr->file != TGSI_F_INPUT ||
-			    sr->index != (unsigned)in)
-				continue;
-			for (j = 0; j < 4; j++)
-				used |= (unsigned char)
-					(1u << ((sr->swizzle >> (2u * j)) & 3u));
-		}
-	lead = (unsigned char)((1u << c0) | (1u << c1));
-	rot[0] = c0;
-	rot[1] = c1;
-	for (j = 2, k = 0; k < 4; k++)
-		if (!(lead & (1u << k)))
-			rot[j++] = (unsigned char)k;
-	for (j = 0; j < 4; j++)
-		inv[rot[j]] = (unsigned char)j;
-	/* The unit iterates three floats, so a component that would land
-	 * fourth must not be one the program reads. */
-	if (used & (unsigned char)(1u << rot[3]))
-		return 0;
-	for (i = 0; i < n; i++)
-		for (k = 0; k < insns[i].nsrc; k++) {
-			struct tgsi_src *sr = &insns[i].src[k];
-			unsigned char sw = 0;
-
-			if (sr->file != TGSI_F_INPUT ||
-			    sr->index != (unsigned)in)
-				continue;
-			for (j = 0; j < 4; j++)
-				sw |= (unsigned char)
-					(inv[(sr->swizzle >> (2u * j)) & 3u] <<
-					 (2u * j));
-			sr->swizzle = sw;
-		}
-	*in_out = in;
-	sgx_dbg("coord: varying %d rotated to %u%u%u%u so the sample's "
-		"coordinate leads its set\n", in, rot[0], rot[1], rot[2],
-		rot[3]);
-	return 1;
 }
 
 static void *sgx_pipe_create_shader(struct pipe_context *pc,
@@ -2594,15 +2514,8 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		free(insns);
 		return NULL;
 	}
-	/* Held aside rather than written now: the compile memsets the shader,
-	 * and it may run twice. */
-	unsigned char coord_rot[4] = { 0, 1, 2, 3 };
-	int coord_rot_in = -1;
-
-	if (stage == UIR_STAGE_FRAGMENT) {
-		(void)sgx_fs_lead_coord(insns, n, &coord_rot_in, coord_rot);
+	if (stage == UIR_STAGE_FRAGMENT)
 		sgx_fs_fold_coord(insns, n);
-	}
 	/* What the backend is handed, which is what its refusals name. The
 	 * TGSI Mesa prints is not this: the driver parses it into its own
 	 * form, and a coordinate the iterator could serve or not is decided on
@@ -2700,14 +2613,6 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			free(insns);
 			return NULL;
 		}
-	}
-	/* Now that the compile has stopped clearing it. */
-	sh->coord_rot_in = coord_rot_in;
-	{
-		unsigned q;
-
-		for (q = 0; q < 4; q++)
-			sh->coord_rot[q] = coord_rot[q];
 	}
 	/* One texture unit works on the shader-issued path and two do not:
 	 * the second comes back as whatever the first held, which draws a

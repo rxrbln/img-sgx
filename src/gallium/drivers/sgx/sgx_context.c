@@ -727,19 +727,20 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx)
 	return &ctx->fs->attribs;
 }
 
-/* The rotation the bound fragment program was compiled with, so the record
- * can be written the same way round. Returns the input whose set moved, or -1.
- */
-int sgx_fs_coord_rot(const struct sgx_context *ctx, unsigned char *rot)
+/* The split the bound fragment program was compiled with, so the record can
+ * carry both sets. Returns the input that was split, or -1. */
+int sgx_fs_coord_split(const struct sgx_context *ctx, int *set,
+		       unsigned char *c)
 {
-	unsigned i;
-
-	if (!ctx || !ctx->fs || ctx->fs->coord_rot_in < 0)
+	if (!ctx || !ctx->fs || ctx->fs->coord_split_in < 0)
 		return -1;
-	if (rot)
-		for (i = 0; i < 4; i++)
-			rot[i] = ctx->fs->coord_rot[i];
-	return ctx->fs->coord_rot_in;
+	if (set)
+		*set = ctx->fs->coord_split_set;
+	if (c) {
+		c[0] = ctx->fs->coord_c[0];
+		c[1] = ctx->fs->coord_c[1];
+	}
+	return ctx->fs->coord_split_in;
 }
 
 /* Which coordinate set carries gl_FragCoord, or -1 when the program does not

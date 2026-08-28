@@ -160,13 +160,24 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 		 * that samples and shades needs both - the texel's coordinate
 		 * and the iterated colour are different quantities and cannot
 		 * share a set. */
-		unsigned s;
+		unsigned s, vary = 0;
+		int split_set = -1;
+		int split_in = sgx_fs_coord_split(v->ctx, &split_set, NULL);
 
 		for (s = 0; s < at->nset; s++) {
 			static const unsigned emit[5] = {
 				EMIT_3F, EMIT_3F, EMIT_2F, EMIT_3F, EMIT_4F
 			};
-			int src = (int)s < nfound ? found[s] : -1;
+			int src = (int)vary < nfound ? found[vary] : -1;
+
+			/* A split varying feeds two sets - the one the unit
+			 * samples and the one the program reads - so it is
+			 * emitted twice and the next varying only starts
+			 * after both. */
+			if (split_in >= 0 && (int)s == split_set)
+				;		/* the same varying again next */
+			else
+				vary++;
 
 			/* gl_FragCoord is fed from the position the epilogue
 			 * already put in the record: interpolated across the
@@ -218,53 +229,48 @@ static void *sgx_vbuf_map_vertices(struct vbuf_render *r)
 	return ((struct sgx_vbuf *)r)->verts;
 }
 
-/* The record, written the way the fragment program was compiled to read it.
+/* The coordinate the texture unit samples, in the set of its own it was given.
  *
  * The draw module emits a whole vertex output into a slot starting at its x,
- * so a texture coordinate Mesa packed behind another varying arrives behind it
- * here too - and the texture unit samples a coordinate set from its front.
- * sgx_fs_lead_coord() rotated the program's reads to put the coordinate first;
- * this rotates the floats to match. Both come from the same rotation on the
- * shader, so they cannot disagree. */
-static void sgx_vbuf_rotate_coord(struct sgx_vbuf *v, uint16_t min,
-				  uint16_t max)
+ * so a coordinate Mesa packed behind another varying arrives behind it here
+ * too. The sampled set is three floats projected - the third is the divisor -
+ * so that set is filled with the two components the coordinate is actually in
+ * and a divisor of one. The set behind it holds the same varying untouched,
+ * which is what the program's own reads are based on. */
+static void sgx_vbuf_split_coord(struct sgx_vbuf *v, uint16_t min,
+				 uint16_t max)
 {
-	unsigned char rot[4];
+	unsigned char c[2];
 	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
-	unsigned off = 8, s, i, set = 0;
-	int in = sgx_fs_coord_rot(v->ctx, rot);
+	unsigned off = 8, s, i, w;
+	int split_set = -1;
+	int in = sgx_fs_coord_split(v->ctx, &split_set, c);
 
-	if (in < 0 || !at || !v->verts || !v->vertex_size)
+	if (in < 0 || split_set < 0 || !at || !v->verts || !v->vertex_size)
 		return;
-	if (getenv("SGX_DEBUG"))
-		fprintf(stderr, "sgx: rotate coord: verts %u..%u stride %u\n",
-			min, max, v->vertex_size);
-	/* The set is the input's, and the record carries position and colour
-	 * ahead of the sets. */
-	for (s = 0; s < at->nset && (int)s != in; s++)
+	if ((unsigned)split_set >= at->nset)
+		return;
+	/* The unit's set is the first of the pair. */
+	for (s = 0; (int)s < split_set; s++)
 		off += at->set[s].width & 7u;
-	if ((int)s != in)
-		return;
-	set = at->set[s].width & 7u;
-	if (set < 2 || off + set > v->vertex_size / 4u)
+	w = at->set[split_set].width & 7u;
+	if (w < 3 || off + w > v->vertex_size / 4u)
 		return;
 	for (i = min; i <= max; i++) {
 		float *o = (float *)((char *)v->verts +
 				     (size_t)i * v->vertex_size) + off;
-		float t[4];
-		unsigned j;
+		float u = o[c[0]], t = o[c[1]];
 
-		for (j = 0; j < set; j++)
-			t[j] = o[rot[j] < set ? rot[j] : j];
-		for (j = 0; j < set; j++)
-			o[j] = t[j];
+		o[0] = u;
+		o[1] = t;
+		o[2] = 1.0f;
 	}
 }
 
 static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 				    uint16_t max)
 {
-	sgx_vbuf_rotate_coord((struct sgx_vbuf *)r, min, max);
+	sgx_vbuf_split_coord((struct sgx_vbuf *)r, min, max);
 	{
 		struct sgx_vbuf *cv = (struct sgx_vbuf *)r;
 
