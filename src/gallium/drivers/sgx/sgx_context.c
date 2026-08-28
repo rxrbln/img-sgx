@@ -1701,7 +1701,11 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 		    !v->gpu_va) {
 			uint64_t va = ctx->bo[SGX_CTX_BO_TEX].gpu_va;
 
-			if (!va && ctx->tex_bo[u])
+			/* One entry per texture unit, while the loop runs
+			 * over every sampler the backend laid out - a third
+			 * sampler read past the array and dereferenced a
+			 * neighbouring address as a pointer. */
+			if (!va && u < SGX_MAX_TEX_UNITS && ctx->tex_bo[u])
 				va = ctx->tex_bo[u]->gpu_va;
 			if (!va)
 				va = ctx->bo[SGX_CTX_BO_HEAP].gpu_va;
@@ -2233,7 +2237,16 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				ctx->range[ctx->nrange].tex_obj =
 					ctx->tex_bo[0];
 				ctx->range[ctx->nrange].has_tex = 1;
-				sgx_frame_add_tex(ctx, ctx->tex_bo[0]);
+				/* Its own cue to end the frame, which was
+				 * dropped here: past the submit's texture
+				 * budget the record still named an address
+				 * whose object never entered the list, and
+				 * the core faulted on it. The range is not
+				 * committed yet, so the caller's flush and
+				 * retry rebuilds it. */
+				if (sgx_frame_add_tex(ctx, ctx->tex_bo[0]) ==
+				    -ENOSPC)
+					return -ENOSPC;
 			}
 		}
 		if ((ctx->view_bound & 2u) && ctx->views[1].gpu_va) {
@@ -2246,7 +2259,9 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				ctx->range[ctx->nrange].tex1_va =
 					ctx->views[1].gpu_va;
 				ctx->range[ctx->nrange].has_tex1 = 1;
-				sgx_frame_add_tex(ctx, ctx->tex_bo[1]);
+				if (sgx_frame_add_tex(ctx, ctx->tex_bo[1]) ==
+				    -ENOSPC)
+					return -ENOSPC;
 			}
 		}
 		ctx->nrange++;

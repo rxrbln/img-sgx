@@ -1516,6 +1516,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			 * cost a whole frame: ioquake3 spent one full-screen
 			 * submit per draw, five hundred of them a frame. */
 			if (!move_va && r->r.bo.gpu_va &&
+			    start + i < SGX_MAX_TEX_UNITS &&
 			    c->ctx.tex_bo[start + i] != &r->r.bo) {
 				/* The submit names every texture the frame
 				 * samples and the kernel takes a bounded
@@ -2728,8 +2729,12 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				 "sgx: %u instructions did not compile: %s%s%s",
 				 n, sgx_shader_status_name(st),
 				 cerr[0] ? " - " : "", cerr);
-			sgx_dbg("stage %d: %u TGSI instructions did not "
-				"compile: %s%s%s\n", stage, n,
+			/* A program that does not compile is a draw that will
+			 * not render, so it is said unconditionally rather
+			 * than only under SGX_DEBUG - the symptom is a blank
+			 * window, and the reason belongs in the log. */
+			fprintf(stderr, "sgx: stage %d: %u TGSI instructions "
+				"did not compile: %s%s%s\n", stage, n,
 				sgx_shader_status_name(st),
 				cerr[0] ? " - " : "", cerr);
 			sgx_shader_refuse(shst, why);
@@ -3589,14 +3594,26 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			p = vb->buffer.user;
 		else if (vb->buffer.resource)
 			p = sgx_pipe_resource_cpu(pc, vb->buffer.resource);
+		/* The size the draw module clamps its reads to. A resource
+		 * knows its own extent, and saying it is unbounded let an
+		 * index past the end of the buffer read off it. */
 		draw_set_mapped_vertex_buffer(c->draw, i, p,
-					      p ? ~(size_t)0 : 0);
+			!p ? 0 :
+			(!vb->is_user_buffer && vb->buffer.resource) ?
+			(size_t)vb->buffer.resource->width0 : ~(size_t)0);
 	}
 	if (info->index_size) {
 		const void *p = info->has_user_indices ? info->index.user :
 			sgx_pipe_resource_cpu(pc, info->index.resource);
 
-		draw_set_indexes(c->draw, p, info->index_size, ~0u);
+		/* Likewise the index buffer: this is the only bound the
+		 * draw module applies to an index read, and a count past
+		 * the end of the buffer walked off it. A user pointer
+		 * carries no size, so only a resource can be bounded. */
+		draw_set_indexes(c->draw, p, info->index_size,
+				 (!info->has_user_indices &&
+				  info->index.resource) ?
+				 info->index.resource->width0 : ~0u);
 	}
 
 	/* A frame holds one fragment program, one texture and one blend, and a

@@ -667,6 +667,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				if (issue)
 					sh->attribs.set[set].sampled =
 						sh->tex_units[i];
+				/* A set the program samples for itself still
+				 * carries a texture coordinate, and the unit
+				 * is what delivers one: SMP reads the
+				 * coordinate the iterator produced, so a set
+				 * issued only as a varying leaves the sampler
+				 * at its default and every pixel comes back
+				 * the same texel. The old switch for this
+				 * marked set 0 whichever set the program
+				 * actually sampled, which for a program with a
+				 * colour varying ahead of its coordinate is
+				 * the wrong one. */
+				else if (sampled && !getenv("SGX_NO_SMP_TCSET"))
+					sh->attribs.set[set].sampled =
+						sh->tex_units[i];
 				sh->attribs.set[set].iterated |=
 					(uint8_t)!issue;
 				/* The record carries the coordinate and then

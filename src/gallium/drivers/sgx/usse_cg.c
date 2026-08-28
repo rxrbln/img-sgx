@@ -84,7 +84,8 @@ struct cg {
 	int moe_known;
 
 	uint32_t *labelpc;
-	struct { uint32_t at, target; } *fix;
+	uint8_t last_end;
+	struct { uint32_t at, target; uint8_t pred; } *fix;
 	size_t nfix, fix_cap;
 };
 
@@ -178,6 +179,8 @@ static void emit(struct cg *c, struct usse_insn *in)
 	 * .skipinv on a sample either. */
 	if (in->op != USSE_SMP)
 		in->skipinv = 1;
+	/* Whether the program as emitted so far terminates. */
+	c->last_end = in->end;
 
 	slots = usse_op_srcs(in->op);
 	if (in->repeat)
@@ -785,8 +788,19 @@ static int alloc_regs(struct cg *c)
 	 * inputs are not four registers apart, so it is the end of the last
 	 * one that they follow. */
 	c->tc_base = QUAD * c->nin;
-	if (c->frag_in_bases && c->nin)
+	if (c->frag_in_bases && c->nin) {
+		/* frag_in_base holds one entry per input the frame can carry;
+		 * nin is whatever index the shader read highest, so a program
+		 * naming IN[16] and up indexed it off the end. */
+		if (c->nin > sizeof c->opts.frag_in_base /
+			      sizeof c->opts.frag_in_base[0]) {
+			fail(c, "%u fragment inputs, the frame carries %u",
+			     c->nin, (unsigned)(sizeof c->opts.frag_in_base /
+					sizeof c->opts.frag_in_base[0]));
+			return -1;
+		}
 		c->tc_base = (uint32_t)c->opts.frag_in_base[c->nin - 1] + QUAD;
+	}
 
 	freeat = calloc(budget + 1, sizeof *freeat);
 	if (!freeat) { fail(c, "out of memory"); return -1; }
@@ -1090,7 +1104,10 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 	for (s = 0; s < n->nsrc; s++) {
 		if (n->src[s].cls != UIR_REG_IMM)
 			continue;
-		if (c->uni_used >= UIR_MAX_SRC) {
+		/* imm_live is indexed by the source number, so that is what
+		 * bounds it - testing the count of materialised operands let
+		 * a fifth source write past the array and over cur_src. */
+		if (s >= UIR_MAX_SRC || c->uni_used >= UIR_MAX_SRC) {
 			fail(c, "more than %u materialised operands in one "
 				"instruction", UIR_MAX_SRC);
 			return;
@@ -1144,7 +1161,7 @@ static void emit_frag_tail(struct cg *c)
 
 /* Record that the branch about to be emitted targets a label, so the offset
  * can be filled in once every label's address is known. */
-static int branch_fixup(struct cg *c, uint32_t target)
+static int branch_fixup(struct cg *c, uint32_t target, uint8_t pred)
 {
 	if (c->nfix == c->fix_cap) {
 		size_t nc = c->fix_cap ? c->fix_cap * 2 : 8;
@@ -1156,7 +1173,28 @@ static int branch_fixup(struct cg *c, uint32_t target)
 	}
 	c->fix[c->nfix].at = (uint32_t)c->n;
 	c->fix[c->nfix].target = target;
+	/* The fixup rebuilds the branch from scratch, so the predicate it was
+	 * emitted with has to survive here or a conditional branch is patched
+	 * into an unconditional one - every if taken, every loop endless. */
+	c->fix[c->nfix].pred = pred;
 	c->nfix++;
+	return 0;
+}
+
+/* Where a sampler's descriptor sits in the secondary bank. The register field
+ * is seven bits, and the value was truncated to it before the encoder could
+ * complain - a program with enough uniforms wrapped back into range and read
+ * three unrelated floats as {ctl, fmt, addr}, which faults or never returns. */
+static int smp_desc_reg(struct cg *c, uint32_t index, uint8_t *out)
+{
+	uint32_t r = QUAD * (c->nuni + index);
+
+	if (r > 127u) {
+		fail(c, "sampler %u needs sa%u, past the %u the encoding "
+			"reaches", index, r, 127u);
+		return -1;
+	}
+	*out = (uint8_t)r;
 	return 0;
 }
 
@@ -1400,6 +1438,12 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			struct opnd src[3];
 			struct usse_insn p2;
 
+			/* A projected sample needs the coordinate, and the
+			 * iterated path cannot hand one over: the set that
+			 * would carry it encodes as three floats projected
+			 * while the record packs four, so the two disagree
+			 * about the vertex and the hardware faults. Sampled
+			 * for itself until the record packs (s, t, q). */
 			if (n->op != UIR_TEX) {
 				fail(c, "instruction %zu: only a plain sample "
 					"is delivered; a projected one would "
@@ -1483,10 +1527,18 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			proto.dst.bank = d.bank;
 			proto.dst.num = d.base;
 			proto.src[0].bank = USSE_PA;
-			proto.src[0].num = coord.base;
+			/* A vector is consecutive registers, one component
+			 * each - mov.repeat4 r0, pa0 fills r0..r3 - so the
+			 * coordinate pair starts at the register holding its
+			 * first component, not at the varying's base. Mesa
+			 * packs two varyings into one, so a coordinate sitting
+			 * at .yz is the ordinary case. */
+			proto.src[0].num = (uint8_t)(coord.base +
+						     (coord.swz & 3u));
 			proto.src[1].bank = USSE_SA;
-			proto.src[1].num = (uint8_t)(QUAD * (c->nuni +
-							     n->src[1].index));
+			if (smp_desc_reg(c, n->src[1].index,
+					 &proto.src[1].num))
+				return;
 			emit(c, &proto);
 			if (!getenv("SGX_NO_WDF")) {
 				memset(&proto, 0, sizeof proto);
@@ -1584,7 +1636,9 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			proto.src[0].bank = USSE_TEMP;
 			proto.src[0].num = (uint8_t)cf.base;
 			proto.src[1].bank = USSE_SA;
-			proto.src[1].num = (uint8_t)(QUAD * (c->nuni + n->src[1].index));
+			if (smp_desc_reg(c, n->src[1].index,
+					 &proto.src[1].num))
+				return;
 			/* No .syncs. SyncStart on a sample forces a deschedule
 			 * the task never resumes from: the read never
 			 * completes, the wait on it never returns, and the
@@ -1736,7 +1790,7 @@ smp_unpack:
 		/* The vector write is suppressed, so the destination is only
 		 * a placeholder the encoding still needs. */
 		emit_vec(c, USSE_TEST, &bd, 0x1, s, 0x6, &proto);
-		if (branch_fixup(c, n->branch_target))
+		if (branch_fixup(c, n->branch_target, 1))
 			return;
 		memset(&proto, 0, sizeof proto);
 		proto.op = USSE_BR;
@@ -1748,7 +1802,7 @@ smp_unpack:
 	}
 
 	case UIR_BR:
-		if (branch_fixup(c, n->branch_target))
+		if (branch_fixup(c, n->branch_target, 0))
 			return;
 		memset(&proto, 0, sizeof proto);
 		proto.op = USSE_BR;
@@ -1900,7 +1954,7 @@ static void reset_emit(struct cg *c)
 	for (i = 0; i < c->nvirt; i++)
 		c->vbase[i] = NOREG;
 	if (c->labelpc)
-		memset(c->labelpc, 0,
+		memset(c->labelpc, 0xff,
 		       (size_t)(c->s->next_label + 1) * sizeof *c->labelpc);
 	if (c->lay) {
 		c->lay->nmap = 0;
@@ -1966,6 +2020,11 @@ int usse_codegen_ex(const struct uir_shader *s,
 	if (err && errn) err[0] = 0;
 
 	c.labelpc = calloc(s->next_label + 1, sizeof *c.labelpc);
+	/* Not zero: zero is instruction 0, so a branch to a label that was
+	 * never emitted became a branch to the top of the program. */
+	if (c.labelpc)
+		memset(c.labelpc, 0xff,
+		       (size_t)(s->next_label + 1) * sizeof *c.labelpc);
 	if (!c.labelpc) {
 		if (err && errn) snprintf(err, errn, "out of memory");
 		return -1;
@@ -1997,8 +2056,10 @@ int usse_codegen_ex(const struct uir_shader *s,
 		const char *e = NULL;
 		long off;
 
-		if (c.fix[i].target > s->next_label) {
-			fail(&c, "branch to undefined label %u", c.fix[i].target);
+		if (c.fix[i].target > s->next_label ||
+		    c.labelpc[c.fix[i].target] == 0xffffffffu) {
+			fail(&c, "branch to undefined label %u",
+			     c.fix[i].target);
 			break;
 		}
 		/* The target is the branch's own address plus the offset, not
@@ -2011,6 +2072,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		memset(&b, 0, sizeof b);
 		b.op = USSE_BR;
 		b.skipinv = 1;
+		b.pred = c.fix[i].pred;
 		b.offset = (int32_t)off;
 		if (usse_encode(&b, &w, &e) != 0) {
 			fail(&c, "branch: %s", e ? e : "encode failed");
@@ -2020,6 +2082,14 @@ int usse_codegen_ex(const struct uir_shader *s,
 			out[c.fix[i].at] = w;
 		if (listing && c.fix[i].at < listing_cap)
 			listing[c.fix[i].at] = b;
+	}
+
+	/* A program the USSE would run off the end of is not a program. The
+	 * driver checks this too, but every other consumer got a listing that
+	 * looked like a success and locked the core when it ran. */
+	if (!c.failed && (!c.n || !c.last_end)) {
+		fail(&c, c.n ? "last instruction lacks .end; it would run on"
+			     : "empty program");
 	}
 
 	if (res) {

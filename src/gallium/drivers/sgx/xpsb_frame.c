@@ -542,7 +542,11 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 			}
 		}
 		if (issue[i].texissue != XPSB_DOUTI_NONE) {
-			if (tex_base)
+			/* The caller's array holds one base per set, and the
+			 * issue list can carry more texture issues than that -
+			 * three samplers on one varying wrote off the end of
+			 * a stack array. */
+			if (tex_base && s < XPSB_NSET_MAX)
 				tex_base[s] = reg;
 			s++;
 			reg++;
@@ -686,6 +690,12 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 
 	if (!h || !a || a->nset > XPSB_NSET_MAX)
 		return -1;
+	/* A set carries two to four floats. Anything else indexes the record
+	 * layout out of its table and encodes a group-14 width the iterator
+	 * does not have, so it is refused here rather than rendered from. */
+	for (i = 0; i < a->nset; i++)
+		if ((a->set[i].width & 7u) < 2u || (a->set[i].width & 7u) > 4u)
+			return -1;
 	n = attrib_issues(a, issue);
 	if (!n)
 		return -1;

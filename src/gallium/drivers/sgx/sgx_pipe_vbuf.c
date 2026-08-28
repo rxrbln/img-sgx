@@ -163,8 +163,14 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 		unsigned s;
 
 		for (s = 0; s < at->nset; s++) {
-			static const unsigned emit[5] = {
-				EMIT_3F, EMIT_3F, EMIT_2F, EMIT_3F, EMIT_4F
+			/* Indexed by the set's width, so it has to cover
+			 * every value the mask below can produce - it had
+			 * five entries and was read with a three-bit index,
+			 * which walked off the end for a width of five or
+			 * more. */
+			static const unsigned emit[8] = {
+				EMIT_3F, EMIT_3F, EMIT_2F, EMIT_3F, EMIT_4F,
+				EMIT_4F, EMIT_4F, EMIT_4F
 			};
 			unsigned fs = sgx_fs_sets_swapped(v->ctx) &&
 				      at->nset == 2 ? (s ^ 1u) : s;
@@ -176,6 +182,12 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 			 * the fragment program is asking for. */
 			if ((int)s == fcset)
 				src = pos;
+			if ((at->set[s].width & 7u) < 2u ||
+			    (at->set[s].width & 7u) > 4u)
+				fprintf(stderr, "sgx: BAD ATTRIBS: set %u "
+					"width %u is not 2..4; the record and "
+					"the iterator will disagree about the "
+					"vertex\n", s, at->set[s].width);
 			draw_emit_vertex_attr(vi, emit[at->set[s].width & 7u],
 					      src < 0 ? 0 : src);
 		}
@@ -662,6 +674,30 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			if (v->have_color)
 				fprintf(stderr, " col(%.3f %.3f %.3f %.3f)",
 					p[4], p[5], p[6], p[7]);
+			/* Every coordinate set as the record carries it, so a
+			 * sampler that reads one texel can be told apart from
+			 * a record that carries one coordinate. */
+			{
+				const struct xpsb_attribs *at =
+					sgx_fs_attribs(v->ctx);
+				unsigned q, off = 8;
+
+				for (q = 0; at && q < at->nset; q++) {
+					unsigned w = at->set[q].width & 7u;
+
+					if (off + w > v->vertex_size / 4u)
+						break;
+					fprintf(stderr, " set%u[%s%u](", q,
+						at->set[q].sampled ? "s" : "",
+						w);
+					for (unsigned e = 0; e < w; e++)
+						fprintf(stderr, "%s%.3f",
+							e ? " " : "",
+							p[off + e]);
+					fputc(')', stderr);
+					off += w;
+				}
+			}
 		}
 		fputc('\n', stderr);
 	}
