@@ -610,6 +610,23 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				sh->attribs.set[set].iterated = 1;
 			} else {
 				sh->attribs.set[set].width = issue ? 3 : 4;
+				/* A four-float iterated set renders the same
+				 * geometry eighteen times slower than a frame
+				 * that also carries a three-float one, so how
+				 * wide the set is declared is worth sweeping
+				 * against the clock. */
+				{
+					const char *we = getenv("SGX_SET_W");
+
+					if (we && *we && !issue) {
+						unsigned wv = (unsigned)
+							strtoul(we, NULL, 0);
+
+						if (wv >= 2 && wv <= 4)
+							sh->attribs.set[set].width =
+								(uint8_t)wv;
+					}
+				}
 				if (issue)
 					sh->attribs.set[set].sampled =
 						sh->tex_units[i];
