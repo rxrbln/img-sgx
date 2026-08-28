@@ -87,6 +87,10 @@ struct sgx_device {
 	 * the server on one and every client on the other. */
 	struct sgx_hw_scene hs[SGX_NUM_HW_SCENES];
 	struct list_head hw_scenes;
+	/* Every open file. A recovery resets the core for all of them, so the
+	 * per-file scene state it cannot reach has to be cleared for all of
+	 * them too. */
+	struct list_head files;
 	/* Submit timing, averaged over a run of frames. */
 	u64 t_pre, t_ta, t_ras;
 	s64 t_ras_min, t_ras_max;

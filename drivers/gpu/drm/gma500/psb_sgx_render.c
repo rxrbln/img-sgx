@@ -259,6 +259,11 @@ struct sgx_scene {
 };
 
 struct sgx_file {
+	/* Every open file, so a recovery can reach them all. The register
+	 * reset is core-wide; the scene state it does not reach is per file,
+	 * and clearing only the one whose frame failed left every other
+	 * client's next frame taking the partial-render branch. */
+	struct list_head node;
 	struct mutex vm_lock;
 	struct rb_root vm[ARRAY_SIZE(sgx_windows)];
 	struct sgx_mmu mmu;
@@ -301,11 +306,13 @@ module_param_named(sgx_max_oom, sgx_max_oom, uint, 0644);
 MODULE_PARM_DESC(sgx_max_oom,
 		 "out-of-memory recoveries allowed within one frame");
 
-/* How many consecutive frames may fail before the core is left alone. */
+/* How many consecutive failed frames pass before one warning is logged.
+ * Nothing is refused on it: a frame that did not finish says nothing about
+ * the next one, and every submit after it is still tried. */
 static unsigned int sgx_max_stalls = 8;
 module_param_named(sgx_max_stalls, sgx_max_stalls, uint, 0644);
 MODULE_PARM_DESC(sgx_max_stalls,
-		 "consecutive failed frames after which submits are refused");
+		 "consecutive failed frames after which the warning is logged");
 MODULE_PARM_DESC(recover, "reset the core after a frame that did not finish");
 
 static bool sgx_reset = true;
@@ -1074,6 +1081,7 @@ static int sgx_open(struct drm_device *dev, struct drm_file *file)
 		return -ENOMEM;
 	mutex_lock(&sgx->fire_lock);
 	sgx->open_count++;
+	list_add_tail(&sf->node, &sgx->files);
 	mutex_unlock(&sgx->fire_lock);
 	mutex_init(&sf->vm_lock);
 	for (i = 0; i < ARRAY_SIZE(sf->vm); i++)
@@ -1096,9 +1104,15 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 	struct sgx_file *sf = file->driver_priv;
 	unsigned int i;
 
-	(void)dev;
 	if (!sf)
 		return;
+	{
+		struct sgx_device *sgx = psb_sgx_of(dev);
+
+		mutex_lock(&sgx->fire_lock);
+		list_del(&sf->node);
+		mutex_unlock(&sgx->fire_lock);
+	}
 	for (i = 0; i < ARRAY_SIZE(sf->vm); i++) {
 		struct rb_node *n = rb_first(&sf->vm[i]);
 
@@ -1311,10 +1325,13 @@ static u64 __maybe_unused sgx_window_va(struct sgx_file *sf,
  * the progress signature still changing - "core still working". The wait only
  * bounds how quickly a genuinely locked core is noticed, so it is cheap to be
  * generous, and tunable for a caller that wants it tighter. */
-static unsigned int sgx_fire_timeout_ms = 10000;
+/* A second. Nothing this part renders correctly takes that long, so a fire
+ * that does is a frame that failed - waiting ten seconds on it only delayed
+ * the recovery and left the client blocked in the ioctl meanwhile. */
+static unsigned int sgx_fire_timeout_ms = 1000;
 module_param_named(sgx_fire_timeout_ms, sgx_fire_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(sgx_fire_timeout_ms,
-		 "milliseconds a tiler or render fire may take (default 10000)");
+		 "milliseconds a tiler or render fire may take (default 1000)");
 
 #define SGX_FIRE_TIMEOUT_US	(sgx_fire_timeout_ms * 1000u)
 
@@ -2442,17 +2459,28 @@ static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 	sgx->alloc_mode0 = sgx->scene.alloc_mode;
 	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
 	sgx_dpm_reset(sgx);
-	if (sf) {
-		sgx->dpm_loaded = false;
-		/* The recovery's own state, which the register reset does not
-		 * reach: left set, the next frame's raster fire takes the
-		 * partial-render branch instead of the plain one. */
-		for (i = 0; i < SGX_SCENES_PER_FILE; i++) {
-			sf->scenes[i].cookie[13] = 0;
-			sf->scenes[i].cookie[14] = 0;
-			sf->scenes[i].cleared = false;
-		}
+	sgx->dpm_loaded = false;
+	/* The recovery's own state, which the register reset does not reach:
+	 * left set, the next frame's raster fire takes the partial-render
+	 * branch instead of the plain one.
+	 *
+	 * Every file, not only the one whose frame failed. The reset above is
+	 * core-wide, so it invalidates what every client has on the hardware -
+	 * and clearing one client's scenes left the next frame of every other
+	 * client stalling too. One bad frame from a game took the X server
+	 * down with it, which is why the screen stayed black rather than
+	 * losing a frame. */
+	{
+		struct sgx_file *f;
+
+		list_for_each_entry(f, &sgx->files, node)
+			for (i = 0; i < SGX_SCENES_PER_FILE; i++) {
+				f->scenes[i].cookie[13] = 0;
+				f->scenes[i].cookie[14] = 0;
+				f->scenes[i].cleared = false;
+			}
 	}
+	(void)sf;
 	sgx->dpm_dirty = false;
 }
 
@@ -2503,6 +2531,7 @@ int psb_sgx_init(struct drm_device *dev)
 
 	/* The hardware scene contexts, all free, as psb_scheduler_init() does. */
 	INIT_LIST_HEAD(&sgx->hw_scenes);
+	INIT_LIST_HEAD(&sgx->files);
 	{
 		unsigned int i;
 

@@ -83,6 +83,11 @@ struct sgx_shader {
 	uint32_t pool[UIR_MAX_POOL * 4];
 	unsigned pool_dwords;
 	unsigned pool_base;		/* first sa register of the pool  */
+	/* Where the compiled code reads its sampler state from. Reported by
+	 * the backend rather than worked out here: nuniform under-reports, so
+	 * a descriptor placed from it landed on a uniform the shader samples
+	 * with while the sample read zeros from the block the code names. */
+	unsigned smp_base;
 
 	/* Which of the program's inputs are texture coordinates - a bitmask of
 	 * TGSI input indices used as the coordinate of a sample. The frame's

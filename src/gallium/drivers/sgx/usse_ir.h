@@ -283,6 +283,13 @@ struct uir_codegen_result {
 	struct uir_literal pool[UIR_MAX_POOL];
 	uint32_t npool;		/* entries in pool[]                      */
 	uint32_t pool_base;	/* sa register of pool[0]                 */
+	/* Where the per-sampler state blocks start, which is where the SMP
+	 * instructions this codegen emitted read them from. The driver cannot
+	 * infer it: nuniform is the count the program declares and it
+	 * under-reports, so a descriptor placed from it landed on a uniform
+	 * the shader samples with and the sample read zeros from the block
+	 * the code actually names. */
+	uint32_t smp_base;	/* sa register of sampler 0's block       */
 	uint32_t pool_dwords;	/* dwords to upload, 4 * npool            */
 	/* Uniforms the program reads, in quads. A fragment program's uniform
 	 * i is sa[4 * i], below the sampler blocks and the pool, so the driver

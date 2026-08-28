@@ -64,6 +64,7 @@ struct cg {
 
 	uint32_t nin, ntc, nuni, nout, nsamp;
 	uint32_t tc_base;		/* pa base of the first texcoord set */
+	uint32_t smp_base;		/* sa base of sampler 0's block */
 	/* Quad of temporaries each packed input is unpacked into, or NOREG. */
 	uint32_t in_unpack[16];
 	uint32_t ntemps, npa, nsa;
@@ -875,6 +876,7 @@ static int alloc_regs(struct cg *c)
 		unsigned usa = (!c->fragment && c->vtx_uniform_pa_base) ?
 			       0u : c->nuni;
 
+		c->smp_base = QUAD * usa;
 		for (i = 0; i < c->nsamp; i++)
 			note_map(c, UIR_REG_SAMPLER, i, QUAD * (usa + i));
 		c->pool_base = QUAD * (usa + c->nsamp);
@@ -1456,14 +1458,67 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			}
 			break;
 		}
+		/* The coordinate comes from the iterator.
+		 *
+		 * Measured on hardware (work/smp-reverse/README.md section 4):
+		 * SMP reads its coordinate from the primary-attribute bank as
+		 * an f32 pair and does not consult the register file at all.
+		 * A coordinate handed over in a temporary - packed to f16 or
+		 * not - leaves the sampler at its default of texel (0,0), so
+		 * every pixel comes back the same and a textured draw is one
+		 * flat colour. That is what ioquake3's menu rendered as.
+		 *
+		 * So when the coordinate is an input the iterator delivered,
+		 * name that register and sample f32. A projected sample needs
+		 * no arithmetic here either: the coordinate set carries the
+		 * divisor and the iterator applies it, which is what the
+		 * three-floats-projected set encoding is for. */
+		if (coord.bank == USSE_PA && !getenv("SGX_SMP_F16_COORD")) {
+			memset(&proto, 0, sizeof proto);
+			proto.op = USSE_SMP;
+			proto.smp_dim = 2;
+			proto.smp_drc = 0;
+			proto.smp_f16 = 0;
+			proto.mask = 1;
+			proto.dst.bank = d.bank;
+			proto.dst.num = d.base;
+			proto.src[0].bank = USSE_PA;
+			proto.src[0].num = coord.base;
+			proto.src[1].bank = USSE_SA;
+			proto.src[1].num = (uint8_t)(QUAD * (c->nuni +
+							     n->src[1].index));
+			emit(c, &proto);
+			if (!getenv("SGX_NO_WDF")) {
+				memset(&proto, 0, sizeof proto);
+				proto.op = USSE_WDF;
+				proto.smp_drc = 0;
+				emit(c, &proto);
+			}
+			goto smp_unpack;
+		}
 		if (n->op == UIR_TEXPROJ) {
 			struct usse_insn p2;
 			struct opnd ps[3], qd, q = scratch_q(c, 1);
 
 			memset(&p2, 0, sizeof p2);
 			memset(ps, 0, sizeof ps);
-			ps[1] = coord;
-			ps[1].swz = UIR_SWZ_WWWW;
+			/* The coordinate's own swizzle composed, not replaced.
+			 * Overwriting it made the reciprocal read the fourth
+			 * register of the operand rather than whichever
+			 * component the swizzle puts in w - and the multiply
+			 * below does compose, so the two halves of the divide
+			 * disagreed. Mesa packs two varyings into one input,
+			 * so a coordinate reading IN[0].yzxx is the normal
+			 * case, not a corner one. */
+			{
+				unsigned wc = getenv("SGX_TXP_OLD_SWZ") ? 3u :
+					      ((coord.swz >> 6) & 3u);
+
+				ps[1] = coord;
+				ps[1].swz = (unsigned char)(wc | (wc << 2) |
+							    (wc << 4) |
+							    (wc << 6));
+			}
 			emit_vec(c, USSE_RCP, &q, 1, ps, 0x2, &p2);
 			memset(&p2, 0, sizeof p2);
 			memset(ps, 0, sizeof ps);
@@ -1549,6 +1604,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 				emit(c, &proto);
 			}
 
+smp_unpack:
 			/* What lands is one register holding the texel in the
 			 * surface's own packed form, not four floats. A
 			 * program that computes with it needs the four bytes
@@ -1977,6 +2033,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		memcpy(res->pool, c.pool, c.npool * sizeof c.pool[0]);
 		res->npool = c.npool;
 		res->pool_base = c.pool_base;
+		res->smp_base = c.smp_base;
 		res->nuniform = c.nuni;
 		res->pool_dwords = QUAD * c.npool;
 		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);

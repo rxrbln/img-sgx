@@ -37,8 +37,22 @@ static const uint8_t op_srcs[USSE_OP_COUNT] = {
 	0x6, 0x6,			/* PCKU8F32 UNPCKF32U8  */
 	0x3,				/* SMP: src0 + src1     */
 	0x0, 0x0, 0x0, 0x0, 0x0, 0x0,	/* LIMM SMLSI EMIT NOP BA BR */
-	0x6, 0x0			/* TEST WDF             */
+	0x6, 0x0,			/* TEST WDF             */
+	/* Missing entirely, so it defaulted to zero: the pack's two sources
+	 * are the sample's coordinate registers, and with no slots declared
+	 * note_use() never saw them. The program read primary attributes the
+	 * frame was never told about, which left the fragment task waiting on
+	 * iterators its program had not asked for - and it also blanked the
+	 * operands in every disassembly of a sample. */
+	0x6				/* PCKF16F32            */
 };
+
+/* A table indexed by the opcode enum has to have an entry for every opcode.
+ * op_srcs[] was one short of USSE_OP_COUNT and C filled the gap with zero, so
+ * the last opcode read no sources as far as register accounting was concerned
+ * and nothing said so. These fail the build instead. */
+_Static_assert(sizeof op_srcs / sizeof op_srcs[0] == USSE_OP_COUNT,
+	       "op_srcs[] must have one entry per opcode");
 
 static const char *const op_names[USSE_OP_COUNT] = {
 	"fmad", "fadm", "fmsa", "fsubflr",
@@ -47,6 +61,8 @@ static const char *const op_names[USSE_OP_COUNT] = {
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
 	"ba", "br", "fadd", "wdf", "pckf16f32"
 };
+_Static_assert(sizeof op_names / sizeof op_names[0] == USSE_OP_COUNT,
+	       "op_names[] must have one entry per opcode");
 
 const char *usse_op_name(unsigned op)
 {

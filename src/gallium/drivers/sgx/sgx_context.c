@@ -1658,6 +1658,13 @@ static unsigned fs_smp_base(const struct sgx_shader *fs, unsigned nu)
 
 	if (!fs)
 		return 0;
+	/* What the backend reported, which is where its SMP instructions
+	 * actually read. Deriving it here got ioquake3's menu wrong both ways:
+	 * the descriptor went on top of the uniform quad the shader samples
+	 * with, and the sample read zeros from the block the code names, so
+	 * every pixel came back the same and the menu was a flat fill. */
+	if (fs->smp_base && !getenv("SGX_NO_SMP_BASE"))
+		return fs->smp_base;
 	if (fs->pool_base >= quads)
 		return fs->pool_base - quads;
 	return fs->nuniform * 4u;
@@ -2616,9 +2623,13 @@ temps:
 			n = (unsigned)atoi(e);
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: fs temps %u -> field %u, %u "
-				"insn(s), preiter %u\n", t, n,
+				"insn(s), preiter %u, nuniform %u, pool_base "
+				"%u, smp_base %u\n", t, n,
 				fs ? fs->ninsns : 0,
-				fs ? fs->tex_preiterated : 0);
+				fs ? fs->tex_preiterated : 0,
+				fs ? fs->nuniform : 0,
+				fs ? fs->pool_base : 0,
+				fs ? fs->smp_base : 0);
 		if (heap)
 			heap[XPSB_HEAP_USE_TEMPS] =
 				(heap[XPSB_HEAP_USE_TEMPS] & ~0xf8000000u) |
