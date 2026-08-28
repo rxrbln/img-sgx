@@ -1617,26 +1617,66 @@ void sgx_request_clear(struct sgx_context *ctx)
  * data segment, which a program sampling for itself never reads. */
 /* Into a given block, laid out for a given program: which program decides
  * where the slots sit, so a record running its own reads its own offsets. */
+/* How many sampler slots the backend laid out for a program: every unit it
+ * samples, and every view the caller bound, whichever is more. */
+static unsigned ctx_smp_units(const struct sgx_context *ctx,
+			      const struct sgx_shader *fs)
+{
+	unsigned u, nu, ntex = 0;
+
+	if (!ctx || !fs)
+		return 0;
+	nu = ctx->nviews;
+	for (u = 0; u < sizeof fs->tex_units / sizeof fs->tex_units[0]; u++)
+		ntex += fs->tex_units[u];
+	if (ntex > nu)
+		nu = ntex;
+	/* A program that samples for itself needs a descriptor whatever the
+	 * counts say - tex_units is keyed by the input the coordinate comes
+	 * from, and one reaching the sample through a temporary leaves it
+	 * empty. */
+	if (!nu && !fs->tex_preiterated)
+		nu = 1;
+	if (nu > SGX_MAX_SAMPLERS)
+		nu = SGX_MAX_SAMPLERS;
+	return nu;
+}
+
+/* Where the backend actually put a program's sampler descriptors.
+ *
+ * They sit between the uniforms and the literal pool - the backend lays the
+ * bank out as uniforms, then a quad per sampler, then the pool - so the pool's
+ * base less a quad per sampler is where the first one is. nuniform is not that
+ * number: it under-reports, four of twelve programs in a twm trace say zero
+ * while carrying a colour, and a descriptor written at four times it lands
+ * inside the uniforms, where the next constant upload overwrites it. The
+ * render then sampled at whatever float it found - 0x3f800000, 0x41401000 -
+ * with the texture cache as the requestor. */
+static unsigned fs_smp_base(const struct sgx_shader *fs, unsigned nu)
+{
+	unsigned quads = nu * 4u;
+
+	if (!fs)
+		return 0;
+	if (fs->pool_base >= quads)
+		return fs->pool_base - quads;
+	return fs->nuniform * 4u;
+}
+
 static void ctx_write_sampler_slots(struct sgx_context *ctx,
 				    const struct sgx_shader *fs,
 				    uint32_t *blk, uint32_t blk_off)
 {
-	unsigned u, nu, ntex = 0;
+	unsigned u, nu;
 
 	if (!ctx || !fs || !blk)
 		return;
 	/* Every slot the backend laid out, not only the ones the caller
 	 * bound: a program that samples a unit the caller left unbound read
 	 * the slot as zero and faulted at address zero. */
-	nu = ctx->nviews;
-	for (u = 0; u < sizeof fs->tex_units / sizeof fs->tex_units[0]; u++)
-		ntex += fs->tex_units[u];
-	if (ntex > nu)
-		nu = ntex;
-	if (nu > SGX_MAX_SAMPLERS)
-		nu = SGX_MAX_SAMPLERS;
+	nu = ctx_smp_units(ctx, fs);
 	for (u = 0; u < nu; u++) {
-		unsigned base = 4u * (fs->nuniform + u);
+		unsigned base = fs_smp_base(fs, nu) + 4u * u;
 		const struct sgx_sampler_view *v = &ctx->views[u];
 		const struct sgx_sampler_state *st = &ctx->samplers[u];
 		struct sgx_sampler_view dv;
@@ -1675,10 +1715,10 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 			continue;
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr,
-				"sgx: smp unit %u: %s va 0x%x (nviews %u, bound 0x%x, ntex %u)\n",
+				"sgx: smp unit %u: %s va 0x%x (nviews %u, bound 0x%x, nu %u, base %u)\n",
 				u, v == &dv ? "FALLBACK" : "caller",
 				(uint32_t)v->gpu_va, ctx->nviews,
-				ctx->view_bound, ntex);
+				ctx->view_bound, nu, base);
 		blk[base + 0] = w0;
 		blk[base + 1] = w1;
 		blk[base + 2] = (uint32_t)v->gpu_va;
@@ -1732,8 +1772,12 @@ static void ctx_refresh_fs_constants(struct sgx_context *ctx)
 	 * and the caller's constants landed on the sampler descriptor that
 	 * follows. The sample then read address zero and the render stopped
 	 * with the texture cache as the requestor. */
-	if (!ctx->fs->tex_preiterated && nuni > ctx->fs->nuniform * 4u)
-		nuni = ctx->fs->nuniform * 4u;
+	if (!ctx->fs->tex_preiterated) {
+		unsigned lim = fs_smp_base(ctx->fs, ctx_smp_units(ctx, ctx->fs));
+
+		if (nuni > lim)
+			nuni = lim;
+	}
 	if (nuni)
 		memcpy(heap + SGX_FS_CONST_OFF / 4, ctx->fs_const,
 		       nuni * sizeof(uint32_t));
@@ -3172,13 +3216,35 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 		unsigned set = ctx->range[0].fs_uni;
 
-		if (heap && ctx->fs_uni_set && set < ctx->nfs_uni_set &&
-		    ctx->fs_uni_set_dwords[set] &&
-		    SGX_FS_CONST_OFF + ctx->fs_uni_set_dwords[set] * 4u <=
+		const struct sgx_shader *r0 = ctx->range[0].fs ?
+					      ctx->range[0].fs : ctx->fs;
+		unsigned nu = ctx->fs_uni_set_dwords ?
+			      ctx->fs_uni_set_dwords[set] : 0;
+
+		/* Bounded like ctx_refresh_fs_constants() bounds its own copy.
+		 * Unbounded, a set wider than the program's uniforms wrote
+		 * over the sampler descriptors that sit behind them, and a
+		 * record reading the frame's block sampled at the float it
+		 * found there - the render faulted at 0x3f800000 with the
+		 * texture cache as the requestor. */
+		if (r0 && nu > r0->pool_base)
+			nu = r0->pool_base;
+		if (r0 && !r0->tex_preiterated) {
+			unsigned lim = fs_smp_base(r0, ctx_smp_units(ctx, r0));
+
+			if (nu > lim)
+				nu = lim;
+		}
+		if (heap && ctx->fs_uni_set && set < ctx->nfs_uni_set && nu &&
+		    SGX_FS_CONST_OFF + nu * 4u <=
 		    ctx->bo[SGX_CTX_BO_HEAP].size)
 			memcpy(heap + SGX_FS_CONST_OFF / 4,
-			       ctx->fs_uni_set[set],
-			       ctx->fs_uni_set_dwords[set] * 4u);
+			       ctx->fs_uni_set[set], nu * 4u);
+		/* And the descriptors back, in case the copy reached them. */
+		if (heap && r0 && !r0->tex_preiterated)
+			ctx_write_sampler_slots(ctx, r0,
+						heap + SGX_FS_CONST_OFF / 4,
+						SGX_FS_CONST_OFF);
 	}
 	memcpy(tmpl, v + at * XPSB_DRAW_STRIDE, sizeof tmpl);
 	memcpy(term, v + (at + 1) * XPSB_DRAW_STRIDE, sizeof term);
@@ -3386,6 +3452,33 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					       (tf << 27);
 				}
 
+				/* The copy is what this record's texture unit
+				 * reads, so a zero address here is the render
+				 * reading address zero - the fault the frame's
+				 * own check cannot see, because it looks at
+				 * the frame's data and bounds itself by the
+				 * views the caller bound. */
+				if (getenv("SGX_DEBUG")) {
+					unsigned uq;
+
+					for (uq = 0; uq < SGX_MAX_TEX_UNITS;
+					     uq++) {
+						unsigned tq = ctx_tex_ds(ctx, uq);
+
+						if (d[SGX_PDS_TEX_ADDR + tq])
+							continue;
+						fprintf(stderr, "sgx: record "
+							"%u unit %u: zero "
+							"texture address "
+							"(has_tex %d/%d, ds %u, "
+							"preiter %d)\n", k, uq,
+							ctx->range[k].has_tex,
+							ctx->range[k].has_tex1,
+							tq, ctx->range[k].fs ?
+							(int)ctx->range[k].fs->tex_preiterated
+							: -1);
+					}
+				}
 				w = (uint32_t *)((char *)heap + off +
 						 SGX_STATE_PDS_PRI);
 				*w = (*w & 0xff000000u) |
@@ -3456,9 +3549,13 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					 * with that program's offsets. */
 					if (nu > rfs->pool_base)
 						nu = rfs->pool_base;
-					if (fs_samples(rfs) &&
-					    nu > rfs->nuniform * 4u)
-						nu = rfs->nuniform * 4u;
+					if (fs_samples(rfs)) {
+						unsigned lim = fs_smp_base(rfs,
+							ctx_smp_units(ctx, rfs));
+
+						if (nu > lim)
+							nu = lim;
+					}
 					if (nu)
 						memcpy((char *)heap + cb,
 						       ctx->fs_uni_set[set],
@@ -3513,7 +3610,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						"%08x %08x %08x %08x, "
 						"smp slot %08x %08x %08x, "
 						"frame slot %08x %08x %08x, "
-						"nuniform %u, "
+						"nuniform %u, preiter %u, "
 						"secpds[0] %08x\n", k, set,
 						ctx->fs_uni_set_dwords[set],
 						ctx->fs_uni_set[set][0], sp,
@@ -3529,6 +3626,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						((const uint32_t *)((const char *)heap +
 						 SGX_FS_CONST_OFF))[4u * rfs->nuniform + 2],
 						rfs->nuniform,
+						rfs->tex_preiterated,
 						d[0]);
 					{
 						const uint32_t *fo = (const uint32_t *)
@@ -4240,6 +4338,26 @@ int sgx_flush(struct sgx_context *ctx)
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
 		if (ctx->bound[i])
 			bos[nh++] = &ctx->bo[i];
+	/* The texture slots whether or not the context owns them. The frame's
+	 * relocation names them by buffer index, and a buffer the submit does
+	 * not carry cannot be resolved - the address is left at the captured
+	 * placeholder or written as zero, and the render faults on it with the
+	 * texture cache as the requestor. A caller's texture in the slot is
+	 * not context-owned, so the loop above skips it, and a frame whose
+	 * records happen to sample nothing never adds it either. */
+	for (i = 0; i < SGX_CTX_BO_COUNT && nh < SGX_SUBMIT_MAX_BO; i++) {
+		unsigned q;
+
+		if ((i != SGX_CTX_BO_TEX && i != SGX_CTX_BO_TEX2) ||
+		    !ctx->bo[i].gpu_va || !ctx->bo[i].handle)
+			continue;
+		for (q = 0; q < nh; q++)
+			if (bos[q] == &ctx->bo[i] ||
+			    bos[q]->handle == ctx->bo[i].handle)
+				break;
+		if (q == nh)
+			bos[nh++] = &ctx->bo[i];
+	}
 	/* And every texture the frame samples that is not one of those. The
 	 * render reads them after the whole scene is binned, so they have to
 	 * stay mapped until then. */
