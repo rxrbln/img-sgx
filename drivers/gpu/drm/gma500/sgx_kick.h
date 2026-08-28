@@ -24,9 +24,14 @@
 
 #define SGX_K_USE_CTRL		0x0804
 #define SGX_K_PDS_CTRL		0x0a08
-#define SGX_K_TA_FLUSH		0x0ad4
-#define SGX_K_TA_FLUSH2		0x0ae0
-#define SGX_K_BIF_TA_FLUSH	0x0c90
+/* Named from the vendor's own SGX535 register header, which is in the tree at
+ * upstream/openpvrsgx/.../services4/srvkm/hwdefs/sgx535defs.h. These were
+ * guessed as flushes before it was read, and two of them are not flushes at
+ * all - which is worth spelling out, because "the kick flushes the BIF" was
+ * reasoning built on the wrong name. */
+#define SGX_K_PDS_INV1		0x0ad4	/* EUR_CR_PDS_INV1, data-store cache */
+#define SGX_K_PDS_INV_CSC	0x0ae0	/* EUR_CR_PDS_INV_CSC, code/state    */
+#define SGX_K_BIF_TA_REQ_BASE	0x0c90	/* EUR_CR_BIF_TA_REQ_BASE, not a flush */
 #define SGX_K_TA_KICK		0x0200
 #define SGX_K_3D_KICK		0x0428
 #define SGX_K_3D_CTRL		0x043c
@@ -35,7 +40,11 @@
 #define SGX_K_EVENT_STATUS3	0x0138
 #define SGX_K_EVENT_HOST_CLEAR3	0x0140
 
-#define SGX_K_EV_KICK_DONE	0x04000000u
+/* EUR_CR_EVENT_STATUS bit 26, MADD_CACHE_INVALCOMPLETE: the data/texel cache
+ * invalidate has finished. Not a "kick done" bit - the kick asks for the
+ * invalidate and waits for this, which is why every kick already invalidates
+ * the texel cache and a stale texel is not something to go looking for. */
+#define SGX_K_EV_CACHE_INVAL	0x04000000u
 #define SGX_K_TIMEOUT_US	100000u
 
 /* Everything the sequences need from the world outside them. now_us must be
@@ -125,23 +134,23 @@ static inline int sgx_kick_wait_clear(const struct sgx_kick_env *e, int do_kick,
  * flush registers, then hand the USSE its control word. */
 static inline void sgx_kick_preamble(const struct sgx_kick_env *e)
 {
-	sgx_kick_wait_clear(e, 1, SGX_K_TA_FLUSH, 1,
+	sgx_kick_wait_clear(e, 1, SGX_K_PDS_INV1, 1,
 			    SGX_K_EVENT_STATUS3, 0x44, 0x44,
 			    SGX_K_EVENT_HOST_CLEAR3, 0x44);
-	sgx_kick_wait_clear(e, 1, SGX_K_TA_FLUSH2, 1,
+	sgx_kick_wait_clear(e, 1, SGX_K_PDS_INV_CSC, 1,
 			    SGX_K_EVENT_STATUS3, 1, 1,
 			    SGX_K_EVENT_HOST_CLEAR3, 1);
 	sgx_kick_wait_clear(e, 1, SGX_K_USE_CTRL, e->use_ctrl | 0x10000000,
-			    SGX_K_EVENT_STATUS, SGX_K_EV_KICK_DONE,
-			    SGX_K_EV_KICK_DONE, SGX_K_EVENT_HOST_CLEAR,
-			    SGX_K_EV_KICK_DONE);
+			    SGX_K_EVENT_STATUS, SGX_K_EV_CACHE_INVAL,
+			    SGX_K_EV_CACHE_INVAL, SGX_K_EVENT_HOST_CLEAR,
+			    SGX_K_EV_CACHE_INVAL);
 }
 
 /* Xpsb_closed_kick_ta at 0x4f10. The BIF flush is the one difference from the
  * render kick and it comes first, before the preamble. */
 static inline int sgx_kick_ta(const struct sgx_kick_env *e)
 {
-	e->wr(e->priv, SGX_K_BIF_TA_FLUSH, 0x30000000);
+	e->wr(e->priv, SGX_K_BIF_TA_REQ_BASE, 0x30000000);
 	sgx_kick_preamble(e);
 	e->wr(e->priv, SGX_K_PDS_CTRL, 1);
 	sgx_wrb(e, SGX_K_TA_KICK, 1);

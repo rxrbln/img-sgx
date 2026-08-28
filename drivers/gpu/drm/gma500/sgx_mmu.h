@@ -72,6 +72,18 @@
 #define SGX_CR_EVENT_HOST_ENABLE2	0x0110
 #define SGX_CR_EVENT_HOST_CLEAR2	0x0114
 #define SGX_CR_EVENT_STATUS2		0x0118
+/* Named from the vendor header, sgx535defs.h. Read when a render times out:
+ * CLKGATESTATUS says which block still has work, the rest what it waits on. */
+#define SGX_CR_CLKGATESTATUS		0x0004
+#define SGX_CR_CLKGATE_ISP		0x00000010u
+#define SGX_CR_CLKGATE_TSP		0x00000100u
+#define SGX_CR_CLKGATE_TA		0x00001000u
+#define SGX_CR_CLKGATE_DPM		0x00010000u
+#define SGX_CR_CLKGATE_USE		0x00100000u
+#define SGX_CR_PDS_PC_BASE		0x0b2c
+#define SGX_CR_BIF_MEM_REQ_STAT		0x0ca8
+#define SGX_CR_BIF_BANK_STATUS		0x0cb4
+#define SGX_CR_2D_BLIT_STATUS		0x0e04
 #define SGX_CR_EVENT_STATUS		0x012c
 #define SGX_CR_EVENT_HOST_ENABLE	0x0130
 #define SGX_CR_EVENT_HOST_CLEAR		0x0134

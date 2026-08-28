@@ -746,6 +746,20 @@ static void sgx_report_faults(struct sgx_device *sgx, const char *where)
 	drm_err(sgx->ddev,
 		"%s: MMU fault at 0x%08x, requestors: %s(BIF_INT_STAT 0x%08x)\n",
 		where, addr & ~0xfffu, who, stat);
+	/* The status latches: leaving it set made every later stall report
+	 * this same fault again, so a count of reports was not a count of
+	 * faults. BRN 23944 also wants the page fault cleared before the BIF
+	 * is reset, and recovery follows this. */
+	{
+		u32 ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
+
+		writel(ctrl | SGX_CB_CTRL_CLEAR_FAULT,
+		       sgx->regs + SGX_CR_BIF_CTRL);
+		wmb();
+		writel(ctrl & ~SGX_CB_CTRL_CLEAR_FAULT,
+		       sgx->regs + SGX_CR_BIF_CTRL);
+		(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+	}
 }
 
 static void sgx_mmu_invalidate(struct sgx_device *sgx)
@@ -1197,6 +1211,16 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 	if (args->flags & SGX_BIND_UNBIND) {
 		b = sgx_vm_find(&sf->vm[args->window], args->gpu_va, args->size);
 		if (!b || b->obj != obj) {
+			/* Naming an address a different object holds is a
+			 * userspace bookkeeping error, and refusing it
+			 * silently drops the frame that follows. */
+			drm_err(dev,
+				"unbind: win %u va 0x%llx size %llu handle %u: %s\n",
+				args->window,
+				(unsigned long long)args->gpu_va,
+				(unsigned long long)args->size, args->handle,
+				b ? "another object is bound there" :
+				    "nothing is bound there");
 			ret = -ENOENT;
 		} else {
 			sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0, b->size,
@@ -2017,6 +2041,22 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			drm_err(dev, "  events2 0x%08x events3 0x%08x\n",
 				readl(sgx->regs + SGX_CR_EVENT_STATUS2),
 				readl(sgx->regs + 0x0138));
+			/* CLKGATESTATUS names the block that still has work,
+			 * which is what tells a stalled unit from an idle
+			 * core; the rest say what it is waiting on. */
+			drm_err(dev,
+				"  clkgate 0x%08x (isp %u tsp %u ta %u dpm %u use %u), bif req 0x%08x bank 0x%08x, pds pc 0x%08x, 3d 0x%08x, 2d 0x%08x\n",
+				readl(sgx->regs + SGX_CR_CLKGATESTATUS),
+				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_ISP),
+				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_TSP),
+				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_TA),
+				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_DPM),
+				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_USE),
+				readl(sgx->regs + SGX_CR_BIF_MEM_REQ_STAT),
+				readl(sgx->regs + SGX_CR_BIF_BANK_STATUS),
+				readl(sgx->regs + SGX_CR_PDS_PC_BASE),
+				readl(sgx->regs + SGX_S_3D_STATUS),
+				readl(sgx->regs + SGX_CR_2D_BLIT_STATUS));
 			sgx_report_faults(sgx, "render");
 			sgx_stall_recover(sgx, sf,
 					  "a render that did not finish");

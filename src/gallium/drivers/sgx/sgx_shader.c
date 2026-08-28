@@ -154,6 +154,52 @@ static int frag_in_is_packed_colour(const struct tgsi_insn *insns, unsigned n)
 
 /* Whether every sample in the program takes its coordinate straight from an
  * iterated set, which is what the texture unit can do on its own. */
+/* The sample's coordinate may arrive through a temporary rather than straight
+ * from the varying: nir_to_tgsi routes it through one, and insisting on the
+ * input itself put every one of the X server's composites onto the
+ * shader-issued path - where a second texture unit does not work, so a glyph
+ * mask sampled as nothing and no text was drawn. A temporary written exactly
+ * once, by a plain move of an input, is that input under another name. */
+static int tex_coord_is_input(const struct tgsi_insn *insns, unsigned at,
+			      const struct tgsi_src *c)
+{
+	unsigned i, writes = 0;
+
+	if (c->file == TGSI_F_INPUT)
+		return 1;
+	if (c->file != TGSI_F_TEMPORARY)
+		return 0;
+	/* Every write of it, not just one: the coordinate is often moved into
+	 * place more than once, and as long as each of them is a plain move of
+	 * a varying the temporary still only ever holds that varying. */
+	for (i = 0; i < at; i++) {
+		const struct tgsi_insn *w = &insns[i];
+
+		if (w->dst.file != TGSI_F_TEMPORARY ||
+		    w->dst.index != c->index)
+			continue;
+		writes++;
+		if (w->opcode != 1 /* MOV */ || w->nsrc != 1 ||
+		    w->src[0].file != TGSI_F_INPUT ||
+		    w->src[0].negate || w->src[0].absolute ||
+		    (w->src[0].swizzle & 0x0f) != (0xe4u & 0x0f))
+			return 0;
+	}
+	return writes != 0;
+}
+
+/* Which path to compile a fragment program for, when the caller has an
+ * opinion: -1 leaves it to the shader's own shape. The vendor's programs
+ * hardly ever sample for themselves - two of seventy-nine captured code
+ * buffers - and two units on that path do not work here, so the caller tries
+ * the iterated one first and only falls back when it will not build. */
+static int sgx_preiter_pref = -1;
+
+void sgx_shader_prefer_preiterated(int on)
+{
+	sgx_preiter_pref = on;
+}
+
 static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
 {
 	unsigned i;
@@ -167,8 +213,8 @@ static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
 			return 0;
 		if (insns[i].opcode != 52)
 			continue;
-		if (!insns[i].nsrc || c->file != TGSI_F_INPUT ||
-		    c->negate || c->absolute)
+		if (!insns[i].nsrc || c->negate || c->absolute ||
+		    !tex_coord_is_input(insns, i, c))
 			return 0;
 		/* Only the two channels a 2D sample reads have to be in
 		 * place; TGSI pads the rest. */
@@ -342,6 +388,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			return SGX_SHADER_TRANSLATE_FAILED;
 		}
 		opts.vtx_out_slots = 1;
+		/* What the MTE emits is decided by the highest slot used, not
+		 * by how many outputs there are: they land at o[4 * slot], and
+		 * a program writing position and one generic leaves slot 1
+		 * empty between them. Group 10 has to name that size or the
+		 * fragment task waits for dwords the vertex stage never
+		 * sends. */
+		{
+			unsigned i, top = 0;
+
+			for (i = 0; i < io->nout && i < 16; i++)
+				if (opts.vtx_out_slot[i] > top)
+					top = opts.vtx_out_slot[i];
+			sh->nvtxout = top + 1u;
+		}
 	}
 
 	/* Only a program that samples gets its colour already packed: the
@@ -385,6 +445,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * exercise it. */
 	opts.frag_tex_preiterated = getenv("SGX_NO_SMP") ? 1 :
 				    getenv("SGX_FORCE_SMP") ? 0 :
+				    sgx_preiter_pref >= 0 ? sgx_preiter_pref :
 				    frag_tex_is_iterated(insns, n);
 
 	if (stage == UIR_STAGE_FRAGMENT && io) {
@@ -394,6 +455,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
 		sh->fragcoord_set = -1;
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: fs inputs: %u, tex_inputs 0x%x, "
+				"packed colour %d\n", io->nin,
+				(unsigned)sh->tex_inputs, in_packed);
 		/* One set per input, in declaration order: a sampled
 		 * coordinate and an iterated colour are different quantities
 		 * and cannot share a set, which counting them separately made

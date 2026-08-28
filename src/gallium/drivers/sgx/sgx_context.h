@@ -156,6 +156,8 @@ struct sgx_context {
 	/* what the state translation produced, recomputed on bind rather than
 	 * on draw - Gallium binds state objects far less often than it draws */
 	uint32_t isp_word0, isp_word2, raster_word;
+	float vp_scale[3], vp_translate[3];
+	int vp_set;
 	int isp_dirty;
 
 	/* the scene cookie, from the framebuffer size */
@@ -202,7 +204,19 @@ struct sgx_context {
 		 * the two descriptor words and the address. A record after the
 		 * first carries its own copy of that data, so these are what
 		 * go into it. */
+		/* One triple per texture unit: the frame's PDS data holds a
+		 * pair of descriptor words and an address for each, and a
+		 * record that samples two textures has to carry both. Only
+		 * unit zero was carried, so the second unit kept whatever the
+		 * frame named - the context's own empty buffer. */
 		uint32_t tex_w0, tex_w1, tex_va;
+		uint32_t tex1_w0, tex1_w1, tex1_va;
+		int has_tex1;
+		/* And the object that address belongs to, so the submit can
+		 * name it: the kernel only keeps the buffers a submit lists
+		 * mapped, and a texture the frame samples but does not list
+		 * faults the render at its own address. */
+		struct sgx_bo *tex_obj;
 		int has_tex;
 		/* The program this group runs, and whether it is the blend
 		 * operator's rather than the caller's. */
@@ -218,6 +232,14 @@ struct sgx_context {
 		unsigned fs_uni;	/* which fragment-uniform set */
 	} *range;
 	unsigned nrange;
+	/* The distinct texture objects this frame samples. The submit names
+	 * them so the kernel keeps them mapped through the render, which
+	 * happens long after the draws that asked for them. The kernel takes
+	 * sixty-four buffers in one submit, so the frame ends when the budget
+	 * is spent rather than when a texture changes. */
+#define SGX_FRAME_MAX_TEX	48u
+	struct sgx_bo *frame_tex[SGX_FRAME_MAX_TEX];
+	unsigned nframe_tex;
 	/* Grown on demand rather than fixed. Sixty-four records was below what
 	 * real content asks for - glxgears alone issues eighty-six draws a
 	 * frame - and the ones past the limit were dropped, so geometry went
@@ -245,6 +267,7 @@ struct sgx_context {
 	unsigned pri_pds_dwords;/* size of the primary program the issues built */
 	unsigned prim_dropped;	/* primitives with no path on this part */
 	float line_width;	/* what a widened line segment is drawn at */
+	float point_size;	/* and what a widened point is drawn at    */
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];	/* its uniforms, as the program reads them */
 	unsigned vs_const_dwords;
 	int vs_fixed;		/* run the built-in transform, not the caller's */
@@ -354,6 +377,13 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo);
 /* Put the context's own texture back behind a unit's fixed address when a
  * caller's object leaves it, so the frame never samples an unmapped address. */
 int sgx_release_texture(struct sgx_context *ctx, unsigned unit);
+/* The kernel takes this many buffers in one submit. */
+#define SGX_SUBMIT_MAX_BO	64u
+int sgx_frame_add_tex(struct sgx_context *ctx, struct sgx_bo *bo);
+void sgx_frame_drop_tex(struct sgx_context *ctx, const struct sgx_bo *bo);
+int sgx_refresh_texture(struct sgx_context *ctx, struct sgx_bo *bo);
+int sgx_note_texture(struct sgx_context *ctx, unsigned unit,
+		     struct sgx_bo *bo);
 int sgx_context_frame_uses(const struct sgx_context *ctx,
 			   const struct sgx_bo *bo);
 
@@ -472,5 +502,13 @@ void sgx_next_draw_record(struct sgx_context *ctx);
 
 /* pipe_context::flush. Builds the streams and submits them. */
 int sgx_flush(struct sgx_context *ctx);
+
+/* Whether the MTE applies the viewport rather than a shader epilogue. */
+int sgx_mte_viewport(void);
+
+/* The caller's viewport, for the MTE's group 8: window = scale * ndc +
+ * translate, which is the order the group carries them in. */
+int sgx_set_viewport(struct sgx_context *ctx, const float *scale,
+		     const float *translate);
 
 #endif

@@ -1450,3 +1450,60 @@ Ordered by what will actually hang hardware if it is missing.
     `CR_BIF_INT_STAT` / `CR_BIF_FAULT` first — it names the faulting requestor
     and the address, and turns a hang into a diagnosis. No power cycle is
     required.
+
+## What a render stall with no fault means (reverse engineered, 2026-08)
+
+`EVENT_STATUS == 0` at the render timeout is stronger than "the render did not
+end". The wait polls only `PIXELBE_END_RENDER` (bit 18) and `sgx_wait_event()`
+acknowledges only that plus the OOM bits, so the other status bits are never
+cleared. A genuine zero therefore also means no `ISP_END_TILE` (0x00800000),
+no `ISP_HALT`, no `ISP_VISIBILITY_FAIL`, no `TA_DPM_FAULT`, no
+`DPM_3D_MEM_FREE`: **the 3D pass has not retired a single tile.** The stall is
+at or before the first tile — the ISP fetching the object list, or the fragment
+task for the first object never completing.
+
+One caveat, and it is a real defect independent of any stall:
+`gma_sgx_interrupt()` writes back *every* bit it read
+(`psb_irq.c:192-195`, raw `stat_1` from `:227`), so any concurrent 2D blit can
+clear `PIXELBE_END_RENDER` out from under the polling render wait. It should
+mask the clear with `EVENT_HOST_ENABLE`.
+
+`sgx_progress_sig()` is not one register: it is an XOR of eleven
+(`psb_sgx_render.c:700-721`), from `Xpsb_sgx_check_lockup` at binary offset
+`0x38f0`. None of `0x0308`, `0x04cc`, `0x0b08` is named in any vendor header —
+they fall in unmapped gaps — so the value means only "moved / did not move".
+It also cannot tell a core that finished and went idle from a stuck one; the
+vendor only consults it with a task known to be current.
+
+**The vendor's own dump** (`SGXDumpDebugInfo()`, 1.5 `sgxinit.c:973-1097`)
+reads, in order: `EVENT_STATUS`, `EVENT_STATUS2`, `BIF_CTRL`, `BIF_BANK0`,
+`BIF_INT_STAT`, `BIF_FAULT`, `BIF_MEM_REQ_STAT`, `CLKGATECTL`, `PDS_PC_BASE`.
+The larger set (DPM free-list status, `VDM_TASK_KICK_STATUS`, `MTE_CTRL`, …)
+is `RESTRICTED_REGISTERS` only and none of it is defined for SGX535. The
+vendor kernel's lockup detector does not use signature registers at all: it
+reads one or two registers whose offsets closed user-mode supplies
+(`ui32EDMTaskReg0/1`), not present in open source.
+
+The only documented hang-without-fault condition is a **BIF hang**
+(`sgxinit.c:1744`, "It could be a BIF hang so do a INVAL_PTE"), and it does not
+apply here: `sgxerrata.h` gives SGX535 rev 121 exactly BRN 22934, 23944 and
+23410, and `EUR_CR_BIF_CTRL` on 535 has no `INVAL_PTE` bit. Degenerate and
+zero-area primitives are explicitly *not* a hang: the expanders do no filtering
+(`vertex-pipeline.md:468-476`), a fully coincident triangle bins and covers the
+frame (`:1200-1215`). Dropping a record, rather than collapsing it, is what
+leaves the tiler unfinished (`xpsb_frame.h:488-493`). Nothing anywhere in this
+tree documents a minimum primitive size, sub-pixel rule or guardband.
+
+Acting on this, the render timeout now also reports `CLKGATESTATUS` (0x0004,
+which names the block still clocked), `BIF_MEM_REQ_STAT` (0x0CA8),
+`BIF_BANK_STATUS` (0x0CB4), `PDS_PC_BASE` (0x0B2C), `3D_STATUS` (0x0404) and
+`2D_BLIT_STATUS` (0x0E04) — all offsets taken from `sgx535defs.h`. On the
+`tinytri` stall these read `clkgate 0x00111111`, `bif req 0`, `pds pc
+0x0800406c`, `3d 0`, `2d 0`: nothing parked on an outstanding memory read.
+
+Note also that recovery is broken independently of any first stall:
+`sgx_stall_recover()` clears `dpm_loaded`, asking for a fresh
+`sgx_ta_mem_load()` with `SGX_H_MEM_FLAG_INIT`, and the hardware accepts that
+handshake **once per power-on**. The second is refused and every frame after it
+renders nothing, uncleared by module reload or a D3hot cycle. See
+[[dpm-heap-load-is-once-per-boot]] in the driver notes.

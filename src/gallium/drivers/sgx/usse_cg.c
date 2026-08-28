@@ -15,6 +15,8 @@
 #define QUAD		4		/* hardware registers per IR value */
 #define NOREG		0xFFFFFFFFu
 #define DEFAULT_TEMPS	64
+/* Scratch quads a lowering may name; see scratch_q(). */
+#define SCRATCH_QUADS	4u
 
 /* MOE per-slot request: increment 1, increment 0, or a swizzle. */
 #define MOE_INC1	0x0000
@@ -51,6 +53,10 @@ struct cg {
 	struct uir_limm_ref limm[UIR_MAX_LIMM];
 	uint32_t nlimm;
 	const unsigned char *vtx_out_slot;
+	/* Which o[] slots the program writes. The MTE emits every dword up to
+	 * the highest one, so a slot skipped between two written ones is
+	 * still sent - as whatever the register held. */
+	uint32_t out_slot_written;
 
 	uint32_t *vbase, *vfirst, *vlast;
 	uint8_t *vwidth;
@@ -62,7 +68,11 @@ struct cg {
 
 	struct uir_literal pool[UIR_MAX_POOL];
 	uint32_t npool, pool_base;	/* literal pool, sa bank            */
-	uint32_t scratch;		/* two scratch quads               */
+	uint32_t scratch;		/* base of the scratch registers   */
+	uint32_t scratch_regs;		/* how many are allocated          */
+	uint32_t scratch_used;		/* most any one instruction took   */
+	uint8_t scratch_off[SCRATCH_QUADS];	/* logical quad -> offset    */
+	unsigned scratch_nreg;		/* registers handed out, this insn */
 	uint32_t fragout;		/* stand-in for the fragment output */
 	uint32_t killreg;		/* discard condition, kept until EMIT */
 	int uses_kill, killed;
@@ -341,6 +351,60 @@ static struct opnd temp(unsigned base)
 	return o;
 }
 
+/* A scratch quad. No scratch value outlives the instruction that took it -
+ * that is why a discard keeps its condition in killreg instead - so the quads
+ * a lowering names are handed out per instruction and reused by the next one.
+ * A sample names quads two and three and so used to reserve four; it takes
+ * two. What a shader pays is the most any single instruction asked for. */
+/* Registers a copy of this mask occupies: the channels above it are left
+ * undefined by the copy itself, so nothing may read them. */
+static unsigned mask_width(unsigned mask)
+{
+	if (!mask)
+		return QUAD;
+	return mask & 8 ? 4 : mask & 4 ? 3 : mask & 2 ? 2 : 1;
+}
+
+static struct opnd scratch_qw(struct cg *c, unsigned no, unsigned w)
+{
+	static int fixed = -1;
+
+	if (no >= SCRATCH_QUADS) {
+		fail(c, "scratch quad %u out of range", no);
+		no = 0;
+	}
+	if (!w || w > QUAD)
+		w = QUAD;
+	/* SGX_SCRATCH_FIXED restores the quad-per-name layout this replaced,
+	 * so the two can be compared on hardware. */
+	if (fixed < 0)
+		fixed = getenv("SGX_SCRATCH_FIXED") != NULL;
+	if (fixed) {
+		if (QUAD * (no + 1u) > c->scratch_used)
+			c->scratch_used = QUAD * (no + 1u);
+		return temp(c->scratch + QUAD * no);
+	}
+	if (c->scratch_off[no] == 0xff) {
+		c->scratch_off[no] = (uint8_t)c->scratch_nreg;
+		c->scratch_nreg += w;
+		if (c->scratch_nreg > c->scratch_used)
+			c->scratch_used = c->scratch_nreg;
+	}
+	return temp(c->scratch + c->scratch_off[no]);
+}
+
+static struct opnd scratch_q(struct cg *c, unsigned no)
+{
+	return scratch_qw(c, no, QUAD);
+}
+
+/* Every instruction starts with all four quads unclaimed. */
+static void scratch_reset(struct cg *c)
+{
+	memset(c->scratch_off, 0xff, sizeof c->scratch_off);
+	c->scratch_nreg = 0;
+}
+
 /* src0 of the MAD family and the MOVC condition can only name the temporary
  * or primary attribute bank; anything else is copied into a scratch quad. */
 static struct opnd legal_src0(struct cg *c, struct opnd v, unsigned scratch_no,
@@ -353,7 +417,7 @@ static struct opnd legal_src0(struct cg *c, struct opnd v, unsigned scratch_no,
 		return v;
 	memset(&proto, 0, sizeof proto);
 	memset(s, 0, sizeof s);
-	t = temp(c->scratch + QUAD * scratch_no);
+	t = scratch_qw(c, scratch_no, mask_width(mask));
 	s[1] = v;
 	emit_vec(c, USSE_MOV, &t, mask ? mask : 0xF, s, 0x2, &proto);
 	return t;
@@ -361,8 +425,17 @@ static struct opnd legal_src0(struct cg *c, struct opnd v, unsigned scratch_no,
 
 /* Copy a value into scratch so that forms without source modifiers, or that
  * need consecutive registers, can use it. */
+static struct opnd flatten_w(struct cg *c, struct opnd v, unsigned scratch_no,
+			     unsigned mask, unsigned w);
+
 static struct opnd flatten(struct cg *c, struct opnd v, unsigned scratch_no,
 			   unsigned mask)
+{
+	return flatten_w(c, v, scratch_no, mask, mask_width(mask));
+}
+
+static struct opnd flatten_w(struct cg *c, struct opnd v, unsigned scratch_no,
+			     unsigned mask, unsigned w)
 {
 	struct usse_insn proto;
 	struct opnd s[3], t;
@@ -371,7 +444,7 @@ static struct opnd flatten(struct cg *c, struct opnd v, unsigned scratch_no,
 		return v;
 	memset(&proto, 0, sizeof proto);
 	memset(s, 0, sizeof s);
-	t = temp(c->scratch + QUAD * scratch_no);
+	t = scratch_qw(c, scratch_no, w);
 	s[1] = v;
 	emit_vec(c, USSE_MOV, &t, mask ? mask : 0xF, s, 0x2, &proto);
 	return t;
@@ -489,6 +562,8 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 				slot = c->vtx_out_slot[slot];
 			o.bank = USSE_OUT;
 			o.base = (uint8_t)(QUAD * slot);
+			if (slot < 32)
+				c->out_slot_written |= 1u << slot;
 		}
 		return o;
 	case UIR_REG_IMM:
@@ -541,13 +616,34 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 	}
 }
 
-/* Widest channel any read of this reference can touch. */
-static unsigned swz_reach(const struct uir_ref *r)
+/* An operation that works channel by channel reads a source channel only
+ * where it writes one, so its destination mask bounds what the source has to
+ * hold. The rest - dot products, normalise, a sample coordinate, a discard or
+ * a branch condition - consume the whole vector whatever they write. */
+static int elementwise(enum uir_op op)
+{
+	switch (op) {
+	case UIR_MOV: case UIR_ADD: case UIR_SUB: case UIR_MUL: case UIR_MAD:
+	case UIR_MIN: case UIR_MAX: case UIR_FRC: case UIR_FLOOR:
+	case UIR_RCP: case UIR_RSQ: case UIR_LOG2: case UIR_EXP2:
+	case UIR_SQRT: case UIR_SLT: case UIR_SGE: case UIR_SEQ:
+	case UIR_SNE: case UIR_CMP:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* Widest channel any read of this reference can touch, bounded by the
+ * channels the reading instruction actually produces. Counting all four of an
+ * identity swizzle gave every value a whole quad and put shaders that branch
+ * past the temporary count the hardware can name. */
+static unsigned swz_reach(const struct uir_ref *r, unsigned mask)
 {
 	unsigned i, m = 0;
 
 	for (i = 0; i < 4; i++)
-		if (chan(r->swizzle, i) + 1 > m)
+		if ((mask >> i) & 1 && chan(r->swizzle, i) + 1 > m)
 			m = chan(r->swizzle, i) + 1;
 	return m;
 }
@@ -594,7 +690,15 @@ static void scan(struct cg *c)
 			switch (r->cls) {
 			case UIR_REG_VIRT:
 				if (r->index < c->nvirt) {
-					unsigned w = swz_reach(r);
+					/* A two-dimensional sample takes x
+					 * and y of its coordinate; only a
+					 * projected one goes on to read w. */
+					unsigned rm =
+						elementwise(n->op) ?
+						n->writemask :
+						(n->op == UIR_TEX && j == 0) ?
+						0x3 : 0xf;
+					unsigned w = swz_reach(r, rm);
 
 					if (c->vfirst[r->index] == NOREG)
 						c->vfirst[r->index] = (uint32_t)i;
@@ -618,7 +722,6 @@ static void scan(struct cg *c)
 			default:
 				break;
 			}
-			(void)swz_reach(r);
 		}
 	}
 
@@ -723,7 +826,7 @@ static int alloc_regs(struct cg *c)
 		peak += QUAD * UIR_MAX_SRC;
 	}
 	c->scratch = peak;
-	peak += 4 * QUAD;
+	peak += c->scratch_regs;
 	if (c->fragment) { c->fragout = peak; peak += QUAD; }
 	if (c->uses_kill) { c->killreg = peak; peak += QUAD; }
 	if (peak > budget) {
@@ -806,7 +909,7 @@ static void lower_dot(struct cg *c, const struct uir_insn *n, unsigned terms)
 		t = d;
 		t.base = (uint8_t)(d.base + k);
 	} else {
-		t = temp(c->scratch);
+		t = scratch_q(c, 0);
 	}
 
 	/* The dot accumulates over `terms` iterations into one register, so the
@@ -848,7 +951,7 @@ static void lower_cmpset(struct cg *c, const struct uir_insn *n, unsigned test,
 
 	memset(&proto, 0, sizeof proto);
 	memset(s, 0, sizeof s);
-	t = temp(c->scratch);
+	t = scratch_q(c, 0);
 	d = resolve(c, &n->dst);
 
 	/* t = a - b */
@@ -979,8 +1082,27 @@ static void emit_frag_tail(struct cg *c)
 	emit(c, &proto);
 }
 
+/* Record that the branch about to be emitted targets a label, so the offset
+ * can be filled in once every label's address is known. */
+static int branch_fixup(struct cg *c, uint32_t target)
+{
+	if (c->nfix == c->fix_cap) {
+		size_t nc = c->fix_cap ? c->fix_cap * 2 : 8;
+		void *p = realloc(c->fix, nc * sizeof *c->fix);
+
+		if (!p) { fail(c, "out of memory"); return -1; }
+		c->fix = p;
+		c->fix_cap = nc;
+	}
+	c->fix[c->nfix].at = (uint32_t)c->n;
+	c->fix[c->nfix].target = target;
+	c->nfix++;
+	return 0;
+}
+
 static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 {
+	scratch_reset(c);
 	materialise_uniforms(c, n);
 
 	struct usse_insn proto;
@@ -1061,7 +1183,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 
 	case UIR_FLOOR:
 		d = resolve(c, &n->dst);
-		t = temp(c->scratch);
+		t = scratch_q(c, 0);
 		s[1] = s[2] = resolve(c, &n->src[0]);
 		emit_vec(c, USSE_SUBFLR, &t, mask, s, 0x6, &proto);
 		memset(s, 0, sizeof s);
@@ -1088,7 +1210,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 
 	case UIR_SQRT:
 		d = resolve(c, &n->dst);
-		t = temp(c->scratch);
+		t = scratch_q(c, 0);
 		s[1] = resolve(c, &n->src[0]);
 		emit_vec(c, USSE_RSQ, &t, mask, s, 0x2, &proto);
 		memset(s, 0, sizeof s);
@@ -1113,7 +1235,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		/* dot3 of the source with itself, into scratch quad 1 */
 		{
 			struct usse_insn p2;
-			struct opnd ds[3], sc = temp(c->scratch + QUAD);
+			struct opnd ds[3], sc = scratch_q(c, 1);
 			uint16_t want[4];
 			unsigned i;
 
@@ -1155,7 +1277,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		unsigned k;
 
 		d = resolve(c, &n->dst);
-		t = temp(c->scratch);
+		t = scratch_q(c, 0);
 		for (k = 0; k < 3; k++) {
 			struct usse_insn p2;
 			struct opnd cs[3];
@@ -1278,7 +1400,7 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		}
 		if (n->op == UIR_TEXPROJ) {
 			struct usse_insn p2;
-			struct opnd ps[3], qd, q = temp(c->scratch + QUAD);
+			struct opnd ps[3], qd, q = scratch_q(c, 1);
 
 			memset(&p2, 0, sizeof p2);
 			memset(ps, 0, sizeof ps);
@@ -1296,13 +1418,13 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			 * writing the first result there left every later
 			 * component multiplied by the first quotient instead
 			 * of by 1/w. */
-			qd = temp(c->scratch + QUAD * 3);
+			qd = scratch_q(c, 3);
 			emit_vec(c, USSE_MAD, &qd, 3, ps, 0x7, &p2);
 			coord = qd;
 		}
 		/* The sample form reads consecutive registers and carries no
 		 * source modifiers, so anything else is copied to scratch. */
-		coord = flatten(c, coord, 3, 3);
+		coord = flatten_w(c, coord, 3, 3, 2);	/* x and y only */
 		if (d.bank != USSE_TEMP && d.bank != USSE_PA) {
 			fail(c, "instruction %zu: sample destination must be a "
 				"temporary", idx);
@@ -1315,7 +1437,8 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		}
 		{
 			uint16_t want[4] = { MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1 };
-			struct opnd cf = temp(c->scratch + QUAD * 2);
+			/* one register holds the f16 coordinate pair */
+			struct opnd cf = scratch_qw(c, 2, 1);
 
 			set_moe(c, want);
 			/* The unit reads the coordinate as an f16 pair out of
@@ -1423,14 +1546,14 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		 * four reduce to their minimum and one condition carries all
 		 * of them. */
 		memset(&proto, 0, sizeof proto);
-		lo = temp(c->scratch + QUAD * 2);
+		lo = scratch_q(c, 2);
 		s[1] = cv;
 		s[2] = cv;
 		s[2].swz = UIR_SWZ(2, 3, 2, 3);
 		emit_vec(c, USSE_MIN, &lo, 0x3, s, 0x6, &proto);
 
 		memset(&proto, 0, sizeof proto);
-		d = temp(c->scratch + QUAD * 3);
+		d = scratch_q(c, 3);
 		s[1] = lo;
 		s[2] = lo;
 		s[2].swz = UIR_SWZ(1, 1, 1, 1);
@@ -1477,22 +1600,42 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 		break;
 	}
 
-	case UIR_BRC:
-		unlowered(c, "UIR_BRC (predicate-setting TEST form not decoded)");
+	/* A conditional branch is two instructions: a TEST sets a predicate
+	 * from an ALU result, and the branch carries that predicate. Adding
+	 * zero leaves the condition alone, so "does it differ from zero" is
+	 * the whole test - which is what UIR_BRC asks. The forms were read
+	 * back from Imagination's own disassembler; see USSE_TEST_TANZ. */
+	case UIR_BRC: {
+		struct opnd bd = scratch_q(c, 1);
+
+		/* The TEST carries no source modifiers, so the condition is
+		 * copied flat first. */
+		memset(s, 0, sizeof s);
+		s[1] = flatten(c, resolve(c, &n->src[0]), 0, 0xF);
+		s[2] = konst(USSE_C_ZERO, 0);
+		memset(&proto, 0, sizeof proto);
+		proto.skipinv = 1;
+		proto.test_type = USSE_TEST_TANZ;
+		proto.test_alu = USSE_TEST_ALU_FADD;
+		proto.test_chan = 0;
+		proto.test_pdst = 0;		/* p0 */
+		/* The vector write is suppressed, so the destination is only
+		 * a placeholder the encoding still needs. */
+		emit_vec(c, USSE_TEST, &bd, 0x1, s, 0x6, &proto);
+		if (branch_fixup(c, n->branch_target))
+			return;
+		memset(&proto, 0, sizeof proto);
+		proto.op = USSE_BR;
+		proto.skipinv = 1;
+		proto.pred = 1;			/* p0 */
+		emit(c, &proto);
+		c->moe_known = 0;
 		break;
+	}
 
 	case UIR_BR:
-		if (c->nfix == c->fix_cap) {
-			size_t nc = c->fix_cap ? c->fix_cap * 2 : 8;
-			void *p = realloc(c->fix, nc * sizeof *c->fix);
-
-			if (!p) { fail(c, "out of memory"); return; }
-			c->fix = p;
-			c->fix_cap = nc;
-		}
-		c->fix[c->nfix].at = (uint32_t)c->n;
-		c->fix[c->nfix].target = n->branch_target;
-		c->nfix++;
+		if (branch_fixup(c, n->branch_target))
+			return;
 		memset(&proto, 0, sizeof proto);
 		proto.op = USSE_BR;
 		emit(c, &proto);
@@ -1572,6 +1715,31 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			}
 			emit_frag_tail(c);
 		} else {
+			unsigned sl, top = 0;
+
+			/* Fill the gaps first. Outputs land at o[4 * slot] and
+			 * the slots a program uses need not be contiguous: one
+			 * writing a position and a generic leaves the colour
+			 * slot between them untouched, and the MTE emits it
+			 * anyway. Left unwritten it is whatever the output
+			 * bank last held, which the fragment task then reads
+			 * as a varying. */
+			for (sl = 0; sl < 32; sl++)
+				if (c->out_slot_written & (1u << sl))
+					top = sl;
+			for (sl = 0; sl < top; sl++) {
+				if (c->out_slot_written & (1u << sl))
+					continue;
+				memset(&proto, 0, sizeof proto);
+				proto.op = USSE_MOV;
+				proto.mask = 0xf;
+				proto.repeat = QUAD;
+				proto.dst.bank = USSE_OUT;
+				proto.dst.num = (uint8_t)(QUAD * sl);
+				proto.src[1].bank = USSE_CONST;
+				proto.src[1].num = USSE_C_ZERO;
+				emit(c, &proto);
+			}
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_EMIT;
 			proto.emit_target = USSE_EMIT_VTX;
@@ -1594,6 +1762,40 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 }
 
 
+/* Put everything a lowering pass produced back, so the next one starts from
+ * the same state the first did. */
+static void reset_emit(struct cg *c)
+{
+	uint32_t i;
+
+	c->n = 0;
+	c->nfix = 0;
+	c->npool = 0;
+	c->nlimm = 0;
+	c->ntemps = 0;
+	c->npa = 0;
+	c->nsa = 0;
+	c->killed = 0;
+	c->uni_used = 0;
+	c->scratch_used = 0;
+	scratch_reset(c);
+	c->moe_known = 1;
+	memset(c->moe, 0, sizeof c->moe);
+	memset(c->uni_live, 0, sizeof c->uni_live);
+	memset(c->imm_live, 0, sizeof c->imm_live);
+	for (i = 0; i < c->nvirt; i++)
+		c->vbase[i] = NOREG;
+	if (c->labelpc)
+		memset(c->labelpc, 0,
+		       (size_t)(c->s->next_label + 1) * sizeof *c->labelpc);
+	if (c->lay) {
+		c->lay->nmap = 0;
+		c->lay->npool = 0;
+		c->lay->nunlowered = 0;
+		c->lay->unlowered[0] = 0;
+	}
+}
+
 /* --- entry points ------------------------------------------------------ */
 
 int usse_codegen_ex(const struct uir_shader *s,
@@ -1607,6 +1809,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 {
 	struct cg c;
 	size_t i;
+	unsigned pass;
 	int rc;
 
 	if (!s) {
@@ -1655,11 +1858,21 @@ int usse_codegen_ex(const struct uir_shader *s,
 	}
 
 	scan(&c);
-	if (!c.failed)
+	/* Allocate every scratch quad first, then once the code has said which
+	 * of them it reaches, lay the registers out again for that many. The
+	 * fixed four cost twenty registers of a thirty-one register file and
+	 * put glamor's composite shader out of reach of the hardware. */
+	c.scratch_regs = SCRATCH_QUADS * QUAD;
+	for (pass = 0; pass < 2 && !c.failed; pass++) {
+		if (pass)
+			reset_emit(&c);
 		alloc_regs(&c);
-
-	for (i = 0; i < s->ninsns && !c.failed; i++)
-		lower_insn(&c, &s->insns[i], i);
+		for (i = 0; i < s->ninsns && !c.failed; i++)
+			lower_insn(&c, &s->insns[i], i);
+		if (c.failed || c.scratch_used >= c.scratch_regs)
+			break;
+		c.scratch_regs = c.scratch_used;
+	}
 
 	/* Branch offsets are relative to the following instruction; the base is
 	 * an assumption, see README "what is not verified". */

@@ -189,9 +189,13 @@ static void gma_sgx_interrupt(struct drm_device *dev, u32 stat_1, u32 stat_2)
 		}
 	}
 
-	/* Clear bits */
-	PSB_WSGX32(stat_1, PSB_CR_EVENT_HOST_CLEAR);
-	PSB_WSGX32(stat_2, PSB_CR_EVENT_HOST_CLEAR2);
+	/* Clear only what this handler is enabled for. Writing back every bit
+	 * read let a 2D blit acknowledge PIXELBE_END_RENDER out from under the
+	 * render wait, which polls for it. */
+	PSB_WSGX32(stat_1 & PSB_RSGX32(PSB_CR_EVENT_HOST_ENABLE),
+		   PSB_CR_EVENT_HOST_CLEAR);
+	PSB_WSGX32(stat_2 & PSB_RSGX32(PSB_CR_EVENT_HOST_ENABLE2),
+		   PSB_CR_EVENT_HOST_CLEAR2);
 	PSB_RSGX32(PSB_CR_EVENT_HOST_CLEAR2);
 }
 

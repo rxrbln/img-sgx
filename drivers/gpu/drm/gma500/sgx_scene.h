@@ -52,7 +52,9 @@
 #define SGX_S_DPM_REQUEST	0x0694
 #define SGX_S_DPM_REQUEST2	0x0698
 #define SGX_S_DPM_MODE		0x069c
-#define SGX_S_BIF_3D_FLUSH	0x0cb0
+/* EUR_CR_BIF_ZLS_REQ_BASE, from the vendor's sgx535defs.h - a requestor base,
+ * not a flush. The render kick pulses no BIF flush at all. */
+#define SGX_S_BIF_ZLS_REQ_BASE	0x0cb0
 
 #define SGX_S_EV_DPM_A		0x00000010u
 #define SGX_S_EV_DPM_B		0x00000020u
@@ -173,7 +175,7 @@ static inline int sgx_scene_fire_common(struct sgx_scene_env *s,
 	cookie[13] |= 0x80000000u;
 	dpm_state = e->rd(e->priv, SGX_S_DPM_STATE);
 	if ((dpm_state & 0x30000) == 0x30000)
-		e->wr(e->priv, SGX_S_BIF_3D_FLUSH, 0x30000000);
+		e->wr(e->priv, SGX_S_BIF_ZLS_REQ_BASE, 0x30000000);
 	e->wr(e->priv, SGX_S_ISP_CTRL,
 	      e->rd(e->priv, SGX_S_ISP_CTRL) & ~0x100u);
 

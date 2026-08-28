@@ -25,6 +25,12 @@
 enum sgx_format {
 	SGX_FMT_NONE     = -1,
 	SGX_FMT_A8       = 0x00,
+	/* Two interleaved 8-bit channels, gl-re/textures.md's al88. It is
+	 * here for GL_EXT_texture_rg, which mesa gives a GLES 2 context only
+	 * when both the one- and the two-channel format are renderable - and
+	 * without that extension the X server has no depth-eight target for
+	 * its glyph atlas. */
+	SGX_FMT_AL88     = 0x07,
 	SGX_FMT_A1R5G5B5 = 0x04,
 	SGX_FMT_R5G6B5   = 0x05,
 	SGX_FMT_A8R8G8B8 = 0x0c,

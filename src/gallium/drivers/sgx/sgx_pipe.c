@@ -175,6 +175,13 @@ static enum sgx_format sgx_format_of(enum pipe_format f)
 {
 	switch (f) {
 	case PIPE_FORMAT_A8_UNORM:		return SGX_FMT_A8;
+	/* One 8-bit channel, which gl-re/textures.md has serving a8, l8 and
+	 * i8 alike - so the same code answers for red. The X server wants a
+	 * depth-eight pixmap it can render into for its glyph atlas, and a
+	 * GLES 2 context takes a red one as a colour attachment where it
+	 * refuses an alpha one. */
+	case PIPE_FORMAT_R8_UNORM:		return SGX_FMT_A8;
+	case PIPE_FORMAT_R8G8_UNORM:		return SGX_FMT_AL88;
 	case PIPE_FORMAT_B5G5R5A1_UNORM:	return SGX_FMT_A1R5G5B5;
 	case PIPE_FORMAT_B5G6R5_UNORM:		return SGX_FMT_R5G6B5;
 	case PIPE_FORMAT_B8G8R8A8_UNORM:	return SGX_FMT_A8R8G8B8;
@@ -278,7 +285,9 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 		if (format != PIPE_FORMAT_B8G8R8A8_UNORM &&
 		    format != PIPE_FORMAT_B8G8R8X8_UNORM &&
 		    format != PIPE_FORMAT_B5G6R5_UNORM &&
-		    format != PIPE_FORMAT_B5G5R5A1_UNORM)
+		    format != PIPE_FORMAT_B5G5R5A1_UNORM &&
+		    format != PIPE_FORMAT_R8_UNORM &&
+		    format != PIPE_FORMAT_R8G8_UNORM)
 			return false;
 		need |= SGX_FMT_BIND_RENDER;
 	}
@@ -780,6 +789,7 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 			for (u = 0; u < 2; u++)
 				if (c->ctx.tex_bo[u] == &r->r.bo)
 					sgx_release_texture(&c->ctx, u);
+			sgx_frame_drop_tex(&c->ctx, &r->r.bo);
 			if (c->ctx.target_bo == &r->r.bo) {
 				c->ctx.target_bo = NULL;
 				c->ctx.target_prev_va = 0;
@@ -1006,6 +1016,13 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 	 * glamor's points are single pixels - so the plain expansion is what
 	 * is wanted anyway. */
 	r->pipe.point_quad_rasterization = 0;
+	/* And this: a per-vertex size puts the draw module's wide-point stage
+	 * in the pipeline whatever the threshold says, and that stage sizes
+	 * its quad against the viewport - which this driver's epilogue has
+	 * already applied, so a one-pixel point came out twenty-three wide.
+	 * Points are widened in sgx_vbuf_widen_points() instead, at the size
+	 * below, in the window coordinates the vertex is already in. */
+	r->pipe.point_size_per_vertex = 0;
 	/* Gallium's cull_face is a bitmask of faces; the hardware has one
 	 * three-valued field, so culling both is not expressible and is
 	 * reported as culling the back rather than silently culling one. */
@@ -1034,6 +1051,7 @@ static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 	/* Before the driver's own, as the draw module's note asks: it binds
 	 * its own rasterizer state and would undo this. */
 	c->ctx.line_width = r ? r->pipe.line_width : 1.0f;
+	c->ctx.point_size = r ? r->pipe.point_size : 1.0f;
 	draw_set_rasterizer_state(c->draw, r ? &r->pipe : NULL, state);
 	/* Both, or neither. Mesa unbinds by binding NULL - cso_unbind_context()
 	 * does it for every state object when a context is destroyed - so the
@@ -1064,6 +1082,28 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 
 		sgx_dbg("framebuffer: flushed %u draw(s) for the old target: "
 			"%d\n", n, ret);
+		/* This flush is the context's, not the pipe's, so the dump in
+		 * sgx_pipe_flush() never sees these frames - which is every
+		 * frame a display server renders into a pixmap. */
+		{
+			const char *path = getenv("SGX_DUMP_RT");
+			const char *wo = getenv("SGX_DUMP_RT_W");
+
+			if (path && wo && *wo && !ret &&
+			    c->ctx.fb.width &&
+			    c->ctx.fb.width <= (unsigned)atoi(wo)) {
+				static unsigned seq;
+				char nm[256];
+
+				snprintf(nm, sizeof nm, "%s-sw%u.ppm", path,
+					 seq++);
+				sgx_dump_target(&c->ctx, nm);
+			}
+			if (path && wo)
+				sgx_dbg("framebuffer: at switch the target is "
+					"%ux%u\n", c->ctx.fb.width,
+					c->ctx.fb.height);
+		}
 	}
 	memset(&f, 0, sizeof(f));
 	f.width = fb->width;
@@ -1131,6 +1171,26 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 	packed = (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
 		 (uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
 		 (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+	/* A one-byte target keeps the low byte of this, which is blue - so a
+	 * red clear of an eight-bit surface stored nothing and read back as
+	 * zero. The single channel such a surface carries is the red one for
+	 * r8 and the alpha one for a8, and both of them are replicated here
+	 * so whichever byte the back end takes is the right value. The X
+	 * server's glyph atlas is a depth-eight pixmap, and it is cleared
+	 * before anything is drawn into it. */
+	if (c->fb.nr_cbufs && c->fb.cbufs[0].texture) {
+		enum pipe_format cf = c->fb.cbufs[0].format;
+
+		if (cf == PIPE_FORMAT_A8_UNORM || cf == PIPE_FORMAT_R8_UNORM) {
+			unsigned v = cf == PIPE_FORMAT_A8_UNORM ?
+				(unsigned)(CLAMP(color->f[3], 0.0f, 1.0f) *
+					   255.0f + 0.5f) :
+				(unsigned)(CLAMP(color->f[0], 0.0f, 1.0f) *
+					   255.0f + 0.5f);
+
+			packed = v | v << 8 | v << 16 | v << 24;
+		}
+	}
 	sgx_set_clear_enable(&c->ctx, 1);
 	sgx_set_clear_color(&c->ctx, packed);
 	sgx_request_clear(&c->ctx);
@@ -1145,6 +1205,7 @@ static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
 	if (!n || !vp)
 		return;
 	c->viewport = vp[0];
+	sgx_set_viewport(&c->ctx, vp[0].scale, vp[0].translate);
 	draw_set_viewport_states(c->draw, start, n, vp);
 }
 
@@ -1353,10 +1414,26 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				       struct pipe_sampler_view **views)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	static int move_va = -1;
 	unsigned i;
 
 	if (stage != MESA_SHADER_FRAGMENT)
 		return;
+	/* The vendor never names a texture address at all: a texture is a
+	 * (buffer, offset) pair and the address is produced by an OFFSET
+	 * relocation at submit time - Xpsb.h:61-88 carries no address field,
+	 * and the same struct describes textures and the destination. Each
+	 * record's PDS data names the texture's own base at ds1[2+2t], so one
+	 * scene holds as many textures as the parameter heap has room for and
+	 * a texture change costs one draw record rather than a whole submit.
+	 *
+	 * So a texture keeps the address it was created at, and each record
+	 * names it. Cycling every texture through one fixed address per unit
+	 * is what made a texture change cost a whole submit - five hundred a
+	 * frame in a game - and what left a record naming whatever landed at
+	 * that address last. SGX_TEX_MOVE_VA restores the old scheme. */
+	if (move_va < 0)
+		move_va = getenv("SGX_TEX_MOVE_VA") != NULL;
 	for (i = 0; i < n; i++) {
 		struct pipe_sampler_view *pv = views ? views[i] : NULL;
 		struct sgx_sampler_view v;
@@ -1417,8 +1494,39 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			 * why a moved window came out in the root colour.
 			 * Send what the frame holds first, exactly as a
 			 * change of render target does. */
-			if (c->ctx.draws && start + i < 2 &&
+			/* A resource is already bound at an address of its own,
+			 * and a draw record names the texture address in its
+			 * own copy of the PDS data - so a second texture does
+			 * not have to displace the first, and the frame does
+			 * not have to end. Moving every texture onto the
+			 * unit's fixed address is what made a texture change
+			 * cost a whole frame: ioquake3 spent one full-screen
+			 * submit per draw, five hundred of them a frame. */
+			if (!move_va && r->r.bo.gpu_va &&
 			    c->ctx.tex_bo[start + i] != &r->r.bo) {
+				/* The submit names every texture the frame
+				 * samples and the kernel takes a bounded
+				 * number, so the frame ends when that budget
+				 * is spent - not when a texture changes. */
+				if (c->ctx.draws &&
+				    sgx_frame_add_tex(&c->ctx, &r->r.bo)) {
+					unsigned nd = c->ctx.draws;
+					int fret = sgx_flush(&c->ctx);
+
+					sgx_dbg("view %u: sent %u draw(s), the "
+						"frame was full of textures: "
+						"%d\n", start + i, nd, fret);
+					sgx_set_clear_enable(&c->ctx, 0);
+					sgx_frame_add_tex(&c->ctx, &r->r.bo);
+				}
+				sgx_dbg("view %u: refresh %d\n", start + i,
+					sgx_refresh_texture(&c->ctx,
+							    &r->r.bo));
+				sgx_note_texture(&c->ctx, start + i, &r->r.bo);
+				sgx_dbg("view %u: kept at 0x%llx\n", start + i,
+					(unsigned long long)r->r.bo.gpu_va);
+			} else if (c->ctx.draws && start + i < 2 &&
+				   c->ctx.tex_bo[start + i] != &r->r.bo) {
 				unsigned nd = c->ctx.draws;
 				int fret = sgx_flush(&c->ctx);
 
@@ -1434,7 +1542,11 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				 * reached the screen. */
 				sgx_set_clear_enable(&c->ctx, 0);
 			}
-			if (sgx_use_texture(&c->ctx, start + i, &r->r.bo)) {
+			/* Only when the frame is empty does the unit's fixed
+			 * address still have to hold it: the frame's own
+			 * relocation names that object for the first record. */
+			if ((move_va || !r->r.bo.gpu_va) &&
+			    sgx_use_texture(&c->ctx, start + i, &r->r.bo)) {
 				sgx_dbg("view %u: the texture would not take "
 					"the unit's address\n", start + i);
 				continue;
@@ -2032,8 +2144,24 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 				const uint32_t *b = h + SGX_FS_CONST_OFF / 4;
 				unsigned q;
 
+				unsigned nq = c->ctx.fs ?
+					c->ctx.fs->pool_base +
+					c->ctx.fs->pool_dwords : 12u;
+
+				if (nq < 12u)
+					nq = 12u;
+				if (nq > 32u)
+					nq = 32u;
+				fprintf(stderr,
+					"sgx: flush: vs %u insn %u temp %u secattr %u limm, hwtcl %d, sa %u, vtx_floats %u\n",
+					c->ctx.vs ? c->ctx.vs->ninsns : 0,
+					c->ctx.vs ? c->ctx.vs->ntemps : 0,
+					c->ctx.vs ? c->ctx.vs->nsecattr : 0,
+					c->ctx.vs ? c->ctx.vs->nlimm : 0,
+					c->hwtcl, c->ctx.sa_dwords,
+					c->ctx.vtx_floats);
 				fprintf(stderr, "sgx: flush: sa bank");
-				for (q = 0; q < 12; q++)
+				for (q = 0; q < nq; q++)
 					fprintf(stderr, " %s%08x",
 						q % 4 ? "" : "| ", b[q]);
 				fprintf(stderr, " (preiter %d, nuni %u, "
@@ -2050,9 +2178,25 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		 * single sampled pixel is how several evenings went. */
 		{
 			const char *path = getenv("SGX_DUMP_RT");
+			/* SGX_DUMP_RT_W dumps only frames whose target is that
+			 * wide, each to its own file: under X every frame
+			 * overwrites the last, so a pixmap drawn once is gone
+			 * before it can be looked at. */
+			const char *wo = getenv("SGX_DUMP_RT_W");
 
-			if (path)
+			if (path && wo && *wo) {
+				static unsigned seq;
+
+				if (c->ctx.fb.width == (unsigned)atoi(wo)) {
+					char nm[256];
+
+					snprintf(nm, sizeof nm, "%s-%u.ppm",
+						 path, seq++);
+					sgx_dump_target(&c->ctx, nm);
+				}
+			} else if (path) {
 				sgx_dump_target(&c->ctx, path);
+			}
 		}
 		/* The next frame keeps what this one drew unless its caller
 		 * asks for a clear of its own. */
@@ -2064,29 +2208,31 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		*fence = (struct pipe_fence_handle *)&sgx_the_fence;
 }
 
-/* The USSE backend has no branches: there is no lowering for a conditional
- * jump, because the predicate-setting form of TEST has not been decoded. A
- * shader with an if in it therefore does not compile at all, and a driver that
- * cannot compile a fragment program draws nothing - which is what a display
- * server's shaders, all of which branch, ran into.
+/* A short if is cheaper flattened into a select than branched around, so the
+ * small ones still are. The limit used to be infinite because the backend had
+ * no conditional jump at all, and that cost more than it saved: flattening
+ * keeps both arms of every if live at once, and the X server's composite
+ * shader came to fifty-four temporaries where the task's count can name
+ * thirty-one, so it was refused and nothing was drawn. With TEST decoded it
+ * branches instead and comes to thirty.
  *
- * Flattening is the way out that does not need the instruction: an if whose
- * two sides are short becomes a select, and a select is arithmetic. The limit
- * is deliberately enormous because there is no cheaper alternative here - a
- * branch that survives is not slow, it is a shader that will not run - and
- * both arms of a flattened if execute, which on a fragment pipeline this wide
- * costs less than it looks.
+ * SGX_CF_LIMIT sets the limit, 0 branching everything, for comparing the two.
  */
+#define SGX_CF_FLATTEN_LIMIT	8u
 static void sgx_nir_flatten_cf(struct nir_shader *nir)
 {
-	static const nir_opt_peephole_select_options flatten = {
-		.limit = ~0u,
+	nir_opt_peephole_select_options flatten = {
+		.limit = SGX_CF_FLATTEN_LIMIT,
 		.indirect_load_ok = true,
 		.expensive_alu_ok = true,
 		.discard_ok = true,
 	};
+	const char *e = getenv("SGX_CF_LIMIT");
 	bool progress;
 	unsigned round = 0;
+
+	if (e && *e)
+		flatten.limit = (unsigned)atoi(e);
 
 	do {
 		progress = false;
@@ -2114,12 +2260,40 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    const struct pipe_shader_state *st,
 				    int stage);
 static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
-			       unsigned cap, unsigned ntemp);
+			       unsigned cap, unsigned ntemp, int mte);
+
+/* Whether the MTE applies the viewport, rather than a shader epilogue reading
+ * it out of the vertex record. The vendor programs group 8 of the state block
+ * and clears bit 16 of group 12; the transform then happens in fixed function
+ * after emitvtx (gl-re/hw-tcl-enabling.md). */
+int sgx_mte_viewport(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = getenv("SGX_MTE_VP") != NULL;
+	return v;
+}
+
+/* Why the shader was refused, for the caller that asked to be told. Mesa
+ * turns this into a link failure, which is the answer glamor is written for:
+ * it retries its composite shader without the repeat sampler and falls back
+ * to software for what it cannot get through. Returning NULL without a reason
+ * instead left every draw of a refused program silently blank. */
+static void sgx_shader_refuse(const struct pipe_shader_state *st,
+			      const char *why)
+{
+	if (!st || !st->report_compile_error || st->error_message)
+		return;
+	((struct pipe_shader_state *)st)->error_message = strdup(why);
+}
 
 static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    const struct pipe_shader_state *st,
 				    int stage)
 {
+	/* The compile block below names its status `st` as well. */
+	const struct pipe_shader_state *shst = st;
 	struct sgx_shader *sh;
 	/* Grown to fit the program rather than fixed at 256: a shader with
 	 * more instructions than that was refused outright, and lighting or
@@ -2159,6 +2333,11 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		}
 		sh = sgx_pipe_create_shader(pc, &conv, stage);
 		FREE((void *)conv.tokens);
+		/* The refusal was recorded against the converted tokens; the
+		 * caller waiting for it holds the original state object. */
+		if (!sh && conv.error_message)
+			((struct pipe_shader_state *)st)->error_message =
+				conv.error_message;
 		return sh;
 	}
 	if (st->type != PIPE_SHADER_IR_TGSI || !st->tokens) {
@@ -2217,7 +2396,14 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    insns[k].src[s].index + 1 > ntemp)
 					ntemp = insns[k].src[s].index + 1;
 		}
-		if (!sgx_vs_add_epilogue(insns, &n, insn_cap, ntemp)) {
+		/* With the MTE doing the perspective divide and the viewport
+		 * map, the program emits clip space and needs no epilogue -
+		 * which is also what frees the record dwords the viewport was
+		 * passed in. That is what the vendor's captured hardware
+		 * program does: o0..o3 = MVP * pos, then emitvtx, with no
+		 * reciprocal anywhere in it. */
+		if (!sgx_vs_add_epilogue(insns, &n, insn_cap, ntemp,
+					 sgx_mte_viewport())) {
 			sgx_dbg("stage 0: no room for the viewport epilogue\n");
 			free(insns);
 			return NULL;
@@ -2231,20 +2417,114 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	}
 	{
 		char cerr[256] = "";
-		enum sgx_shader_status st =
-			sgx_shader_from_tgsi_io(sh, stage, insns, n, NULL, 0,
-						&io, cerr, sizeof cerr);
+		enum sgx_shader_status st;
+
+		/* The iterator serves two texture units and the shader-issued
+		 * path does not, so try the iterator first and only fall back
+		 * when the program cannot be expressed that way - a projected
+		 * or computed coordinate is not something it can apply. */
+		/* SGX_NO_ITER_FIRST goes back to letting each program's own
+		 * shape choose the path, which accelerates more of them but
+		 * draws the X server's text as solid boxes. */
+		int iter_first = getenv("SGX_NO_ITER_FIRST") == NULL;
+
+		sgx_shader_prefer_preiterated(iter_first ? 1 : -1);
+		st = sgx_shader_from_tgsi_io(sh, stage, insns, n, NULL, 0,
+					     &io, cerr, sizeof cerr);
+		/* A program the iterator cannot serve goes to the
+		 * shader-issued path. Refusing it outright instead was meant
+		 * to send the caller elsewhere, but there is nowhere to go:
+		 * the bind leaves no fragment program, sgx_draw() refuses
+		 * every draw that follows and the frame renders nothing -
+		 * which is why ioquake3, whose fixed-function shaders sample
+		 * with TXP, drew a black window while reporting no faults.
+		 *
+		 * What that refusal was protecting against is a masked
+		 * composite sampled on this path, which delivers the mask as
+		 * opaque and leaves a solid box where a glyph should be. The
+		 * ntex > 1 check below still refuses exactly those, and glamor
+		 * retries without the repeat sampler, so the desktop keeps
+		 * what it had. SGX_NO_SMP_FALLBACK restores the old refusal. */
+		if (st != SGX_SHADER_OK && stage == UIR_STAGE_FRAGMENT &&
+		    !getenv("SGX_NO_SMP_FALLBACK")) {
+			struct sgx_shader *sh2 = calloc(1, sizeof(*sh2));
+
+			sgx_shader_fini(sh);
+			free(sh);
+			sh = sh2;
+			if (!sh) {
+				free(insns);
+				sgx_shader_prefer_preiterated(-1);
+				return NULL;
+			}
+			sgx_shader_prefer_preiterated(0);
+			st = sgx_shader_from_tgsi_io(sh, stage, insns, n, NULL,
+						     0, &io, cerr, sizeof cerr);
+		}
+		sgx_shader_prefer_preiterated(-1);
 
 		if (st != SGX_SHADER_OK) {
+			char why[320];
+
+			snprintf(why, sizeof why,
+				 "sgx: %u instructions did not compile: %s%s%s",
+				 n, sgx_shader_status_name(st),
+				 cerr[0] ? " - " : "", cerr);
 			sgx_dbg("stage %d: %u TGSI instructions did not "
 				"compile: %s%s%s\n", stage, n,
 				sgx_shader_status_name(st),
 				cerr[0] ? " - " : "", cerr);
+			sgx_shader_refuse(shst, why);
 			sgx_shader_fini(sh);
 			free(sh);
 			free(insns);
 			return NULL;
 		}
+	}
+	/* One texture unit works on the shader-issued path and two do not:
+	 * the second comes back as whatever the first held, which draws a
+	 * glyph mask as opaque and leaves a solid box where the letter should
+	 * be. So a program that got there and samples twice is refused, and
+	 * the caller asks for something else - glamor retries its composite
+	 * without the repeat sampler, and that one the iterator can serve. */
+	if (stage == UIR_STAGE_FRAGMENT && sh->compiled &&
+	    !sh->tex_preiterated && !getenv("SGX_NO_ITER_FIRST")) {
+		unsigned u, ntex = 0;
+
+		/* Indexed by varying, counting the samplers that read it. */
+		for (u = 0; u < sizeof sh->tex_units / sizeof sh->tex_units[0];
+		     u++)
+			ntex += sh->tex_units[u];
+		if (ntex > 1) {
+			sgx_dbg("stage %d: %u units sampled by the program "
+				"itself\n", stage, ntex);
+			sgx_shader_refuse(shst,
+					  "sgx: the program samples more than "
+					  "one texture for itself");
+			sgx_shader_fini(sh);
+			free(sh);
+			free(insns);
+			return NULL;
+		}
+	}
+	/* A fragment program needing more temporaries than the task's count
+	 * can name never runs: the frame is refused at submit and the draw
+	 * disappears silently. Refusing it here fails the link instead, which
+	 * is the answer callers are written for - glamor retries its composite
+	 * shader without the repeat sampler when the link fails. */
+	if (stage == UIR_STAGE_FRAGMENT && !sgx_temp_field(sh->ntemps)) {
+		char why[160];
+
+		snprintf(why, sizeof why,
+			 "sgx: the program needs %u temporaries and a task can "
+			 "name %u", sh->ntemps, SGX_TEMP_FIELD_MAX);
+		sgx_dbg("stage %d: %u temps, past the %u a task can name\n",
+			stage, sh->ntemps, SGX_TEMP_FIELD_MAX);
+		sgx_shader_refuse(shst, why);
+		sgx_shader_fini(sh);
+		free(sh);
+		free(insns);
+		return NULL;
 	}
 	free(insns);
 	sgx_dbg("stage %d: %u TGSI in, %u USSE out, %u temps\n", stage, n,
@@ -2295,7 +2575,7 @@ static void sgx_vs_src(struct tgsi_src *s, enum tgsi_file file, unsigned index,
 #define SWZ_ID	0xe4
 
 static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
-			       unsigned cap, unsigned ntemp)
+			       unsigned cap, unsigned ntemp, int mte)
 {
 	unsigned pos = ntemp, rcp = ntemp + 1, i, k;
 	unsigned char written[TGSI_PARSE_MAX_IO];
@@ -2318,10 +2598,15 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 	/* Everything the shader wrote to the position now lands in a temp, so
 	 * the epilogue has something to read: an output register cannot be
 	 * read back. */
-	for (i = 0; i < *n; i++)
-		if (insns[i].dst.file == TGSI_F_OUTPUT && insns[i].dst.index == 0)
-			insns[i].dst.file = TGSI_F_TEMPORARY,
-			insns[i].dst.index = pos;
+	/* Only when this epilogue transforms: with the MTE doing it, the
+	 * position stays in the output register and its w must survive, since
+	 * the divide happens downstream of emitvtx. */
+	if (!mte)
+		for (i = 0; i < *n; i++)
+			if (insns[i].dst.file == TGSI_F_OUTPUT &&
+			    insns[i].dst.index == 0)
+				insns[i].dst.file = TGSI_F_TEMPORARY,
+				insns[i].dst.index = pos;
 
 	/* The END the shader already carries has to stay last. */
 	if (*n && insns[*n - 1].opcode == 117)
@@ -2332,6 +2617,8 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 	/* SGX_VS_NODIV drops the projective divide, which is a no-op for any
 	 * draw whose w is one: it tells a defect in the divide apart from one
 	 * in the viewport MADs that follow. */
+	if (mte)
+		goto varyings;
 	if (getenv("SGX_VS_NODIV"))
 		goto viewport;
 	o = &insns[(*n)++];
@@ -2404,6 +2691,7 @@ wdone:
 	o->src[0].imm[0] = o->src[0].imm[1] = 1.0f;
 	o->src[0].imm[2] = o->src[0].imm[3] = 1.0f;
 
+varyings:
 	for (i = 1; i < TGSI_PARSE_MAX_IO; i++) {
 		if (!written[i] || written[i] == 0xf)
 			continue;
@@ -2497,8 +2785,14 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	/* nprimattr, not just the coordinate sets: a fragment program that
 	 * reads an interpolated colour has no coordinate set of its own and
 	 * would slip past a test on those alone. */
+	/* A fragment program with varyings was excluded because the record's
+	 * dwords 8..13 carried the viewport for the shader epilogue to read.
+	 * With the MTE applying the viewport those dwords are free, so the
+	 * only thing left to check is that the vertex program has a hardware
+	 * form at all. */
 	int on = c->hwtcl && v && v->hw &&
-		 !(fs && (fs->attribs.nset || fs->nprimattr));
+		 (sgx_mte_viewport() ||
+		  !(fs && (fs->attribs.nset || fs->nprimattr)));
 
 	c->hwtcl_ok = on;
 	sgx_set_hwtcl(&c->ctx, on);
@@ -2647,9 +2941,27 @@ static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
  * The hardware's draw record is a triangle list, so anything else has to be
  * expanded into one here. That is index arithmetic, not vertex processing:
  * no attribute is read, computed or transformed on the CPU. */
-/* One, for now: a draw with a second vertex attribute does not come out
- * right on this path, and glmark2's build scene is the case that shows it. */
-#define SGX_HWTCL_MAX_IN	1
+/* How many of the caller's vertex attributes the part's own transform path
+ * will take. One was the safe answer while a second attribute did not come
+ * out right - and it is also why almost nothing uses this path at all: any
+ * real draw has a position and a normal or a colour, so it falls back to
+ * interpreting the vertex program on the CPU, which is where a profile puts
+ * three quarters of the time. SGX_HWTCL_MAX_IN raises it to measure. */
+#define SGX_HWTCL_MAX_IN	sgx_hwtcl_max_in()
+
+static unsigned sgx_hwtcl_max_in(void)
+{
+	static int n = -1;
+
+	if (n < 0) {
+		const char *e = getenv("SGX_HWTCL_MAX_IN");
+
+		n = e && *e ? atoi(e) : 1;
+		if (n < 1)
+			n = 1;
+	}
+	return (unsigned)n;
+}
 
 static int sgx_hwtcl_prim_ok(unsigned mode)
 {
@@ -2713,17 +3025,34 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	const struct sgx_pipe_vs *v = c->vs;
 	unsigned i;
 
-	if (!c->hwtcl || !c->hwtcl_ok || !v || !v->hw || !c->velems || !c->nvb)
+	if (!c->hwtcl || !c->hwtcl_ok || !v || !v->hw || !c->velems ||
+	    !c->nvb) {
+		/* Once: the gate is settled at bind time, so every draw after
+		 * the first reports the same thing. */
+		if (c->hwtcl)
+			sgx_dbg("hwtcl: refused - hwtcl %d ok %d vs %d hw %d "
+				"velems %d nvb %u (a fragment program with any "
+				"varying cannot use the part's transform: the "
+				"record's slots 8..13 hold the viewport)\n",
+				c->hwtcl, c->hwtcl_ok, v != NULL,
+				(v && v->hw) ? 1 : 0, c->velems != NULL,
+				c->nvb);
 		return 0;
+	}
 	if (info->instance_count > 1 || info->index_size > 4)
 		return 0;
 	if (!sgx_hwtcl_prim_ok(info->mode))
 		return 0;
 	/* Two, not three: the third would take the record dwords the viewport
 	 * rides in. See sgx_vs_add_epilogue(). */
-	if (c->velems->n > SGX_HWTCL_MAX_IN)
+	if (c->velems->n > SGX_HWTCL_MAX_IN) {
+		sgx_dbg("hwtcl: refused, %u attribute(s) and the record takes "
+			"%u\n", c->velems->n, SGX_HWTCL_MAX_IN);
 		return 0;
+	}
 
+	sgx_dbg("hwtcl: %u attribute(s), %u vertex constant(s)\n",
+		c->velems->n, c->vs_const_n);
 	if (c->vs_const_n > (sgx_hwtcl_limm_uniforms() ?
 			     SGX_HWTCL_MAX_UNI_LIMM : SGX_HWTCL_MAX_UNI))
 		return 0;
@@ -2735,18 +3064,28 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	 * What would lift that is a record per uniform set, and a frame with
 	 * more than one draw record does not survive on this path yet - see
 	 * driver/mesa/. */
-	if (!sgx_hwtcl_inrec_uniforms() && sgx_vs_constants_changed(&c->ctx)) {
-		sgx_dbg("hwtcl: the uniforms changed inside a frame; the draw "
-			"module takes it from here\n");
-		/* Send what the frame already holds before changing its
-		 * record width. sgx_set_hwtcl() rebuilds the frame, so
-		 * switching with geometry still in it threw that geometry
-		 * away - which is what left every X client window black. */
+	/* Only when nothing can carry the change. The limm scheme gives each
+	 * record its own copy of the vertex program with that record's
+	 * uniforms compiled into it (ctx_upload_vs), so a uniform change
+	 * opens a record rather than ending hardware transform for the life
+	 * of the context - which is what stopped glxgears, whose three gears
+	 * each set their own modelview. */
+	if (!sgx_hwtcl_inrec_uniforms() && !sgx_hwtcl_limm_uniforms() &&
+	    sgx_vs_constants_changed(&c->ctx)) {
+		unsigned nd = c->ctx.draws;
+
+		/* One set of uniform values per frame when nothing can carry
+		 * a change, so the frame ends and the next one opens with the
+		 * new values - the part keeps running the transform. Turning
+		 * hardware transform off instead gave it up for the life of
+		 * the context, which is what kept glxgears on the CPU: its
+		 * three gears each set their own modelview. */
+		sgx_dbg("hwtcl: the uniforms changed inside a frame; sending "
+			"%u draw(s) and opening another\n", nd);
 		if (sgx_flush(&c->ctx))
 			return 0;
-		c->hwtcl = 0;
-		sgx_set_hwtcl(&c->ctx, 0);
-		return 0;
+		if (nd)
+			sgx_set_clear_enable(&c->ctx, 0);
 	}
 	/* One vertex program per frame means one set of uniform values, and a
 	 * frame cannot mix records the part transformed with records the draw
@@ -3191,7 +3530,14 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * glamor draws for PolyPoint, PolyLine, PolySegment, PolyRectangle and
 	 * the text cursor. A zero threshold has the draw module expand them
 	 * into triangles instead. */
-	draw_wide_point_threshold(c->draw, 0.0f);
+	/* The draw module's own wide-point stage sizes its quad against the
+	 * viewport, and by the time a vertex reaches it this driver's epilogue
+	 * has already put the position in window coordinates - so a one-pixel
+	 * point came out twenty-three pixels wide. The X server draws every
+	 * core-font glyph as one point per lit bit of the glyph bitmap, so
+	 * that turned each letter into a filled block. Points are widened here
+	 * instead, in the space they are already in. */
+	draw_wide_point_threshold(c->draw, 1e30f);
 	draw_wide_line_threshold(c->draw, 0.0f);
 	c->vbuf = sgx_vbuf_create(&c->ctx, c->draw);
 	if (!c->vbuf) {

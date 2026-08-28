@@ -15,7 +15,11 @@
  * captured heap and USSE templates that no relocation touches, which is why
  * they can be written after generation. Same values as
  * tools/baremetal/sgxtri.c, so a frame from either is the same frame. */
-#define SGX_HWTCL_USSE_OFF	0x0280u
+/* Above the captured USSE template (which ends near 0x2060) and above the
+ * region a long fragment program uses, which ends at 0x8000. This sat at
+ * 0x280, inside the template, where a program longer than sixteen
+ * instructions overwrote the captured objects behind it. */
+#define SGX_HWTCL_USSE_OFF	0x8000u
 #define SGX_HWTCL_MAT_OFF	0x0480u
 #define SGX_HWTCL_MAT_N		16u
 #define SGX_HWTCL_MAT_AO	14u	/* just past the 14-dword record */
@@ -116,6 +120,8 @@ unsigned sgx_hwtcl_record_dwords(unsigned n);
 
 /* Point the vertex fetch at a record of that width. */
 int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords);
+/* How many dwords the MTE emits per vertex, into group 10. */
+int sgx_hwtcl_set_out_dwords(uint32_t *heap, unsigned dwords);
 
 /* How many uniform dwords a program can carry in its code. */
 #define SGX_HWTCL_MAX_UNI_LIMM	UIR_MAX_LIMM
@@ -127,8 +133,8 @@ int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords);
  *
  * Thirty-one is what the USSE object's layout allows, not a chosen number:
  * the copies start at SGX_HWTCL_USSE_OFF and are SGX_HWTCL_PROG_STRIDE apart,
- * and the per-record fragment programs start at 0x8000, so the last copy that
- * fits below them is the thirty-first. Going past it is a refused draw, and a
+ * and the per-record fragment programs start at 0x10000, so the last copy
+ * that fits below them is the thirty-first. Going past it is a refused draw, and a
  * refused draw drops the whole frame. */
 #define SGX_HWTCL_MAX_UNI_SETS	31u
 
@@ -194,7 +200,15 @@ int sgx_hwtcl_ta_record(void);
  * 0xec, 0xed and 0xf1 - so it launches exactly what the draw record's program
  * would have. Writes the two-dword input-state record into rec[0..1]. */
 int sgx_hwtcl_input_const_state(uint32_t *heap, uint64_t heap_va,
+				uint32_t *use, uint64_t use_va,
 				uint32_t *rec, const float *v, unsigned n);
+
+/* A one-instruction `nop.end` for the input-state program's DOUTU to launch.
+ * That program feeds the secondary bank; the vertex shader is launched by the
+ * per-vertex program, so launching it here too runs the whole transform once
+ * with no vertex fetched. Above the captured template, below the region a long
+ * fragment program uses. */
+#define SGX_HWTCL_NOP_OFF	0x3000u
 
 /* How many uniform dwords the DOUTD carries, and where they come from. */
 int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va,

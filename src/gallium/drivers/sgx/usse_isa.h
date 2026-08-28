@@ -93,6 +93,14 @@ struct usse_insn {
 
 	uint8_t movc_test;
 	uint8_t test_type;	/* TEST: condition, w1[11:7]             */
+	/* The condition is named test<sign><combine><zero> by Imagination's
+	 * own disassembler: sign is t/n/p (always, negative, positive),
+	 * combine is o/a (or, and), zero is t/z/nz. So "and" of an always-true
+	 * sign test with a zero test is a plain comparison against zero. */
+#define USSE_TEST_TAZ	0x03	/* result == 0  (testtaz)  */
+#define USSE_TEST_TANZ	0x05	/* result != 0  (testtanz) */
+#define USSE_TEST_NAT	0x09	/* result <  0  (testnat)  */
+#define USSE_TEST_ALU_FADD	0x00
 	uint8_t test_chan;	/* TEST: channel select, w1[6:4]         */
 	uint8_t test_alu;	/* TEST: ALU sub-operation, w0[19:14]    */
 	uint8_t test_pdst;	/* TEST: predicate written, p0..p3       */

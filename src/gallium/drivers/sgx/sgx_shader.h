@@ -40,6 +40,10 @@ struct sgx_shader {
 	uint64_t *code;			/* code_cap entries, grown on demand */
 	unsigned code_cap;
 	unsigned ninsns;
+	/* How many outputs a vertex program writes. The MTE emits four dwords
+	 * per output, and group 10 has to name that count or the fragment
+	 * task waits for dwords the vertex stage never sends. */
+	unsigned nvtxout;
 
 	/* What the driver must provide before the program runs. */
 	unsigned ntemps;		/* r registers it uses            */
@@ -105,6 +109,8 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
 /* The same, told what the shader's declarations said. A vertex program needs
  * it: the record the fragment stage iterates has fixed slots, and which
  * output goes in which is a question about semantics, not about numbering. */
+void sgx_shader_prefer_preiterated(int on);
+
 enum sgx_shader_status
 sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			const struct tgsi_insn *insns, unsigned n,

@@ -282,10 +282,19 @@ static void heap_dest_fields(uint32_t *h, int w, int hgt, unsigned sp,
 		     ((unsigned)(XPSB_PRESENT_X + w) - 1u);
 	h[0x10033] = XPSB_SURF_FMT(fmt) |
 		     ((unsigned)(w - 1) << 12) | (unsigned)(hgt - 1);
-	memcpy(&h[0x114c], &hw2, 4);
-	memcpy(&h[0x114d], &hw2, 4);
-	memcpy(&h[0x114e], &hh2, 4);
-	memcpy(&h[0x114f], &nh2, 4);
+	/* XPSB_VP_SCALE multiplies the group 8 viewport floats, to tell an MTE
+	 * that applies them from one that ignores them: if the picture does
+	 * not follow this, the group is not in circuit. */
+	{
+		const char *vs = getenv("XPSB_VP_SCALE");
+		float k = vs && *vs ? (float)atof(vs) : 1.0f;
+		float a = hw2 * k, b = hh2 * k, c = nh2 * k;
+
+		memcpy(&h[0x114c], &a, 4);
+		memcpy(&h[0x114d], &a, 4);
+		memcpy(&h[0x114e], &b, 4);
+		memcpy(&h[0x114f], &c, 4);
+	}
 }
 
 void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test)
@@ -697,6 +706,7 @@ unsigned xpsb_format_bpp(uint32_t format)
 {
 	switch (format) {
 	case XPSB_FMT_A8:      return 1;
+	case XPSB_FMT_AL88:
 	case XPSB_FMT_1555:
 	case XPSB_FMT_565:
 	case XPSB_FMT_YUY2:

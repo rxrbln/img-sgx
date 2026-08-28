@@ -433,6 +433,65 @@ static unsigned sgx_vbuf_widen_lines(struct sgx_vbuf *v, const float *in,
 	return m;
 }
 
+/* Widen points into triangles, the way lines are widened just above and for
+ * the same reason: the part has no point rasteriser, and the position has
+ * already been through the viewport, so the square is built here in window
+ * coordinates. One vertex in, six out. */
+static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
+				      unsigned nverts, float **out)
+{
+	unsigned floats = v->vertex_size / 4;
+	unsigned pt, m = 0;
+	float hw = v->ctx->point_size * 0.5f;
+	/* SGX_PT_MIN raises the square's half-width, to tell a square that is
+	 * too small for the tiler from one the tiler simply will not take. */
+	const char *mn = getenv("SGX_PT_MIN");
+
+	if (!nverts)
+		return 0;
+	if (mn && *mn && (float)atof(mn) > hw)
+		hw = (float)atof(mn);
+	if (nverts * 6u > v->line_cap || v->vertex_size > v->line_stride) {
+		float *p = realloc(v->line,
+				   (size_t)nverts * 6u * v->vertex_size);
+
+		if (!p)
+			return 0;
+		v->line = p;
+		v->line_cap = nverts * 6u;
+		v->line_stride = v->vertex_size;
+	}
+	if (hw < 0.5f)
+		hw = 0.5f;
+	for (pt = 0; pt < nverts; pt++) {
+		const float *a = in + (size_t)pt * floats;
+		/* two triangles over the square's corners */
+		static const unsigned char cx[6] = { 0, 1, 1, 0, 1, 0 };
+		static const unsigned char cy[6] = { 0, 0, 1, 0, 1, 1 };
+		/* Snapped to the edges of the pixel the point falls in, so the
+		 * square covers exactly that pixel and its corners are whole
+		 * numbers. Built around the centre instead, every corner
+		 * landed on a half coordinate - and the tiler stalled on it,
+		 * which is what made a point never draw and left the X
+		 * server's core-font text as filled blocks. */
+		float x0 = floorf(a[0] - hw + 0.5f);
+		float y0 = floorf(a[1] - hw + 0.5f);
+		float w = hw * 2.0f < 1.0f ? 1.0f : floorf(hw * 2.0f + 0.5f);
+		unsigned k;
+
+		for (k = 0; k < 6; k++) {
+			float *o = v->line + (size_t)m * floats;
+
+			memcpy(o, a, v->vertex_size);
+			o[0] = x0 + w * (float)cx[k];
+			o[1] = y0 + w * (float)cy[k];
+			m++;
+		}
+	}
+	*out = v->line;
+	return m;
+}
+
 /* Emit, clipping to the scissor rectangle first when one is in force. The
  * clip can turn one triangle into five, so the scratch is sized for that. */
 static int sgx_vbuf_is_line(const struct sgx_vbuf *v)
@@ -449,6 +508,13 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 		float *wide = NULL;
 
 		count = sgx_vbuf_widen_lines(v, data, count, &wide);
+		if (!count)
+			return;
+		data = wide;
+	} else if (v->prim == MESA_PRIM_POINTS && count) {
+		float *wide = NULL;
+
+		count = sgx_vbuf_widen_points(v, data, count, &wide);
 		if (!count)
 			return;
 		data = wide;
@@ -578,10 +644,32 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		ve[n].src_offset = 32; ve[n].vb_index = 0; ve[n].ncomp = 2;
 		ve[n].stride = v->vertex_size; ve[n].slot = 8; n++;
 	}
-	if (sgx_set_vertex_buffers(v->ctx, &vb, 1) ||
-	    sgx_set_vertex_elements(v->ctx, ve, n)) {
-		sgx_dbg("draw: the vertex layout was refused\n");
-		return;
+	/* The record has to be as wide as the elements just laid out. It is
+	 * sized when a program is bound, but the layout is built here from the
+	 * same attributes, and anything rebound in between left it at the
+	 * eleven floats of a program with no varyings - so a second coordinate
+	 * set ran off the end and the whole draw was refused. That is every
+	 * masked composite the X server makes. */
+	sgx_update_vtx_floats(v->ctx);
+	{
+		int rb = sgx_set_vertex_buffers(v->ctx, &vb, 1);
+		int re = rb ? 0 : sgx_set_vertex_elements(v->ctx, ve, n);
+
+		if (rb || re) {
+			unsigned q;
+
+			sgx_dbg("draw: the vertex layout was refused: "
+				"buffers %d, elements %d, %u element(s), "
+				"record %u float(s)\n", rb, re, n,
+				v->ctx->vtx_floats);
+			for (q = 0; q < n; q++)
+				sgx_dbg("draw:   element %u: slot %u ncomp %u "
+					"offset %u\n", q,
+					(unsigned)ve[q].slot,
+					(unsigned)ve[q].ncomp,
+					(unsigned)ve[q].src_offset);
+			return;
+		}
 	}
 	{
 		int ret = sgx_draw(v->ctx, count);
@@ -656,6 +744,11 @@ static unsigned sgx_vbuf_tris(struct sgx_vbuf *v, unsigned nr, unsigned *out)
 			out[n++] = i;     out[n++] = i + 1; out[n++] = i + 3;
 			out[n++] = i;     out[n++] = i + 3; out[n++] = i + 2;
 		}
+		break;
+	/* One index per point; sgx_vbuf_emit() widens it to two triangles. */
+	case MESA_PRIM_POINTS:
+		for (i = 0; i < nr; i++)
+			out[n++] = i;
 		break;
 	/* Two indices per segment; sgx_vbuf_emit() widens them to triangles. */
 	case MESA_PRIM_LINES:

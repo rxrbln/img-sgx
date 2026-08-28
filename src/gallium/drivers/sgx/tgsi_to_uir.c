@@ -193,13 +193,13 @@ static int map_dst(struct uir_shader *s, const struct tgsi_dst *in,
 	return 0;
 }
 
-/* IF branches *past* its body when the condition is false, so the branch it
- * emits is the negation of the test. UIR_BRC branches when src0 is non-zero
- * and TGSI's IF is true when src0.x is non-zero, so the comparison feeding it
- * has to be inverted by the caller or expressed as SEQ against zero. Emitting
- * BRC directly on the condition would branch into the body rather than over
- * it, which renders and is wrong, so IF is expressed as "branch to else when
- * the condition is zero". */
+/* IF branches *past* its body when the condition is false, while UIR_BRC
+ * branches when src0 is non-zero. Negating the source does not bridge that:
+ * the negative of a non-zero value is still non-zero, so a negated BRC still
+ * branches into the body. The inversion is done with the control flow itself
+ * instead - branch into the body when the condition holds, and fall through
+ * to an unconditional jump over it when it does not - which needs neither a
+ * comparison nor a temporary to hold one. */
 static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 				     struct tgsi_xlat_ctx *ctx,
 				     const struct tgsi_insn *in)
@@ -210,7 +210,9 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 		return TGSI_XLAT_CF_NEEDS_CONTEXT;
 
 	switch (in->opcode) {
-	case T_IF:
+	case T_IF: {
+		uint32_t body;
+
 		if (in->nsrc != 1)
 			return TGSI_XLAT_BAD_OPERANDS;
 		if (ctx->depth >= TGSI_MAX_CF_DEPTH)
@@ -219,9 +221,8 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 		ctx->cf[ctx->depth].a = uir_alloc_label(s);
 		ctx->cf[ctx->depth].b = uir_alloc_label(s);
 		ctx->cf[ctx->depth].has_else = 0;
+		body = uir_alloc_label(s);
 
-		/* SEQ against the implicit zero gives "condition is false",
-		 * and BRC on that jumps over the body. */
 		b = uir_emit(s, UIR_BRC);
 		if (!b)
 			return TGSI_XLAT_BAD_OPERANDS;
@@ -229,11 +230,21 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 		b->writemask = 0xf;
 		if (map_src(s, &in->src[0], &b->src[0]))
 			return TGSI_XLAT_UNSUPPORTED_FILE;
-		b->src[0].negate = !b->src[0].negate;
 		b->nsrc = 1;
+		b->branch_target = body;
+
+		b = uir_emit(s, UIR_BR);
+		if (!b)
+			return TGSI_XLAT_BAD_OPERANDS;
 		b->branch_target = ctx->cf[ctx->depth].a;
+
+		b = uir_emit(s, UIR_LABEL);
+		if (!b)
+			return TGSI_XLAT_BAD_OPERANDS;
+		b->label_id = body;
 		ctx->depth++;
 		return TGSI_XLAT_OK;
+	}
 
 	case T_ELSE: {
 		struct uir_insn *lbl;

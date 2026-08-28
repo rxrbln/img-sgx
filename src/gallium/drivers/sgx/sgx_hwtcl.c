@@ -102,6 +102,21 @@ int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords)
 	return 0;
 }
 
+/* Group 10 [28:24]: how many dwords the MTE emits per vertex. On the software
+ * path this equals the record width, because the vertex program passes the
+ * record through - which is why xpsb_heap_set_record_width() writes both from
+ * one number. Under hardware transform they are different numbers: the record
+ * is what the fetch reads, this is what the vertex program writes. */
+int sgx_hwtcl_set_out_dwords(uint32_t *heap, unsigned dwords)
+{
+	if (!heap || !dwords || dwords > 31u)
+		return -EINVAL;
+	heap[XPSB_HEAP_STATE_G10] =
+		(heap[XPSB_HEAP_STATE_G10] & ~XPSB_STATE_G10_DW) |
+		((dwords << XPSB_STATE_G10_SHIFT) & XPSB_STATE_G10_DW);
+	return 0;
+}
+
 /* On by default. sgx_pipe_settle_hwtcl() decides per program pair whether the
  * part can actually run the transform, so this only says the driver may try.
  * SGX_HWTCL=0 turns it off outright. */
@@ -295,6 +310,11 @@ int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va, const float *v,
 
 	if (!heap || !v || !ndwords)
 		return -EINVAL;
+	/* The primary bank's room bounds this: the record occupies pa0..13 and
+	 * the transfer lands at pa14. Lifting it needs the uniforms in the
+	 * secondary bank, which the vendor loads from a separate input-state
+	 * PDS program - not from this per-vertex one, whose second descriptor
+	 * slot is spoken for (work/vertex-pds/README.md section 7). */
 	if (ndwords > SGX_HWTCL_MAX_UNI)
 		return -EINVAL;
 	/* SGX_VTX_UNI_PAD widens the transfer without changing the shader,
@@ -320,12 +340,42 @@ int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va, const float *v,
 	return 0;
 }
 
+/* The vertex PDS program's DOUTU words, which its code names as ds0[4],
+ * ds0[5] and ds1[1] against a data segment starting at heap +0x3a0. */
+#define VPDS_DOUTU0_DW	0xecu
+#define VPDS_DOUTU1_DW	0xedu
+#define VPDS_DOUTU2_DW	0xf1u
+
 int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 {
 	if (!heap)
 		return -EINVAL;
 	if (n > 31)
 		return -ENOSPC;
+	/* SGX_VTX_DOUTU_VENDOR writes the vendor's hardware-path literals
+	 * instead of a count derived from the program: word 1 = 0xe0000000
+	 * (a grant of 28, the same value whether its program uses none or
+	 * five) and word 2 = 12, which our software-path heap template leaves
+	 * at zero because it was captured from the software path. A grant
+	 * sized to exactly what the program uses leaves the vertex task no
+	 * headroom for the emitvtx staging. */
+	if (getenv("SGX_VTX_DOUTU_VENDOR")) {
+		heap[SGX_HWTCL_VTX_TEMPS_DW] =
+			(heap[SGX_HWTCL_VTX_TEMPS_DW] & ~0xf8000000u) |
+			0xe0000000u;
+		{
+			/* SGX_VTX_DOUTU2 overrides word 2. pds_isa.c:922 reads
+			 * its [3:0] as the temporary count, which would make
+			 * the vendor's 12 a grant - and a program needing
+			 * thirteen would fail on exactly that. */
+			const char *e = getenv("SGX_VTX_DOUTU2");
+
+			heap[VPDS_DOUTU2_DW] = e && *e ?
+					       (uint32_t)strtoul(e, NULL, 0) :
+					       0x0000000cu;
+		}
+		return 0;
+	}
 	heap[SGX_HWTCL_VTX_TEMPS_DW] =
 		(heap[SGX_HWTCL_VTX_TEMPS_DW] & ~0xf8000000u) | (n << 27);
 	return 0;
@@ -333,14 +383,12 @@ int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 
 /* The vertex PDS program's DOUTU words, which its code names as ds0[4],
  * ds0[5] and ds1[1] against a data segment starting at heap +0x3a0. */
-#define VPDS_DOUTU0_DW	0xecu
-#define VPDS_DOUTU1_DW	0xedu
-#define VPDS_DOUTU2_DW	0xf1u
 
 #define PDS_DOUTD_0	0x07030223u	/* movs doutd, ds0[0], ds0[1], .. */
 #define PDS_DOUTU_2	0x07042345u	/* movs doutu, ds0[2], ds0[3], ds1[2] */
 
 int sgx_hwtcl_input_const_state(uint32_t *heap, uint64_t heap_va,
+				uint32_t *use, uint64_t use_va,
 				uint32_t *rec, const float *v, unsigned n)
 {
 	uint32_t *prog = heap + SGX_HWTCL_SEC_PDS_OFF / 4;
@@ -364,6 +412,14 @@ int sgx_hwtcl_input_const_state(uint32_t *heap, uint64_t heap_va,
 	 * with the uniforms left where they work. If the frame still renders,
 	 * the record, the stream prefix and the relocation shift are all
 	 * sound and only the program is at fault. */
+	/* SGX_TA_NOREC keeps the two-dword reservation and the relocation
+	 * shift but writes no record into it, which separates a stream the
+	 * parser cannot walk from a record it cannot read. */
+	if (getenv("SGX_TA_NOREC")) {
+		rec[0] = 0;
+		rec[1] = 0;
+		return 0;
+	}
 	if (getenv("SGX_TA_HALT")) {
 		memset(prog, 0, (SGX_HWTCL_SEC_PDS_DATA + 4) * 4);
 		prog[SGX_HWTCL_SEC_PDS_DATA] = XPSB_PDS_HALT;
@@ -379,26 +435,37 @@ int sgx_hwtcl_input_const_state(uint32_t *heap, uint64_t heap_va,
 	memset(prog, 0, (SGX_HWTCL_SEC_PDS_DATA + 4) * 4);
 	prog[0] = (uint32_t)(heap_va + SGX_HWTCL_MAT_OFF);
 	prog[1] = ctl;
-	prog[2] = heap[VPDS_DOUTU0_DW];
-	/* The capture's word here is 0x04000000 - bit 26 set, above the
-	 * temporary count at [31:27] - on the path whose shader reads the
-	 * secondary bank, and zero on the path whose shader does not. */
-	prog[3] = heap[VPDS_DOUTU1_DW] | 0x04000000u;
-	prog[10] = heap[VPDS_DOUTU2_DW];
+	/* A nop for this DOUTU to launch. The vertex shader is launched by the
+	 * per-vertex program; launching it here as well ran the whole
+	 * transform once with nothing fetched into the primary bank, and the
+	 * emitvtx at its end put a garbage vertex into the MTE outside any
+	 * primitive block. The vendor's program launches a one-instruction
+	 * nop.end here for the same reason. */
+	if (use) {
+		use[SGX_HWTCL_NOP_OFF / 4] = 0x00000000u;
+		use[SGX_HWTCL_NOP_OFF / 4 + 1] = 0xf8040140u;
+	}
+	prog[2] = (heap[VPDS_DOUTU0_DW] & ~0x0007ff00u) |
+		  (uint32_t)(((((use_va + SGX_HWTCL_NOP_OFF) >> 4) << 8)) &
+			     0x0007ff00u);
+	/* Bit 26 is set on the vendor's path whose shader reads the secondary
+	 * bank; the rest of the word is its own, not the vertex program's. */
+	prog[3] = 0x04000000u;
+	prog[10] = 0u;
 	prog[SGX_HWTCL_SEC_PDS_DATA + 0] = PDS_DOUTD_0;
 	prog[SGX_HWTCL_SEC_PDS_DATA + 1] = PDS_DOUTU_2;
 	prog[SGX_HWTCL_SEC_PDS_DATA + 2] = XPSB_PDS_HALT;
 
-	/* Only one program may launch the shader. This one does, through its
-	 * DOUTU, so the draw record's program must stop after fetching the
-	 * record rather than launching it a second time. */
-	if (getenv("SGX_VTX_ONE_LAUNCH"))
-		heap[0xf4u + 2u] = XPSB_PDS_HALT;
-
 	rec[0] = 0x40000000u |
 		 (uint32_t)(((heap_va + SGX_HWTCL_SEC_PDS_OFF) >> 4) &
 			    0x0fffffffu);
+	/* The low byte is the size of the block the program loads, in 16-byte
+	 * units - the secondary attributes the vertex shader will read, not
+	 * the program's own code. Hardcoding it to one declared four
+	 * registers while the DOUTD writes n dwords and the shader reads
+	 * sa0..sa[n-1], so the shader named registers the task had no room
+	 * for and the tiler never finished. */
 	rec[1] = ((SGX_HWTCL_SEC_PDS_DATA << 24) & 0xfc000000u) |
-		 SGX_HWTCL_INPUT_STATE | (((3u * 4u + 15u) >> 4) & 0xffu);
+		 SGX_HWTCL_INPUT_STATE | (((n * 4u + 15u) >> 4) & 0xffu);
 	return 0;
 }

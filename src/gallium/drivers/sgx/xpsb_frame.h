@@ -238,6 +238,8 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 /* Hardware surface formats, from disasm/emit-pixel-shader.md section 3.1. The
  * same five-bit code selects the render target and the sampled texture. */
 #define XPSB_FMT_A8       0x00
+/* Two interleaved 8-bit channels - gl-re/textures.md's al88. */
+#define XPSB_FMT_AL88     0x07
 #define XPSB_FMT_1555     0x04
 #define XPSB_FMT_565      0x05
 #define XPSB_FMT_8888     0x0c
