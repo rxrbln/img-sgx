@@ -263,16 +263,25 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 
 		if (at->set[s].projected && w >= 4 &&
 		    off + 4u <= v->vertex_size / 4u) {
-			/* The iterator divides by the set's third float, and
-			 * the divisor a projected sample wants is the
-			 * coordinate's fourth. Move it into place; the fourth
-			 * is then padding the iterator does not read. */
+			/* A projected sample divided here rather than by the
+			 * iterator: the coordinate reaches the texture unit
+			 * already divided, so the set is an ordinary four
+			 * float one and the sample is a plain one. The
+			 * iterator interpolates perspective-correctly, so
+			 * this is exact wherever the divisor is constant
+			 * across the primitive - which is every coordinate
+			 * GL defaults q to one for. */
 			for (i = min; i <= max; i++) {
 				float *o = (float *)((char *)v->verts +
 						     (size_t)i *
 						     v->vertex_size) + off;
+				float q = o[3];
 
-				o[2] = o[3];
+				if (q != 0.0f && q != 1.0f) {
+					o[0] /= q;
+					o[1] /= q;
+				}
+				o[2] = 1.0f;
 			}
 		} else if (at->set[s].sampled && w >= 3 &&
 			   off + 3u <= v->vertex_size / 4u) {

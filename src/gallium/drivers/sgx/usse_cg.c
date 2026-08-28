@@ -1444,10 +1444,13 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			 * while the record packs four, so the two disagree
 			 * about the vertex and the hardware faults. Sampled
 			 * for itself until the record packs (s, t, q). */
-			if (n->op != UIR_TEX) {
-				fail(c, "instruction %zu: only a plain sample "
-					"is delivered; a projected one would "
-					"need the coordinate", idx);
+			/* A projected one is delivered too. The record
+			 * carries the coordinate already divided, so what
+			 * the unit iterates is the projected coordinate and
+			 * the texel it fetches is the projected sample. */
+			if (n->op != UIR_TEX && n->op != UIR_TEXPROJ) {
+				fail(c, "instruction %zu: only a sample is "
+					"delivered, plain or projected", idx);
 				return;
 			}
 			if (n->src[0].cls != UIR_REG_IN &&

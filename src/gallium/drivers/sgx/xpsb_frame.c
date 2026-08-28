@@ -646,8 +646,13 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 		 * three-float sampled set is projected, so its third component
 		 * is the divisor and nothing else fits there. A varying the
 		 * program reads as well as samples needs a fourth. */
+		/* Four floats, not three-floats-projected: the record carries
+		 * a coordinate the driver has already divided, so the
+		 * iterator has nothing to divide and the set is an ordinary
+		 * one. Encoding it as three left the record packing four and
+		 * the two disagreeing about the vertex. */
 		if (a->set[i].projected)
-			v = 5;		/* three floats, projected */
+			v = 7;
 		else if (a->set[i].sampled && a->set[i].width < 4)
 			v = 5;
 		else if (a->set[i].width >= 4)
