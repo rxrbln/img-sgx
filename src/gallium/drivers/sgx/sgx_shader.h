@@ -72,6 +72,9 @@ struct sgx_shader {
 	 * the program reads, then a divisor of one. coord_c names the three
 	 * original components in that order, coord_split_set the set. -1 when
 	 * the varying is a coordinate and nothing else. */
+	/* The sets were built with the sampled one first, so the texture issue
+	 * leads the primary program the way every captured frame has it. */
+	int sets_swapped;
 	int coord_split_in;
 	int coord_split_set;
 	unsigned char coord_c[3];

@@ -166,7 +166,9 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 			static const unsigned emit[5] = {
 				EMIT_3F, EMIT_3F, EMIT_2F, EMIT_3F, EMIT_4F
 			};
-			int src = (int)s < nfound ? found[s] : -1;
+			unsigned fs = sgx_fs_sets_swapped(v->ctx) &&
+				      at->nset == 2 ? (s ^ 1u) : s;
+			int src = (int)fs < nfound ? found[fs] : -1;
 
 			/* gl_FragCoord is fed from the position the epilogue
 			 * already put in the record: interpolated across the

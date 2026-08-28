@@ -646,6 +646,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			if (ns && sh->attribs.nset)
 				sh->attribs.set[0].sampled = (uint8_t)ns;
 		}
+		/* Every captured frame issues its texture first. A frame whose
+		 * iterated varying comes ahead of its coordinate puts the
+		 * DOUTT on the second issue, and that is the one arrangement
+		 * left untested for why such a frame samples nothing. */
+		if (getenv("SGX_SET_TEX_FIRST") && sh->attribs.nset == 2 &&
+		    sh->attribs.set[1].sampled && !sh->attribs.set[0].sampled) {
+			struct xpsb_attribs sw = sh->attribs;
+
+			sh->attribs.set[0] = sw.set[1];
+			sh->attribs.set[1] = sw.set[0];
+			sh->sets_swapped = 1;
+		}
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
 		ntex = nvary = 0;
 		for (i = 0; i < io->nin && i < 16; i++) {
@@ -658,7 +670,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			/* A sampled input's own register holds the coordinate
 			 * the set iterates; what the program reads for the
 			 * sample is the texel, which sits behind it. */
-			opts.frag_in_base[i] = (unsigned char)set_base[nvary];
+			opts.frag_in_base[i] = (unsigned char)
+				set_base[sh->sets_swapped ? (nvary ^ 1u) : nvary];
 			if (sampled && ntex < XPSB_NSET_MAX)
 				ntex++;
 			if (nvary < XPSB_NSET_MAX)

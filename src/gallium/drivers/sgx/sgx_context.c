@@ -729,6 +729,11 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx)
 
 /* The split the bound fragment program was compiled with, so the record can
  * carry both sets. Returns the input that was split, or -1. */
+int sgx_fs_sets_swapped(const struct sgx_context *ctx)
+{
+	return (ctx && ctx->fs) ? ctx->fs->sets_swapped : 0;
+}
+
 int sgx_fs_coord_split(const struct sgx_context *ctx, int *set,
 		       unsigned char *c)
 {
