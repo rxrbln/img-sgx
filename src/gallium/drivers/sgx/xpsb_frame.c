@@ -418,6 +418,28 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			n++;
 		}
 	}
+	/* An issue that iterates and one that samples, merged into the one
+	 * issue the part is ever given. Every captured frame's issues carry a
+	 * texture - the two-unit word pair is 0fc0a200, 0c00fa01, the first of
+	 * which samples unit 0 and iterates the colour on the same issue.
+	 * Split across two, with the first carrying no texture at all, the
+	 * sample returns nothing: the frame runs faultless and the texel is
+	 * zero. One issue can name both, and the register layout is the same
+	 * either way - the iterated floats then the texel.
+	 *
+	 * It does not help: merged, the texel is still zero. Kept behind
+	 * SGX_ISSUE_MERGE as a recorded negative, since the shape it produces
+	 * is the one the captured frames use and that is worth not retrying
+	 * from scratch. */
+	if (n == 2 && out[0].texissue == XPSB_DOUTI_NONE &&
+	    out[0].useissue != XPSB_DOUTI_NONE &&
+	    out[1].texissue != XPSB_DOUTI_NONE &&
+	    out[1].useissue == XPSB_DOUTI_NONE &&
+	    getenv("SGX_ISSUE_MERGE")) {
+		out[0].texissue = out[1].texissue;
+		out[0].texdim = out[1].texdim;
+		n = 1;
+	}
 	/* The colour goes on the first issue when that issue iterates nothing
 	 * of its own, and on one of its own otherwise. Without any set at all
 	 * it is the whole list - the vendor's untextured word.
