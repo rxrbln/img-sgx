@@ -642,7 +642,9 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 		 * three-float sampled set is projected, so its third component
 		 * is the divisor and nothing else fits there. A varying the
 		 * program reads as well as samples needs a fourth. */
-		if (a->set[i].sampled && a->set[i].width < 4)
+		if (a->set[i].projected)
+			v = 5;		/* three floats, projected */
+		else if (a->set[i].sampled && a->set[i].width < 4)
 			v = 5;
 		else if (a->set[i].width >= 4)
 			v = 7;

@@ -220,6 +220,24 @@ static int frag_coord_comps(const struct tgsi_insn *insns, unsigned n,
 	return 0;
 }
 
+/* Whether a sample of this input is projected. The divide cannot be done in
+ * the shader: SMP reads its coordinate from the iterator and never from the
+ * register file, so a coordinate computed into a temporary leaves the sampler
+ * at texel (0,0) and every pixel comes back the same colour. The iterator
+ * divides by the set's third float on the way in, which the set must declare. */
+static int frag_input_projected(const struct tgsi_insn *insns, unsigned n,
+				unsigned in)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if (insns[i].opcode == 54 && insns[i].nsrc &&
+		    insns[i].src[0].file == TGSI_F_INPUT &&
+		    insns[i].src[0].index == in)
+			return 1;
+	return 0;
+}
+
 /* Which components of an input the program reads for something other than a
  * sample's coordinate. */
 static unsigned frag_input_used(const struct tgsi_insn *insns, unsigned n,
@@ -651,6 +669,14 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 						sh->tex_units[i];
 				sh->attribs.set[set].iterated |=
 					(uint8_t)!issue;
+				/* The record carries the coordinate and then
+				 * the divisor the iterator applies, so it is
+				 * four floats wide however the set is read. */
+				if (frag_input_projected(insns, n, i) &&
+				    !getenv("SGX_NO_ITER_PROJ")) {
+					sh->attribs.set[set].projected = 1;
+					sh->attribs.set[set].width = 4;
+				}
 			}
 			}
 			/* gl_FragCoord: an input with the position semantic,

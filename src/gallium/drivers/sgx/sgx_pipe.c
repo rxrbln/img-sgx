@@ -2472,7 +2472,13 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 		unsigned char c0 = 0, c1 = 0;
 		int in;
 
-		if (insns[i].opcode != 52 || !insns[i].nsrc ||
+		/* A projected sample too. Its coordinate reaches the sample
+		 * the same way, and naming the varying is what lets the
+		 * iterator deliver it - which is the only way this part
+		 * samples at all, and the only way a projected one can be
+		 * done, because the divide happens on the way in. */
+		if ((insns[i].opcode != 52 && insns[i].opcode != 54) ||
+		    !insns[i].nsrc ||
 		    insns[i].src[0].file != TGSI_F_TEMPORARY)
 			continue;
 		in = sgx_fs_coord_src(insns, i, &c0, &c1);

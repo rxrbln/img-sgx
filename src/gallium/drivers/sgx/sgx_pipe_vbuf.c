@@ -249,12 +249,26 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 	for (s = 0; s < at->nset; s++) {
 		unsigned w = at->set[s].width & 7u;
 
-		if (at->set[s].sampled && w >= 3 &&
-		    off + 3u <= v->vertex_size / 4u)
+		if (at->set[s].projected && w >= 4 &&
+		    off + 4u <= v->vertex_size / 4u) {
+			/* The iterator divides by the set's third float, and
+			 * the divisor a projected sample wants is the
+			 * coordinate's fourth. Move it into place; the fourth
+			 * is then padding the iterator does not read. */
+			for (i = min; i <= max; i++) {
+				float *o = (float *)((char *)v->verts +
+						     (size_t)i *
+						     v->vertex_size) + off;
+
+				o[2] = o[3];
+			}
+		} else if (at->set[s].sampled && w >= 3 &&
+			   off + 3u <= v->vertex_size / 4u) {
 			for (i = min; i <= max; i++)
 				*((float *)((char *)v->verts +
 					    (size_t)i * v->vertex_size) +
 				  off + 2u) = 1.0f;
+		}
 		off += w;
 	}
 }
