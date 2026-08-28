@@ -63,6 +63,14 @@ struct sgx_shader {
 	 * clear when the program samples for itself, which needs the unit's
 	 * state in the secondary attribute bank instead. */
 	unsigned tex_preiterated;
+	/* Mesa packs a scalar varying in front of a texture coordinate, so the
+	 * coordinate reads IN[k].yz. The texture unit samples a coordinate set
+	 * from its start, so such a coordinate cannot be iterated - the fast
+	 * path. The varying is rotated to put it first: coord_rot[j] is the
+	 * component the record's j-th float now comes from, and the program's
+	 * reads of that input were rewritten to match. -1 when nothing moved. */
+	int coord_rot_in;
+	unsigned char coord_rot[4];
 
 	/* The literal pool, in the dword order the driver uploads. */
 	uint32_t pool[UIR_MAX_POOL * 4];

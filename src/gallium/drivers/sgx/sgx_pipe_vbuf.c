@@ -218,9 +218,53 @@ static void *sgx_vbuf_map_vertices(struct vbuf_render *r)
 	return ((struct sgx_vbuf *)r)->verts;
 }
 
+/* The record, written the way the fragment program was compiled to read it.
+ *
+ * The draw module emits a whole vertex output into a slot starting at its x,
+ * so a texture coordinate Mesa packed behind another varying arrives behind it
+ * here too - and the texture unit samples a coordinate set from its front.
+ * sgx_fs_lead_coord() rotated the program's reads to put the coordinate first;
+ * this rotates the floats to match. Both come from the same rotation on the
+ * shader, so they cannot disagree. */
+static void sgx_vbuf_rotate_coord(struct sgx_vbuf *v, uint16_t min,
+				  uint16_t max)
+{
+	unsigned char rot[4];
+	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
+	unsigned off = 8, s, i, set = 0;
+	int in = sgx_fs_coord_rot(v->ctx, rot);
+
+	if (in < 0 || !at || !v->verts || !v->vertex_size)
+		return;
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: rotate coord: verts %u..%u stride %u\n",
+			min, max, v->vertex_size);
+	/* The set is the input's, and the record carries position and colour
+	 * ahead of the sets. */
+	for (s = 0; s < at->nset && (int)s != in; s++)
+		off += at->set[s].width & 7u;
+	if ((int)s != in)
+		return;
+	set = at->set[s].width & 7u;
+	if (set < 2 || off + set > v->vertex_size / 4u)
+		return;
+	for (i = min; i <= max; i++) {
+		float *o = (float *)((char *)v->verts +
+				     (size_t)i * v->vertex_size) + off;
+		float t[4];
+		unsigned j;
+
+		for (j = 0; j < set; j++)
+			t[j] = o[rot[j] < set ? rot[j] : j];
+		for (j = 0; j < set; j++)
+			o[j] = t[j];
+	}
+}
+
 static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 				    uint16_t max)
 {
+	sgx_vbuf_rotate_coord((struct sgx_vbuf *)r, min, max);
 	{
 		struct sgx_vbuf *cv = (struct sgx_vbuf *)r;
 

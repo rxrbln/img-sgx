@@ -200,6 +200,31 @@ void sgx_shader_prefer_preiterated(int on)
 	sgx_preiter_pref = on;
 }
 
+/* Which components of an input the program reads for something other than a
+ * sample's coordinate. */
+static unsigned frag_input_used(const struct tgsi_insn *insns, unsigned n,
+				unsigned in)
+{
+	unsigned i, k, j, m = 0;
+
+	for (i = 0; i < n; i++)
+		for (k = 0; k < insns[i].nsrc; k++) {
+			const struct tgsi_src *sr = &insns[i].src[k];
+
+			/* A sample's coordinate operand names the set rather
+			 * than reading it. */
+			if (k == 0 && (insns[i].opcode == 52 ||
+				       insns[i].opcode == 54 ||
+				       insns[i].opcode == 72))
+				continue;
+			if (sr->file != TGSI_F_INPUT || sr->index != in)
+				continue;
+			for (j = 0; j < 4; j++)
+				m |= 1u << ((sr->swizzle >> (2u * j)) & 3u);
+		}
+	return m;
+}
+
 static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
 {
 	unsigned i;
@@ -509,6 +534,14 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				sh->attribs.set[set].sampled =
 					sh->tex_units[i];
 			sh->attribs.set[set].iterated |= (uint8_t)!issue;
+			/* A sampled set whose varying the program also reads
+			 * has to be iterated as well: Mesa packs a scalar in
+			 * with the coordinate, and delivering only the texel
+			 * left that scalar undefined - the textured cube came
+			 * out black. The primary emitter carries both on the
+			 * set's first issue. */
+			if (issue && frag_input_used(insns, n, i))
+				sh->attribs.set[set].iterated = 1;
 			/* gl_FragCoord: an input with the position semantic,
 			 * which no vertex program writes as a varying. The
 			 * record already carries the window position the

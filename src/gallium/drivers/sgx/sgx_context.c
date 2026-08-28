@@ -727,6 +727,21 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx)
 	return &ctx->fs->attribs;
 }
 
+/* The rotation the bound fragment program was compiled with, so the record
+ * can be written the same way round. Returns the input whose set moved, or -1.
+ */
+int sgx_fs_coord_rot(const struct sgx_context *ctx, unsigned char *rot)
+{
+	unsigned i;
+
+	if (!ctx || !ctx->fs || ctx->fs->coord_rot_in < 0)
+		return -1;
+	if (rot)
+		for (i = 0; i < 4; i++)
+			rot[i] = ctx->fs->coord_rot[i];
+	return ctx->fs->coord_rot_in;
+}
+
 /* Which coordinate set carries gl_FragCoord, or -1 when the program does not
  * read it. */
 int sgx_fs_fragcoord_set(const struct sgx_context *ctx)
