@@ -3783,10 +3783,11 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 		unsigned q;
 
 		fprintf(stderr, "sgx: vs uniforms: %u dwords, limm %u, %u "
-			"insn(s), %u out, prog %s:",
+			"insn(s), %u out, %u temps, prog %s:",
 			ctx->vs_const_dwords, ctx->vs ? ctx->vs->nlimm : 0,
 			ctx->vs ? ctx->vs->ninsns : 0,
 			ctx->vs ? ctx->vs->nvtxout : 0,
+			ctx->vs ? ctx->vs->ntemps : 0,
 			(!ctx->vs_fixed && ctx->vs && ctx->vs->compiled &&
 			 ctx->vs != sgx_passthrough_vs()) ? "caller" : "builtin");
 		for (q = 0; q < ctx->vs_const_dwords && q < 8; q++)

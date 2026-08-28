@@ -348,8 +348,18 @@ int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va, const float *v,
 
 int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 {
+	const char *g = getenv("SGX_VTX_TEMP_GRANT");
+
 	if (!heap)
 		return -EINVAL;
+	/* The emitvtx staging needs registers the program's own count does not
+	 * include, so the grant is raised above it - the field holds 31. */
+	if (g && *g) {
+		unsigned v = (unsigned)strtoul(g, NULL, 0);
+
+		if (v >= n && v <= 31u)
+			n = v;
+	}
 	if (n > 31)
 		return -ENOSPC;
 	/* SGX_VTX_DOUTU_VENDOR writes the vendor's hardware-path literals
