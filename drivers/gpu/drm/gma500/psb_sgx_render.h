@@ -89,6 +89,7 @@ struct sgx_device {
 	struct list_head hw_scenes;
 	/* Submit timing, averaged over a run of frames. */
 	u64 t_pre, t_ta, t_ras;
+	s64 t_ras_min, t_ras_max;
 	unsigned int t_n;
 
 	u32 dpm_pages;

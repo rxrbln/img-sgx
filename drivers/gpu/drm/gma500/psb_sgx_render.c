@@ -1939,15 +1939,26 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		if (sgx_timing) {
 			ktime_t now = ktime_get();
 
+			s64 r = ktime_us_delta(now, t_ras);
+
 			sgx->t_pre += ktime_us_delta(t_ta, t_in);
 			sgx->t_ta += ktime_us_delta(t_ras, t_ta);
-			sgx->t_ras += ktime_us_delta(now, t_ras);
+			sgx->t_ras += r;
+			/* An average over submits of two different jobs - a
+			 * client's scene and the server's composite of it -
+			 * hides which one costs. */
+			if (!sgx->t_n || r < sgx->t_ras_min)
+				sgx->t_ras_min = r;
+			if (!sgx->t_n || r > sgx->t_ras_max)
+				sgx->t_ras_max = r;
 			if (++sgx->t_n >= 64) {
 				drm_info(dev,
-					 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us\n",
+					 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us (min %lld max %lld, %ux%u)\n",
 					 sgx->t_n, div_u64(sgx->t_pre, sgx->t_n),
 					 div_u64(sgx->t_ta, sgx->t_n),
-					 div_u64(sgx->t_ras, sgx->t_n));
+					 div_u64(sgx->t_ras, sgx->t_n),
+					 sgx->t_ras_min, sgx->t_ras_max,
+					 args->width, args->height);
 				sgx->t_pre = sgx->t_ta = sgx->t_ras = 0;
 				sgx->t_n = 0;
 			}

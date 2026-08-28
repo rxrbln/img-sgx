@@ -2415,6 +2415,28 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		free(insns);
 		return NULL;
 	}
+	/* What the backend is handed, which is what its refusals name. The
+	 * TGSI Mesa prints is not this: the driver parses it into its own
+	 * form, and a coordinate the iterator could serve or not is decided on
+	 * these operands. */
+	if (getenv("SGX_DUMP_TGSI")) {
+		unsigned k, s2;
+
+		fprintf(stderr, "sgx: stage %d, %u instruction(s):\n", stage, n);
+		for (k = 0; k < n; k++) {
+			fprintf(stderr, "sgx:  %3u: op %3u  dst f%u[%u].%x",
+				k, insns[k].opcode, insns[k].dst.file,
+				insns[k].dst.index, insns[k].dst.writemask);
+			for (s2 = 0; s2 < insns[k].nsrc; s2++)
+				fprintf(stderr, "  src%u f%u[%u] swz %02x%s%s",
+					s2, insns[k].src[s2].file,
+					insns[k].src[s2].index,
+					insns[k].src[s2].swizzle,
+					insns[k].src[s2].negate ? " neg" : "",
+					insns[k].src[s2].absolute ? " abs" : "");
+			fprintf(stderr, "\n");
+		}
+	}
 	{
 		char cerr[256] = "";
 		enum sgx_shader_status st;
@@ -2448,6 +2470,16 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		if (st != SGX_SHADER_OK && stage == UIR_STAGE_FRAGMENT &&
 		    !getenv("SGX_NO_SMP_FALLBACK")) {
 			struct sgx_shader *sh2 = calloc(1, sizeof(*sh2));
+
+			/* The reason the iterator could not serve it, which
+			 * was thrown away here: the retry overwrites cerr, so
+			 * a program that ends up sampling for itself gave no
+			 * account of why. The two paths are not close in cost
+			 * - a shader-issued sample put glmark2's textured cube
+			 * at 1.4 us a pixel - so which programs land on this
+			 * one, and for what reason, is worth saying. */
+			sgx_dbg("the iterator cannot serve this program, so it "
+				"samples for itself: %s\n", cerr);
 
 			sgx_shader_fini(sh);
 			free(sh);

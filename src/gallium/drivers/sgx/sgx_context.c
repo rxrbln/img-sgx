@@ -2526,7 +2526,10 @@ temps:
 		if (e && *e)
 			n = (unsigned)atoi(e);
 		if (getenv("SGX_DEBUG"))
-			fprintf(stderr, "sgx: fs temps %u -> field %u\n", t, n);
+			fprintf(stderr, "sgx: fs temps %u -> field %u, %u "
+				"insn(s), preiter %u\n", t, n,
+				fs ? fs->ninsns : 0,
+				fs ? fs->tex_preiterated : 0);
 		if (heap)
 			heap[XPSB_HEAP_USE_TEMPS] =
 				(heap[XPSB_HEAP_USE_TEMPS] & ~0xf8000000u) |
