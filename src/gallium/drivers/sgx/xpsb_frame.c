@@ -657,6 +657,17 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		use[0] &= ~XPSB_DOUTU_TEXDEP;
 	else
 		use[0] |= XPSB_DOUTU_TEXDEP;
+	/* And the same for the iterator, which was never managed at all: the
+	 * bit was left at whatever the captured template carried. A frame that
+	 * iterates a set the template did not has to say so, or the task runs
+	 * against attributes the iterator has not delivered. */
+	for (i = 0; i < n; i++)
+		if (issue[i].useissue != XPSB_DOUTI_NONE)
+			break;
+	if (i == n)
+		use[0] &= ~XPSB_DOUTU_ITERDEP;
+	else
+		use[0] |= XPSB_DOUTU_ITERDEP;
 	for (i = 0; i < n; i++) {
 		unsigned s;
 
