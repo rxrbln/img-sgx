@@ -685,6 +685,26 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * needs more, and what the hardware can be told about is a separate
 	 * question - see sgx_temp_field(). */
 	opts.max_temps = SGX_SHADER_MAX_TEMPS;
+	/* The allocator spends registers it does not have to: a three
+	 * instruction texture shader comes out with ten temporaries, and temps
+	 * per thread is what bounds how many pixel threads the part runs at
+	 * once. Squeezing the budget does not buy that back, though - it is
+	 * not a lever. Every value low enough to change the allocation (12 and
+	 * below, for glmark2's cube) gets the client killed rather than a
+	 * failed link, so the render times it appears to produce are dying
+	 * runs, not faster ones. The kill is worth a look on its own: the
+	 * codegen grow loop is bounded at SGX_SHADER_MAX_CODE, so it is the
+	 * register allocator that runs away when it cannot fit. */
+	{
+		const char *e = getenv("SGX_MAX_TEMPS");
+
+		if (e && *e) {
+			unsigned m = (unsigned)strtoul(e, NULL, 0);
+
+			if (m && m < opts.max_temps)
+				opts.max_temps = m;
+		}
+	}
 	/* And the texel is delivered the same way: this frame's texture unit
 	 * samples per fragment and hands the result over as a primary
 	 * attribute, so a sample is a read rather than an SMP. */
