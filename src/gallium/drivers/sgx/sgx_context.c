@@ -987,6 +987,11 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	if (!ctx->bo[SGX_CTX_BO_HEAP].map)
 		return -EINVAL;
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: emit samplers: fs %p nset %u nprimattr "
+			"%u preiter %u hwtcl %d\n", (const void *)fs,
+			fs ? fs->attribs.nset : 0, fs ? fs->nprimattr : 0,
+			fs ? fs->tex_preiterated : 0, ctx->hwtcl);
 
 	/* Every unit, not only the bound ones. xpsb_heap_set_attribs() clears
 	 * this region and reads these two words back to build the primary PDS
@@ -1107,14 +1112,39 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	 * Driving both from a fixed two-unit shape left the fragment task
 	 * waiting on texture issues its program never asked for. */
 	ctx->pri_pds_dwords = 0;
-	if (fs && fs->attribs.nset &&
-	    !xpsb_heap_set_attribs(heap, &fs->attribs,
-				   &ctx->pri_pds_dwords)) {
-		ctx->vtx_floats = xpsb_attrib_stride(&fs->attribs);
+	{
+	struct xpsb_attribs hw;
+	const struct xpsb_attribs *a = fs ? &fs->attribs : NULL;
+
+	/* Under the part's transform the varyings are the vertex program's
+	 * outputs past the position, four dwords each, whatever coordinate
+	 * sets the fragment program declared - a program reading only an
+	 * interpolated colour declares none, so the frame kept the template's
+	 * iterators and the fragment task waited on ones its program never
+	 * asked for. Only when the program reads primary attributes at all: a
+	 * flat-colour program reads none, and describing sets for it stopped
+	 * the fans and the mat4 cases rendering anything. */
+	if (ctx->hwtcl && fs && fs->nprimattr && ctx->vs &&
+	    ctx->vs->nvtxout > 1 && (!a || !a->nset)) {
+		unsigned n = ctx->vs->nvtxout - 1u;
+
+		if (n > XPSB_NSET_MAX)
+			n = XPSB_NSET_MAX;
+		memset(&hw, 0, sizeof hw);
+		hw.nset = n;
+		for (i = 0; i < n; i++) {
+			hw.set[i].width = 4;
+			hw.set[i].iterated = 1;
+		}
+		a = &hw;
+	}
+	if (a && a->nset &&
+	    !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
+		ctx->vtx_floats = xpsb_attrib_stride(a);
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: attribs: %u set(s), stride %u, "
 				"regs %u, g10 %08x, g14 %08x, itr %08x\n",
-				fs->attribs.nset, ctx->vtx_floats,
+				a->nset, ctx->vtx_floats,
 				heap[XPSB_HEAP_PDS_CTL] & XPSB_VARYING_MASK,
 				heap[XPSB_HEAP_STATE_G10],
 				heap[XPSB_HEAP_STATE_G14 +
@@ -1122,9 +1152,18 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				       XPSB_STATE_CULL_BIT) ? 1u : 0u)],
 				heap[XPSB_PRI_PDS_DW + 8 + 1]);
 	} else {
+		/* Silent until now, and a refused set is not the same as a
+		 * program with none: the frame then keeps the template's
+		 * iterators and the fragment task waits on issues its program
+		 * never asks for. */
+		if (fs && fs->attribs.nset && getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: attribs: %u set(s) refused; the "
+				"frame keeps the template's iterators\n",
+				fs->attribs.nset);
 		xpsb_heap_set_ntex(heap, ctx->hwtcl ?
 					 (unsigned)sgx_hwtcl_ntex() :
 					 ctx->nviews);
+	}
 	}
 	/* The fetch, last, because both branches above sized it for what the
 	 * program emits rather than for what the record holds. */
@@ -1135,6 +1174,21 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		r = sgx_hwtcl_set_record(heap, ctx->vtx_floats);
 		if (r)
 			return r;
+		/* Group 10 keeps the record's width here. Naming what the
+		 * vertex program writes instead (nvtxout * 4) is the shape the
+		 * field's name suggests, but it stops the flat-colour fans and
+		 * the mat4 cases rendering, so it is not what the field means
+		 * on this path. SGX_MTE_OUT_DW sets it to measure. */
+		if (ctx->vs && ctx->vs->nvtxout && getenv("SGX_MTE_OUT_DW")) {
+			r = sgx_hwtcl_set_out_dwords(heap,
+						     ctx->vs->nvtxout * 4u);
+			if (r)
+				return r;
+		}
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: hwtcl: record %u dword(s), the "
+				"vertex program writes %u\n", ctx->vtx_floats,
+				ctx->vs ? ctx->vs->nvtxout * 4u : 0);
 	}
 	{
 		const char *e = getenv("SGX_HEAP_POKE_OFF");
@@ -3575,8 +3629,11 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 	if (getenv("SGX_DEBUG")) {
 		unsigned q;
 
-		fprintf(stderr, "sgx: vs uniforms: %u dwords, limm %u, prog %s:",
+		fprintf(stderr, "sgx: vs uniforms: %u dwords, limm %u, %u "
+			"insn(s), %u out, prog %s:",
 			ctx->vs_const_dwords, ctx->vs ? ctx->vs->nlimm : 0,
+			ctx->vs ? ctx->vs->ninsns : 0,
+			ctx->vs ? ctx->vs->nvtxout : 0,
 			(!ctx->vs_fixed && ctx->vs && ctx->vs->compiled &&
 			 ctx->vs != sgx_passthrough_vs()) ? "caller" : "builtin");
 		for (q = 0; q < ctx->vs_const_dwords && q < 8; q++)
