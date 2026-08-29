@@ -3667,7 +3667,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	uint32_t idx_base;
 	uint32_t usse_next;
 	unsigned k, nrec = 0;
-	int only, upto;
+	int only, upto, skip;
 
 	/* One record still needs writing when it is bound to a copy of the
 	 * vertex PDS program rather than to the frame's own. */
@@ -3753,6 +3753,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	idx_base = tmpl[3];
 	usse_next = SGX_USSE_GROUP_OFF;
 	upto = -1;
+	skip = -1;
 
 	/* SGX_ONLY_RECORD=n emits just that one record of the frame. A record
 	 * that renders alone but not beside another says the defect is in
@@ -3766,6 +3767,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		 * RECORD, which keeps one, shows nothing. */
 		e = getenv("SGX_MAX_RECORD");
 		upto = (e && *e) ? (int)strtol(e, NULL, 0) : -1;
+		/* And SGX_SKIP_RECORD=n drops just that one, which is what
+		 * bisects a defect that only appears once several records are
+		 * drawn together. */
+		e = getenv("SGX_SKIP_RECORD");
+		skip = (e && *e) ? (int)strtol(e, NULL, 0) : -1;
 	}
 	for (k = 0; k < ctx->nrange; k++) {
 		uint32_t *r = v + (at + nrec) * XPSB_DRAW_STRIDE;
@@ -3774,6 +3780,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		unsigned rec_pri_dwords = 0;
 
 		if (upto >= 0 && (int)k > upto)
+			continue;
+		if (skip >= 0 && (int)k == skip)
 			continue;
 		if (only >= 0 && (int)k != only)
 			continue;

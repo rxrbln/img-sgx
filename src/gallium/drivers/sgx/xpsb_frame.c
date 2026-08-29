@@ -381,6 +381,46 @@ static unsigned pri_pds_dwords(unsigned ntex)
 	return nd;
 }
 
+/* A frame that issues no texture at all renders many times slower than one
+ * that does, for the same geometry and the same pixels: an iterated set on its
+ * own costs 106 ms where the same scene beside a sampled set costs 5.7. Every
+ * captured frame issues a texture, and the shapes this driver runs fast are
+ * the ones that do. A program that samples for itself asks for no DOUTT, so
+ * give an issue one anyway - the texel it fetches is simply not read.
+ *
+ * Measured on glmark2's textured cube, which is exactly this shape: 226 ms a
+ * frame to 17.4, render 106 ms to 6.6. SGX_NO_DUMMY_TEX puts it back.
+ *
+ * Not onto an issue whose set the program reads past the coordinate, though:
+ * the texel sits inside the set and those values are what it costs. The colour
+ * issue is one register wide and the texel follows it, so that one always
+ * serves - which is why this runs once the colour has been placed. Running it
+ * before left a three-varying program with no texture issue at all, and that
+ * does not render slowly, it stalls. */
+static void add_dummy_tex(const struct xpsb_attribs *a,
+			  struct xpsb_pds_issue *out, unsigned n)
+{
+	unsigned q, pick = n;
+
+	if (!n || getenv("SGX_NO_DUMMY_TEX"))
+		return;
+	for (q = 0; q < n; q++)
+		if (out[q].texissue != XPSB_DOUTI_NONE)
+			return;
+	for (q = 0; q < n; q++) {
+		unsigned u = out[q].useissue;
+
+		if (u == XPSB_DOUTI_NONE || u >= a->nset || !a->set[u].values) {
+			pick = q;
+			break;
+		}
+	}
+	if (pick < n) {
+		out[pick].texissue = 0;
+		out[pick].texdim = 3;
+	}
+}
+
 /* The issue list an attribute configuration produces. The colour rides on the
  * first issue and every set that is sampled or iterated gets one, in set
  * order - which is also the order they claim primary attribute registers in. */
@@ -475,46 +515,6 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 		out[n].unpacked = 1;
 		n++;
 	}
-	/* A frame that issues no texture at all renders many times slower than
-	 * one that does, for the same geometry and the same pixels: an
-	 * iterated set on its own costs 106 ms where the same scene beside a
-	 * sampled set costs 5.7. Every captured frame issues a texture, and
-	 * the shapes this driver runs fast are the ones that do. A program
-	 * that samples for itself asks for no DOUTT, so give the first issue
-	 * one anyway - the texel it fetches is simply not read.
-	 *
-	 * Measured on glmark2's textured cube, which is exactly this shape:
-	 * 226 ms a frame to 17.4, render 106 ms to 6.6. The feature suite is
-	 * unchanged at 58 of 63 with no faults, the textured cases among them,
-	 * and the cube's brightness and coverage match the frame it drew
-	 * before. SGX_NO_DUMMY_TEX puts it back. */
-	if (n && !getenv("SGX_NO_DUMMY_TEX")) {
-		unsigned q;
-
-		for (q = 0; q < n; q++)
-			if (out[q].texissue != XPSB_DOUTI_NONE)
-				break;
-		/* Onto an issue whose set the program does not read past the
-		 * coordinate: the texel sits inside the set, so putting it on
-		 * one whose values are read costs those values. */
-		if (q == n) {
-			unsigned pick = n;
-
-			for (q = 0; q < n; q++) {
-				unsigned u = out[q].useissue;
-
-				if (u == XPSB_DOUTI_NONE ||
-				    u >= a->nset || !a->set[u].values) {
-					pick = q;
-					break;
-				}
-			}
-			if (pick < n) {
-				out[pick].texissue = 0;
-				out[pick].texdim = 3;
-			}
-		}
-	}
 	/* An issue that iterates and one that samples, merged into the one
 	 * issue the part is ever given. Every captured frame's issues carry a
 	 * texture - the two-unit word pair is 0fc0a200, 0c00fa01, the first of
@@ -558,13 +558,16 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	 * read is based on. With no issue at all its base stayed 0, which is
 	 * set 0's, and alacritty read its background out of the coordinates. */
 	if (i < a->nset) {
-		if (!a->colour || n >= XPSB_PDS_MAX_ISSUE)
+		if (!a->colour || n >= XPSB_PDS_MAX_ISSUE) {
+			add_dummy_tex(a, out, n);
 			return n;	/* no room: the sets still stand */
+		}
 		memset(&out[n], 0, sizeof out[n]);
 		out[n].texissue = XPSB_DOUTI_NONE;
 		out[n].useissue = XPSB_DOUTI_COLOUR0;
 		out[n].usedim = 4;
 		out[n].unpacked = 0;
+		add_dummy_tex(a, out, n + 1);
 		return n + 1;
 	}
 	if (!n || out[0].useissue != XPSB_DOUTI_NONE) {
@@ -579,6 +582,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	out[0].useissue = XPSB_DOUTI_COLOUR0;
 	out[0].usedim = 4;
 	out[0].unpacked = 0;
+	add_dummy_tex(a, out, n);
 	return n;
 }
 
