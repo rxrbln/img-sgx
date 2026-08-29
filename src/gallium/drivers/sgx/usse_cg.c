@@ -1642,7 +1642,8 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_SMP;
 			proto.smp_dim = 2;
-			proto.smp_drc = 0;
+			proto.smp_drc = getenv("SGX_DRC_PER_SAMPLER") ?
+					(n->src[1].index & 1u) : 0u;
 			proto.smp_f16 = 1;
 			proto.mask = 1;
 			proto.dst.bank = d.bank;
@@ -1677,14 +1678,24 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			if (!getenv("SGX_NO_WDF")) {
 				memset(&proto, 0, sizeof proto);
 				proto.op = USSE_WDF;
-				proto.smp_drc = 0;
+				proto.smp_drc = getenv("SGX_DRC_PER_SAMPLER") ?
+						(n->src[1].index & 1u) : 0u;
 				emit(c, &proto);
-				/* A probe: whether one wait is enough. */
-				if (getenv("SGX_DOUBLE_WDF")) {
-					memset(&proto, 0, sizeof proto);
-					proto.op = USSE_WDF;
-					proto.smp_drc = 0;
-					emit(c, &proto);
+				/* A probe: how many waits it takes. If one wait
+				 * retires one outstanding read rather than
+				 * all of them, more of them should help in
+				 * proportion. */
+				{
+					const char *e = getenv("SGX_WDF_COUNT");
+					unsigned k, extra = e && *e ?
+						(unsigned)atoi(e) : 0;
+
+					for (k = 1; k < extra; k++) {
+						memset(&proto, 0, sizeof proto);
+						proto.op = USSE_WDF;
+						proto.smp_drc = 0;
+						emit(c, &proto);
+					}
 				}
 			}
 
