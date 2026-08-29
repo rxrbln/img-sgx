@@ -575,7 +575,15 @@ void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
 	/* A built instruction is enough on its own: it may be a write mask
 	 * rather than a blend, and a masked draw still has to read the
 	 * destination back for the channels it does not write. */
-	ctx->blend_on = ctx->blend_insn ||
+	/* A logic op is not a blend equation but it wants the same thing from
+	 * the frame: the destination read back, so the program's last
+	 * instruction can have it as an operand. COPY is the identity and
+	 * needs none of that. */
+	ctx->logicop = b ? b->logicop : 0;
+	ctx->logicop_func = b ? b->logicop_func : 0;
+	if (ctx->logicop && ctx->logicop_func == SGX_LOGICOP_COPY)
+		ctx->logicop = 0;
+	ctx->blend_on = ctx->blend_insn || ctx->logicop ||
 			(ctx->blend_op != SGX_BLEND_NONE &&
 			 ctx->blend_op != SGX_BLEND_SRC);
 }
@@ -2271,6 +2279,8 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].blend_insn =
 			ctx->blend_on ? ctx->blend_insn : 0;
 		ctx->range[ctx->nrange].blended = ctx->blend_on;
+		ctx->range[ctx->nrange].logicop = ctx->logicop;
+		ctx->range[ctx->nrange].logicop_func = ctx->logicop_func;
 		ctx->range[ctx->nrange].has_tex = 0;
 		/* Cleared like has_tex: only ever set, it kept whatever the
 		 * slot held, and a stale one sent an untextured frame down
@@ -2573,7 +2583,8 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			     uint32_t hi, uint32_t lo, int have_insn,
 			     uint64_t *out, unsigned cap, unsigned *n,
-			     unsigned *ntemps);
+			     unsigned *ntemps, unsigned logicop,
+			     unsigned logicop_func);
 
 /* Write a fragment program into the USSE buffer, in the inline slot when it
  * fits and in the long region when it does not.
@@ -2653,7 +2664,7 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 			/* One past the program: a blend whose source came
 			 * from an attribute keeps the move and adds the
 			 * blend behind it. */
-			uint64_t *code = malloc((size_t)(fs->ninsns + 1u) *
+			uint64_t *code = malloc((size_t)(fs->ninsns + 2u) *
 						sizeof *code);
 			unsigned n = 0, nt = 0, i;
 			int r;
@@ -2662,8 +2673,9 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 				return -ENOMEM;
 			r = ctx_blend_program(fs, op, ctx->blend_hi,
 					      ctx->blend_lo, ctx->blend_insn,
-					      code, fs->ninsns + 1u, &n,
-					      &nt);
+					      code, fs->ninsns + 2u, &n,
+					      &nt, ctx->logicop,
+					      ctx->logicop_func);
 			if (r) {
 				free(code);
 				return r;
@@ -3114,11 +3126,12 @@ static int sgx_insn_is_pixel_move(uint64_t insn)
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			     uint32_t hi, uint32_t lo, int have_insn,
 			     uint64_t *out, unsigned cap, unsigned *n,
-			     unsigned *ntemps)
+			     unsigned *ntemps, unsigned logicop,
+			     unsigned logicop_func)
 {
 	unsigned i, reg;
 
-	if (!have_insn) {
+	if (!have_insn && !logicop) {
 		if (op != SGX_BLEND_OVER) {
 			if (getenv("SGX_DEBUG"))
 				fprintf(stderr, "sgx: notsup: blend op %d "
@@ -3171,7 +3184,7 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		unsigned bank = ((w0 >> 30) & 3u) | (((w1 >> 17) & 1u) << 2);
 
 		if (bank != 0u) {		/* not the temporary bank */
-			if (fs->ninsns + 1u > cap)
+			if (fs->ninsns + 1u + (logicop ? 1u : 0u) > cap)
 				return -ENOSPC;
 			if (fs->ntemps + 1u > SGX_TEMP_FIELD_MAX)
 				return -ENOSPC;
@@ -3181,6 +3194,16 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			w1 &= ~0x00080003u;
 			w0 = (w0 & ~0x0fe00000u) | ((reg & 0x7fu) << 21);
 			out[fs->ninsns - 1] = ((uint64_t)w1 << 32) | w0;
+			if (logicop) {
+				unsigned ln = 0;
+
+				if (sgx_logicop_insn(logicop_func, reg,
+						     &out[fs->ninsns], &ln))
+					return -ENOTSUP;
+				*n = fs->ninsns + ln;
+				*ntemps = reg + 1u;
+				return 0;
+			}
 			out[fs->ninsns] = ((uint64_t)hi << 32) |
 					  (lo | SGX_SRC_FIELD(reg));
 			*n = fs->ninsns + 1u;
@@ -3189,6 +3212,24 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			*ntemps = reg + 1u;
 			return 0;
 		}
+	}
+	if (logicop) {
+		unsigned ln = 0;
+
+		/* The move that wrote the pixel is replaced: the logic op
+		 * writes o0 itself, out of the register that move read. */
+		if (fs->ninsns + 1u > cap ||
+		    sgx_logicop_insn(logicop_func, reg, &out[fs->ninsns - 1],
+				     &ln))
+			return -ENOTSUP;
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: logicop %u: %u insn(s) from "
+				"reg %u, first %016llx\n", logicop_func, ln,
+				reg,
+				(unsigned long long)out[fs->ninsns - 1]);
+		*n = fs->ninsns - 1u + ln;
+		*ntemps = fs->ntemps;
+		return 0;
 	}
 	out[fs->ninsns - 1] = ((uint64_t)hi << 32) | (lo | SGX_SRC_FIELD(reg));
 	*n = fs->ninsns;
@@ -3223,7 +3264,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 		if (ctx->range[k].blended) {
 			if (!n)
 				return -EINVAL;
-			code = malloc((size_t)(n + 1u) * sizeof *code);
+			code = malloc((size_t)(n + 2u) * sizeof *code);
 			if (!code)
 				return -ENOMEM;
 			rc = ctx_blend_program(ctx->range[k].fs,
@@ -3231,7 +3272,9 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 					       ctx->range[k].blend_hi,
 					       ctx->range[k].blend_lo,
 					       ctx->range[k].blend_insn,
-					       code, n + 1u, &n, &nt);
+					       code, n + 2u, &n, &nt,
+					       ctx->range[k].logicop,
+					       ctx->range[k].logicop_func);
 			if (rc) {
 				/* Only one operator is built this way so far.
 				 * An operator that is not draws unblended -

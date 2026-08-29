@@ -109,6 +109,17 @@ int sgx_blend_wm_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 		      unsigned alpha_func, unsigned mask,
 		      uint32_t *hi, uint32_t *lo);
 
+/* PIPE_LOGICOP_COPY, in Mesa's numbering: the identity, and the one logic op
+ * that needs neither the destination nor an instruction of its own. */
+#define SGX_LOGICOP_COPY	12u
+
+/* Build the instructions for one GL logic op into out[], which must have room
+ * for two. `reg` is the register holding the fragment's packed colour; the
+ * destination is o0, which under the read-modify-write object type arrives
+ * holding the pixel already there. Returns 0 and sets *n, or non-zero when
+ * the op is not one of the sixteen. */
+int sgx_logicop_insn(unsigned func, unsigned reg, uint64_t *out, unsigned *n);
+
 uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa);
 uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);
 uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r);

@@ -289,3 +289,95 @@ int sgx_blend_wm_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 	      ((cop & 3u) << 20) | ((aop & 3u) << 9);
 	return 0;
 }
+
+/* GL logic ops, as the part does them: a bitwise instruction at the end of the
+ * fragment program with the destination register o0 as one operand. Under the
+ * read-modify-write object type - the same one blending uses - o0 arrives
+ * holding the pixel already in the framebuffer, and what the program leaves
+ * there is written back, so "xor o0, colour, o0" is the whole of GL_XOR.
+ *
+ * The bitwise group is w1[31:27]: 0x0a is AND with w1[3] clear and OR with it
+ * set, 0x0b is XOR. w1[11] complements source 2. Operands are the packed
+ * 8888 dword, so one 32-bit operation is the per-channel one GL asks for.
+ *
+ * The words are the vendor's own, read out of psb_dri.so's logic-op emitter
+ * (the jump table at .rodata 0x259348, indexed by the op less GL_CLEAR) and
+ * checked field by field against USSE_ISA.txt. Two of the sixteen take a
+ * second instruction to invert the result.
+ *
+ * c56 reads all-ones. That is the one part of this not measured: the constant
+ * bank's 0.0 and 1.0 groups are established, the 16-bit-plus-rotate immediate
+ * form cannot express 0xffffffff, and the vendor uses c56 wherever it needs a
+ * NOT - so it can be nothing else. GL_INVERT passing is the proof.
+ */
+#define SGX_LOP_SRC_NONE	0	/* the op does not read the colour  */
+#define SGX_LOP_SRC_1		1	/* source 1, w0[13:7]               */
+#define SGX_LOP_SRC_2		2	/* source 2, w0[6:0]                */
+#define SGX_LOP_SRC_BOTH	3	/* both, which is how COPY is done  */
+
+static const struct {
+	uint32_t hi, lo;	/* w1 and w0, with the colour left out */
+	unsigned char where;	/* where the colour register goes      */
+	uint32_t hi2, lo2;	/* a second instruction, or zero       */
+} sgx_lop[16] = {
+	/* PIPE_LOGICOP_CLEAR         xor o0, o0, o0            */
+	{ 0x58a00001u, 0x50000000u, SGX_LOP_SRC_NONE, 0, 0 },
+	/* NOR                        or o0, s, o0 ; xor o0, c56, o0 */
+	{ 0x50a00009u, 0x10000000u, SGX_LOP_SRC_1,
+	  0x58a20001u, 0x50001c00u },
+	/* AND_INVERTED               and o0, o0, ~s            */
+	{ 0x50a00801u, 0x40000000u, SGX_LOP_SRC_2, 0, 0 },
+	/* COPY_INVERTED              xor o0, c56, s            */
+	{ 0x58a20001u, 0x40001c00u, SGX_LOP_SRC_2, 0, 0 },
+	/* AND_REVERSE                and o0, s, ~o0            */
+	{ 0x50a00801u, 0x10000000u, SGX_LOP_SRC_1, 0, 0 },
+	/* INVERT                     xor o0, c56, o0           */
+	{ 0x58a20001u, 0x50001c00u, SGX_LOP_SRC_NONE, 0, 0 },
+	/* XOR                        xor o0, s, o0             */
+	{ 0x58a00001u, 0x10000000u, SGX_LOP_SRC_1, 0, 0 },
+	/* NAND                       and o0, s, o0 ; xor o0, c56, o0 */
+	{ 0x50a00001u, 0x10000000u, SGX_LOP_SRC_1,
+	  0x58a20001u, 0x50001c00u },
+	/* AND                        and o0, s, o0             */
+	{ 0x50a00001u, 0x10000000u, SGX_LOP_SRC_1, 0, 0 },
+	/* EQUIV                      xor o0, s, ~o0            */
+	{ 0x58a00801u, 0x10000000u, SGX_LOP_SRC_1, 0, 0 },
+	/* NOOP                       or o0, o0, o0             */
+	{ 0x50a00009u, 0x50000000u, SGX_LOP_SRC_NONE, 0, 0 },
+	/* OR_INVERTED                or o0, o0, ~s             */
+	{ 0x50a00809u, 0x40000000u, SGX_LOP_SRC_2, 0, 0 },
+	/* COPY                       or o0, s, s               */
+	{ 0x50a00009u, 0x00000000u, SGX_LOP_SRC_BOTH, 0, 0 },
+	/* OR_REVERSE                 or o0, s, ~o0             */
+	{ 0x50a00809u, 0x10000000u, SGX_LOP_SRC_1, 0, 0 },
+	/* OR                         or o0, s, o0              */
+	{ 0x50a00009u, 0x10000000u, SGX_LOP_SRC_1, 0, 0 },
+	/* SET                        xor o0, o0, ~o0           */
+	{ 0x58a00801u, 0x50000000u, SGX_LOP_SRC_NONE, 0, 0 },
+};
+
+int sgx_logicop_insn(unsigned func, unsigned reg, uint64_t *out, unsigned *n)
+{
+	uint32_t lo;
+
+	if (func >= 16 || !out || !n || reg > 0x7fu)
+		return -1;
+	lo = sgx_lop[func].lo;
+	if (sgx_lop[func].where & SGX_LOP_SRC_1)
+		lo |= (reg & 0x7fu) << 7;
+	if (sgx_lop[func].where & SGX_LOP_SRC_2)
+		lo |= reg & 0x7fu;
+	out[0] = ((uint64_t)sgx_lop[func].hi << 32) | lo;
+	*n = 1;
+	if (sgx_lop[func].hi2) {
+		out[1] = ((uint64_t)sgx_lop[func].hi2 << 32) |
+			 sgx_lop[func].lo2;
+		*n = 2;
+	}
+	/* The vendor's words carry no .end - its emitter appends a terminator
+	 * of its own afterwards. These replace the move that ended the
+	 * program, so the last of them has to end it, or the USSE runs on
+	 * into whatever follows and the pixel is never written. */
+	out[*n - 1] |= (uint64_t)(1u << 18) << 32;
+	return 0;
+}

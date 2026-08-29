@@ -229,6 +229,8 @@ struct sgx_context {
 		 * gating on it alone left every factor pair outside that short
 		 * list drawing unblended. */
 		int blended;
+		/* A GL logic op rather than a blend equation. */
+		unsigned logicop, logicop_func;
 		unsigned fs_uni;	/* which fragment-uniform set */
 	} *range;
 	unsigned nrange;
@@ -286,6 +288,7 @@ struct sgx_context {
 	struct sgx_bo *tex_bo[2];
 	uint64_t tex_prev_va[2];
 	uint32_t clear_color;
+	unsigned logicop, logicop_func;	/* GL_COLOR_LOGIC_OP, when enabled */
 	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
 	uint32_t blend_hi, blend_lo;	/* the instruction the factors built */
 	int blend_insn;			/* and whether they built one */
