@@ -295,6 +295,12 @@ struct uir_codegen_result {
 	 * i is sa[4 * i], below the sampler blocks and the pool, so the driver
 	 * has to upload this much before them. */
 	uint32_t nuniform;
+	/* Where each uniform sits in the secondary attribute bank and how many
+	 * registers it takes. Uniforms are packed to the components they are
+	 * read through rather than a quad apiece, so the driver has to gather
+	 * them into this layout instead of copying the block. */
+	uint8_t uni_base[16];
+	uint8_t uni_width[16];
 
 	/* Uniforms materialised as immediates, when vtx_uniform_limm was on.
 	 * They are emitted first and in order, so instruction 4 * i + c

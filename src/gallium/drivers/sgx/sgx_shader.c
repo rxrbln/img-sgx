@@ -61,6 +61,19 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 			    unsigned nout)
 {
 	unsigned next_tc = 2, i;
+	int colour_used = 0;
+
+	for (i = 0; i < nout && i < 16; i++)
+		if (io->out_semantic[i] == SGX_SEM_COLOR)
+			colour_used = 1;
+
+	if (getenv("SGX_DUMP_VSOUT")) {
+		fprintf(stderr, "sgx: vertex outputs:");
+		for (i = 0; i < nout && i < 16; i++)
+			fprintf(stderr, " [%u]=sem%u", i,
+				io->out_semantic[i]);
+		fprintf(stderr, "\n");
+	}
 
 	for (i = 0; i < nout && i < 16; i++) {
 		switch (io->out_semantic[i]) {
@@ -73,11 +86,25 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 		case SGX_SEM_GENERIC:
 		case SGX_SEM_TEXCOORD:
 			if (next_tc > 3) {
-				fprintf(stderr, "sgx: vertex output %u "
-					"(semantic %u) is the third coordinate "
-					"set and the record holds two\n", i,
-					io->out_semantic[i]);
-				return 0;
+				/* The record holds two coordinate sets and a
+				 * colour. A varying past the sets rides in the
+				 * colour slot, packed, and the fragment stage
+				 * unpacks it at entry - which is the shape
+				 * every capture has, its iterated colour on
+				 * useissue 10 while both sets go to the units.
+				 * Only one can: they would otherwise share the
+				 * one colour register. */
+				if (colour_used) {
+					fprintf(stderr, "sgx: vertex output %u "
+						"(semantic %u) is past two "
+						"coordinate sets and the "
+						"colour slot is taken\n", i,
+						io->out_semantic[i]);
+					return 0;
+				}
+				slot[i] = 1;
+				colour_used = 1;
+				break;
 			}
 			slot[i] = (unsigned char)next_tc++;
 			break;
@@ -486,6 +513,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			const struct tgsi_io *io, char *err, unsigned errn)
 {
 	struct uir_shader *s;
+	uint32_t tex_smp[16];
 	struct uir_codegen_opts opts;
 	struct uir_codegen_result res;
 	char cgerr[256] = "";
@@ -572,6 +600,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * which is what the driver did before. */
 	temp_in = ntemp ? calloc(ntemp, sizeof *temp_in) : NULL;
 
+	/* Which samplers have already been seen reading each input. */
+	memset(tex_smp, 0, sizeof tex_smp);
 	for (i = 0; i < n; i++) {
 		unsigned k, reach = 0;
 
@@ -597,8 +627,32 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 * and each still needs its own issue and its
 				 * own texel register, so this counts units
 				 * rather than marking the input. */
-				if (in < 16 && sh->tex_units[in] < 255)
-					sh->tex_units[in]++;
+				/* Distinct samplers, not sample sites: one
+				 * sampler read from two branches is one unit,
+				 * and counting it twice asked the frame for a
+				 * fourth issue it cannot carry - which took
+				 * alacritty's whole issue list with it. */
+				if (in < 16) {
+					unsigned q, smp = 32;
+
+					for (q = 0; q < insns[i].nsrc; q++)
+						if (insns[i].src[q].file ==
+						    TGSI_F_SAMPLER) {
+							smp = insns[i].src[q].
+								index;
+							break;
+						}
+					if (smp < 32) {
+						if (!(tex_smp[in] &
+						      (1u << smp)) &&
+						    sh->tex_units[in] < 255) {
+							tex_smp[in] |=
+								1u << smp;
+							sh->tex_units[in]++;
+						}
+					} else if (sh->tex_units[in] < 255)
+						sh->tex_units[in]++;
+				}
 				break;
 			}
 		}
@@ -777,7 +831,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				continue;	/* it is the packed colour */
 			/* Packed and unpacked at entry, so it costs the
 			 * colour register rather than a set. */
-			if (!sampled && unpack_in) {
+			/* Only the varying that does not fit. There is one
+			 * colour register, so packing every unsampled input
+			 * gave them all the same base and they read each
+			 * other's value; the ones that fit keep sets of their
+			 * own. SGX_IN_UNPACK still packs every one, which is
+			 * the speed experiment this began as. */
+			if (!sampled && unpack_in &&
+			    (getenv("SGX_IN_UNPACK") ||
+			     (int)i >= XPSB_NSET_MAX)) {
 				opts.frag_in_packed |= 1u << i;
 				continue;
 			}
@@ -1006,11 +1068,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			sh->attribs.set[1] = sw.set[0];
 			sh->sets_swapped = 1;
 		}
+		sh->attribs.colour = in_packed || opts.frag_in_packed ? 1u : 0u;
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
 		if (getenv("SGX_DEBUG")) {
 			unsigned q;
 
-			fprintf(stderr, "sgx: bases: colour %u", colour);
+			fprintf(stderr, "sgx: bases: nin %u texin 0x%x "
+				"packed 0x%x colour %u", io->nin,
+				(unsigned)sh->tex_inputs,
+				opts.frag_in_packed, colour);
 			for (q = 0; q < sh->attribs.nset &&
 				    q < XPSB_NSET_MAX; q++)
 				fprintf(stderr, ", set %u at %u (w %u samp %u "
@@ -1220,6 +1286,14 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->pool_base = res.pool_base;
 	sh->smp_base = res.smp_base;
 	sh->nuniform = res.nuniform;
+	{
+		unsigned q;
+
+		for (q = 0; q < 16; q++) {
+			sh->uni_base[q] = res.uni_base[q];
+			sh->uni_width[q] = res.uni_width[q];
+		}
+	}
 	sh->needs_dst = res.needs_dst;
 	sh->tex_preiterated = (unsigned)opts.frag_tex_preiterated;
 

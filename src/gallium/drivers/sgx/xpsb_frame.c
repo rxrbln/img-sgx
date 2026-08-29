@@ -536,7 +536,21 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	 * rendered its whole canvas black. */
 	for (i = 0; i < a->nset; i++)
 		if (a->set[i].iterated)
-			return n;
+			break;
+	/* An iterated set already holds issue 0, so a colour the program reads
+	 * takes one of its own at the end - in front, it moved the set every
+	 * read is based on. With no issue at all its base stayed 0, which is
+	 * set 0's, and alacritty read its background out of the coordinates. */
+	if (i < a->nset) {
+		if (!a->colour || n >= XPSB_PDS_MAX_ISSUE)
+			return n;	/* no room: the sets still stand */
+		memset(&out[n], 0, sizeof out[n]);
+		out[n].texissue = XPSB_DOUTI_NONE;
+		out[n].useissue = XPSB_DOUTI_COLOUR0;
+		out[n].usedim = 4;
+		out[n].unpacked = 0;
+		return n + 1;
+	}
 	if (!n || out[0].useissue != XPSB_DOUTI_NONE) {
 		if (n >= XPSB_PDS_MAX_ISSUE)
 			return 0;
@@ -589,6 +603,13 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 	if (getenv("SGX_DUMP_ISSUES")) {
 		unsigned q;
 
+		fprintf(stderr, "xpsb: in nset %u colour %u", a->nset,
+			a->colour);
+		for (q = 0; q < a->nset; q++)
+			fprintf(stderr, " [w %u samp %u iter %u]",
+				a->set[q].width, a->set[q].sampled,
+				a->set[q].iterated);
+		fprintf(stderr, "\n");
 		fprintf(stderr, "xpsb: %u issue(s):", n);
 		for (q = 0; q < n; q++)
 			fprintf(stderr, " [tex %d dim %u, use %d dim %u "

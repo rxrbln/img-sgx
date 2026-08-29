@@ -2986,7 +2986,9 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 
 		snprintf(why, sizeof why,
 			 "sgx: the program needs %u secondary attributes and "
-			 "the bank holds %u", sh->nsecattr, sgx_sa_max());
+			 "the bank holds %u (%u uniform, samplers at %u, "
+			 "literals at %u)", sh->nsecattr, sgx_sa_max(),
+			 sh->nuniform, sh->smp_base, sh->pool_base);
 		sgx_dbg("stage %d: %u secondary attributes, past the %u the "
 			"bank holds\n", stage, sh->nsecattr, sgx_sa_max());
 		sgx_shader_refuse(shst, why);

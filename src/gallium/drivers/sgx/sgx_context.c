@@ -1775,6 +1775,16 @@ static unsigned ctx_smp_units(const struct sgx_context *ctx,
 	 * empty. */
 	if (!nu && !fs->tex_preiterated)
 		nu = 1;
+	/* Never hand back more units than the program reserved registers for.
+	 * The literal pool starts right after the descriptors, so a unit the
+	 * shader never samples - a fallback with the default address - is
+	 * written straight over the constants. */
+	if (fs->pool_base > fs->smp_base) {
+		unsigned room = (fs->pool_base - fs->smp_base) / SGX_SMP_SLOT;
+
+		if (nu > room)
+			nu = room;
+	}
 	if (nu > SGX_MAX_SAMPLERS)
 		nu = SGX_MAX_SAMPLERS;
 	return nu;
@@ -1887,6 +1897,34 @@ static void ctx_refresh_sampler_state(struct sgx_context *ctx)
 				SGX_FS_CONST_OFF);
 }
 
+/* Mesa lays a constant buffer out as one vec4 per uniform; the secondary
+ * attribute bank holds each uniform at the width the program reads it through,
+ * which is what keeps a shader with several scalar uniforms inside a
+ * thirty-two register bank. So the upload gathers rather than copies, into the
+ * layout the backend reported. Returns the registers written. */
+static unsigned ctx_pack_uniforms(const struct sgx_shader *fs,
+				  const uint32_t *src, unsigned src_dwords,
+				  uint32_t *dst, unsigned dst_dwords)
+{
+	unsigned i, top = 0;
+
+	if (!fs || !src || !dst)
+		return 0;
+	for (i = 0; i < fs->nuniform && i < 16; i++) {
+		unsigned b = fs->uni_base[i], k;
+		unsigned w = fs->uni_width[i] ? fs->uni_width[i] : 4u;
+
+		for (k = 0; k < w; k++) {
+			if (4u * i + k >= src_dwords || b + k >= dst_dwords)
+				break;
+			dst[b + k] = src[4u * i + k];
+		}
+		if (b + w > top)
+			top = b + w;
+	}
+	return top;
+}
+
 static void ctx_refresh_fs_constants(struct sgx_context *ctx)
 {
 	uint32_t *heap;
@@ -1928,8 +1966,9 @@ static void ctx_refresh_fs_constants(struct sgx_context *ctx)
 			nuni = lim;
 	}
 	if (nuni)
-		memcpy(heap + SGX_FS_CONST_OFF / 4, ctx->fs_const,
-		       nuni * sizeof(uint32_t));
+		ctx_pack_uniforms(ctx->fs, ctx->fs_const,
+				  ctx->fs_const_dwords,
+				  heap + SGX_FS_CONST_OFF / 4, nuni);
 	/* Constants and sampler slots share the block, and the caller sets
 	 * them in either order; the descriptor has to survive both. */
 	ctx_refresh_sampler_state(ctx);
@@ -2970,8 +3009,16 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 		}
 		if (nuni > ndw)
 			nuni = ndw;
+		/* Gathered, not copied: the uniforms are packed to the widths
+		 * the program reads them through, so a flat quad-per-uniform
+		 * write lands on whatever follows - with one scalar uniform
+		 * the literal pool starts at sa1 and the copy took three
+		 * registers of it, which drew the discard test's magenta as
+		 * black. */
 		if (nuni)
-			memcpy(heap2, src, nuni * sizeof(uint32_t));
+			ctx_pack_uniforms(fs, src, ndw, heap2,
+					  fs->smp_base ? fs->smp_base :
+					  fs->pool_base);
 		n = fs->pool_base + fs->pool_dwords;
 		/* Rounded to a quad so the descriptor's block count has a
 		 * divisor - a prime dword count has none. */
@@ -3567,8 +3614,9 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		if (heap && ctx->fs_uni_set && set < ctx->nfs_uni_set && nu &&
 		    SGX_FS_CONST_OFF + nu * 4u <=
 		    ctx->bo[SGX_CTX_BO_HEAP].size)
-			memcpy(heap + SGX_FS_CONST_OFF / 4,
-			       ctx->fs_uni_set[set], nu * 4u);
+			ctx_pack_uniforms(r0, ctx->fs_uni_set[set],
+					  ctx->fs_uni_set_dwords[set],
+					  heap + SGX_FS_CONST_OFF / 4, nu);
 		/* And the descriptors back, in case the copy reached them. */
 		if (heap && r0 && !r0->tex_preiterated)
 			ctx_write_sampler_slots(ctx, r0,
@@ -4010,9 +4058,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 							nu = lim;
 					}
 					if (nu)
-						memcpy((char *)heap + cb,
-						       ctx->fs_uni_set[set],
-						       nu * 4u);
+						ctx_pack_uniforms(rfs,
+							ctx->fs_uni_set[set],
+							ctx->fs_uni_set_dwords[set],
+							(uint32_t *)((char *)
+							 heap + cb), nu);
 				}
 				/* The copy carries the frame's layout, so its
 				 * sampler slots sit behind the frame program's

@@ -64,8 +64,17 @@ struct cg {
 	uint32_t *vbase, *vfirst, *vlast;
 	uint8_t *vwidth;
 	uint8_t *vused;		/* components any def writes or any read selects */
+	uint8_t uni_reach[16];	/* components of each uniform that are read */
+	uint8_t uni_base[16];	/* sa register each uniform starts at */
+	uint32_t uni_regs;	/* registers the uniforms take together */
 	int relax_budget;	/* measuring pass: do not enforce max_temps */
 	uint32_t *scratch_at;	/* scratch base per instruction */
+	uint32_t *scratch_need;	/* registers of scratch each one reaches */
+	uint8_t *scratch_w;	/* per instruction, per quad: width reached */
+	uint32_t scratch_base[SCRATCH_QUADS];	/* this instruction's quads */
+	uint8_t scratch_qwidth[SCRATCH_QUADS];	/* widths, this instruction */
+	int scratch_placed;	/* quads have bases of their own */
+	uint32_t outreg_hole;	/* fragment output stand-in, or NOREG */
 	uint32_t *vorder;	/* values by where their range starts */
 	uint32_t fixed_top;	/* first register above the whole-program areas */
 	uint32_t nvirt;
@@ -78,6 +87,8 @@ struct cg {
 	uint32_t ntemps, npa, nsa;
 
 	struct uir_literal pool[UIR_MAX_POOL];
+	uint8_t pool_scalar[UIR_MAX_POOL];	/* quad holds shared scalars */
+	uint8_t pool_used[UIR_MAX_POOL];	/* which components are taken */
 	uint32_t npool, pool_base;	/* literal pool, sa bank            */
 	uint32_t scratch;		/* base of the scratch registers   */
 	uint32_t scratch_regs;		/* how many are allocated          */
@@ -399,12 +410,21 @@ static struct opnd scratch_qw(struct cg *c, unsigned no, unsigned w)
 			c->scratch_used = QUAD * (no + 1u);
 		return temp(c->scratch + QUAD * no);
 	}
+	/* Each logical quad has a base of its own, so they can be put in
+	 * separate holes among the values. Packed into one block they needed a
+	 * single free run as wide as every quad together - twelve registers for
+	 * alacritty's fragment program, which never fits - where four apiece
+	 * usually does. */
+	if (w > c->scratch_qwidth[no])
+		c->scratch_qwidth[no] = (uint8_t)w;
 	if (c->scratch_off[no] == 0xff) {
 		c->scratch_off[no] = (uint8_t)c->scratch_nreg;
 		c->scratch_nreg += w;
 		if (c->scratch_nreg > c->scratch_used)
 			c->scratch_used = c->scratch_nreg;
 	}
+	if (c->scratch_placed)
+		return temp(c->scratch_base[no]);
 	return temp(c->scratch + c->scratch_off[no]);
 }
 
@@ -417,6 +437,7 @@ static struct opnd scratch_q(struct cg *c, unsigned no)
 static void scratch_reset(struct cg *c)
 {
 	memset(c->scratch_off, 0xff, sizeof c->scratch_off);
+	memset(c->scratch_qwidth, 0, sizeof c->scratch_qwidth);
 	c->scratch_nreg = 0;
 }
 
@@ -490,14 +511,44 @@ static void note_map(struct cg *c, enum uir_regclass cls, uint32_t idx, uint32_t
 
 /* Interns one vec4 literal and returns the sa register it starts at. Entries
  * are deduplicated on the exact bit pattern, so -0.0 and 0.0 stay distinct. */
-static uint32_t pool_add(struct cg *c, const float v[4])
+/* Interns one vec4 literal and returns the sa register it starts at, with the
+ * component to read it from in *comp - four when the whole quad is the value.
+ *
+ * A literal whose four channels are equal is a scalar, and a scalar can be read
+ * from any component, so four of them share one quad and the reader is given a
+ * swizzle that picks its own. The bank holds thirty-two registers and a quad
+ * apiece is what put alacritty's fragment program past it: seven uniforms and
+ * two literal quads came to thirty-six. */
+static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 {
 	struct uir_literal *e;
 	uint32_t i, k;
+	int scalar = v[0] == v[1] && v[1] == v[2] && v[2] == v[3];
 
+	*comp = 4;
 	for (i = 0; i < c->npool; i++)
 		if (!memcmp(c->pool[i].v, v, 4 * sizeof(float)))
 			return c->pool[i].sa_base;
+	if (scalar)
+		for (i = 0; i < c->npool; i++) {
+			if (!c->pool_scalar[i])
+				continue;
+			for (k = 0; k < 4; k++)
+				if (c->pool_used[i] & (1u << k)) {
+					if (c->pool[i].v[k] == v[0]) {
+						*comp = k;
+						return c->pool[i].sa_base;
+					}
+				} else {
+					c->pool[i].v[k] = v[0];
+					memcpy(&c->pool[i].bits[k],
+					       &c->pool[i].v[k],
+					       sizeof c->pool[i].bits[k]);
+					c->pool_used[i] |= 1u << k;
+					*comp = k;
+					return c->pool[i].sa_base;
+				}
+		}
 	if (c->npool == UIR_MAX_POOL) {
 		fail(c, "constant pool full (%d vec4 entries)", UIR_MAX_POOL);
 		return 0;
@@ -508,8 +559,14 @@ static uint32_t pool_add(struct cg *c, const float v[4])
 		memcpy(&e->bits[k], &e->v[k], sizeof e->bits[k]);
 	e->sa_base = c->pool_base + QUAD * c->npool;
 	e->sa_count = QUAD;
+	c->pool_scalar[c->npool] = (uint8_t)scalar;
+	c->pool_used[c->npool] = scalar ? 1u : 0xfu;
+	if (scalar)
+		*comp = 0;
 	return c->pool[c->npool++].sa_base;
 }
+
+
 
 static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 {
@@ -627,9 +684,20 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 			o.bank = USSE_TEMP;
 			return o;
 		}
-		o.bank = USSE_SA;
-		o.base = (uint8_t)pool_add(c, r->imm);
-		return o;
+		{
+			unsigned comp;
+
+			o.bank = USSE_SA;
+			o.base = (uint8_t)pool_add_c(c, r->imm, &comp);
+			/* A scalar sharing a quad is read from its own
+			 * component; every channel of it held the same value
+			 * before, so replacing the swizzle changes nothing
+			 * except where it is read from. */
+			if (comp < 4)
+				o.swz = (uint8_t)UIR_SWZ(comp, comp, comp,
+							 comp);
+			return o;
+		}
 	default:
 		fail(c, "register class %d cannot be used as a value", (int)r->cls);
 		o.bank = USSE_TEMP;
@@ -1064,9 +1132,17 @@ static void scan(struct cg *c)
 			case UIR_REG_TEXCOORD:
 				if (r->index + 1 > c->ntc) c->ntc = r->index + 1;
 				break;
-			case UIR_REG_UNIFORM:
-				if (r->index + 1 > c->nuni) c->nuni = r->index + 1;
+			case UIR_REG_UNIFORM: {
+				unsigned rm = elementwise(n->op) ?
+					      n->writemask : 0xfu;
+				unsigned w = swz_reach(r, rm ? rm : 0xfu);
+
+				if (r->index + 1 > c->nuni)
+					c->nuni = r->index + 1;
+				if (r->index < 16 && w > c->uni_reach[r->index])
+					c->uni_reach[r->index] = (uint8_t)w;
 				break;
+			}
 			case UIR_REG_SAMPLER:
 				if (r->index + 1 > c->nsamp) c->nsamp = r->index + 1;
 				break;
@@ -1171,6 +1247,8 @@ static int place_scratch(struct cg *c, uint32_t *peak, uint32_t budget)
 
 	free(c->scratch_at);
 	c->scratch_at = NULL;
+	c->scratch_placed = 0;
+	c->outreg_hole = NOREG;
 	c->fixed_top = top;
 	c->scratch = top;
 	if (!c->scratch_regs || !n || getenv("SGX_NO_SCRATCH_PLACE")) {
@@ -1178,7 +1256,19 @@ static int place_scratch(struct cg *c, uint32_t *peak, uint32_t budget)
 		return 1;
 	}
 	occ = calloc(n * words, sizeof *occ);
-	c->scratch_at = malloc(n * sizeof *c->scratch_at);
+	c->scratch_at = malloc(n * SCRATCH_QUADS * sizeof *c->scratch_at);
+	if (!c->scratch_need)
+		c->scratch_need = calloc(n, sizeof *c->scratch_need);
+	/* Nothing measured on the first pass, so the quads keep the packed
+	 * block and this does nothing until there is something to place. */
+	if (!c->scratch_w) {
+		c->scratch_w = calloc(n * SCRATCH_QUADS, sizeof *c->scratch_w);
+		free(occ);
+		free(c->scratch_at);
+		c->scratch_at = NULL;
+		*peak = top + c->scratch_regs;
+		return 1;
+	}
 	if (!occ || !c->scratch_at) {
 		free(occ);
 		free(c->scratch_at);
@@ -1198,35 +1288,119 @@ static int place_scratch(struct cg *c, uint32_t *peak, uint32_t budget)
 						1u << (r % 32u);
 			}
 	}
-	/* The materialising slots and the unpacked inputs live for the whole
-	 * program, so they are occupied at every instruction. */
-	for (i = 0; i < n; i++)
-		for (q = c->reg_values; q < top && q < budget; q++)
-			occ[i * words + q / 32u] |= 1u << (q % 32u);
+	/* The materialising slots live for the whole program. An unpacked
+	 * input does not: it is unpacked at entry and read until its last use,
+	 * and after that its quad is as free as any dead value's. Holding it
+	 * to the end kept the output stand-in from ever finding a hole. */
+	{
+		uint32_t last_in[16], b;
 
-	for (i = 0; i < n; i++) {
-		uint32_t base;
+		for (b = 0; b < 16; b++)
+			last_in[b] = 0;
+		for (i = 0; i < n; i++) {
+			const struct uir_insn *ni = &c->s->insns[i];
+			unsigned j;
 
-		for (base = 0; base + c->scratch_regs <= budget; base++) {
-			uint32_t k, ok = 1;
+			for (j = 0; j < ni->nsrc; j++)
+				if (ni->src[j].cls == UIR_REG_IN &&
+				    ni->src[j].index < 16)
+					last_in[ni->src[j].index] =
+						(uint32_t)i;
+		}
+		for (i = 0; i < n; i++)
+			for (q = c->reg_values; q < top && q < budget; q++) {
+				uint32_t live = 1, b2;
 
-			for (k = 0; k < c->scratch_regs; k++)
-				if (occ[i * words + (base + k) / 32u] &
-				    (1u << ((base + k) % 32u))) {
-					ok = 0;
-					break;
-				}
+				for (b2 = 0; b2 < 16; b2++)
+					if (c->in_unpack[b2] != NOREG &&
+					    q >= c->in_unpack[b2] &&
+					    q < c->in_unpack[b2] + QUAD) {
+						live = (uint32_t)i <=
+						       last_in[b2];
+						break;
+					}
+				if (live)
+					occ[i * words + q / 32u] |=
+						1u << (q % 32u);
+			}
+	}
+
+	/* The fragment output stand-in and the discard condition are live over
+	 * a known stretch too - the output from the first write to the end,
+	 * the discard from its first kill - so they go in holes as well rather
+	 * than on top of everything. */
+	if (c->fragment) {
+		uint32_t first_out = (uint32_t)n, i2, base, k;
+
+		for (i2 = 0; i2 < n; i2++)
+			if (c->s->insns[i2].dst.cls == UIR_REG_OUT ||
+			    c->s->insns[i2].op == UIR_EMIT) {
+				first_out = i2;
+				break;
+			}
+		for (base = 0; base + QUAD <= budget; base++) {
+			uint32_t ok = 1;
+
+			for (i2 = first_out; i2 < n && ok; i2++)
+				for (k = 0; k < QUAD; k++)
+					if (occ[i2 * words +
+						(base + k) / 32u] &
+					    (1u << ((base + k) % 32u))) {
+						ok = 0;
+						break;
+					}
 			if (ok)
 				break;
 		}
-		if (base + c->scratch_regs > budget) {
-			free(occ);
-			return 0;
+		if (base + QUAD <= budget) {
+			c->outreg_hole = base;
+			for (i2 = first_out; i2 < n; i2++)
+				for (k = 0; k < QUAD; k++)
+					occ[i2 * words + (base + k) / 32u] |=
+						1u << ((base + k) % 32u);
+			if (base + QUAD > smax)
+				smax = base + QUAD;
 		}
-		c->scratch_at[i] = base;
-		if (base + c->scratch_regs > smax)
-			smax = base + c->scratch_regs;
 	}
+	for (i = 0; i < n; i++) {
+		unsigned q;
+
+		for (q = 0; q < SCRATCH_QUADS; q++) {
+			uint32_t base, need = c->scratch_w ?
+				c->scratch_w[i * SCRATCH_QUADS + q] : 0;
+			uint32_t k;
+
+			c->scratch_at[i * SCRATCH_QUADS + q] = 0;
+			if (!need)
+				continue;
+			for (base = 0; base + need <= budget; base++) {
+				uint32_t ok = 1;
+
+				for (k = 0; k < need; k++)
+					if (occ[i * words +
+						(base + k) / 32u] &
+					    (1u << ((base + k) % 32u))) {
+						ok = 0;
+						break;
+					}
+				if (ok)
+					break;
+			}
+			if (base + need > budget) {
+				free(occ);
+				return 0;
+			}
+			c->scratch_at[i * SCRATCH_QUADS + q] = base;
+			/* Taken, so the next quad of this instruction goes
+			 * somewhere else. */
+			for (k = 0; k < need; k++)
+				occ[i * words + (base + k) / 32u] |=
+					1u << ((base + k) % 32u);
+			if (base + need > smax)
+				smax = base + need;
+		}
+	}
+	c->scratch_placed = 1;
 	free(occ);
 	c->scratch = c->scratch_at[0];
 	*peak = smax > top ? smax : top;
@@ -1463,8 +1637,18 @@ static int alloc_regs(struct cg *c)
 		     c->scratch_regs, budget);
 		return -1;
 	}
-	if (c->fragment) { c->fragout = peak; peak += QUAD; }
-	if (c->uses_kill) { c->killreg = peak; peak += QUAD; }
+	if (c->fragment) {
+		if (c->outreg_hole != NOREG) {
+			c->fragout = c->outreg_hole;
+		} else {
+			c->fragout = peak;
+			peak += QUAD;
+		}
+	}
+	/* One register, not a quad: the discard writes its condition with a
+	 * single-component mask and the test names the same register as a
+	 * suppressed destination, so the other three were never touched. */
+	if (c->uses_kill) { c->killreg = peak; peak += 1u; }
 	if (getenv("SGX_REG_BREAKDOWN")) {
 		uint32_t v, reach = 0, live = 0, nv = 0;
 
@@ -1487,7 +1671,7 @@ static int alloc_regs(struct cg *c)
 			"scratch %u, out %u, discard %u = %u (budget %u)\n",
 			c->reg_values, c->fixed_top - c->reg_values,
 			c->scratch_regs, c->fragment ? QUAD : 0u,
-			c->uses_kill ? QUAD : 0u, peak, budget);
+			c->uses_kill ? 1u : 0u, peak, budget);
 		fprintf(stderr, "sgx: regs: %u value(s), reach %u register(s), "
 			"components actually used %u\n", nv, reach, live);
 		if (getenv("SGX_REG_VALUES"))
@@ -1506,7 +1690,7 @@ static int alloc_regs(struct cg *c)
 			"(values reach %u, scratch %u, output %u, discard %u)",
 		     peak, budget, c->fixed_top, c->scratch_regs,
 		     c->fragment ? QUAD : 0u,
-		     c->uses_kill ? QUAD : 0u);
+		     c->uses_kill ? 1u : 0u);
 		return -1;
 	}
 
@@ -1514,10 +1698,38 @@ static int alloc_regs(struct cg *c)
 		note_map(c, UIR_REG_IN, i, QUAD * i);
 	for (i = 0; i < c->ntc; i++)
 		note_map(c, UIR_REG_TEXCOORD, i, c->tc_base + QUAD * i);
-	for (i = 0; i < c->nuni; i++)
-		note_map(c, UIR_REG_UNIFORM, i,
-			 (!c->fragment && c->vtx_uniform_pa_base) ?
-			 c->vtx_uniform_pa_base + QUAD * i : QUAD * i);
+	/* Uniforms take the registers they are read through, not a quad each.
+	 * Six of alacritty's seven are scalars, which is twenty-eight
+	 * registers of a thirty-two register bank spent on eight registers of
+	 * values. The driver gathers them into this layout, so the two must
+	 * agree. The vertex path keeps the quad stride: its uniforms are
+	 * primary attributes the vertex PDS brings in as one block. */
+	{
+		unsigned b = 0;
+
+		int nopack = getenv("SGX_NO_UNI_PACK") != NULL;
+
+		for (i = 0; i < c->nuni; i++) {
+			unsigned w = (!nopack && i < 16 && c->uni_reach[i]) ?
+				     c->uni_reach[i] : (unsigned)QUAD;
+
+			if (!c->fragment && c->vtx_uniform_pa_base) {
+				note_map(c, UIR_REG_UNIFORM, i,
+					 c->vtx_uniform_pa_base + QUAD * i);
+				continue;
+			}
+			if (i < 16)
+				c->uni_base[i] = (uint8_t)b;
+			note_map(c, UIR_REG_UNIFORM, i, b);
+			b += w;
+		}
+		c->uni_regs = b;
+		if (getenv("SGX_DUMP_UNI"))
+			for (i = 0; i < c->nuni && i < 16; i++)
+				fprintf(stderr, "sgx: uniform %u reach %u at "
+					"%u\n", i, c->uni_reach[i],
+					c->uni_base[i]);
+	}
 	for (i = 0; i < c->nout; i++)
 		note_map(c, UIR_REG_OUT, i,
 			 QUAD * ((c->vtx_out_slot && i < 16 && !c->fragment) ?
@@ -1530,8 +1742,7 @@ static int alloc_regs(struct cg *c)
 	{
 		/* Vertex uniforms that became primary attributes leave no
 		 * hole in the sa bank, so what follows starts at zero. */
-		unsigned usa = (!c->fragment && c->vtx_uniform_pa_base) ?
-			       0u : c->nuni;
+		unsigned usa = c->uni_regs;
 
 		/* Three registers per sampler, not a quad: the block is
 		 * {ctl, fmt, addr} and the sample names only the first, so the
@@ -1540,11 +1751,10 @@ static int alloc_regs(struct cg *c)
 		 * wanted thirty-six; two samplers give back exactly the four
 		 * it was over by. The driver writes the descriptors at this
 		 * same stride - see ctx_write_sampler_slots(). */
-		c->smp_base = QUAD * usa;
+		c->smp_base = usa;
 		for (i = 0; i < c->nsamp; i++)
-			note_map(c, UIR_REG_SAMPLER, i,
-				 QUAD * usa + SMP_SLOT * i);
-		c->pool_base = QUAD * usa + SMP_SLOT * c->nsamp;
+			note_map(c, UIR_REG_SAMPLER, i, usa + SMP_SLOT * i);
+		c->pool_base = usa + SMP_SLOT * c->nsamp;
 	}
 	if (c->lay)
 		c->lay->pool_base = c->pool_base;
@@ -1836,9 +2046,15 @@ static int branch_fixup(struct cg *c, uint32_t target, uint8_t pred)
  * is seven bits, and the value was truncated to it before the encoder could
  * complain - a program with enough uniforms wrapped back into range and read
  * three unrelated floats as {ctl, fmt, addr}, which faults or never returns. */
+/* Where the sample reads its {ctl, fmt, addr} block. This has to be the layout
+ * alloc_regs() laid down - smp_base, then SMP_SLOT registers apiece - and not a
+ * formula of its own. A quad per uniform and a quad per sampler happened to
+ * agree with it for as long as both were true; once uniforms were packed to
+ * the widths they are read through, the sample went on reading where the
+ * literal pool now starts and alacritty's glyphs sampled constants. */
 static int smp_desc_reg(struct cg *c, uint32_t index, uint8_t *out)
 {
-	uint32_t r = QUAD * (c->nuni + index);
+	uint32_t r = c->smp_base + SMP_SLOT * index;
 
 	if (r > 127u) {
 		fail(c, "sampler %u needs sa%u, past the %u the encoding "
@@ -1849,7 +2065,37 @@ static int smp_desc_reg(struct cg *c, uint32_t index, uint8_t *out)
 	return 0;
 }
 
+static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx);
+
+/* Each instruction claims its scratch afresh, and how much it reaches differs -
+ * most take one quad where the widest takes three. Recording it per
+ * instruction lets the placement below ask for that much rather than for the
+ * worst case, which is the difference between finding a hole and not. */
 static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
+{
+	unsigned q;
+
+	if (c->scratch_placed && c->s && idx < c->s->ninsns)
+		for (q = 0; q < SCRATCH_QUADS; q++)
+			c->scratch_base[q] =
+				c->scratch_at[idx * SCRATCH_QUADS + q];
+	lower_insn_body(c, n, idx);
+	if (c->scratch_need && c->s && idx < c->s->ninsns) {
+		c->scratch_need[idx] = c->scratch_nreg;
+		if (getenv("SGX_SCRATCH_WHO") && c->scratch_nreg >= 8)
+			fprintf(stderr, "sgx: scratch: insn %u op %u takes %u "
+				"register(s)\n", (unsigned)idx, n->op,
+				c->scratch_nreg);
+		if (c->scratch_w)
+			for (q = 0; q < SCRATCH_QUADS; q++)
+				if (c->scratch_qwidth[q] >
+				    c->scratch_w[idx * SCRATCH_QUADS + q])
+					c->scratch_w[idx * SCRATCH_QUADS + q] =
+						c->scratch_qwidth[q];
+	}
+}
+
+static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 {
 	if (c->scratch_at && c->s && idx < c->s->ninsns)
 		c->scratch = c->scratch_at[idx];
@@ -2408,14 +2654,20 @@ smp_unpack:
 		 * four reduce to their minimum and one condition carries all
 		 * of them. */
 		memset(&proto, 0, sizeof proto);
-		lo = scratch_q(c, 2);
+		/* Two registers, not a quad: the reduction writes x and y and
+		 * the next step reads y. Asking for a quad here and one below
+		 * made a discard the widest scratch user in the program -
+		 * twelve registers where seven are touched - and that is what
+		 * put alacritty's fragment shader past the count a task can
+		 * name. */
+		lo = scratch_qw(c, 2, 2);
 		s[1] = cv;
 		s[2] = cv;
 		s[2].swz = UIR_SWZ(2, 3, 2, 3);
 		emit_vec(c, USSE_MIN, &lo, 0x3, s, 0x6, &proto);
 
 		memset(&proto, 0, sizeof proto);
-		d = scratch_q(c, 3);
+		d = scratch_qw(c, 3, 1);
 		s[1] = lo;
 		s[2] = lo;
 		s[2].swz = UIR_SWZ(1, 1, 1, 1);
@@ -2468,7 +2720,9 @@ smp_unpack:
 	 * the whole test - which is what UIR_BRC asks. The forms were read
 	 * back from Imagination's own disassembler; see USSE_TEST_TANZ. */
 	case UIR_BRC: {
-		struct opnd bd = scratch_q(c, 1);
+		/* One register: the test writes a single component and the
+		 * branch reads the predicate, not this. */
+		struct opnd bd = scratch_qw(c, 1, 1);
 
 		/* The TEST carries no source modifiers, so the condition is
 		 * copied flat first. */
@@ -2633,6 +2887,8 @@ static void reset_emit(struct cg *c)
 	c->n = 0;
 	c->nfix = 0;
 	c->npool = 0;
+	memset(c->pool_scalar, 0, sizeof c->pool_scalar);
+	memset(c->pool_used, 0, sizeof c->pool_used);
 	c->nlimm = 0;
 	c->ntemps = 0;
 	c->npa = 0;
@@ -2862,6 +3118,11 @@ int usse_codegen_ex(const struct uir_shader *s,
 		res->pool_base = c.pool_base;
 		res->smp_base = c.smp_base;
 		res->nuniform = c.nuni;
+		for (i = 0; i < 16; i++) {
+			res->uni_base[i] = c.uni_base[i];
+			res->uni_width[i] = c.uni_reach[i] ? c.uni_reach[i] :
+					    (uint8_t)QUAD;
+		}
 		res->pool_dwords = QUAD * c.npool;
 		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);
 		res->nlimm = c.nlimm;
@@ -2883,6 +3144,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 	free(c.vwidth);
 	free(c.vused);
 	free(c.scratch_at);
+	free(c.scratch_need);
+	free(c.scratch_w);
 	free(c.vorder);
 	if (split) {
 		free(split->insns);

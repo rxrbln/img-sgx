@@ -589,6 +589,7 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex);
  * shape every capture has. */
 struct xpsb_attribs {
 	unsigned nset;
+	unsigned colour;	/* the program reads the packed colour */
 	struct {
 		uint8_t width;		/* floats in the record, 2..4      */
 		uint8_t sampled;	/* texture units reading it        */
