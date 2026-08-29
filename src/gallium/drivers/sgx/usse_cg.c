@@ -1466,6 +1466,17 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			src[1].bank = USSE_PA;
 			src[1].base = (uint8_t)(c->frag_tex_pa_base +
 						n->src[1].index);
+			/* A probe. Where the primary emitter puts the texel
+			 * of a second sampled set is not established - see
+			 * work/attrib-binding README 13 - and the two are not
+			 * contiguous, so sweeping the base alone cannot find
+			 * the second. This names it on its own. */
+			if (n->src[1].index == 1) {
+				const char *e = getenv("SGX_TEX_PA1");
+
+				if (e && *e)
+					src[1].base = (uint8_t)atoi(e);
+			}
 			src[1].swz = UIR_SWZ_XYZW;
 			if (c->frag_out_packed) {
 				emit_vec(c, USSE_MOV, &d, 1, src, 0x2, &p2);

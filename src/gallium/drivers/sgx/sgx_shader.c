@@ -758,8 +758,26 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			/* A sampled input's own register holds the coordinate
 			 * the set iterates; what the program reads for the
 			 * sample is the texel, which sits behind it. */
-			opts.frag_in_base[i] = (unsigned char)
-				set_base[sh->sets_swapped ? (nvary ^ 1u) : nvary];
+			/* By the set this input was actually given, not by
+			 * the order the inputs are declared in. Sampled sets
+			 * are numbered first, so the two are no longer the
+			 * same, and reading set_base by declaration order
+			 * handed a program its coordinate's registers where
+			 * it asked for its colour. */
+			{
+				unsigned q, st = nvary;
+
+				for (q = 0; q < sh->attribs.nset &&
+					    q < XPSB_NSET_MAX; q++)
+					if (sh->set_varying[q] == (uint8_t)i) {
+						st = q;
+						break;
+					}
+				if (sh->sets_swapped)
+					st ^= 1u;
+				opts.frag_in_base[i] = (unsigned char)
+					set_base[st < XPSB_NSET_MAX ? st : 0];
+			}
 			if (sampled && ntex < XPSB_NSET_MAX)
 				ntex++;
 			if (nvary < XPSB_NSET_MAX)
