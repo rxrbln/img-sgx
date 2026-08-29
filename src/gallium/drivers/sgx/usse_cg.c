@@ -1679,6 +1679,13 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 				proto.op = USSE_WDF;
 				proto.smp_drc = 0;
 				emit(c, &proto);
+				/* A probe: whether one wait is enough. */
+				if (getenv("SGX_DOUBLE_WDF")) {
+					memset(&proto, 0, sizeof proto);
+					proto.op = USSE_WDF;
+					proto.smp_drc = 0;
+					emit(c, &proto);
+				}
 			}
 
 smp_unpack:
