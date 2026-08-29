@@ -857,6 +857,17 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		if (ret == -ENOSPC && v->ctx->draws) {
 			if (!sgx_flush(v->ctx)) {
 				sgx_set_clear_enable(v->ctx, 0);
+				/* The flush sized the record for the frame it
+				 * just submitted, which is the program that
+				 * was bound then rather than the one this
+				 * draw is waiting to use. Size it again for
+				 * the bound program, or the elements below
+				 * are refused for naming floats past the end
+				 * of a record that is no longer this wide -
+				 * and then the draw is never retried at all,
+				 * ret keeps the -ENOSPC it came in with, and
+				 * the whole frame is marked invalid. */
+				sgx_update_vtx_floats(v->ctx);
 				if (!sgx_set_vertex_buffers(v->ctx, &vb, 1) &&
 				    !sgx_set_vertex_elements(v->ctx, ve, n))
 					ret = sgx_draw(v->ctx, count);

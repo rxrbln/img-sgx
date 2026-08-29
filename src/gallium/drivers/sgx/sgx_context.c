@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <stdarg.h>
 
 /* SGX535 rev 1.2.1 enables neither workaround; see sgx_cookie.h. */
 static const struct sgx_cookie_caps sgx_caps = { 0, 0 };
@@ -720,6 +721,18 @@ unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx)
 
 /* What the bound fragment program needs iterated, or NULL when it reads the
  * packed colour and nothing else. */
+static void sgx_ctx_dbg(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (!getenv("SGX_DEBUG"))
+		return;
+	va_start(ap, fmt);
+	fprintf(stderr, "sgx: ");
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+}
+
 /* The bound fragment program, so a caller can tell whether the one it laid
  * the record out for is the one the draw ran. */
 const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx)
@@ -2102,8 +2115,11 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		return 0;		/* keep the built-in triangle */
 	if (!b)
 		return -EINVAL;
-	if (count > XPSB_MAX_VTX)
+	if (count > XPSB_MAX_VTX) {
+		sgx_ctx_dbg("upload: %u vertices, past the %u a frame holds\n",
+			    count, (unsigned)XPSB_MAX_VTX);
 		return -ENOSPC;
+	}
 	if ((size_t)XPSB_IDX_OFF +
 	    ((size_t)ctx->vtx_uploaded + count) * 2 > ctx->bo[SGX_CTX_BO_VTX].size)
 		return -ENOSPC;
@@ -2112,16 +2128,23 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * per frame and each is appended, because a flush is a whole frame -
 	 * clear included - so one per draw would clear away the last. */
 	base = ctx->vtx_uploaded;
-	if (base + count > XPSB_MAX_VTX)
+	if (base + count > XPSB_MAX_VTX) {
+		sgx_ctx_dbg("upload: %u + %u vertices, past the %u a frame "
+			    "holds\n", base, count, (unsigned)XPSB_MAX_VTX);
 		return -ENOSPC;
+	}
 	/* XPSB_MAX_VTX is derived from an eleven-float record, but the write
 	 * below strides by vtx_floats - fourteen under hardware transform, and
 	 * more again with a second coordinate set in the record. Bounding one
 	 * against the other let the vertex array run into the index array the
 	 * tiler reads, which submits a malformed frame rather than failing. */
 	if ((size_t)XPSB_VTX_OFF +
-	    ((size_t)base + count) * ctx->vtx_floats * 4 > (size_t)XPSB_IDX_OFF)
+	    ((size_t)base + count) * ctx->vtx_floats * 4 > (size_t)XPSB_IDX_OFF) {
+		sgx_ctx_dbg("upload: %u + %u vertices at %u floats runs into "
+			    "the index array\n", base, count,
+			    ctx->vtx_floats);
 		return -ENOSPC;
+	}
 	out = (float *)(b + XPSB_VTX_OFF) + (size_t)base * ctx->vtx_floats;
 	idx = (uint16_t *)(b + XPSB_IDX_OFF) + base;
 
@@ -2185,17 +2208,23 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		 * happens next. Saying so beats submitting it and losing the
 		 * geometry silently. */
 		ctx->range_dropped++;
+		sgx_ctx_dbg("upload: no room for another record\n");
 		return -ENOSPC;
 	}
 	else {
 		ctx->range[ctx->nrange].first = base;
 		ctx->range[ctx->nrange].count = count;
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
-		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS)
+		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS) {
+			sgx_ctx_dbg("upload: vertex uniform sets spent\n");
 			return -ENOSPC;
+		}
 		ctx->range[ctx->nrange].fs_uni = ctx_fs_uni_set(ctx);
-		if (ctx->range[ctx->nrange].fs_uni >= SGX_FS_MAX_UNI_SETS)
+		if (ctx->range[ctx->nrange].fs_uni >= SGX_FS_MAX_UNI_SETS) {
+			sgx_ctx_dbg("upload: fragment uniform sets spent "
+				    "(%u)\n", ctx->range[ctx->nrange].fs_uni);
 			return -ENOSPC;
+		}
 		/* The state as it is now: a record carries its own, so what
 		 * matters is what was bound when the group opened. */
 		/* A discarding program ends by selecting against o0, so it
@@ -2257,8 +2286,11 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				 * committed yet, so the caller's flush and
 				 * retry rebuilds it. */
 				if (sgx_frame_add_tex(ctx, ctx->tex_bo[0]) ==
-				    -ENOSPC)
+				    -ENOSPC) {
+					sgx_ctx_dbg("upload: texture budget "
+						    "spent on unit 0\n");
 					return -ENOSPC;
+				}
 			}
 		}
 		if ((ctx->view_bound & 2u) && ctx->views[1].gpu_va) {
@@ -2272,8 +2304,11 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 					ctx->views[1].gpu_va;
 				ctx->range[ctx->nrange].has_tex1 = 1;
 				if (sgx_frame_add_tex(ctx, ctx->tex_bo[1]) ==
-				    -ENOSPC)
+				    -ENOSPC) {
+					sgx_ctx_dbg("upload: texture budget "
+						    "spent on unit 1\n");
 					return -ENOSPC;
+				}
 			}
 		}
 		ctx->nrange++;
