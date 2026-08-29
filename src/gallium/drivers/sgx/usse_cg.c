@@ -84,6 +84,7 @@ struct cg {
 	int moe_known;
 
 	uint32_t *labelpc;
+	uint32_t reg_values;	/* registers the values themselves took */
 	uint8_t last_end;
 	struct { uint32_t at, target; uint8_t pred; } *fix;
 	size_t nfix, fix_cap;
@@ -778,6 +779,48 @@ static void scan(struct cg *c)
 	}
 }
 
+/* How many materialising slots the program actually reaches. The area above
+ * the values was sized for the most an instruction could possibly ask for -
+ * four quads, sixteen registers - and a program whose busiest instruction
+ * materialises one paid for four all the same. The task's temporary count is
+ * five bits, so sixteen registers of headroom is the difference between a
+ * program the part can run and one it refuses.
+ *
+ * Counted the way materialise_uniforms() spends them: one slot per distinct
+ * uniform an instruction reads, one per immediate source. */
+static unsigned max_materialised(const struct cg *c)
+{
+	unsigned i, best = 0;
+
+	if (!c->vtx_imm || !c->s)
+		return 0;
+	for (i = 0; i < c->s->ninsns; i++) {
+		const struct uir_insn *n = &c->s->insns[i];
+		unsigned seen[UIR_MAX_SRC], nseen = 0, used = 0, sx, k;
+
+		for (sx = 0; sx < n->nsrc && sx < UIR_MAX_SRC; sx++) {
+			if (n->src[sx].cls == UIR_REG_IMM) {
+				used++;
+				continue;
+			}
+			if (!c->vtx_limm ||
+			    n->src[sx].cls != UIR_REG_UNIFORM)
+				continue;
+			for (k = 0; k < nseen; k++)
+				if (seen[k] == n->src[sx].index)
+					break;
+			if (k < nseen)
+				continue;	/* the same one twice */
+			if (nseen < UIR_MAX_SRC)
+				seen[nseen++] = n->src[sx].index;
+			used++;
+		}
+		if (used > best)
+			best = used;
+	}
+	return best > UIR_MAX_SRC ? UIR_MAX_SRC : best;
+}
+
 static int alloc_regs(struct cg *c)
 {
 	uint32_t budget = c->opts.max_temps ? (uint32_t)c->opts.max_temps : DEFAULT_TEMPS;
@@ -840,13 +883,21 @@ static int alloc_regs(struct cg *c)
 
 	/* Scratch and the fragment output stand-in sit above the allocated
 	 * values, so a shader that needs neither pays for neither. */
+	{
+		uint32_t vpeak = peak;	/* what the values themselves took */
+
+		c->reg_values = vpeak;
+	}
 	/* Three scratch quads, not one per uniform: an instruction reads at
 	 * most three of them, so this is what a program of any uniform count
 	 * costs. Holding them all at once needed four temporaries each, and
 	 * the task's temporary count is five bits. */
 	if (c->vtx_imm) {
+		unsigned nm = getenv("SGX_IMM_WORST") ? UIR_MAX_SRC :
+			      max_materialised(c);
+
 		c->uni_temp = peak;
-		peak += QUAD * UIR_MAX_SRC;
+		peak += QUAD * nm;
 	}
 	/* A quad per packed input, unpacked into at entry. */
 	for (i = 0; i < 16; i++)
@@ -861,9 +912,18 @@ static int alloc_regs(struct cg *c)
 	peak += c->scratch_regs;
 	if (c->fragment) { c->fragout = peak; peak += QUAD; }
 	if (c->uses_kill) { c->killreg = peak; peak += QUAD; }
+	if (getenv("SGX_REG_BREAKDOWN"))
+		fprintf(stderr, "sgx: regs: values %u, unpack+imm %u, "
+			"scratch %u, out %u, discard %u = %u (budget %u)\n",
+			c->reg_values, c->scratch - c->reg_values,
+			c->scratch_regs, c->fragment ? QUAD : 0u,
+			c->uses_kill ? QUAD : 0u, peak, budget);
 	if (peak > budget) {
 		fail(c, "out of temporary registers: %u needed, %u available "
-			"(raise uir_codegen_opts.max_temps)", peak, budget);
+			"(values reach %u, scratch %u, output %u, discard %u)",
+		     peak, budget, c->scratch - c->scratch_regs > peak ? 0u :
+		     c->scratch, c->scratch_regs, c->fragment ? QUAD : 0u,
+		     c->uses_kill ? QUAD : 0u);
 		return -1;
 	}
 
