@@ -571,12 +571,14 @@ void xpsb_heap_set_cull(uint32_t *h, uint32_t word, int on);
 unsigned xpsb_vtx_stride(unsigned ntex);
 void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex);
 
-/* Coordinate sets one draw may carry. Each costs one PDS issue when it is
- * iterated or sampled, and the primary program has room for three - so three
- * is what this carries. Two was short of what a multitexture pass needs: a
- * lit surface iterates a colour and samples two coordinates, which is three
- * varyings, and ioquake3's world was refused for it and drew untextured. */
-#define XPSB_NSET_MAX	3
+/* Coordinate sets one draw may carry. Two, which is what the captures
+ * exercise: every frame that samples two units names sets 0 and 1, and both
+ * a texissue of 2 and a useissue of 2 were measured delivering nothing at
+ * all - ioquake3's lit surfaces rendered black either way round. A third
+ * varying does not need a third set; it comes over as the packed colour,
+ * which is how the captured two-unit frame carries its iterated colour while
+ * both sets go to the two units. */
+#define XPSB_NSET_MAX	2
 
 /* What a draw hands the fragment stage. The record is position, colour, then
  * each coordinate set in order at its own width; a set may be sampled by a

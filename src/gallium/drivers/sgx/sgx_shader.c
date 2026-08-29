@@ -220,6 +220,43 @@ static int frag_coord_comps(const struct tgsi_insn *insns, unsigned n,
 	return 0;
 }
 
+/* The distinct coordinates the samples of one input use, as component pairs.
+ * Mesa packs two vec2 varyings into one vec4, so a program that samples a
+ * source and a mask - the shape every glyph composite has - reads .xy for one
+ * and .zw for the other out of a single varying. Each needs a coordinate set
+ * of its own, because a set is what a texture unit samples with. */
+static unsigned frag_coord_pairs(const struct tgsi_insn *insns, unsigned n,
+				 unsigned in, unsigned char c0[2],
+				 unsigned char c1[2])
+{
+	unsigned i, np = 0;
+
+	for (i = 0; i < n; i++) {
+		const struct tgsi_src *sr = &insns[i].src[0];
+		unsigned char a, b, k;
+
+		if ((insns[i].opcode != 52 && insns[i].opcode != 54) ||
+		    !insns[i].nsrc || sr->file != TGSI_F_INPUT ||
+		    sr->index != in)
+			continue;
+		a = (unsigned char)(sr->swizzle & 3u);
+		b = (unsigned char)((sr->swizzle >> 2) & 3u);
+		if (a == b)
+			continue;
+		for (k = 0; k < np; k++)
+			if (c0[k] == a && c1[k] == b)
+				break;
+		if (k < np)
+			continue;	/* already have this coordinate */
+		if (np == 2)
+			return 3;	/* more than the frame can carry */
+		c0[np] = a;
+		c1[np] = b;
+		np++;
+	}
+	return np;
+}
+
 /* Whether a sample of this input is projected. The divide cannot be done in
  * the shader: SMP reads its coordinate from the iterator and never from the
  * register file, so a coordinate computed into a temporary leaves the sampler
@@ -530,7 +567,22 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * something the program says. A pass-through is safe because
 		 * the value was already an 8888 colour on its way to the
 		 * output, which is what in_packed covers. */
-		int unpack_in = !in_packed && getenv("SGX_IN_UNPACK") != NULL;
+		/* And on when the sets would not otherwise go round. The
+		 * frame carries XPSB_NSET_MAX coordinate sets and a sampled
+		 * varying has to have one - only a coordinate set reaches a
+		 * texture unit - so when a program has more varyings than
+		 * that, the ones nothing samples come over packed instead.
+		 * That is the shape the captured two-unit frame has: its
+		 * iterated colour rides on useissue 10, the packed colour,
+		 * while both coordinate sets go to the two units. Numbering
+		 * a colour into a third set instead asks the frame for a
+		 * set index no capture exercises, and nothing is delivered -
+		 * ioquake3's lit surfaces came out black for it. */
+		int nvarying = (int)(io->nin < 16 ? io->nin : 16);
+		int unpack_in = !in_packed &&
+				(getenv("SGX_IN_UNPACK") != NULL ||
+				 (nvarying > XPSB_NSET_MAX &&
+				  !getenv("SGX_NO_AUTO_UNPACK")));
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
 		sh->fragcoord_set = -1;
@@ -708,9 +760,49 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * epilogue computed, so the set is fed from that. */
 			if (io->in_semantic[i] == SGX_SEM_POSITION)
 				sh->fragcoord_set = (int)set;
-			if (set < XPSB_NSET_MAX)
+			if (set < XPSB_NSET_MAX) {
 				sh->set_varying[set] = (uint8_t)i;
+				sh->set_c0[set] = 0;
+				sh->set_c1[set] = 1;
+			}
 			sh->attribs.nset = set + 1;
+			/* Two samplers reading one varying at different
+			 * components - a source at .xy and a mask at .zw,
+			 * which is what Mesa's packing makes of every glyph
+			 * composite. One set cannot serve both: a set is what
+			 * a unit samples with. So the second coordinate takes
+			 * a set of its own, fed from the same varying, and
+			 * the record moves its components to the front.
+			 *
+			 * Without this the second sample kept a computed
+			 * coordinate, the iterated path refused the program
+			 * for it, and the shader-issued path refuses two
+			 * units - so the composite did not build at all and
+			 * the X server drew its text in software. */
+			if (sampled && issue && set + 1u < XPSB_NSET_MAX &&
+			    !getenv("SGX_NO_COORD_PAIRS")) {
+				unsigned char p0[2], p1[2];
+				unsigned np = frag_coord_pairs(insns, n, i,
+							       p0, p1);
+
+				if (np == 2) {
+					sh->set_c0[set] = p0[0];
+					sh->set_c1[set] = p1[0];
+					sh->attribs.set[set].sampled = 1;
+					set++;
+					nvary++;
+					sh->attribs.set[set] =
+						sh->attribs.set[set - 1];
+					sh->attribs.set[set].width = 4;
+					sh->attribs.set[set].sampled = 1;
+					sh->attribs.set[set].iterated = 0;
+					sh->set_varying[set] = (uint8_t)i;
+					sh->set_c0[set] = p0[1];
+					sh->set_c1[set] = p1[1];
+					sh->attribs.nset = set + 1;
+					sh->attribs.set[set - 1].width = 4;
+				}
+			}
 			(void)ntex;
 		}
 		/* A program that samples for itself gets no DOUTT under the

@@ -2565,7 +2565,10 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 		 * three floats projected and the coordinate would be divided
 		 * by whatever shares it. Those keep sampling for themselves,
 		 * which is slower and right. */
-		if (c0 != 0 || c1 != 1)
+		/* Any pair, not only the leading one: the record moves a
+		 * set's coordinate to its front, so a coordinate Mesa packed
+		 * at .zw is served by a set of its own. */
+		if (c0 == c1)
 			continue;
 		memset(&insns[i].src[0], 0, sizeof insns[i].src[0]);
 		insns[i].src[0].file = TGSI_F_INPUT;

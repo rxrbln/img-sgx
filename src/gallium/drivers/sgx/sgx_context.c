@@ -760,6 +760,18 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx)
 /* Which fragment input feeds a coordinate set. The sets are numbered with the
  * sampled ones first, so this is not the identity, and a record laid out by
  * set position fed the wrong varying to the wrong set. */
+/* Which two components of that set's varying carry its coordinate. */
+int sgx_fs_set_coord(const struct sgx_context *ctx, unsigned set,
+		     unsigned char *c0, unsigned char *c1)
+{
+	if (!ctx || !ctx->fs || set >= ctx->fs->attribs.nset ||
+	    set >= XPSB_NSET_MAX)
+		return -1;
+	*c0 = ctx->fs->set_c0[set];
+	*c1 = ctx->fs->set_c1[set];
+	return 0;
+}
+
 int sgx_fs_set_varying(const struct sgx_context *ctx, unsigned set)
 {
 	if (!ctx || !ctx->fs || set >= ctx->fs->attribs.nset ||

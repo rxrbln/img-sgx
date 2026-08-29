@@ -307,6 +307,41 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 	}
 }
 
+/* Move each set's coordinate to the front of the set. A set is sampled with
+ * its first two floats, and a coordinate Mesa packed behind another arrives
+ * at .zw - so the two sets that share one varying would otherwise sample with
+ * the same pair. */
+static void sgx_vbuf_pair_coords(struct sgx_vbuf *v, uint16_t min,
+				 uint16_t max)
+{
+	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
+	unsigned off = 8, s, i;
+
+	if (!at || !v->verts || !v->vertex_size)
+		return;
+	for (s = 0; s < at->nset; s++) {
+		unsigned w = at->set[s].width & 7u;
+		unsigned char c0 = 0, c1 = 1;
+
+		if (sgx_fs_set_coord(v->ctx, s, &c0, &c1) ||
+		    (c0 == 0 && c1 == 1) || w < 4 ||
+		    off + w > v->vertex_size / 4u) {
+			off += w;
+			continue;
+		}
+		for (i = min; i <= max; i++) {
+			float *o = (float *)((char *)v->verts +
+					     (size_t)i * v->vertex_size) + off;
+			float a = o[c0], b = o[c1];
+
+			o[0] = a;
+			o[1] = b;
+			o[2] = 1.0f;
+		}
+		off += w;
+	}
+}
+
 static void sgx_vbuf_split_coord(struct sgx_vbuf *v, uint16_t min,
 				 uint16_t max)
 {
@@ -341,6 +376,7 @@ static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 				    uint16_t max)
 {
 	sgx_vbuf_sampled_divisor((struct sgx_vbuf *)r, min, max);
+	sgx_vbuf_pair_coords((struct sgx_vbuf *)r, min, max);
 	sgx_vbuf_split_coord((struct sgx_vbuf *)r, min, max);
 	{
 		struct sgx_vbuf *cv = (struct sgx_vbuf *)r;
