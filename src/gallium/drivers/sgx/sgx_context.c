@@ -3327,19 +3327,59 @@ static int sgx_insn_is_pixel_move(uint64_t insn)
 	return ((w1 >> 27) & 0x1fu) == 0x05u;
 }
 
+#define SGX_INSN_END_HI		(1u << 18)
+#define SGX_INSN_PRED_HI	(7u << 24)
+
+/* Where the program writes its pixel. That is the last instruction only in a
+ * straight-line program: one that can discard ends "p1 mov o0, rN" with a
+ * nop.end behind it, so testing the last instruction alone refused every
+ * program with more than one exit - which is every glyph alacritty draws. */
+static int sgx_pixel_move_at(const struct sgx_shader *fs)
+{
+	unsigned last;
+
+	if (!fs || !fs->ninsns)
+		return -1;
+	last = fs->ninsns - 1u;
+	if (sgx_insn_is_pixel_move(fs->code[last]))
+		return (int)last;
+	if (last && sgx_insn_is_pixel_move(fs->code[last - 1u]))
+		return (int)(last - 1u);
+	return -1;
+}
+
+/* What replaces the move takes its predicate - a pixel the program discarded
+ * must not be blended into the target either - and leaves ending the program
+ * to the terminator, when the move had one behind it. */
+static uint64_t sgx_insn_take_pred(uint64_t insn, uint64_t from, unsigned tail)
+{
+	uint32_t w1 = (uint32_t)(insn >> 32);
+
+	/* Not the predicate: hi[24] is the blend's own CMOD1, so [26:24] is
+	 * not a predicate field in this group and writing one destroyed the
+	 * equation - every glyph came out black. Where the group keeps its
+	 * predicate is not established. */
+	(void)from;
+	if (tail)
+		w1 &= ~SGX_INSN_END_HI;
+	return ((uint64_t)w1 << 32) | (insn & 0xffffffffu);
+}
+
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			     uint32_t hi, uint32_t lo, int have_insn,
 			     uint64_t *out, unsigned cap, unsigned *n,
 			     unsigned *ntemps, unsigned logicop,
 			     unsigned logicop_func)
 {
-	unsigned i, reg;
+	unsigned i, reg, tail;
+	int pm;
 
 	if (!have_insn && !logicop) {
 		if (op != SGX_BLEND_OVER) {
 			if (getenv("SGX_DEBUG"))
 				fprintf(stderr, "sgx: notsup: blend op %d "
-					"without an insn\n", (int)op);
+					"without an insn, %u insn(s)\n",
+					(int)op, fs ? fs->ninsns : 0);
 			return -ENOTSUP;
 		}
 		hi = SGX_SOP2_OVER_HI;
@@ -3359,17 +3399,20 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	 * blending on, its first act is to stop the program writing o0.
 	 * Refusing here degrades to an unblended draw, which is visibly wrong
 	 * rather than quietly corrupt. */
-	if (!sgx_insn_is_pixel_move(fs->code[fs->ninsns - 1])) {
+	pm = sgx_pixel_move_at(fs);
+	if (pm < 0) {
 		if (getenv("SGX_DEBUG"))
-			fprintf(stderr, "sgx: notsup: last insn is not a "
-				"pixel move\n");
+			fprintf(stderr, "sgx: notsup: no pixel move: %u "
+				"insn(s), last %016llx\n", fs->ninsns,
+				(unsigned long long)fs->code[fs->ninsns - 1]);
 		return -ENOTSUP;
 	}
+	tail = fs->ninsns - 1u - (unsigned)pm;
 	if (fs->ninsns > cap)
 		return -EINVAL;
 	for (i = 0; i < fs->ninsns; i++)
 		out[i] = fs->code[i];
-	reg = SGX_SRC_REG((uint32_t)(out[fs->ninsns - 1] & 0xffffffffu));
+	reg = SGX_SRC_REG((uint32_t)(out[pm] & 0xffffffffu));
 
 	/* The blend reads its source from a register, and the field it is
 	 * given carries a number without a bank - so it is only the right
@@ -3383,11 +3426,14 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	 * own, and the blend reads that. The caller widens the task's
 	 * temporary count to cover it. */
 	{
-		uint32_t w0 = (uint32_t)(out[fs->ninsns - 1] & 0xffffffffu);
-		uint32_t w1 = (uint32_t)(out[fs->ninsns - 1] >> 32);
+		uint32_t w0 = (uint32_t)(out[pm] & 0xffffffffu);
+		uint32_t w1 = (uint32_t)(out[pm] >> 32);
 		unsigned bank = ((w0 >> 30) & 3u) | (((w1 >> 17) & 1u) << 2);
 
 		if (bank != 0u) {		/* not the temporary bank */
+			uint64_t ins[2];
+			unsigned ln = 1, q;
+
 			if (fs->ninsns + 1u + (logicop ? 1u : 0u) > cap)
 				return -ENOSPC;
 			if (fs->ntemps + 1u > SGX_TEMP_FIELD_MAX)
@@ -3397,20 +3443,27 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			 * bank becomes 0 and its register number `reg` */
 			w1 &= ~0x00080003u;
 			w0 = (w0 & ~0x0fe00000u) | ((reg & 0x7fu) << 21);
-			out[fs->ninsns - 1] = ((uint64_t)w1 << 32) | w0;
+			out[pm] = ((uint64_t)w1 << 32) | w0;
 			if (logicop) {
-				unsigned ln = 0;
-
-				if (sgx_logicop_insn(logicop_func, reg,
-						     &out[fs->ninsns], &ln))
+				if (sgx_logicop_insn(logicop_func, reg, ins,
+						     &ln))
 					return -ENOTSUP;
-				*n = fs->ninsns + ln;
-				*ntemps = reg + 1u;
-				return 0;
+			} else {
+				ins[0] = ((uint64_t)hi << 32) |
+					 (lo | SGX_SRC_FIELD(reg));
 			}
-			out[fs->ninsns] = ((uint64_t)hi << 32) |
-					  (lo | SGX_SRC_FIELD(reg));
-			*n = fs->ninsns + 1u;
+			if (fs->ninsns + ln > cap)
+				return -ENOSPC;
+			/* Behind the move, ahead of the terminator that the
+			 * program's other exits reach. */
+			memmove(&out[(unsigned)pm + 1u + ln],
+				&out[(unsigned)pm + 1u],
+				(size_t)tail * sizeof *out);
+			for (q = 0; q < ln; q++)
+				out[(unsigned)pm + 1u + q] =
+					sgx_insn_take_pred(ins[q], out[pm],
+							   tail);
+			*n = fs->ninsns + ln;
 			/* The register just written is the highest the code
 			 * touches, so the program needs one past it. */
 			*ntemps = reg + 1u;
@@ -3418,24 +3471,85 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		}
 	}
 	if (logicop) {
-		unsigned ln = 0;
+		uint64_t ins[2];
+		unsigned ln = 0, q;
 
 		/* The move that wrote the pixel is replaced: the logic op
 		 * writes o0 itself, out of the register that move read. */
 		if (fs->ninsns + 1u > cap ||
-		    sgx_logicop_insn(logicop_func, reg, &out[fs->ninsns - 1],
-				     &ln))
+		    sgx_logicop_insn(logicop_func, reg, ins, &ln))
 			return -ENOTSUP;
+		if (fs->ninsns - 1u + ln + tail > cap)
+			return -ENOTSUP;
+		memmove(&out[(unsigned)pm + ln], &out[(unsigned)pm + 1u],
+			(size_t)tail * sizeof *out);
+		for (q = 0; q < ln; q++)
+			out[(unsigned)pm + q] =
+				sgx_insn_take_pred(ins[q], fs->code[pm], tail);
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: logicop %u: %u insn(s) from "
 				"reg %u, first %016llx\n", logicop_func, ln,
-				reg,
-				(unsigned long long)out[fs->ninsns - 1]);
+				reg, (unsigned long long)out[pm]);
 		*n = fs->ninsns - 1u + ln;
 		*ntemps = fs->ntemps;
 		return 0;
 	}
-	out[fs->ninsns - 1] = ((uint64_t)hi << 32) | (lo | SGX_SRC_FIELD(reg));
+	/* A program that can discard ends on a *predicated* move, and the blend
+	 * cannot take that predicate: hi[24] is its own CMOD1, so this group
+	 * keeps no predicate where every other one does. Replacing the move
+	 * outright blended the fragments the shader discarded, which is most of
+	 * a terminal - every cell with no background of its own.
+	 *
+	 * SOP2 reads its own destination as the "dst" the factors select, so
+	 * aiming it at a temporary instead does not work either: that reads an
+	 * uninitialised register and alacritty's glyph cells filled with noise.
+	 * So the blend keeps o0, the destination is saved first, and the
+	 * fragments that did not survive have it put back. */
+	if (tail && ((uint32_t)(fs->code[pm] >> 32) >> 24 & 7u)) {
+		static const unsigned char inv[5] = { 0, 5, 6, 0, 0 };
+		unsigned pred = (uint32_t)(fs->code[pm] >> 32) >> 24 & 7u;
+		unsigned save = fs->ntemps;
+		uint32_t w0, w1;
+
+		if (pred > 2u || !inv[pred])
+			return -ENOTSUP;	/* no inverse for p2 and p3 */
+		if (fs->ninsns + 2u > cap ||
+		    fs->ntemps + 1u > SGX_TEMP_FIELD_MAX)
+			return -ENOSPC;
+		memmove(&out[(unsigned)pm + 3u], &out[(unsigned)pm + 1u],
+			(size_t)tail * sizeof *out);
+
+		/* mov save, o0 - what the object type preloaded */
+		w0 = (uint32_t)(fs->code[pm] & 0xffffffffu);
+		w1 = (uint32_t)(fs->code[pm] >> 32);
+		w1 &= ~(0x00080003u | 0x00020000u | SGX_INSN_PRED_HI |
+			SGX_INSN_END_HI);
+		w0 = (w0 & ~0x0fe00000u) | ((save & 0x7fu) << 21);
+		w0 = (w0 & ~0x00007f80u) & ~0xc0000000u;
+		w0 |= 1u << 30;			/* source is the output bank */
+		out[pm] = ((uint64_t)w1 << 32) | w0;
+
+		/* the blend itself, into o0 */
+		out[(unsigned)pm + 1u] =
+			sgx_insn_take_pred(((uint64_t)hi << 32) |
+					   (lo | SGX_SRC_FIELD(reg)),
+					   fs->code[pm], 1u);
+
+		/* and back again where the fragment was discarded */
+		w0 = (uint32_t)(fs->code[pm] & 0xffffffffu);
+		w1 = (uint32_t)(fs->code[pm] >> 32);
+		w1 = (w1 & ~(SGX_INSN_PRED_HI | SGX_INSN_END_HI | 0x00020000u)) |
+		     ((uint32_t)inv[pred] << 24);
+		w0 = (w0 & ~0x00007f80u & ~0xc0000000u) | SGX_SRC_FIELD(save);
+		out[(unsigned)pm + 2u] = ((uint64_t)w1 << 32) | w0;
+
+		*n = fs->ninsns + 2u;
+		*ntemps = save + 1u;
+		return 0;
+	}
+	out[pm] = sgx_insn_take_pred(((uint64_t)hi << 32) |
+				     (lo | SGX_SRC_FIELD(reg)),
+				     fs->code[pm], tail);
 	*n = fs->ninsns;
 	/* The blend replaced the move and reads the register it already read,
 	 * so the program needs no more than it did. */
