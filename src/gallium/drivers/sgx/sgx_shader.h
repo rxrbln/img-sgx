@@ -75,6 +75,12 @@ struct sgx_shader {
 	/* The sets were built with the sampled one first, so the texture issue
 	 * leads the primary program the way every captured frame has it. */
 	int sets_swapped;
+	/* Which fragment input feeds each coordinate set. Sampled sets are
+	 * numbered first, because the set index is the texissue the frame
+	 * hands the texture unit and the captured two-unit frame samples sets
+	 * 0 and 1 - a coordinate pushed to set 2 by an iterated colour ahead
+	 * of it was never observed to deliver. */
+	uint8_t set_varying[XPSB_NSET_MAX];
 	int coord_split_in;
 	int coord_split_set;
 	unsigned char coord_c[3];

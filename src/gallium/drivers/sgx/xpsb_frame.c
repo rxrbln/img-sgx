@@ -387,12 +387,26 @@ static unsigned pri_pds_dwords(unsigned ntex)
 static unsigned attrib_issues(const struct xpsb_attribs *a,
 			      struct xpsb_pds_issue *out)
 {
-	unsigned i, n = 0;
+	unsigned i, n = 0, j, carried = 0;
 
+	/* An iterated set rides on a sampled set's issue rather than taking
+	 * one of its own. The captured two-unit frame carries the iterated
+	 * colour on unit 0's DOUTI - useissue 10 beside texissue 0 - and has
+	 * two issues in all, not three (work/attrib-binding/README.md 3).
+	 * Giving the colour an issue to itself made a third, and a DOUTI
+	 * beyond what the frame expects does not deliver: section 4 measures
+	 * the extra one as inert however it is placed. That is what left a
+	 * second sampled unit reading state nothing ever wrote, and ioquake3
+	 * drew its lit surfaces black. */
 	for (i = 0; i < a->nset; i++) {
 		unsigned u, nu = a->set[i].sampled ? a->set[i].sampled : 1u;
 
 		if (!a->set[i].sampled && !a->set[i].iterated)
+			continue;
+		/* Iterated-only sets are placed by the sampled ones below,
+		 * and only get an issue of their own if none is left to
+		 * carry them. */
+		if (!a->set[i].sampled)
 			continue;
 		/* One issue per unit reading the set - two units sharing a
 		 * coordinate set is two issues on the same texissue, each
@@ -407,16 +421,47 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			 * than a divisor - stalls the render: the unit wants a
 			 * three-component coordinate and waits for it. */
 			out[n].texdim = 3;
-			if (a->set[i].iterated && !u) {
-				out[n].useissue = (uint8_t)i;
-				out[n].usedim = a->set[i].width;
-				out[n].unpacked = 1;
-			} else {
-				out[n].useissue = XPSB_DOUTI_NONE;
-				out[n].usedim = 1;
+			out[n].useissue = XPSB_DOUTI_NONE;
+			out[n].usedim = 1;
+			if (!u) {
+				unsigned it = a->nset;
+
+				/* This set's own iterated value first, then
+				 * the next set that is iterated and not
+				 * sampled - the colour, in the shape the
+				 * capture has. */
+				if (a->set[i].iterated)
+					it = i;
+				else
+					for (j = carried; j < a->nset; j++)
+						if (a->set[j].iterated &&
+						    !a->set[j].sampled) {
+							it = j;
+							carried = j + 1;
+							break;
+						}
+				if (it < a->nset) {
+					out[n].useissue = (uint8_t)it;
+					out[n].usedim = a->set[it].width;
+					out[n].unpacked = 1;
+				}
 			}
 			n++;
 		}
+	}
+	/* Whatever no sampled set could carry - a program with no textures at
+	 * all, or with more iterated sets than sampled ones - still needs an
+	 * iterator, so it takes an issue of its own here. */
+	for (i = carried; i < a->nset && n < XPSB_PDS_MAX_ISSUE; i++) {
+		if (!a->set[i].iterated || a->set[i].sampled)
+			continue;
+		memset(&out[n], 0, sizeof out[n]);
+		out[n].texissue = XPSB_DOUTI_NONE;
+		out[n].texdim = 3;
+		out[n].useissue = (uint8_t)i;
+		out[n].usedim = a->set[i].width;
+		out[n].unpacked = 1;
+		n++;
 	}
 	/* A frame that issues no texture at all renders many times slower than
 	 * one that does, for the same geometry and the same pixels: an

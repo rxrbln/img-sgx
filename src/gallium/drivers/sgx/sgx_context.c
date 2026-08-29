@@ -749,6 +749,17 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx)
 
 /* The split the bound fragment program was compiled with, so the record can
  * carry both sets. Returns the input that was split, or -1. */
+/* Which fragment input feeds a coordinate set. The sets are numbered with the
+ * sampled ones first, so this is not the identity, and a record laid out by
+ * set position fed the wrong varying to the wrong set. */
+int sgx_fs_set_varying(const struct sgx_context *ctx, unsigned set)
+{
+	if (!ctx || !ctx->fs || set >= ctx->fs->attribs.nset ||
+	    set >= XPSB_NSET_MAX)
+		return -1;
+	return (int)ctx->fs->set_varying[set];
+}
+
 int sgx_fs_sets_swapped(const struct sgx_context *ctx)
 {
 	return (ctx && ctx->fs) ? ctx->fs->sets_swapped : 0;

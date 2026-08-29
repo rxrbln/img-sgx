@@ -516,6 +516,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	if (stage == UIR_STAGE_FRAGMENT && io) {
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
 		unsigned tex_base[XPSB_NSET_MAX] = { 0 }, i, ntex = 0, nvary = 0;
+		unsigned pass;
 		int in_packed = frag_in_is_packed_colour(insns, n);
 		/* A varying the program computes with can come over packed as
 		 * well, and be unpacked at entry. Iterating one as a
@@ -543,7 +544,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * coordinate and an iterated colour are different quantities
 		 * and cannot share a set, which counting them separately made
 		 * them do. */
+		/* Sampled inputs first, so that the coordinate sets take the
+		 * low set numbers. The set index is the texissue, and the
+		 * captured two-unit frame samples sets 0 and 1; a coordinate
+		 * that an iterated colour pushed to set 2 asked the unit for
+		 * a coordinate set no capture has, and came back black. */
+		for (pass = 0; pass < 2; pass++)
 		for (i = 0; i < io->nin && i < 16; i++) {
+			if (!((sh->tex_inputs >> i) & 1) != !!pass)
+				continue;
 			/* By register number, which is what the loop counts
 			 * and what tex_inputs and tex_units are keyed by.
 			 * in_index[] is indexed by register but holds the
@@ -699,6 +708,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * epilogue computed, so the set is fed from that. */
 			if (io->in_semantic[i] == SGX_SEM_POSITION)
 				sh->fragcoord_set = (int)set;
+			if (set < XPSB_NSET_MAX)
+				sh->set_varying[set] = (uint8_t)i;
 			sh->attribs.nset = set + 1;
 			(void)ntex;
 		}

@@ -465,6 +465,7 @@ const struct sgx_shader *sgx_passthrough_vs(void);
  * record has to know which varying belongs in which. */
 unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx);
 int sgx_fs_sets_swapped(const struct sgx_context *ctx);
+int sgx_fs_set_varying(const struct sgx_context *ctx, unsigned set);
 int sgx_fs_coord_split(const struct sgx_context *ctx, int *set,
 		       unsigned char *c);
 void sgx_dump_target(struct sgx_context *ctx, const char *path);

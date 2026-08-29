@@ -179,8 +179,14 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 				EMIT_3F, EMIT_3F, EMIT_2F, EMIT_3F, EMIT_4F,
 				EMIT_4F, EMIT_4F, EMIT_4F
 			};
-			unsigned fs = sgx_fs_sets_swapped(v->ctx) &&
-				      at->nset == 2 ? (s ^ 1u) : s;
+			/* The varying this set was given, which is not the
+			 * set's own position: sampled sets are numbered
+			 * first so their index is a texissue the frame can
+			 * hand a texture unit. */
+			int fv = sgx_fs_set_varying(v->ctx, s);
+			unsigned fs = fv >= 0 ? (unsigned)fv :
+				      (sgx_fs_sets_swapped(v->ctx) &&
+				       at->nset == 2 ? (s ^ 1u) : s);
 			int src = (int)fs < nfound ? found[fs] : -1;
 
 			/* gl_FragCoord is fed from the position the epilogue
