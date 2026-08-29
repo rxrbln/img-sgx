@@ -323,6 +323,11 @@ static void sgx_vbuf_pair_coords(struct sgx_vbuf *v, uint16_t min,
 		unsigned w = at->set[s].width & 7u;
 		unsigned char c0 = 0, c1 = 1;
 
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: pair: set %u w %u coord %u,%u "
+				"(rc %d) off %u of %u\n", s, w, c0, c1,
+				sgx_fs_set_coord(v->ctx, s, &c0, &c1), off,
+				v->vertex_size / 4u);
 		if (sgx_fs_set_coord(v->ctx, s, &c0, &c1) ||
 		    (c0 == 0 && c1 == 1) || w < 4 ||
 		    off + w > v->vertex_size / 4u) {
@@ -375,8 +380,13 @@ static void sgx_vbuf_split_coord(struct sgx_vbuf *v, uint16_t min,
 static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 				    uint16_t max)
 {
-	sgx_vbuf_sampled_divisor((struct sgx_vbuf *)r, min, max);
+	/* The coordinate first. A set's divisor is written into its third
+	 * float, which is one of the two a packed coordinate is read from -
+	 * so moving the coordinate afterwards read a divisor of one where the
+	 * coordinate's first component should have been, and the unit sampled
+	 * one place for every pixel. */
 	sgx_vbuf_pair_coords((struct sgx_vbuf *)r, min, max);
+	sgx_vbuf_sampled_divisor((struct sgx_vbuf *)r, min, max);
 	sgx_vbuf_split_coord((struct sgx_vbuf *)r, min, max);
 	{
 		struct sgx_vbuf *cv = (struct sgx_vbuf *)r;

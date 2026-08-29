@@ -3729,6 +3729,25 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 							: -1);
 					}
 				}
+				if (getenv("SGX_DUMP_PDS")) {
+					unsigned q0 = ctx_tex_ds_fs(
+						ctx->range[k].fs, 0);
+					unsigned q1 = ctx_tex_ds_fs(
+						ctx->range[k].fs, 1);
+
+					fprintf(stderr, "sgx: pds after k=%u: "
+						"u0 ctl %08x fmt %08x addr "
+						"%08x | u1 ctl %08x fmt %08x "
+						"addr %08x (has_tex %d/%d)\n",
+						k, d[SGX_PDS_TEX_CTL + q0],
+						d[SGX_PDS_TEX_FMT + q0],
+						d[SGX_PDS_TEX_ADDR + q0],
+						d[SGX_PDS_TEX_CTL + q1],
+						d[SGX_PDS_TEX_FMT + q1],
+						d[SGX_PDS_TEX_ADDR + q1],
+						ctx->range[k].has_tex,
+						ctx->range[k].has_tex1);
+				}
 				w = (uint32_t *)((char *)heap + off +
 						 SGX_STATE_PDS_PRI);
 				*w = (*w & 0xff000000u) |

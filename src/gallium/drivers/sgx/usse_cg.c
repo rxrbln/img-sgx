@@ -1649,6 +1649,15 @@ static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 			proto.dst.num = d.base;
 			proto.src[0].bank = USSE_TEMP;
 			proto.src[0].num = (uint8_t)cf.base;
+			/* A probe. work/smp-reverse section 4 measured a
+			 * coordinate in a temporary being ignored, but the
+			 * case it measured was the f16 form - r0.flt16 - and
+			 * the pair of f32 temps the pack above reads from is
+			 * still sitting there. Sample those instead. */
+			if (getenv("SGX_SMP_F32_TEMP")) {
+				proto.smp_f16 = 0;
+				proto.src[0].num = coord.base;
+			}
 			proto.src[1].bank = USSE_SA;
 			if (smp_desc_reg(c, n->src[1].index,
 					 &proto.src[1].num))
