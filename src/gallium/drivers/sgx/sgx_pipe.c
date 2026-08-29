@@ -2826,14 +2826,18 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		for (q = 0; q < 3; q++)
 			sh->coord_c[q] = coord_c[q];
 	}
-	/* One texture unit works on the shader-issued path and two do not:
-	 * the second comes back as whatever the first held, which draws a
-	 * glyph mask as opaque and leaves a solid box where the letter should
-	 * be. So a program that got there and samples twice is refused, and
-	 * the caller asks for something else - glamor retries its composite
-	 * without the repeat sampler, and that one the iterator can serve. */
+	/* Two units on this path were refused because the second was thought
+	 * to come back as whatever the first held. It does not: a program
+	 * with two textures, a red one and a green one added, and a
+	 * coordinate computed so the iterator cannot deliver it, renders both
+	 * correctly twenty times of twenty. What was really refusing those
+	 * composites was the register budget - the X server's glyph shader
+	 * wants thirty-two registers for its values where a task can name
+	 * thirty-one - and a refusal here only hid it.
+	 *
+	 * So they are let through. SGX_ITER_FIRST=1 puts the refusal back. */
 	if (stage == UIR_STAGE_FRAGMENT && sh->compiled &&
-	    !sh->tex_preiterated && !getenv("SGX_NO_ITER_FIRST")) {
+	    !sh->tex_preiterated && getenv("SGX_ITER_FIRST")) {
 		unsigned u, ntex = 0;
 
 		/* Indexed by varying, counting the samplers that read it. */

@@ -1245,6 +1245,26 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	if (a && a->nset &&
 	    !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
 		ctx->vtx_floats = xpsb_attrib_stride(a);
+		/* The width the records were actually written at wins. This
+		 * is computed from whatever program is bound when the frame
+		 * is flushed, which is the last one the caller happened to
+		 * bind - and the vertices already in the buffer were written
+		 * at the width their own program asked for. Programming the
+		 * other one makes the fetch walk the buffer at the wrong
+		 * stride, so every vertex after the first comes out further
+		 * from where it belongs and the triangles rasterise as long
+		 * thin wedges: a scrolled list drawn as streaks. */
+		if (ctx->frame_vtx_floats &&
+		    ctx->frame_vtx_floats != ctx->vtx_floats &&
+		    !getenv("SGX_NO_FRAME_STRIDE")) {
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr, "sgx: attribs: the records are "
+					"%u floats, not the %u this program "
+					"asks for\n", ctx->frame_vtx_floats,
+					ctx->vtx_floats);
+			ctx->vtx_floats = ctx->frame_vtx_floats;
+			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
+		}
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: attribs: %u set(s), stride %u, "
 				"regs %u, g10 %08x, g14 %08x, itr %08x\n",
@@ -1275,6 +1295,25 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		int r;
 
 		ctx->vtx_floats = sgx_hwtcl_record_dwords(ctx->vs_const_dwords);
+		/* And here too the width the records were written at wins.
+		 * This branch sizes the fetch from the transform that is
+		 * bound when the frame is flushed, while the vertices in the
+		 * buffer were written by whatever was bound as each draw came
+		 * in - and sgx_update_vtx_floats() leaves vtx_floats alone
+		 * while hardware transform is on, so the draw-time check
+		 * cannot see the difference either. Reading a frame at a
+		 * stride its vertices were not written at walks the buffer
+		 * askew, and the triangles come out as long thin wedges. */
+		if (ctx->frame_vtx_floats &&
+		    ctx->frame_vtx_floats != ctx->vtx_floats &&
+		    !getenv("SGX_NO_FRAME_STRIDE")) {
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr, "sgx: hwtcl: the records are "
+					"%u floats, not the %u the transform "
+					"asks for\n", ctx->frame_vtx_floats,
+					ctx->vtx_floats);
+			ctx->vtx_floats = ctx->frame_vtx_floats;
+		}
 		r = sgx_hwtcl_set_record(heap, ctx->vtx_floats);
 		if (r)
 			return r;
@@ -2436,12 +2475,38 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			} else if (ctx->dmg_x0 != x0 || ctx->dmg_y0 != y0 ||
 				   ctx->dmg_w != x1 - x0 ||
 				   ctx->dmg_h != y1 - y0) {
-				ctx->dmg_on = -1;	/* mixed; give it up */
+				/* One frame renders one region, and every
+				 * vertex already in the buffer was written
+				 * relative to its corner. Giving the region
+				 * up here left those draws shifted by the old
+				 * corner while everything after was written
+				 * without one - half a frame displaced toward
+				 * the origin, which rasterises as wedges
+				 * running back to the top left. A scrolling
+				 * list repaints through a succession of
+				 * regions, so it met this every time.
+				 *
+				 * The frame ends instead; the continuation
+				 * loads each tile back, so what is already
+				 * drawn survives. */
+				if (ctx->draws &&
+				    !getenv("SGX_NO_DAMAGE_SPLIT"))
+					return -ENOSPC;
+				ctx->dmg_x0 = x0;
+				ctx->dmg_y0 = y0;
+				ctx->dmg_w = x1 - x0;
+				ctx->dmg_h = y1 - y0;
 			}
 		} else {
+			if (ctx->dmg_on > 0 && ctx->draws &&
+			    !getenv("SGX_NO_DAMAGE_SPLIT"))
+				return -ENOSPC;
 			ctx->dmg_on = -1;
 		}
 	} else if (ctx->nrange || ctx->draws) {
+		if (ctx->dmg_on > 0 && ctx->draws &&
+		    !getenv("SGX_NO_DAMAGE_SPLIT"))
+			return -ENOSPC;
 		ctx->dmg_on = -1;
 	}
 
