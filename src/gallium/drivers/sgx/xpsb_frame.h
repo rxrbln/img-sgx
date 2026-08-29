@@ -594,6 +594,9 @@ struct xpsb_attribs {
 		uint8_t width;		/* floats in the record, 2..4      */
 		uint8_t sampled;	/* texture units reading it        */
 		uint8_t iterated;	/* the program reads it as floats  */
+		/* The program reads components of it past the coordinate, so
+		 * a texture issue must not take a register out of the set. */
+		uint8_t values;
 		/* The iterator divides by the set's third float before it
 		 * delivers the coordinate. A projected sample cannot be done
 		 * in the shader - SMP reads its coordinate from the iterator

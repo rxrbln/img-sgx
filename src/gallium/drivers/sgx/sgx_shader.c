@@ -340,6 +340,23 @@ static unsigned frag_input_used(const struct tgsi_insn *insns, unsigned n,
 	return m;
 }
 
+/* Components of an input the program reads that the coordinate does not
+ * already carry. Reading the coordinate's own two back - which every glamor
+ * composite does, to offset them - still lets the set be a texture unit's;
+ * reading past them cannot, because the unit's texel sits where they would
+ * arrive. */
+static unsigned frag_in_outside(const struct tgsi_insn *insns, unsigned n,
+				unsigned in, int sampled)
+{
+	unsigned used = frag_input_used(insns, n, in);
+	unsigned char c0 = 0, c1 = 1;
+
+	if (!sampled)
+		return used;
+	frag_coord_comps(insns, n, in, &c0, &c1);
+	return used & ~((1u << c0) | (1u << c1));
+}
+
 static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
 {
 	unsigned i;
@@ -514,6 +531,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 {
 	struct uir_shader *s;
 	uint32_t tex_smp[16];
+	unsigned io_nin;
+	int smp_and_read;
 	struct uir_codegen_opts opts;
 	struct uir_codegen_result res;
 	char cgerr[256] = "";
@@ -748,8 +767,25 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	/* SGX_FORCE_SMP puts a program the iterator could have served onto the
 	 * shader-issued path, so a case with a known-correct result can
 	 * exercise it. */
+	/* A program that samples with a varying and also reads that varying's
+	 * other components cannot be served by the iterator: the unit's texel
+	 * takes a register inside the set, so those components arrive as the
+	 * texel. It samples for itself instead, where the set is an ordinary
+	 * iterated one. Mesa packs alacritty's foreground colour into the
+	 * texture coordinate's z and w, which is exactly this. */
+	{
+		unsigned q;
+
+		io_nin = io ? io->nin : 0u;
+		for (q = 0; q < io_nin && q < 16; q++)
+			if (((sh->tex_inputs >> q) & 1) &&
+			    frag_in_outside(insns, n, q, 1))
+				break;
+		smp_and_read = q < io_nin && q < 16;
+	}
 	opts.frag_tex_preiterated = getenv("SGX_NO_SMP") ? 1 :
 				    getenv("SGX_FORCE_SMP") ? 0 :
+				    smp_and_read ? 0 :
 				    sgx_preiter_pref >= 0 ? sgx_preiter_pref :
 				    frag_tex_is_iterated(insns, n);
 
@@ -953,9 +989,21 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 * actually sampled, which for a program with a
 				 * colour varying ahead of its coordinate is
 				 * the wrong one. */
-				else if (sampled && !getenv("SGX_NO_SMP_TCSET"))
+				/* But not when the program reads the set's
+				 * other components as values. The unit's
+				 * texel takes a register inside the set, so
+				 * what the program reads past the coordinate
+				 * is the texel and not its varying: alacritty
+				 * keeps its foreground colour in the
+				 * coordinate's z and w, and its glyphs came
+				 * out magenta for it. A program that samples
+				 * for itself needs no unit anyway. */
+				else if (sampled && !getenv("SGX_NO_SMP_TCSET") &&
+					 !frag_in_outside(insns, n, i, sampled))
 					sh->attribs.set[set].sampled =
 						sh->tex_units[i];
+				if (frag_in_outside(insns, n, i, sampled))
+					sh->attribs.set[set].values = 1;
 				sh->attribs.set[set].iterated |=
 					(uint8_t)!issue;
 				/* The record carries the coordinate and then

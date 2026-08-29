@@ -1423,6 +1423,14 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 				   &s->hi, &s->lo)) {
 		s->have_insn = 1;
 	}
+	if (getenv("SGX_DUMP_BLEND"))
+		fprintf(stderr, "sgx: blend: enable %d rgb %u/%u alpha %u/%u "
+			"eq %u/%u mask 0x%x -> op %d insn %d hi %08x lo %08x\n",
+			b->rt[0].blend_enable, b->rt[0].rgb_src_factor,
+			b->rt[0].rgb_dst_factor, b->rt[0].alpha_src_factor,
+			b->rt[0].alpha_dst_factor, b->rt[0].rgb_func,
+			b->rt[0].alpha_func, s->colormask, (int)s->op,
+			s->have_insn, s->hi, s->lo);
 	if (b->rt[0].blend_enable && !s->have_insn && s->op == SGX_BLEND_NONE)
 		sgx_dbg("blend: %u/%u with equation %u cannot be built, so the "
 			"draw is unblended\n",
@@ -2128,6 +2136,21 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 				   box->width, box->height))
 		sgx_dbg("copy: %s to %s is not a conversion util_format has\n",
 			util_format_short_name(sf), util_format_short_name(df));
+	/* What landed, read back out of the destination: a copy that names the
+	 * right rectangle says nothing about the bytes in it. */
+	if (getenv("SGX_DUMP_COPY") && box->height > 4) {
+		const uint32_t *row = (const uint32_t *)((const char *)dp +
+					(size_t)(dsty + box->height / 2) * ds) +
+				      dstx;
+		unsigned q;
+
+		fprintf(stderr, "sgx: copy %s->%s %dx%d to %u,%u mid row:",
+			util_format_short_name(sf), util_format_short_name(df),
+			box->width, box->height, dstx, dsty);
+		for (q = 0; q < (unsigned)box->width && q < 8; q++)
+			fprintf(stderr, " %08x", row[q]);
+		fprintf(stderr, "\n");
+	}
 out:
 	/* The twiddle happens on unmap, so the destination has to be released
 	 * through the level-aware path or the copy never reaches the object. */

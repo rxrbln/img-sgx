@@ -494,9 +494,25 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 		for (q = 0; q < n; q++)
 			if (out[q].texissue != XPSB_DOUTI_NONE)
 				break;
+		/* Onto an issue whose set the program does not read past the
+		 * coordinate: the texel sits inside the set, so putting it on
+		 * one whose values are read costs those values. */
 		if (q == n) {
-			out[0].texissue = 0;
-			out[0].texdim = 3;
+			unsigned pick = n;
+
+			for (q = 0; q < n; q++) {
+				unsigned u = out[q].useissue;
+
+				if (u == XPSB_DOUTI_NONE ||
+				    u >= a->nset || !a->set[u].values) {
+					pick = q;
+					break;
+				}
+			}
+			if (pick < n) {
+				out[pick].texissue = 0;
+				out[pick].texdim = 3;
+			}
 		}
 	}
 	/* An issue that iterates and one that samples, merged into the one

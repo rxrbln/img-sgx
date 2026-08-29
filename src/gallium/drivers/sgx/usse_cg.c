@@ -1773,6 +1773,9 @@ static int alloc_regs(struct cg *c)
  * the pre-iterated texel gets. */
 static void emit_in_unpack(struct cg *c)
 {
+	/* Measured: reading x from the low byte instead swaps red and blue on
+	 * every packed varying - "glamor mask" then wants ff0000 and gets
+	 * 0000ff. The iterator packs in the texel's order. */
 	static const uint8_t byte[4] = { 2, 1, 0, 3 };
 	struct usse_insn proto;
 	unsigned i, k;
