@@ -635,16 +635,56 @@ static void ctx_update_state(struct sgx_context *ctx)
  * Zero means the count cannot be expressed. */
 unsigned sgx_temp_field(unsigned ntemps)
 {
-	static int quad = -1;
+	return ntemps & 0x1fu;
+}
 
-	if (quad < 0) {
-		const char *e = getenv("SGX_TEMP_UNIT");
+/* The high part. The closed driver writes the count in two places - the low
+ * five bits as count << 27 in ds0[1], and 0x20 | (count >> 5) in ds0[8] - and
+ * the captured frame agrees: its ds0[8] is 0x20, which is that expression for
+ * a program using none. Writing only the low bits capped us at thirty-one and
+ * refused the X server's glyph composite; the closed driver's own colour count
+ * is ninety-six. */
+unsigned sgx_temp_field_hi(unsigned ntemps)
+{
+	return 0x20u | (ntemps >> 5);
+}
 
-		quad = e && !strcmp(e, "quad");
+/* How many temporaries a task may be told about. The closed driver's own
+ * colour count is ninety-six and it programs the count across two PDS data
+ * dwords, which is reversed in gl-re/usse-register-pressure/. Writing both
+ * does let a larger program link, but the two glamor cases in the feature
+ * suite then render the wrong colour rather than being refused - so the wide
+ * count is not yet correct end to end and is not the default. SGX_TEMPS_WIDE
+ * turns it on for the canary probe that has to come before it is believed. */
+/* SGX_SA_MAX raises the bank size the driver believes in, so a program that
+ * overflows it can be run anyway - which says whether fitting a shader into
+ * the bank would help a caller, before the work of making it fit. */
+unsigned sgx_sa_max(void)
+{
+	static int n = -1;
+
+	if (n < 0) {
+		const char *e = getenv("SGX_SA_MAX");
+
+		n = (e && *e) ? atoi(e) : (int)SGX_SA_MAX;
+		if (n < 4)
+			n = (int)SGX_SA_MAX;
 	}
-	if (quad)
-		ntemps = (ntemps + 3u) / 4u;
-	return ntemps <= 31u ? ntemps : 0u;
+	return (unsigned)n;
+}
+
+unsigned sgx_temp_max(void)
+{
+	static int wide = -1;
+
+	if (wide < 0)
+		wide = getenv("SGX_TEMPS_WIDE") != NULL;
+	return wide ? SGX_TEMP_FIELD_MAX : 31u;
+}
+
+int sgx_temp_ok(unsigned ntemps)
+{
+	return ntemps <= sgx_temp_max();
 }
 
 /* Where a fragment program too long for the captured slot goes: above the
@@ -1781,7 +1821,7 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 	 * the slot as zero and faulted at address zero. */
 	nu = ctx_smp_units(ctx, fs);
 	for (u = 0; u < nu; u++) {
-		unsigned base = fs_smp_base(fs, nu) + 4u * u;
+		unsigned base = fs_smp_base(fs, nu) + SGX_SMP_SLOT * u;
 		const struct sgx_sampler_view *v = &ctx->views[u];
 		const struct sgx_sampler_state *st = &ctx->samplers[u];
 		struct sgx_sampler_view dv;
@@ -2490,8 +2530,12 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 				 * loads each tile back, so what is already
 				 * drawn survives. */
 				if (ctx->draws &&
-				    !getenv("SGX_NO_DAMAGE_SPLIT"))
+				    !getenv("SGX_NO_DAMAGE_SPLIT")) {
+					sgx_ctx_dbg("damage: the region moved "
+						    "to %u,%u; the frame "
+						    "ends\n", x0, y0);
 					return -ENOSPC;
+				}
 				ctx->dmg_x0 = x0;
 				ctx->dmg_y0 = y0;
 				ctx->dmg_w = x1 - x0;
@@ -2499,14 +2543,20 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			}
 		} else {
 			if (ctx->dmg_on > 0 && ctx->draws &&
-			    !getenv("SGX_NO_DAMAGE_SPLIT"))
+			    !getenv("SGX_NO_DAMAGE_SPLIT")) {
+				sgx_ctx_dbg("damage: no region now; the frame "
+					    "ends\n");
 				return -ENOSPC;
+			}
 			ctx->dmg_on = -1;
 		}
 	} else if (ctx->nrange || ctx->draws) {
 		if (ctx->dmg_on > 0 && ctx->draws &&
-		    !getenv("SGX_NO_DAMAGE_SPLIT"))
+		    !getenv("SGX_NO_DAMAGE_SPLIT")) {
+			sgx_ctx_dbg("damage: unscissored draw; the frame "
+				    "ends\n");
 			return -ENOSPC;
+		}
 		ctx->dmg_on = -1;
 	}
 
@@ -2543,6 +2593,19 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * at the new one. A draw that needs a different width ends the frame
 	 * instead; -ENOSPC is the caller's cue, and its continuation loads
 	 * each tile back so the draws already in the frame survive. */
+	/* A draw whose record is a different width joins the frame at the
+	 * width the frame already has, rather than ending it. ctx_emit_samplers()
+	 * already forces the frame's width onto whatever program is bound at
+	 * flush, so ending the frame here was a second guard on a width that
+	 * had been settled anyway - and it cost the draws already in the
+	 * frame: gtk3-demo's list pane came out empty but for the last two
+	 * rows, and renders in full without the split. The feature suite is
+	 * identical either way, 60 of 67, so the split was buying nothing
+	 * measurable. SGX_WIDTH_SPLIT restores it. */
+	if (ctx->draws && ctx->frame_vtx_floats &&
+	    ctx->frame_vtx_floats != ctx->vtx_floats &&
+	    !getenv("SGX_WIDTH_SPLIT"))
+		ctx->vtx_floats = ctx->frame_vtx_floats;
 	if (ctx->draws && ctx->frame_vtx_floats &&
 	    ctx->frame_vtx_floats != ctx->vtx_floats) {
 		if (getenv("SGX_DEBUG"))
@@ -2586,6 +2649,9 @@ void sgx_forget_fs(struct sgx_context *ctx, const void *fs)
 		if (ctx->range[k].fs == fs) {
 			ctx->range[k].fs = NULL;
 			/* The frame can no longer be built as described. */
+			sgx_ctx_dbg("forget fs: record %u still names the "
+				    "program being deleted; the frame is "
+				    "dropped\n", k);
 			ctx->frame_invalid = 1;
 		}
 }
@@ -2753,17 +2819,26 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 					      code, fs->ninsns + 2u, &n,
 					      &nt, ctx->logicop,
 					      ctx->logicop_func);
+			/* An operator this cannot build draws unblended -
+			 * visibly wrong, but the geometry is there. Failing
+			 * here fails the flush instead, and the whole frame
+			 * goes with it: ioquake3's intro lost 261 frames that
+			 * way and showed nothing at all. The per-record path
+			 * further down already degrades exactly like this. */
 			if (r) {
+				sgx_ctx_dbg("blend: this program cannot carry "
+					    "the operator (%d), so the draw is "
+					    "unblended rather than lost\n", r);
 				free(code);
-				return r;
+			} else {
+				r = ctx_write_fs_code(ctx, code, n);
+				free(code);
+				if (r)
+					return r;
+				ctx->fs_uploaded = n;
+				ctx->fs_ntemps = nt;
+				goto temps;
 			}
-			r = ctx_write_fs_code(ctx, code, n);
-			free(code);
-			if (r)
-				return r;
-			ctx->fs_uploaded = n;
-			ctx->fs_ntemps = nt;
-			goto temps;
 		}
 	}
 
@@ -2820,13 +2895,15 @@ temps:
 		 * again to a program that was never blended, was a guess in
 		 * both directions. */
 		unsigned t = fs ? ctx->fs_ntemps : 0;
-		unsigned n = sgx_temp_field(t);
+		unsigned n, hi;
 		const char *e = getenv("SGX_TEMPS");
 
-		if (!n && t)
+		if (!sgx_temp_ok(t))
 			return -ENOSPC;
 		if (e && *e)
-			n = (unsigned)atoi(e);
+			t = (unsigned)atoi(e);
+		n = sgx_temp_field(t);
+		hi = sgx_temp_field_hi(t);
 		if (getenv("SGX_DEBUG"))
 			fprintf(stderr, "sgx: fs temps %u -> field %u, %u "
 				"insn(s), preiter %u, nuniform %u, pool_base "
@@ -2836,10 +2913,13 @@ temps:
 				fs ? fs->nuniform : 0,
 				fs ? fs->pool_base : 0,
 				fs ? fs->smp_base : 0);
-		if (heap)
+		if (heap) {
 			heap[XPSB_HEAP_USE_TEMPS] =
 				(heap[XPSB_HEAP_USE_TEMPS] & ~0xf8000000u) |
 				((uint32_t)n << 27);
+			heap[XPSB_HEAP_USE_TEMPS_HI] =
+				(heap[XPSB_HEAP_USE_TEMPS_HI] & ~0x3fu) | hi;
+		}
 	}
 	return 0;
 }
@@ -3418,7 +3498,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	uint32_t tmpl[XPSB_DRAW_STRIDE], term[XPSB_DRAW_STRIDE];
 	uint32_t idx_base;
 	uint32_t usse_next;
-	unsigned k;
+	unsigned k, nrec = 0;
+	int only;
 
 	/* One record still needs writing when it is bound to a copy of the
 	 * vertex PDS program rather than to the frame's own. */
@@ -3503,12 +3584,23 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	idx_base = tmpl[3];
 	usse_next = SGX_USSE_GROUP_OFF;
 
+	/* SGX_ONLY_RECORD=n emits just that one record of the frame. A record
+	 * that renders alone but not beside another says the defect is in
+	 * carrying several primitive blocks, not in the record itself. */
+	{
+		const char *e = getenv("SGX_ONLY_RECORD");
+
+		only = (e && *e) ? (int)strtol(e, NULL, 0) : -1;
+	}
 	for (k = 0; k < ctx->nrange; k++) {
-		uint32_t *r = v + (at + k) * XPSB_DRAW_STRIDE;
+		uint32_t *r = v + (at + nrec) * XPSB_DRAW_STRIDE;
 		/* Dwords in this record's own primary PDS program, when it
 		 * carries one rather than the frame's. */
 		unsigned rec_pri_dwords = 0;
 
+		if (only >= 0 && (int)k != only)
+			continue;
+		nrec++;
 		memcpy(r, tmpl, sizeof tmpl);
 		r[2] = XPSB_DRAW_CMD_TAG | ctx->range[k].count;
 		r[3] = idx_base + ctx->range[k].first * 2u;
@@ -3741,6 +3833,22 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						ctx->range[k].tex1_w1;
 					d[SGX_PDS_TEX_ADDR + t1] =
 						ctx->range[k].tex1_va;
+					/* SGX_TEX1_ADDR points the second
+					 * unit at an address of the caller's
+					 * choosing. A fetch that never runs
+					 * cannot fault, so an unmapped address
+					 * here tells a second DOUTT that
+					 * executes and loses its texel from
+					 * one that never executes at all. */
+					{
+						const char *e =
+						  getenv("SGX_TEX1_ADDR");
+
+						if (e && *e)
+							d[SGX_PDS_TEX_ADDR + t1] =
+							  (uint32_t)strtoul(e,
+								NULL, 0);
+					}
 				}
 				{
 					uint32_t uo = usse_next;
@@ -3756,14 +3864,18 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					if (r2)
 						return r2;
 					d[0] = uw;
-					/* Refused rather than masked: the
-					 * field is five bits, so a program
-					 * needing 32 wrapped to none at all. */
-					tf = sgx_temp_field(nt);
-					if (!tf && nt)
+					/* The count spans two dwords, the low
+					 * five bits here and the rest in
+					 * ds0[8]; masking it to this one
+					 * wrapped a program needing 32 to
+					 * none at all. */
+					if (!sgx_temp_ok(nt))
 						return -ENOSPC;
+					tf = sgx_temp_field(nt);
 					d[1] = (d[1] & ~0xf8000000u) |
 					       (tf << 27);
+					d[8] = (d[8] & ~0x3fu) |
+					       sgx_temp_field_hi(nt);
 				}
 
 				/* The copy is what this record's texture unit
@@ -4021,8 +4133,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					  0x0fffffffu);
 		}
 	}
-	memcpy(v + (at + ctx->nrange) * XPSB_DRAW_STRIDE, term, sizeof term);
-	ctx->ndraw = at + ctx->nrange + 1;
+	memcpy(v + (at + nrec) * XPSB_DRAW_STRIDE, term, sizeof term);
+	ctx->ndraw = at + nrec + 1;
 	/* The stream as the tiler will read it: the captured prefix, our
 	 * records, then the terminator. A record the hardware is never told
 	 * about looks exactly like one that rasterised nothing. */

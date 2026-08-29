@@ -38,6 +38,8 @@ strings carry original source file names, line numbers and expression text.
 | [`hw-tcl-enabling.md`](hw-tcl-enabling.md) | how to *turn the path on* — `MESA_TNL_PROG`, the `_Current`/`_TnlProgram` offsets proved by struct arithmetic, and what a capture should show | settled, **capture done** |
 | [`hw-tcl-vertex-format.md`](hw-tcl-vertex-format.md) | `psb_calculate_vertex_format` `0x2DAAD`, both branches; the hardware `EMIT_4F` layout and stride; viewport on the GPU; how the format reaches hardware | settled |
 | [`hw-tcl-vertex-program.md`](hw-tcl-vertex-program.md) | **yes, real USSE vertex arithmetic is generated** — Mesa's `ffvertex_prog.c` is linked in and reachable only from this path; the full call chain; `position_invariant` codegen; the VP code buffer layout | settled |
+| [`usse-memory-access/`](usse-memory-access/README.md) | the USSE LD and ST instructions (groups `0x1D`/`0x1E`) bit by bit; absolute / local / tiled addressing; the per-instance local-mode scratch model; DRC + WDF; the vendor's register-spilling idiom | encoding settled; `tiled` mode and a few store flags open |
+| [`usse-register-pressure/`](usse-register-pressure/README.md) | what the vendor compiler does about register pressure: USC's graph-colouring allocator located in `.text`, its iterated spill-everywhere loop, the **96-temporary budget** the driver hands it, and the two PDS words the temporary count is programmed into | allocator and budget settled; the `[31:27]` field's granularity open |
 
 ## Findings worth knowing before reading anything else
 

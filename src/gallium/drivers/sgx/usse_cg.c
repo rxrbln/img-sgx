@@ -17,6 +17,9 @@
 #define DEFAULT_TEMPS	64
 /* Scratch quads a lowering may name; see scratch_q(). */
 #define SCRATCH_QUADS	4u
+/* Registers a sampler's state block takes in the sa bank: {ctl, fmt, addr}.
+ * Must match SGX_SMP_SLOT in the driver. */
+#define SMP_SLOT	3u
 
 /* MOE per-slot request: increment 1, increment 0, or a swizzle. */
 #define MOE_INC1	0x0000
@@ -60,6 +63,11 @@ struct cg {
 
 	uint32_t *vbase, *vfirst, *vlast;
 	uint8_t *vwidth;
+	uint8_t *vused;		/* components any def writes or any read selects */
+	int relax_budget;	/* measuring pass: do not enforce max_temps */
+	uint32_t *scratch_at;	/* scratch base per instruction */
+	uint32_t *vorder;	/* values by where their range starts */
+	uint32_t fixed_top;	/* first register above the whole-program areas */
 	uint32_t nvirt;
 
 	uint32_t nin, ntc, nuni, nout, nsamp;
@@ -661,17 +669,342 @@ static unsigned swz_reach(const struct uir_ref *r, unsigned mask)
 	return m;
 }
 
+/* --- live-range splitting ---------------------------------------------- */
+
+/* The front end numbers a value once and reuses it: one TGSI temporary holds
+ * unrelated quantities at different points of the program. Liveness then fuses
+ * them into a single value running from the first definition to the last use,
+ * as wide as the widest use - so a scalar sharing a number with a vector costs
+ * four registers for the length of the shader. Splitting each number into its
+ * def-use webs gives the allocator the ranges the program really has.
+ *
+ * A web is the transitive closure of "this use reads that definition", taken
+ * per component: a partial write must not appear to kill the definition that
+ * supplies the other channels.
+ *
+ * Measured on the X server's glyph composite, the shader this was written for:
+ * thirteen values reaching thirty-two registers become fifty-nine webs
+ * reaching twenty-seven. */
+
+#define SPLIT_MAX_WORDS	(16u * 1024u * 1024u)	/* reaching-set budget */
+#define SPLIT_MAX_ITERS	4096u
+
+static uint32_t uf_find(uint32_t *p, uint32_t x)
+{
+	while (p[x] != x) {
+		p[x] = p[p[x]];
+		x = p[x];
+	}
+	return x;
+}
+
+static void uf_union(uint32_t *p, uint32_t a, uint32_t b)
+{
+	a = uf_find(p, a);
+	b = uf_find(p, b);
+	if (a != b)
+		p[a] = b;
+}
+
+/* Which components of a source an instruction reads, matching what scan()
+ * charges the value for. */
+static unsigned src_rmask(const struct uir_insn *n, unsigned j)
+{
+	return elementwise(n->op) ? n->writemask :
+	       (n->op == UIR_TEX && j == 0) ? 0x3u : 0xfu;
+}
+
+static unsigned insn_succs(const struct uir_shader *s, const uint32_t *lbl,
+			   size_t i, size_t *sv)
+{
+	const struct uir_insn *n = &s->insns[i];
+	unsigned k = 0;
+
+	if (n->op == UIR_BR) {
+		if (n->branch_target <= s->next_label &&
+		    lbl[n->branch_target] != NOREG)
+			sv[k++] = lbl[n->branch_target];
+		return k;
+	}
+	if (i + 1 < s->ninsns)
+		sv[k++] = i + 1;
+	if (n->op == UIR_BRC && n->branch_target <= s->next_label &&
+	    lbl[n->branch_target] != NOREG)
+		sv[k++] = lbl[n->branch_target];
+	return k;
+}
+
+/* Returns a renumbered copy, or NULL to compile the shader as it stands -
+ * splitting is an optimisation, so running out of room for the analysis or
+ * failing to converge costs registers, not correctness. */
+static struct uir_shader *split_ranges(const struct uir_shader *s)
+{
+	size_t n = s->ninsns, i;
+	uint32_t nv = s->nvirt, ndef = 0, bw, nnew = 0, iters = 0;
+	uint32_t *defid = NULL, *parent = NULL, *in = NULL, *tmp = NULL;
+	uint32_t *lbl = NULL, *newidx = NULL;
+	struct uir_insn *ins = NULL;
+	struct uir_shader *out = NULL;
+	uint64_t need;
+	unsigned j, k;
+	int changed;
+
+	if (!nv || !n)
+		return NULL;
+
+	defid = malloc(n * sizeof *defid);
+	lbl = malloc(((size_t)s->next_label + 1) * sizeof *lbl);
+	if (!defid || !lbl)
+		goto done;
+	for (i = 0; i <= s->next_label; i++)
+		lbl[i] = NOREG;
+	for (i = 0; i < n; i++) {
+		const struct uir_insn *ni = &s->insns[i];
+
+		if (ni->op == UIR_LABEL && ni->label_id <= s->next_label)
+			lbl[ni->label_id] = (uint32_t)i;
+		defid[i] = (ni->dst.cls == UIR_REG_VIRT && ni->dst.index < nv) ?
+			   ndef++ : NOREG;
+	}
+	if (!ndef)
+		goto done;
+
+	bw = (ndef + 31u) / 32u;
+	need = (uint64_t)n * nv * 4u * bw;
+	if (need > SPLIT_MAX_WORDS)
+		goto done;
+
+	in = calloc((size_t)need, sizeof *in);
+	tmp = calloc((size_t)nv * 4u * bw, sizeof *tmp);
+	parent = malloc(ndef * sizeof *parent);
+	if (!in || !tmp || !parent)
+		goto done;
+	for (i = 0; i < ndef; i++)
+		parent[i] = (uint32_t)i;
+
+	/* Reaching definitions, per value and per component. */
+	do {
+		changed = 0;
+		if (++iters > SPLIT_MAX_ITERS)
+			goto done;
+		for (i = 0; i < n; i++) {
+			const struct uir_insn *ni = &s->insns[i];
+			size_t sv[2], w, base = i * nv * 4u * bw;
+			unsigned ns;
+
+			memcpy(tmp, in + base,
+			       (size_t)nv * 4u * bw * sizeof *tmp);
+			if (defid[i] != NOREG) {
+				uint32_t d = ni->dst.index;
+
+				for (k = 0; k < 4; k++) {
+					uint32_t *q;
+
+					if (!((ni->writemask >> k) & 1))
+						continue;
+					q = tmp + ((size_t)d * 4u + k) * bw;
+					memset(q, 0, bw * sizeof *q);
+					q[defid[i] / 32u] |=
+						1u << (defid[i] % 32u);
+				}
+			}
+			ns = insn_succs(s, lbl, i, sv);
+			for (j = 0; j < ns; j++) {
+				uint32_t *dst = in + sv[j] * nv * 4u * bw;
+
+				for (w = 0; w < (size_t)nv * 4u * bw; w++)
+					if ((dst[w] | tmp[w]) != dst[w]) {
+						dst[w] |= tmp[w];
+						changed = 1;
+					}
+			}
+		}
+	} while (changed);
+
+	/* Every definition a use can read becomes one value. */
+	for (i = 0; i < n; i++) {
+		const struct uir_insn *ni = &s->insns[i];
+
+		for (j = 0; j < ni->nsrc; j++) {
+			unsigned rm = src_rmask(ni, j);
+			uint32_t v = ni->src[j].index, first = NOREG;
+
+			if (ni->src[j].cls != UIR_REG_VIRT || v >= nv)
+				continue;
+			for (k = 0; k < 4; k++) {
+				const uint32_t *q;
+				uint32_t b;
+
+				if (!((rm >> k) & 1))
+					continue;
+				q = in + (i * nv * 4u +
+					  (size_t)v * 4u + chan(ni->src[j].swizzle, k)) * bw;
+				for (b = 0; b < ndef; b++) {
+					if (!((q[b / 32u] >> (b % 32u)) & 1))
+						continue;
+					if (first == NOREG)
+						first = b;
+					else
+						uf_union(parent, first, b);
+				}
+			}
+		}
+	}
+
+	/* A value some definition writes only part of is left whole. Splitting
+	 * such a value hands its webs registers of their own, but a partial
+	 * write leaves the components it did not touch belonging to whichever
+	 * web wrote them, and the interval model does not describe that - the
+	 * webs overlap in a way the allocator cannot see, and glamor's
+	 * composite rendered its early-return arm unconditionally. Bisected to
+	 * one value (SGX_SPLIT_MAX), and every definition of it was a single
+	 * component: `rcp.f32.x v5` then `rcp.f32.y v5`, read as `.xy`.
+	 *
+	 * Values written whole - which is what the front end's reused
+	 * temporaries are - still split, and that is where the registers come
+	 * from. */
+	if (!getenv("SGX_SPLIT_PARTIAL")) {
+		uint32_t a, b;
+
+		for (a = 0; a < nv; a++) {
+			uint32_t firstd = NOREG;
+			int partial = 0;
+
+			for (b = 0; b < n; b++)
+				if (defid[b] != NOREG &&
+				    s->insns[b].dst.index == a &&
+				    s->insns[b].writemask != 0xf)
+					partial = 1;
+			if (!partial)
+				continue;
+			for (b = 0; b < n; b++)
+				if (defid[b] != NOREG &&
+				    s->insns[b].dst.index == a) {
+					if (firstd == NOREG)
+						firstd = defid[b];
+					else
+						uf_union(parent, firstd,
+							 defid[b]);
+				}
+		}
+	}
+	/* SGX_SPLIT_MAX=n splits only the first n values the front end
+	 * numbered and leaves the rest fused, which bisects a miscompile down
+	 * to the one value whose splitting causes it. */
+	{
+		const char *e = getenv("SGX_SPLIT_MAX");
+		uint32_t lim = (e && *e) ? (uint32_t)strtoul(e, NULL, 0) : nv;
+		uint32_t a, b;
+
+		for (a = lim; a < nv; a++) {
+			uint32_t firstd = NOREG;
+
+			for (b = 0; b < n; b++)
+				if (defid[b] != NOREG &&
+				    s->insns[b].dst.index == a) {
+					if (firstd == NOREG)
+						firstd = defid[b];
+					else
+						uf_union(parent, firstd,
+							 defid[b]);
+				}
+		}
+	}
+	newidx = malloc(ndef * sizeof *newidx);
+	ins = malloc(n * sizeof *ins);
+	out = malloc(sizeof *out);
+	if (!newidx || !ins || !out) {
+		free(ins); free(out); ins = NULL; out = NULL;
+		goto done;
+	}
+	for (i = 0; i < ndef; i++)
+		newidx[i] = NOREG;
+	for (i = 0; i < ndef; i++) {
+		uint32_t r = uf_find(parent, (uint32_t)i);
+
+		if (newidx[r] == NOREG)
+			newidx[r] = nnew++;
+	}
+
+	memcpy(ins, s->insns, n * sizeof *ins);
+	for (i = 0; i < n; i++) {
+		struct uir_insn *ni = &ins[i];
+
+		for (j = 0; j < ni->nsrc; j++) {
+			unsigned rm = src_rmask(&s->insns[i], j);
+			uint32_t v = ni->src[j].index, first = NOREG;
+
+			if (ni->src[j].cls != UIR_REG_VIRT || v >= nv)
+				continue;
+			for (k = 0; k < 4 && first == NOREG; k++) {
+				const uint32_t *q;
+				uint32_t b;
+
+				if (!((rm >> k) & 1))
+					continue;
+				q = in + (i * nv * 4u +
+					  (size_t)v * 4u + chan(ni->src[j].swizzle, k)) * bw;
+				for (b = 0; b < ndef; b++)
+					if ((q[b / 32u] >> (b % 32u)) & 1) {
+						first = b;
+						break;
+					}
+			}
+			/* Read before anything wrote it: keep a value of its
+			 * own so the backend still names it in the diagnostic
+			 * rather than silently aliasing another. */
+			ni->src[j].index = first == NOREG ? nnew++ :
+					   newidx[uf_find(parent, first)];
+		}
+		if (defid[i] != NOREG)
+			ni->dst.index = newidx[uf_find(parent, defid[i])];
+	}
+
+	*out = *s;
+	out->insns = ins;
+	out->insns_cap = n;
+	out->nvirt = nnew;
+	ins = NULL;
+done:
+	free(defid);
+	free(lbl);
+	free(in);
+	free(tmp);
+	free(parent);
+	free(newidx);
+	free(ins);
+	return out;
+}
+
+/* scan() allocates the per-value arrays, so trying a second shader form means
+ * releasing the first. */
+static void free_scan(struct cg *c)
+{
+	free(c->vbase);
+	free(c->vfirst);
+	free(c->vlast);
+	free(c->vwidth);
+	free(c->vused);
+	c->vbase = NULL;
+	c->vfirst = NULL;
+	c->vlast = NULL;
+	c->vwidth = NULL;
+	c->vused = NULL;
+}
+
 static void scan(struct cg *c)
 {
 	const struct uir_shader *s = c->s;
 	size_t i, j;
+	unsigned k;
 
 	c->nvirt = s->nvirt;
 	c->vbase = malloc((c->nvirt + 1) * sizeof *c->vbase);
 	c->vfirst = malloc((c->nvirt + 1) * sizeof *c->vfirst);
 	c->vlast = malloc((c->nvirt + 1) * sizeof *c->vlast);
 	c->vwidth = malloc((c->nvirt + 1) * sizeof *c->vwidth);
-	if (!c->vbase || !c->vfirst || !c->vlast || !c->vwidth) {
+	c->vused = calloc(c->nvirt + 1, sizeof *c->vused);
+	if (!c->vbase || !c->vfirst || !c->vlast || !c->vwidth || !c->vused) {
 		fail(c, "out of memory");
 		return;
 	}
@@ -694,6 +1027,7 @@ static void scan(struct cg *c)
 			c->vlast[n->dst.index] = (uint32_t)i;
 			if (w > c->vwidth[n->dst.index])
 				c->vwidth[n->dst.index] = (uint8_t)w;
+			c->vused[n->dst.index] |= (uint8_t)n->writemask;
 		}
 		if (n->dst.cls == UIR_REG_OUT && n->dst.index + 1 > c->nout)
 			c->nout = n->dst.index + 1;
@@ -718,6 +1052,10 @@ static void scan(struct cg *c)
 					c->vlast[r->index] = (uint32_t)i;
 					if (w > c->vwidth[r->index])
 						c->vwidth[r->index] = (uint8_t)w;
+					for (k = 0; k < 4; k++)
+						if ((rm >> k) & 1)
+							c->vused[r->index] |=
+								(uint8_t)(1u << chan(r->swizzle, k));
 				}
 				break;
 			case UIR_REG_IN:
@@ -821,11 +1159,180 @@ static unsigned max_materialised(const struct cg *c)
 	return best > UIR_MAX_SRC ? UIR_MAX_SRC : best;
 }
 
+/* Scratch is claimed and released within one instruction, so it does not need
+ * registers of its own stacked above every value: at each instruction it can
+ * sit in whatever the values live there are not using. Returns 0 if there is
+ * no room at some instruction, which is a real refusal. */
+static int place_scratch(struct cg *c, uint32_t *peak, uint32_t budget)
+{
+	size_t n = c->s ? c->s->ninsns : 0, i;
+	uint32_t words = (budget + 31u) / 32u, top = *peak, smax = top;
+	uint32_t v, t, q, *occ;
+
+	free(c->scratch_at);
+	c->scratch_at = NULL;
+	c->fixed_top = top;
+	c->scratch = top;
+	if (!c->scratch_regs || !n || getenv("SGX_NO_SCRATCH_PLACE")) {
+		*peak = top + c->scratch_regs;
+		return 1;
+	}
+	occ = calloc(n * words, sizeof *occ);
+	c->scratch_at = malloc(n * sizeof *c->scratch_at);
+	if (!occ || !c->scratch_at) {
+		free(occ);
+		free(c->scratch_at);
+		c->scratch_at = NULL;
+		*peak = top + c->scratch_regs;
+		return 1;	/* placing it is an optimisation, not a duty */
+	}
+	for (v = 0; v < c->nvirt; v++) {
+		if (c->vfirst[v] == NOREG || c->vbase[v] == NOREG)
+			continue;
+		for (t = c->vfirst[v]; t <= c->vlast[v] && t < n; t++)
+			for (q = 0; q < c->vwidth[v]; q++) {
+				uint32_t r = c->vbase[v] + q;
+
+				if (r < budget)
+					occ[t * words + r / 32u] |=
+						1u << (r % 32u);
+			}
+	}
+	/* The materialising slots and the unpacked inputs live for the whole
+	 * program, so they are occupied at every instruction. */
+	for (i = 0; i < n; i++)
+		for (q = c->reg_values; q < top && q < budget; q++)
+			occ[i * words + q / 32u] |= 1u << (q % 32u);
+
+	for (i = 0; i < n; i++) {
+		uint32_t base;
+
+		for (base = 0; base + c->scratch_regs <= budget; base++) {
+			uint32_t k, ok = 1;
+
+			for (k = 0; k < c->scratch_regs; k++)
+				if (occ[i * words + (base + k) / 32u] &
+				    (1u << ((base + k) % 32u))) {
+					ok = 0;
+					break;
+				}
+			if (ok)
+				break;
+		}
+		if (base + c->scratch_regs > budget) {
+			free(occ);
+			return 0;
+		}
+		c->scratch_at[i] = base;
+		if (base + c->scratch_regs > smax)
+			smax = base + c->scratch_regs;
+	}
+	free(occ);
+	c->scratch = c->scratch_at[0];
+	*peak = smax > top ? smax : top;
+	return 1;
+}
+
+/* Does each value's linear interval actually cover where it is live? The
+ * allocator reuses a register the moment one interval ends, so an interval
+ * that is not a superset of the real live range hands two live values the same
+ * register. On straight-line code [first, last] is trivially a superset; with
+ * branches it need not be, and that is the shape that miscompiles.
+ * SGX_CHECK_LIVE reports every value it is wrong for. */
+static void check_live(struct cg *c)
+{
+	const struct uir_shader *s = c->s;
+	size_t n = s->ninsns, i;
+	uint32_t *lbl, *live, nv = c->nvirt, w, bw;
+	int changed, bad = 0;
+
+	if (!nv || !n)
+		return;
+	bw = (nv + 31u) / 32u;
+	lbl = malloc(((size_t)s->next_label + 1) * sizeof *lbl);
+	live = calloc((n + 1) * bw, sizeof *live);	/* LIVE_IN per insn */
+	if (!lbl || !live) {
+		free(lbl);
+		free(live);
+		return;
+	}
+	for (i = 0; i <= s->next_label; i++)
+		lbl[i] = NOREG;
+	for (i = 0; i < n; i++)
+		if (s->insns[i].op == UIR_LABEL &&
+		    s->insns[i].label_id <= s->next_label)
+			lbl[s->insns[i].label_id] = (uint32_t)i;
+
+	do {
+		changed = 0;
+		for (i = n; i-- > 0; ) {
+			const struct uir_insn *ni = &s->insns[i];
+			uint32_t *in = live + i * bw, out[64], j;
+			size_t sv[2];
+			unsigned ns, k;
+
+			if (bw > 64)
+				goto done;
+			memset(out, 0, bw * sizeof *out);
+			ns = insn_succs(s, lbl, i, sv);
+			for (k = 0; k < ns; k++)
+				for (j = 0; j < bw; j++)
+					out[j] |= live[sv[k] * bw + j];
+			if (ni->dst.cls == UIR_REG_VIRT && ni->dst.index < nv &&
+			    ni->writemask == 0xf)
+				out[ni->dst.index / 32u] &=
+					~(1u << (ni->dst.index % 32u));
+			for (k = 0; k < ni->nsrc; k++)
+				if (ni->src[k].cls == UIR_REG_VIRT &&
+				    ni->src[k].index < nv)
+					out[ni->src[k].index / 32u] |=
+						1u << (ni->src[k].index % 32u);
+			for (j = 0; j < bw; j++)
+				if ((in[j] | out[j]) != in[j]) {
+					in[j] |= out[j];
+					changed = 1;
+				}
+		}
+	} while (changed);
+
+	for (w = 0; w < nv; w++) {
+		if (c->vfirst[w] == NOREG)
+			continue;
+		for (i = 0; i < n; i++)
+			/* Only past the end matters: the allocator hands the
+			 * register to the next value the moment vlast passes,
+			 * so a value still live after it is the hazard. Live
+			 * before vfirst is read-modify-write on components
+			 * nothing has written yet, which is harmless. */
+			if ((live[i * bw + w / 32u] >> (w % 32u)) & 1 &&
+			    (uint32_t)i > c->vlast[w]) {
+				fprintf(stderr, "sgx: check_live: v%u live at "
+					"%u but its interval is [%u..%u]\n",
+					w, (unsigned)i, c->vfirst[w],
+					c->vlast[w]);
+				bad++;
+				break;
+			}
+	}
+	if (!bad)
+		fprintf(stderr, "sgx: check_live: %u value(s), every interval "
+			"covers its live range\n", nv);
+done:
+	free(lbl);
+	free(live);
+}
+
 static int alloc_regs(struct cg *c)
 {
-	uint32_t budget = c->opts.max_temps ? (uint32_t)c->opts.max_temps : DEFAULT_TEMPS;
+	/* The measuring pass is not held to the hardware's count: how much
+	 * scratch the code reaches is only known once it has been emitted, and
+	 * refusing a shader against the worst-case estimate turned away
+	 * programs that fit comfortably once the real figure was in. */
+	uint32_t budget = c->relax_budget ? DEFAULT_TEMPS :
+			  c->opts.max_temps ? (uint32_t)c->opts.max_temps :
+					      DEFAULT_TEMPS;
 	uint32_t *freeat;
-	uint32_t i, k, next = 0, peak = 0;
+	uint32_t i, k, ix, next = 0, peak = 0;
 
 	/* Texture coordinates follow the inputs; with explicit bases the
 	 * inputs are not four registers apart, so it is the end of the last
@@ -851,12 +1358,54 @@ static int alloc_regs(struct cg *c)
 		freeat[i] = NOREG;
 
 	/* Values take only as many registers as any use of them reaches. */
-	for (i = 0; i < c->nvirt; i++) {
-		uint32_t w = c->vwidth[i];
+	{
+		static int noreuse = -1;
 
-		if (c->vfirst[i] == NOREG)
+		if (noreuse < 0)
+			noreuse = getenv("SGX_NO_REUSE") != NULL;
+		/* SGX_NO_REUSE gives every value a register of its own. It
+		 * tells a wrong live range from a wrong renumbering: with no
+		 * reuse an interval cannot be too short to matter. */
+		if (noreuse)
+			for (i = 0; i < c->nvirt; i++)
+				if (c->vfirst[i] != NOREG) {
+					if (next + c->vwidth[i] > budget)
+						break;
+					c->vbase[i] = next;
+					next += c->vwidth[i];
+					if (next > peak)
+						peak = next;
+				}
+	}
+	/* In order of where each value starts, not by its number. The scan
+	 * hands a register on when the last value in it died, and `freeat`
+	 * remembers only that one - so a value considered out of order can be
+	 * placed in a register whose earlier occupant is still live. Splitting
+	 * makes that reachable: it turns six values into ninety-one, and their
+	 * numbers no longer run in the order their ranges begin. */
+	if (!c->vorder)
+		c->vorder = malloc((c->nvirt + 1) * sizeof *c->vorder);
+	if (c->vorder) {
+		uint32_t a, b, t;
+
+		for (a = 0; a < c->nvirt; a++)
+			c->vorder[a] = a;
+		for (a = 1; a < c->nvirt; a++)		/* insertion sort */
+			for (b = a; b && c->vfirst[c->vorder[b]] <
+				       c->vfirst[c->vorder[b - 1]]; b--) {
+				t = c->vorder[b];
+				c->vorder[b] = c->vorder[b - 1];
+				c->vorder[b - 1] = t;
+			}
+	}
+	for (ix = 0; ix < c->nvirt; ix++) {
+		uint32_t w;
+
+		i = c->vorder ? c->vorder[ix] : ix;
+		w = c->vwidth[i];
+		if (c->vfirst[i] == NOREG || c->vbase[i] != NOREG)
 			continue;
-		for (k = next; k + w <= budget; k++) {
+		for (k = 0; k + w <= budget; k++) {
 			uint32_t q, ok = 1;
 
 			for (q = 0; q < w; q++)
@@ -908,21 +1457,55 @@ static int alloc_regs(struct cg *c)
 				c->in_unpack[i] = peak;
 				peak += QUAD;
 			}
-	c->scratch = peak;
-	peak += c->scratch_regs;
+	if (!place_scratch(c, &peak, budget)) {
+		fail(c, "out of temporary registers: no room for the %u "
+			"scratch register(s) an instruction needs within %u",
+		     c->scratch_regs, budget);
+		return -1;
+	}
 	if (c->fragment) { c->fragout = peak; peak += QUAD; }
 	if (c->uses_kill) { c->killreg = peak; peak += QUAD; }
-	if (getenv("SGX_REG_BREAKDOWN"))
+	if (getenv("SGX_REG_BREAKDOWN")) {
+		uint32_t v, reach = 0, live = 0, nv = 0;
+
+		/* What the values cost against what they use: a value is given
+		 * as many registers as its highest component reaches, so one
+		 * touched only at .w costs four. The difference is what
+		 * compacting the components would return. */
+		for (v = 0; v < c->nvirt; v++) {
+			unsigned m = c->vused[v], b, pc = 0;
+
+			if (c->vfirst[v] == NOREG)
+				continue;
+			nv++;
+			reach += c->vwidth[v];
+			for (b = 0; b < 4; b++)
+				pc += (m >> b) & 1;
+			live += pc ? pc : 1;
+		}
 		fprintf(stderr, "sgx: regs: values %u, unpack+imm %u, "
 			"scratch %u, out %u, discard %u = %u (budget %u)\n",
-			c->reg_values, c->scratch - c->reg_values,
+			c->reg_values, c->fixed_top - c->reg_values,
 			c->scratch_regs, c->fragment ? QUAD : 0u,
 			c->uses_kill ? QUAD : 0u, peak, budget);
+		fprintf(stderr, "sgx: regs: %u value(s), reach %u register(s), "
+			"components actually used %u\n", nv, reach, live);
+		if (getenv("SGX_REG_VALUES"))
+			for (v = 0; v < c->nvirt; v++) {
+				if (c->vfirst[v] == NOREG)
+					continue;
+				fprintf(stderr, "sgx: regs:   v%-3u width %u "
+					"used %x  live [%u..%u]  at %u\n",
+					v, c->vwidth[v], c->vused[v],
+					c->vfirst[v], c->vlast[v],
+					c->vbase[v]);
+			}
+	}
 	if (peak > budget) {
 		fail(c, "out of temporary registers: %u needed, %u available "
 			"(values reach %u, scratch %u, output %u, discard %u)",
-		     peak, budget, c->scratch - c->scratch_regs > peak ? 0u :
-		     c->scratch, c->scratch_regs, c->fragment ? QUAD : 0u,
+		     peak, budget, c->fixed_top, c->scratch_regs,
+		     c->fragment ? QUAD : 0u,
 		     c->uses_kill ? QUAD : 0u);
 		return -1;
 	}
@@ -950,10 +1533,18 @@ static int alloc_regs(struct cg *c)
 		unsigned usa = (!c->fragment && c->vtx_uniform_pa_base) ?
 			       0u : c->nuni;
 
+		/* Three registers per sampler, not a quad: the block is
+		 * {ctl, fmt, addr} and the sample names only the first, so the
+		 * fourth was reserved and never read. The bank holds
+		 * thirty-two registers and the X server's masked composite
+		 * wanted thirty-six; two samplers give back exactly the four
+		 * it was over by. The driver writes the descriptors at this
+		 * same stride - see ctx_write_sampler_slots(). */
 		c->smp_base = QUAD * usa;
 		for (i = 0; i < c->nsamp; i++)
-			note_map(c, UIR_REG_SAMPLER, i, QUAD * (usa + i));
-		c->pool_base = QUAD * (usa + c->nsamp);
+			note_map(c, UIR_REG_SAMPLER, i,
+				 QUAD * usa + SMP_SLOT * i);
+		c->pool_base = QUAD * usa + SMP_SLOT * c->nsamp;
 	}
 	if (c->lay)
 		c->lay->pool_base = c->pool_base;
@@ -1260,6 +1851,8 @@ static int smp_desc_reg(struct cg *c, uint32_t index, uint8_t *out)
 
 static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx)
 {
+	if (c->scratch_at && c->s && idx < c->s->ninsns)
+		c->scratch = c->scratch_at[idx];
 	scratch_reset(c);
 	materialise_uniforms(c, n);
 
@@ -2077,6 +2670,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		    char *err, size_t errn)
 {
 	struct cg c;
+	struct uir_shader *split = NULL;
 	size_t i;
 	unsigned pass;
 	int rc;
@@ -2101,7 +2695,13 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.frag_out_rgba = opts && opts->frag_out_rgba;
 	c.uses_kill = c.fragment && s->uses_kill;
 	c.frag_tex_preiterated = opts && opts->frag_tex_preiterated;
-	c.frag_tex_pa_base = (opts && opts->frag_tex_pa_base) ?
+	/* Zero is a real base, not "unset": the texel registers are handed out
+	 * in issue order, so a program whose every set is a sampled coordinate
+	 * - no iterated colour in front of them - has its first texel in pa0.
+	 * Treating zero as unset put both texels one register too high and the
+	 * second landed on one nothing wrote, which reads as one: every masked
+	 * composite came out with the mask fully opaque. Negative means unset. */
+	c.frag_tex_pa_base = (opts && opts->frag_tex_pa_base >= 0) ?
 			     opts->frag_tex_pa_base : 1;
 	c.vtx_uniform_pa_base = opts ? opts->vtx_uniform_pa_base : 0;
 	c.vtx_no_pool = opts ? opts->vtx_no_literal_pool : 0;
@@ -2131,22 +2731,78 @@ int usse_codegen_ex(const struct uir_shader *s,
 		return -1;
 	}
 
+	/* Values as numbered fuse unrelated quantities under one index; split
+	 * them before liveness sees them. Splitting is an optimisation, so a
+	 * shader too large to analyse simply compiles as it stands. */
+	/* Off by default. Splitting is sound on straight-line code and saves
+	 * real registers - the X server's glyph shader falls from thirty-two
+	 * to twenty-six - but on a branchy program it produces an allocation
+	 * the hardware renders wrongly: glamor's composite, which nests an
+	 * early return inside two ifs, returned its zero arm unconditionally
+	 * and the suite's two glamor cases went from passing to failing. The
+	 * webs and the intervals need re-deriving against real control flow
+	 * before this can be trusted; SGX_SPLIT turns it on meanwhile. */
+	if (getenv("SGX_SPLIT") && !getenv("SGX_NO_SPLIT")) {
+		split = split_ranges(s);
+		if (split) {
+			char *saved = c.err;
+			uint32_t vsplit, vwhole;
+
+			/* Live ranges are intervals, and two webs that never
+			 * overlap in execution can still overlap as intervals -
+			 * so the split form is not always the cheaper one.
+			 * Allocate both and keep whichever is. The trials must
+			 * not leave a diagnostic behind. */
+			c.err = NULL;
+			c.s = split;
+			scan(&c);
+			alloc_regs(&c);
+			vsplit = c.failed ? NOREG : c.reg_values;
+			c.failed = 0;
+			free_scan(&c);
+
+			c.s = s;
+			scan(&c);
+			alloc_regs(&c);
+			vwhole = c.failed ? NOREG : c.reg_values;
+			c.failed = 0;
+			free_scan(&c);
+			c.err = saved;
+
+			if (vsplit <= vwhole) {
+				s = split;
+				c.s = split;
+			} else {
+				free(split->insns);
+				free(split);
+				split = NULL;
+			}
+		}
+	}
+
 	scan(&c);
+	if (getenv("SGX_CHECK_LIVE"))
+		check_live(&c);
 	/* Allocate every scratch quad first, then once the code has said which
 	 * of them it reaches, lay the registers out again for that many. The
 	 * fixed four cost twenty registers of a thirty-one register file and
 	 * put glamor's composite shader out of reach of the hardware. */
 	c.scratch_regs = SCRATCH_QUADS * QUAD;
-	for (pass = 0; pass < 2 && !c.failed; pass++) {
+	for (pass = 0; pass < 3 && !c.failed; pass++) {
 		if (pass)
 			reset_emit(&c);
+		c.relax_budget = (pass == 0);
 		alloc_regs(&c);
 		emit_in_unpack(&c);
 		for (i = 0; i < s->ninsns && !c.failed; i++)
 			lower_insn(&c, &s->insns[i], i);
-		if (c.failed || c.scratch_used >= c.scratch_regs)
+		c.relax_budget = 0;
+		if (c.failed)
 			break;
-		c.scratch_regs = c.scratch_used;
+		if (c.scratch_used < c.scratch_regs)
+			c.scratch_regs = c.scratch_used;
+		else if (pass)
+			break;	/* held to the real count, nothing left to trim */
 	}
 
 	/* Branch offsets are relative to the following instruction; the base is
@@ -2225,6 +2881,13 @@ int usse_codegen_ex(const struct uir_shader *s,
 	free(c.vfirst);
 	free(c.vlast);
 	free(c.vwidth);
+	free(c.vused);
+	free(c.scratch_at);
+	free(c.vorder);
+	if (split) {
+		free(split->insns);
+		free(split);
+	}
 	free(c.labelpc);
 	free(c.fix);
 	return rc;

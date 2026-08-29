@@ -82,6 +82,10 @@ struct sgx_pipe_context {
 
 	struct pipe_framebuffer_state fb;
 	struct pipe_viewport_state viewport;
+	/* Which sampler units carry an sRGB view. The conversion GL requires
+	 * on such a sample is compiled into the fragment program, so a change
+	 * here means the program is built again. */
+	unsigned srgb_mask;
 	void *vs;			/* struct sgx_pipe_vs * */
 	int hwtcl_ok;			/* both programs suit the part */
 
@@ -115,6 +119,12 @@ struct sgx_pipe_resource {
 	struct pipe_resource base;
 	struct sgx_resource r;
 	struct sgx_winsys *ws;
+	/* The caller's format has no alpha while the one it is stored in
+	 * does - X8R8G8B8 kept in an A8R8G8B8 surface, because the part has
+	 * no format code without alpha. GL says such a texture samples alpha
+	 * as one, and the byte behind it is whatever the upload left, so it
+	 * is filled in on the way past. */
+	unsigned no_alpha;
 };
 
 /* The kernel's submit does not return until the render has ended, so by the
@@ -187,6 +197,11 @@ static enum sgx_format sgx_format_of(enum pipe_format f)
 	case PIPE_FORMAT_B8G8R8A8_UNORM:	return SGX_FMT_A8R8G8B8;
 	case PIPE_FORMAT_B8G8R8X8_UNORM:	return SGX_FMT_A8R8G8B8;
 	case PIPE_FORMAT_R8G8B8A8_UNORM:	return SGX_FMT_A8B8G8R8;
+	/* The part has no sRGB code: the bytes are stored and fetched as
+	 * plain 8888 and the conversion to linear is emitted into the
+	 * fragment program at the sample (sgx_shader.c). */
+	case PIPE_FORMAT_B8G8R8A8_SRGB:		return SGX_FMT_A8R8G8B8;
+	case PIPE_FORMAT_R8G8B8A8_SRGB:		return SGX_FMT_A8B8G8R8;
 	case PIPE_FORMAT_YUYV:			return SGX_FMT_YUY2;
 	case PIPE_FORMAT_UYVY:			return SGX_FMT_UYVY;
 	default:				return SGX_FMT_NONE;
@@ -263,6 +278,22 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	 * described by a surface descriptor, so it has no code in the format
 	 * table - it is answered for here rather than being refused as an
 	 * unknown format. */
+	/* NOT refused for sampling, though GL says a texture with no alpha
+	 * channel samples alpha as one and this part stores such a format in
+	 * one that has alpha, so the stored byte comes back instead. Refusing
+	 * it here - to make the state tracker pick an alpha format - breaks
+	 * the X server outright: glamor samples the BGRX pixmaps it composites
+	 * every window from, and they all came out as noise. Forcing the one
+	 * in the fragment program instead costs a rebuild whenever a view
+	 * changes, which for X is constantly: 2.4 fps and fifty stalls.
+	 *
+	 * So the contract is knowingly unmet for now, as it was before. It
+	 * shows up as ioquake3's intro cinematic blending to nothing (an RGB8
+	 * video sampled for its alpha). The fix belongs at upload - filling
+	 * the unused byte with 0xff when the caller's format has no alpha -
+	 * which costs nothing at draw time; the path Mesa actually uploads
+	 * these through has yet to be found (not texture_subdata, not
+	 * texture_unmap). */
 	if (util_format_is_depth_or_stencil(format))
 		return (bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW)) == 0 &&
 		       (format == PIPE_FORMAT_Z24X8_UNORM ||
@@ -630,6 +661,17 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 			}
 		}
 	}
+	/* Alpha is not in the caller's format, so it must not come out of the
+	 * surface: an RGB texture sampled with a zero alpha byte disappears
+	 * wherever it is blended by source alpha, which is how ioquake3 draws
+	 * its cinematics - the video played as a black rectangle. */
+	r->no_alpha = !util_format_has_alpha(templ->format);
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: resource: pipe format %u (%s), alpha %d, "
+			"%ux%u bind 0x%x\n", templ->format,
+			util_format_short_name(templ->format),
+			!r->no_alpha, templ->width0, templ->height0,
+			templ->bind);
 	return &r->base;
 }
 
@@ -1009,6 +1051,10 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 		c->frame_fs = NULL;
 	sgx_forget_fs(&c->ctx, state);
 	sgx_shader_fini((struct sgx_shader *)state);
+	/* Kept past the compiled form so the program could be built again;
+	 * sgx_shader_fini() carries it, so it is released here. */
+	free(((struct sgx_shader *)state)->src_insns);
+	free(((struct sgx_shader *)state)->src_io);
 	free(state);
 }
 
@@ -1524,6 +1570,15 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 		struct pipe_sampler_view *pv = views ? views[i] : NULL;
 		struct sgx_sampler_view v;
 
+		if (start + i < 32) {
+			unsigned bit = 1u << (start + i);
+
+			if (pv && util_format_is_srgb(pv->format))
+				c->srgb_mask |= bit;
+			else
+				c->srgb_mask &= ~bit;
+		}
+
 		if (!pv || !pv->texture) {
 			/* Not just the view: the caller's buffer is still
 			 * bound at the unit's address, and the frame issues
@@ -1839,6 +1894,34 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 			"non-black, first 0x%08x\n", r->r.width, r->r.height,
 			nz, px[0]);
 	}
+	/* The caller's format has no alpha, so whatever it left in that byte
+	 * is not alpha - and GL says the texture samples one there. Written
+	 * before the surface goes back, because the state tracker maps and
+	 * writes these directly rather than going through texture_subdata.
+	 * Without it an RGB texture blended by its source alpha disappears:
+	 * ioquake3's cinematics played as a black rectangle. */
+	if (getenv("SGX_DEBUG") && r && r->no_alpha)
+		fprintf(stderr, "sgx: unmap: no-alpha resource, map %p bpp %u "
+			"usage 0x%x box %dx%d\n", r->r.map,
+			xpsb_format_bpp((uint32_t)r->r.format), t->usage,
+			t->box.width, t->box.height);
+	if (r && r->no_alpha && r->r.map &&
+	    xpsb_format_bpp((uint32_t)r->r.format) == 4 &&
+	    (t->usage & PIPE_MAP_WRITE)) {
+		/* Every fourth byte of the level, not the rows of the box:
+		 * the surface may be twiddled, so where a texel sits is not
+		 * a row-and-column away from the base - but whatever the
+		 * order, each texel's alpha is its own fourth byte. */
+		unsigned char *px = r->r.map;
+		size_t i, n = r->r.size;
+
+		for (i = 3; i < n; i += 4)
+			px[i] = 0xff;
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: unmap: filled alpha over %u "
+				"bytes, first texel now %08x\n",
+				(unsigned)n, ((const uint32_t *)r->r.map)[0]);
+	}
 	if (r)
 		sgx_resource_unmap_level(&r->r);
 	pipe_resource_reference(&t->resource, NULL);
@@ -1885,11 +1968,24 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 	sgx_dbg("subdata: level %u box %d,%d %dx%d stride %u -> off %u\n",
 		level, box->x, box->y, box->width, box->height, dstride,
 		r->r.nlevels > level ? r->r.level[level].offset : 0);
-	for (y = 0; y < (int)box->depth * (int)box->height; y++)
-		memcpy((char *)p + (size_t)(box->y + y) * dstride +
-		       (size_t)box->x * bpp,
-		       (const char *)data + (size_t)y * stride,
+	for (y = 0; y < (int)box->depth * (int)box->height; y++) {
+		char *row = (char *)p + (size_t)(box->y + y) * dstride +
+			    (size_t)box->x * bpp;
+
+		memcpy(row, (const char *)data + (size_t)y * stride,
 		       (size_t)box->width * bpp);
+		/* A format without alpha is stored in one that has it, and
+		 * the caller's rows carry nothing useful in that byte. GL
+		 * says the texture samples alpha as one, so it is written
+		 * here rather than left as whatever arrived - an RGB texture
+		 * blended by its source alpha vanishes otherwise. */
+		if (r->no_alpha && bpp == 4) {
+			int x;
+
+			for (x = 0; x < (int)box->width; x++)
+				row[x * 4 + 3] = (char)0xff;
+		}
+	}
 	sgx_resource_unmap_level(&r->r);
 }
 
@@ -2861,24 +2957,93 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	 * disappears silently. Refusing it here fails the link instead, which
 	 * is the answer callers are written for - glamor retries its composite
 	 * shader without the repeat sampler when the link fails. */
-	if (stage == UIR_STAGE_FRAGMENT && !sgx_temp_field(sh->ntemps)) {
+	if (stage == UIR_STAGE_FRAGMENT && !sgx_temp_ok(sh->ntemps)) {
 		char why[160];
 
 		snprintf(why, sizeof why,
 			 "sgx: the program needs %u temporaries and a task can "
-			 "name %u", sh->ntemps, SGX_TEMP_FIELD_MAX);
+			 "name %u", sh->ntemps, sgx_temp_max());
 		sgx_dbg("stage %d: %u temps, past the %u a task can name\n",
-			stage, sh->ntemps, SGX_TEMP_FIELD_MAX);
+			stage, sh->ntemps, sgx_temp_max());
 		sgx_shader_refuse(shst, why);
 		sgx_shader_fini(sh);
 		free(sh);
 		free(insns);
 		return NULL;
 	}
-	free(insns);
+	/* The secondary attribute bank holds thirty-two registers. Past that
+	 * the program renders differently run to run and nothing is logged:
+	 * measured with a shader whose only variable is how many constants it
+	 * reads, ten runs each - sa 28 and sa 32 pass ten of ten, sa 36 passes
+	 * one, sa 44 passes one. The X server's masked composite asks for
+	 * thirty-six, which is exactly why it has always been flaky.
+	 *
+	 * Refused here rather than left to corrupt: a failed link sends the
+	 * caller somewhere that works, where a frame that renders differently
+	 * every time cannot be worked around at all. */
+	if (stage == UIR_STAGE_FRAGMENT && sh->nsecattr > sgx_sa_max()) {
+		char why[160];
+
+		snprintf(why, sizeof why,
+			 "sgx: the program needs %u secondary attributes and "
+			 "the bank holds %u", sh->nsecattr, sgx_sa_max());
+		sgx_dbg("stage %d: %u secondary attributes, past the %u the "
+			"bank holds\n", stage, sh->nsecattr, sgx_sa_max());
+		sgx_shader_refuse(shst, why);
+		sgx_shader_fini(sh);
+		free(sh);
+		free(insns);
+		return NULL;
+	}
+	/* A fragment program is kept in the form it arrived in: an sRGB view
+	 * bound later changes what the sample has to compute, and the program
+	 * is then built again from this rather than refused. */
+	if (stage == UIR_STAGE_FRAGMENT) {
+		struct tgsi_io *sio = malloc(sizeof *sio);
+
+		if (sio) {
+			*sio = io;
+			sh->src_insns = insns;
+			sh->src_n = n;
+			sh->src_io = sio;
+		} else {
+			free(insns);
+		}
+	} else {
+		free(insns);
+	}
 	sgx_dbg("stage %d: %u TGSI in, %u USSE out, %u temps\n", stage, n,
 		sh->ninsns, sh->ntemps);
 	return sh;
+}
+
+/* Rebuild a fragment program for the sampler units that now carry an sRGB
+ * view. Nothing to do for the usual case of none, which is why the key is
+ * checked before anything is touched. Returns 0 when the program in hand is
+ * the right one. */
+int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT || sh->srgb_key == mask)
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_srgb_units(mask);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_srgb_units(0);
+	if (st != SGX_SHADER_OK) {
+		fprintf(stderr, "sgx: rebuilding for sRGB units %x failed: "
+			"%s%s%s\n", mask, sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	return 0;
 }
 
 static void *sgx_pipe_create_fs(struct pipe_context *pc,
@@ -3664,6 +3829,18 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 
 	sgx_dbg("draw_vbo: %u draw(s), mode %u, %u vertex buffer(s)\n",
 		num_draws, info ? info->mode : 0, c->nvb);
+	/* An sRGB view has to be converted to linear as it is sampled, and
+	 * this part has no sRGB texture format, so the conversion lives in the
+	 * fragment program - which means the program depends on which units
+	 * carry one. Usually none, and then this costs a comparison. */
+	if (c->cur_fs &&
+	    ((struct sgx_shader *)c->cur_fs)->srgb_key != c->srgb_mask &&
+	    sgx_shader_retarget_srgb((struct sgx_shader *)c->cur_fs,
+				     c->srgb_mask)) {
+		sgx_dbg("draw_vbo: no program for sRGB units %x\n",
+			c->srgb_mask);
+		return;
+	}
 	/* The vertex data has to be where the draw module can read it, which
 	 * is the CPU when it is the one running the vertex shader. */
 	for (i = 0; i < c->nvb; i++) {

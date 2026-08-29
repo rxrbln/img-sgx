@@ -5,12 +5,14 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sgx_shader.h"
+#include "sgx_context.h"
 #include "xpsb_frame.h"
 #include "sgx_hwtcl.h"
 #include "usse.h"
 
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 
 const char *sgx_shader_status_name(enum sgx_shader_status st)
@@ -70,12 +72,23 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 			break;
 		case SGX_SEM_GENERIC:
 		case SGX_SEM_TEXCOORD:
-			if (next_tc > 3)
+			if (next_tc > 3) {
+				fprintf(stderr, "sgx: vertex output %u "
+					"(semantic %u) is the third coordinate "
+					"set and the record holds two\n", i,
+					io->out_semantic[i]);
 				return 0;
+			}
 			slot[i] = (unsigned char)next_tc++;
 			break;
 		default:
-			return 0;	/* nothing in the record holds it */
+			/* Named, so the gap is actionable: the record holds a
+			 * position, a colour and two coordinate sets, and
+			 * nothing else has anywhere to go. */
+			fprintf(stderr, "sgx: vertex output %u has semantic %u,"
+				" which the record has no slot for\n", i,
+				io->out_semantic[i]);
+			return 0;
 		}
 	}
 	return 1;
@@ -351,6 +364,121 @@ static unsigned tgsi_src_inputs(const struct tgsi_src *src,
 	return 0;
 }
 
+/* Which sampler units carry an sRGB view, as a bitmask. GL says an sRGB
+ * texture is converted to linear when it is sampled, and this part has no
+ * sRGB texture format - the descriptor names the plain 8888 code - so the
+ * conversion belongs in the program, right after the sample. The mask is
+ * state, not part of the shader, so it is set here in the same way the
+ * pre-iterated preference is rather than threaded through every caller. */
+static unsigned sgx_srgb_mask;
+
+void sgx_shader_srgb_units(unsigned mask)
+{
+	sgx_srgb_mask = mask;
+}
+
+unsigned sgx_shader_srgb_units_get(void)
+{
+	return sgx_srgb_mask;
+}
+
+/* c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ^ 2.4, on rgb only -
+ * alpha is linear by definition. Seven instructions, and the power is
+ * exp2(2.4 * log2(x)) because that is what the part has. The argument to the
+ * logarithm is (c + 0.055) / 1.055, which is at least 0.052 for any texel, so
+ * it never reaches log2(0). */
+#define SGX_SRGB_INSNS	7u
+
+static int srgb_site(const struct uir_insn *n, unsigned mask)
+{
+	unsigned j;
+
+	if (n->op != UIR_TEX && n->op != UIR_TEXPROJ && n->op != UIR_TEXLOD)
+		return 0;
+	for (j = 0; j < n->nsrc; j++)
+		if (n->src[j].cls == UIR_REG_SAMPLER)
+			return n->src[j].index < 32 &&
+			       (mask >> n->src[j].index) & 1;
+	return 0;
+}
+
+static void srgb_insn(struct uir_insn *o, enum uir_op op, uint32_t dst,
+		      unsigned nsrc)
+{
+	memset(o, 0, sizeof *o);
+	o->op = op;
+	o->type = UIR_F32;
+	o->dst = uir_reg(UIR_REG_VIRT, dst);
+	o->writemask = 0x7;		/* rgb; alpha stays as sampled */
+	o->nsrc = nsrc;
+}
+
+/* Returns 0, or -1 if a sample that needs converting writes somewhere this
+ * cannot rewrite - refused rather than sampled without the conversion, which
+ * would render every sRGB texture too bright. */
+static int sgx_srgb_decode(struct uir_shader *s, unsigned mask)
+{
+	size_t r, w, nd = 0;
+	uint32_t t0, t1, t2;
+
+	if (!mask || !s)
+		return 0;
+	for (r = 0; r < s->ninsns; r++)
+		if (srgb_site(&s->insns[r], mask)) {
+			if (s->insns[r].dst.cls != UIR_REG_VIRT)
+				return -1;
+			nd++;
+		}
+	if (!nd)
+		return 0;
+
+	t0 = uir_alloc_virt(s);
+	t1 = uir_alloc_virt(s);
+	t2 = uir_alloc_virt(s);
+
+	/* Reserve the room through the shader's own growth, then fill it from
+	 * the back so nothing is overwritten before it has been moved. */
+	w = s->ninsns;
+	for (r = 0; r < SGX_SRGB_INSNS * nd; r++)
+		if (!uir_emit(s, UIR_MOV))
+			return -1;
+	r = w;
+	w = s->ninsns;
+	while (r > 0) {
+		const struct uir_insn n = s->insns[--r];
+
+		if (srgb_site(&n, mask)) {
+			struct uir_ref v = uir_reg(UIR_REG_VIRT, n.dst.index);
+			struct uir_insn *o = &s->insns[w - SGX_SRGB_INSNS];
+
+			w -= SGX_SRGB_INSNS;
+			srgb_insn(&o[0], UIR_MAD, t0, 3);
+			o[0].src[0] = v;
+			o[0].src[1] = uir_imm1(1.0f / 1.055f);
+			o[0].src[2] = uir_imm1(0.055f / 1.055f);
+			srgb_insn(&o[1], UIR_LOG2, t0, 1);
+			o[1].src[0] = uir_reg(UIR_REG_VIRT, t0);
+			srgb_insn(&o[2], UIR_MUL, t0, 2);
+			o[2].src[0] = uir_reg(UIR_REG_VIRT, t0);
+			o[2].src[1] = uir_imm1(2.4f);
+			srgb_insn(&o[3], UIR_EXP2, t0, 1);
+			o[3].src[0] = uir_reg(UIR_REG_VIRT, t0);
+			srgb_insn(&o[4], UIR_MUL, t1, 2);
+			o[4].src[0] = v;
+			o[4].src[1] = uir_imm1(1.0f / 12.92f);
+			srgb_insn(&o[5], UIR_ADD, t2, 2);
+			o[5].src[0] = v;
+			o[5].src[1] = uir_imm1(-0.04045f);
+			srgb_insn(&o[6], UIR_CMP, n.dst.index, 3);
+			o[6].src[0] = uir_reg(UIR_REG_VIRT, t2);
+			o[6].src[1] = uir_reg(UIR_REG_VIRT, t1);
+			o[6].src[2] = uir_reg(UIR_REG_VIRT, t0);
+		}
+		s->insns[--w] = n;
+	}
+	return 0;
+}
+
 enum sgx_shader_status
 sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			const struct tgsi_insn *insns, unsigned n,
@@ -368,9 +496,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 	if (!sh || !insns || !n)
 		return SGX_SHADER_TRANSLATE_FAILED;
-	/* Recompiling into the same object must not leak the last buffer. */
-	sgx_shader_fini(sh);
-	memset(sh, 0, sizeof(*sh));
+	/* Recompiling into the same object must not leak the last buffer, and
+	 * must not drop the source it would be rebuilt from again. */
+	{
+		struct tgsi_insn *keep_insns = sh->src_insns;
+		struct tgsi_io *keep_io = sh->src_io;
+		unsigned keep_n = sh->src_n;
+
+		sgx_shader_fini(sh);
+		memset(sh, 0, sizeof(*sh));
+		sh->src_insns = keep_insns;
+		sh->src_io = keep_io;
+		sh->src_n = keep_n;
+	}
+	sh->srgb_key = sgx_srgb_mask;
 	sh->stage = stage;
 	sh->coord_split_in = -1;
 	sh->coord_split_set = -1;
@@ -380,6 +519,14 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		return SGX_SHADER_TRANSLATE_FAILED;
 
 	xs = tgsi_to_uir(s, insns, n, &at);
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
+	    sgx_srgb_mask && sgx_srgb_decode(s, sgx_srgb_mask)) {
+		if (err)
+			snprintf(err, errn, "an sRGB sample does not write a "
+				 "register the conversion can rewrite");
+		uir_shader_free(s);
+		return SGX_SHADER_TRANSLATE_FAILED;
+	}
 	if (xs != TGSI_XLAT_OK) {
 		if (err)
 			snprintf(err, errn, "instruction %u (opcode %u): %s", at,
@@ -393,6 +540,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		uir_add_binding(s, &bindings[i]);
 
 	memset(&opts, 0, sizeof(opts));
+	/* Unset. Zero is a legal texel base - see uir_codegen_opts. */
+	opts.frag_tex_pa_base = -1;
 	/* The frame delivers the interpolated colour as a packed 8888 dword in
 	 * a primary attribute, and the pixel back end reads o0 as that same
 	 * dword, so ending a fragment program is a move. Packing it as four
@@ -801,6 +950,26 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 					sh->set_c1[set] = p1[1];
 					sh->attribs.nset = set + 1;
 					sh->attribs.set[set - 1].width = 4;
+					/* SGX_SPLIT_W3 declares the two sets a
+					 * packed coordinate pair is split into
+					 * three floats wide rather than four,
+					 * which is what the texture unit reads
+					 * (texdim 3). Whether the iterator
+					 * steps by the declared width or by
+					 * what the unit reads is not
+					 * established, and it decides where
+					 * the second set begins.
+					 *
+					 * Measured: no change. The record
+					 * comes out 14 floats with both
+					 * coordinates and both divisors
+					 * right, and the second unit's texel
+					 * is still absent. A recorded
+					 * negative. */
+					if (getenv("SGX_SPLIT_W3")) {
+						sh->attribs.set[set].width = 3;
+						sh->attribs.set[set - 1].width = 3;
+					}
 				}
 			}
 			(void)ntex;
@@ -838,6 +1007,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			sh->sets_swapped = 1;
 		}
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
+		if (getenv("SGX_DEBUG")) {
+			unsigned q;
+
+			fprintf(stderr, "sgx: bases: colour %u", colour);
+			for (q = 0; q < sh->attribs.nset &&
+				    q < XPSB_NSET_MAX; q++)
+				fprintf(stderr, ", set %u at %u (w %u samp %u "
+					"iter %u) tex at %u", q, set_base[q],
+					sh->attribs.set[q].width,
+					sh->attribs.set[q].sampled,
+					sh->attribs.set[q].iterated,
+					tex_base[q]);
+			fprintf(stderr, "\n");
+		}
 		ntex = nvary = 0;
 		for (i = 0; i < io->nin && i < 16; i++) {
 			int sampled = (sh->tex_inputs >> i) & 1;
@@ -931,6 +1114,36 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 		if (e && *e)
 			opts.frag_tex_pa_base = atoi(e);
+	}
+	/* The shader as the backend receives it, written where usse-cg can be
+	 * pointed at it. A refusal here is a compiler problem, and reproducing
+	 * one from a running X server is otherwise a whole-machine exercise;
+	 * the text round-trips through uir_parse, so the offline run compiles
+	 * exactly what failed. */
+	if (getenv("SGX_DUMP_UIR")) {
+		static unsigned seq;
+		const char *dir = getenv("SGX_DUMP_UIR");
+		char path[512];
+		int len = uir_print(s, NULL, 0);
+		char *text = len > 0 ? malloc((size_t)len + 1) : NULL;
+		FILE *f;
+
+		if (text && uir_print(s, text, (size_t)len + 1) > 0) {
+			snprintf(path, sizeof path, "%s/%s-%u.uir", dir,
+				 stage == UIR_STAGE_FRAGMENT ? "fs" : "vs",
+				 seq++);
+			f = fopen(path, "w");
+			if (f) {
+				fputs(text, f);
+				fclose(f);
+				fprintf(stderr, "sgx: shader dumped to %s\n",
+					path);
+			} else {
+				fprintf(stderr, "sgx: cannot write %s: %s\n",
+					path, strerror(errno));
+			}
+		}
+		free(text);
 	}
 	/* Grown rather than fixed: a program that did not fit the buffer was
 	 * refused, and how long a shader may be is not something the caller

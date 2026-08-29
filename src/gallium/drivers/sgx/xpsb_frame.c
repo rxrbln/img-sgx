@@ -414,8 +414,20 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 		 * set's iterated value rides on the first of them. */
 		for (u = 0; u < nu && n < XPSB_PDS_MAX_ISSUE; u++) {
 			memset(&out[n], 0, sizeof out[n]);
-			out[n].texissue = a->set[i].sampled ? (uint8_t)i :
-					  XPSB_DOUTI_NONE;
+			/* SGX_TEXISSUE_ZERO points every texture issue at
+			 * coordinate set zero. No capture has two texture
+			 * issues naming different sets, so whether the field
+			 * selects the set at all is a derivation; this tells
+			 * a second unit that reads the wrong set from one
+			 * that is handed no coordinate.
+			 *
+			 * Measured: no change. Pointed at set zero the two
+			 * issues are word-identical to the one-set frame that
+			 * works, and the second texel is still absent - so it
+			 * is not the field. A recorded negative. */
+			out[n].texissue = a->set[i].sampled ?
+					  (getenv("SGX_TEXISSUE_ZERO") ? 0u :
+					   (uint8_t)i) : XPSB_DOUTI_NONE;
 			/* Three, always. Asking for two - so that a set four
 			 * wide could keep a value in its third float rather
 			 * than a divisor - stalls the render: the unit wants a
@@ -574,6 +586,17 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 
 	if (colour)
 		*colour = 0;
+	if (getenv("SGX_DUMP_ISSUES")) {
+		unsigned q;
+
+		fprintf(stderr, "xpsb: %u issue(s):", n);
+		for (q = 0; q < n; q++)
+			fprintf(stderr, " [tex %d dim %u, use %d dim %u "
+				"unpacked %u]", (int)(int8_t)issue[q].texissue,
+				issue[q].texdim, (int)(int8_t)issue[q].useissue,
+				issue[q].usedim, issue[q].unpacked);
+		fprintf(stderr, "\n");
+	}
 	for (i = 0; i < n; i++) {
 		if (issue[i].useissue != XPSB_DOUTI_NONE) {
 			if (issue[i].unpacked) {

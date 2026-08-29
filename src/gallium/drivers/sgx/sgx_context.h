@@ -70,7 +70,14 @@ struct sgx_framebuffer {
 #define SGX_PARAM_HEAP_PAGES		0x4000u	/* 64 MiB */
 /* The task's temporary count is five bits, so this is the largest it can
  * describe - see sgx_temp_field(). */
-#define SGX_TEMP_FIELD_MAX		31u
+#define SGX_TEMP_FIELD_MAX		96u
+/* Registers in the secondary attribute bank. Measured: a shader whose only
+ * variable is how many constants it reads is steady at 32 and unreliable at
+ * 36 - see scratchpad note and the `manyconst` feature test. */
+#define SGX_SA_MAX			32u
+/* Registers a sampler's state block takes in the sa bank. Must match
+ * SMP_SLOT in the backend (tools/usse-cc/backend/usse_cg.c). */
+#define SGX_SMP_SLOT			3u
 /* The heap is mapped four times the estimate the kernel hands the DPM, as
  * sgxtri's dpm_param_cap() does: the tiler overruns the estimate, and without
  * mapped memory behind it that overrun is an MMU fault with no out-of-memory
@@ -403,6 +410,10 @@ int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed);
 /* The five-bit temporary-register field's value for a program of this size,
  * or zero if it does not fit. */
 unsigned sgx_temp_field(unsigned ntemps);
+unsigned sgx_temp_field_hi(unsigned ntemps);
+int sgx_temp_ok(unsigned ntemps);
+unsigned sgx_temp_max(void);
+unsigned sgx_sa_max(void);
 
 /* Where a fragment program's constants sit in the heap before the secondary
  * PDS program moves them into the secondary attribute bank. Nothing else in

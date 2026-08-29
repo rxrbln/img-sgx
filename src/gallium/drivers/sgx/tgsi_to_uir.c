@@ -40,6 +40,8 @@
 #define T_SNE	50
 #define T_TEX	52
 #define T_TXP	54
+#define T_DIV	70
+#define T_TRUNC	86
 #define T_CMP	66
 #define T_TXB	68
 #define T_TXL	72
@@ -459,6 +461,92 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		ex->src[0].index = t;
 		ex->src[0].swizzle = 0x00;
 		ex->nsrc = 1;
+		return TGSI_XLAT_OK;
+	}
+
+	/* DIV has no instruction of its own: a/b is a * (1/b), and the
+	 * reciprocal is per component here, so the whole thing is two
+	 * instructions under the destination's own write mask. sway's
+	 * clients want it - alacritty's fragment program is refused without
+	 * it and the terminal never comes up. */
+	if (in->opcode == T_DIV) {
+		struct uir_insn *rc, *mul;
+		uint32_t t = uir_alloc_virt(s);
+
+		if (in->nsrc != 2)
+			return TGSI_XLAT_BAD_OPERANDS;
+		rc = uir_emit(s, UIR_RCP);
+		if (!rc)
+			return TGSI_XLAT_BAD_OPERANDS;
+		rc->type = UIR_F32;
+		rc->writemask = in->dst.writemask;
+		rc->dst.cls = UIR_REG_VIRT;
+		rc->dst.index = t;
+		rc->dst.swizzle = 0xe4;
+		if (map_src(s, &in->src[1], &rc->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		rc->nsrc = 1;
+
+		mul = uir_emit(s, UIR_MUL);
+		if (!mul)
+			return TGSI_XLAT_BAD_OPERANDS;
+		mul->type = UIR_F32;
+		if (map_dst(s, &in->dst, &mul->dst))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		mul->writemask = in->dst.writemask;
+		if (map_src(s, &in->src[0], &mul->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		memset(&mul->src[1], 0, sizeof(mul->src[1]));
+		mul->src[1].cls = UIR_REG_VIRT;
+		mul->src[1].index = t;
+		mul->src[1].swizzle = 0xe4;
+		mul->nsrc = 2;
+		return TGSI_XLAT_OK;
+	}
+
+	/* TRUNC rounds towards zero, which floor does not: floor(-1.5) is -2
+	 * where trunc(-1.5) is -1. So take the floor of the magnitude and put
+	 * the sign back, which is what the select is for. */
+	if (in->opcode == T_TRUNC) {
+		struct uir_insn *fl, *cm;
+		uint32_t t = uir_alloc_virt(s);
+
+		if (in->nsrc != 1)
+			return TGSI_XLAT_BAD_OPERANDS;
+		fl = uir_emit(s, UIR_FLOOR);
+		if (!fl)
+			return TGSI_XLAT_BAD_OPERANDS;
+		fl->type = UIR_F32;
+		fl->writemask = in->dst.writemask;
+		fl->dst.cls = UIR_REG_VIRT;
+		fl->dst.index = t;
+		fl->dst.swizzle = 0xe4;
+		if (map_src(s, &in->src[0], &fl->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		fl->src[0].absolute = 1;
+		fl->src[0].negate = 0;
+		fl->nsrc = 1;
+
+		/* src0 < 0 ? -floor(|src0|) : floor(|src0|) */
+		cm = uir_emit(s, UIR_CMP);
+		if (!cm)
+			return TGSI_XLAT_BAD_OPERANDS;
+		cm->type = UIR_F32;
+		if (map_dst(s, &in->dst, &cm->dst))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		cm->writemask = in->dst.writemask;
+		if (map_src(s, &in->src[0], &cm->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		memset(&cm->src[1], 0, sizeof(cm->src[1]));
+		cm->src[1].cls = UIR_REG_VIRT;
+		cm->src[1].index = t;
+		cm->src[1].swizzle = 0xe4;
+		cm->src[1].negate = 1;
+		memset(&cm->src[2], 0, sizeof(cm->src[2]));
+		cm->src[2].cls = UIR_REG_VIRT;
+		cm->src[2].index = t;
+		cm->src[2].swizzle = 0xe4;
+		cm->nsrc = 3;
 		return TGSI_XLAT_OK;
 	}
 

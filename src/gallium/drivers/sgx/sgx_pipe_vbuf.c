@@ -267,6 +267,8 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 				     uint16_t max)
 {
 	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
+	const struct sgx_shader *fs = sgx_ctx_fs(v->ctx);
+	int preiter = !fs || fs->tex_preiterated;
 	unsigned off = 8, s, i;
 
 	if (!at || !v->verts || !v->vertex_size || getenv("SGX_NO_DIVISOR"))
@@ -296,8 +298,17 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 				}
 				o[2] = 1.0f;
 			}
-		} else if (at->set[s].sampled && w >= 3 &&
+		} else if (at->set[s].sampled && w >= 3 && preiter &&
 			   off + 3u <= v->vertex_size / 4u) {
+			/* Only when the texture unit iterates the coordinate:
+			 * it reads three components and waits for the third,
+			 * so it is given one. A program that samples for
+			 * itself takes the coordinate from the register, and
+			 * a four wide set then carries two of them - Mesa
+			 * packs two vec2 varyings into one vec4 - so writing
+			 * the third component would destroy the second
+			 * coordinate's u. That is what left every two
+			 * coordinate composite black on that path. */
 			for (i = min; i <= max; i++)
 				*((float *)((char *)v->verts +
 					    (size_t)i * v->vertex_size) +
@@ -706,6 +717,22 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 			(const void *)sgx_ctx_fs(v->ctx),
 			dat ? (int)dat->nset : -1);
 	}
+	/* The record as the iterator will read it. A coordinate that never
+	 * varies, or one that is not a number, is a texture fetch at an
+	 * address nothing maps. */
+	if (getenv("SGX_DUMP_VERTS") && data && v->vertex_size) {
+		unsigned q, e, nf = v->vertex_size / 4u;
+
+		for (q = 0; q < count && q < 3; q++) {
+			const float *f = (const float *)((const char *)data +
+					 (size_t)q * v->vertex_size);
+
+			fprintf(stderr, "sgx: vert %u:", q);
+			for (e = 0; e < nf; e++)
+				fprintf(stderr, " %g", f[e]);
+			fprintf(stderr, "\n");
+		}
+	}
 
 	if (sgx_vbuf_is_line(v) && count) {
 		float *wide = NULL;
@@ -906,8 +933,17 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		 * Submit what has accumulated and carry on into the same
 		 * target instead: the continuation loads each tile back rather
 		 * than clearing, so the earlier draws survive it. */
+		if (ret == -ENOSPC && !v->ctx->draws)
+			sgx_dbg("draw: no room and nothing to flush, so the "
+				"draw is lost\n");
 		if (ret == -ENOSPC && v->ctx->draws) {
-			if (!sgx_flush(v->ctx)) {
+			int fr = sgx_flush(v->ctx);
+
+			if (fr)
+				sgx_dbg("draw: the flush that would make room "
+					"failed with %d; the draw is lost\n",
+					fr);
+			if (!fr) {
 				sgx_set_clear_enable(v->ctx, 0);
 				/* The flush sized the record for the frame it
 				 * just submitted, which is the program that

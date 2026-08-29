@@ -173,6 +173,7 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
  * than a quad. This is what made every earlier SMP experiment appear to show
  * that the register file was not consulted at all. */
 #define XPSB_HEAP_USE_TEMPS  0xd1
+#define XPSB_HEAP_USE_TEMPS_HI 0xd8
 #define XPSB_VID_TEMPS       0x30000000u
 
 /* The eleven conversion floats, in the free 64-byte block after the secondary

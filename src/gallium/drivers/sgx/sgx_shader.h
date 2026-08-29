@@ -37,6 +37,14 @@
 
 struct sgx_shader {
 	int stage;			/* UIR_STAGE_VERTEX or _FRAGMENT */
+	/* The program as it was handed over, kept so it can be built again
+	 * when state the compiler bakes in changes - an sRGB view on a unit
+	 * makes the sample carry a conversion. Owned here, and outlives the
+	 * compiled form; sgx_shader_from_tgsi_io() carries it across. */
+	struct tgsi_insn *src_insns;
+	unsigned src_n;
+	struct tgsi_io *src_io;
+	unsigned srgb_key;		/* the mask this form was built for */
 	uint64_t *code;			/* code_cap entries, grown on demand */
 	unsigned code_cap;
 	unsigned ninsns;
@@ -140,6 +148,13 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
  * it: the record the fragment stage iterates has fixed slots, and which
  * output goes in which is a question about semantics, not about numbering. */
 void sgx_shader_prefer_preiterated(int on);
+
+/* Which sampler units carry an sRGB view. Set before compiling a fragment
+ * program; the conversion GL requires on an sRGB sample is emitted into it,
+ * because the part has no sRGB texture format. */
+void sgx_shader_srgb_units(unsigned mask);
+int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
+unsigned sgx_shader_srgb_units_get(void);
 
 enum sgx_shader_status
 sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
