@@ -86,6 +86,11 @@ struct sgx_blend_state {
 	uint32_t hi, lo;
 	int have_insn;
 	unsigned colormask;	/* PIPE_MASK_*, 0xf when nothing is masked */
+	/* GL_COLOR_LOGIC_OP: the op replaces the blend equation, and only the
+	 * three the blend unit can express are carried out. */
+	unsigned logicop;
+	unsigned logicop_func;
+	int logicop_ok;
 };
 
 /* Build the SOP2 blend instruction for one render target's blend state.

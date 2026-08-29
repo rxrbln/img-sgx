@@ -1261,6 +1261,28 @@ static enum sgx_blend_op sgx_blend_op_of(const struct pipe_blend_state *b)
 	return SGX_BLEND_NONE;
 }
 
+/* A GL logic op, as far as the blend unit reaches. The unit computes
+ * src * A + dst * B with A and B selected from {0, src, dst, src.a, dst.a}
+ * and optionally inverted, so the three operations whose result is a
+ * constant, the source or the destination fall out of it exactly. The other
+ * thirteen are bitwise functions of the two operands, which no instruction
+ * this driver can emit computes - see gl-re/state-model.md section 8, where
+ * the vendor compiles the logic op into the fragment program.
+ *
+ * Returns SGX_BLEND_NONE and clears *ok for those, which leaves the draw
+ * writing the source: the same thing the driver did for every logic op
+ * before, and said so nowhere. */
+static enum sgx_blend_op sgx_logicop_op(unsigned func, int *ok)
+{
+	*ok = 1;
+	switch (func) {
+	case PIPE_LOGICOP_CLEAR:	return SGX_BLEND_CLEAR;
+	case PIPE_LOGICOP_COPY:		return SGX_BLEND_SRC;
+	case PIPE_LOGICOP_NOOP:		return SGX_BLEND_DST;
+	default:			*ok = 0; return SGX_BLEND_NONE;
+	}
+}
+
 static void *sgx_pipe_create_blend(struct pipe_context *pc,
 				   const struct pipe_blend_state *b)
 {
@@ -1269,8 +1291,59 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 	(void)pc;
 	if (!s)
 		return NULL;
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: create blend: logicop %u func %u, "
+			"blend_enable %u, mask 0x%x\n", b->logicop_enable,
+			b->logicop_func, b->rt[0].blend_enable,
+			b->rt[0].colormask);
 	s->op = sgx_blend_op_of(b);
 	s->colormask = b->rt[0].colormask & 0xfu;
+	/* A logic op replaces the blend equation rather than joining it, and
+	 * is read from a field of its own that this driver used to ignore
+	 * entirely - every one of the sixteen drew as a plain copy, which is
+	 * right for exactly one of them. */
+	if (b->logicop_enable) {
+		unsigned src_f = 0, dst_f = 0;
+		int ok = 1;
+
+		s->logicop = 1;
+		s->logicop_func = b->logicop_func;
+		/* As blend factors, which is what the unit takes: the result
+		 * is a sum of the source and the destination scaled by one or
+		 * zero, and that expresses exactly the three operations that
+		 * are not bitwise. */
+		switch (b->logicop_func) {
+		case PIPE_LOGICOP_CLEAR:	/* 0 */
+			src_f = PIPE_BLENDFACTOR_ZERO;
+			dst_f = PIPE_BLENDFACTOR_ZERO;
+			break;
+		case PIPE_LOGICOP_NOOP:		/* dst */
+			src_f = PIPE_BLENDFACTOR_ZERO;
+			dst_f = PIPE_BLENDFACTOR_ONE;
+			break;
+		case PIPE_LOGICOP_COPY:		/* src: no blend at all */
+			s->op = SGX_BLEND_SRC;
+			s->logicop_ok = 1;
+			return s;
+		default:
+			ok = 0;
+			break;
+		}
+		s->logicop_ok = ok;
+		if (ok && !sgx_blend_insn(src_f, dst_f, PIPE_BLEND_ADD,
+					  PIPE_BLEND_ADD, &s->hi, &s->lo)) {
+			s->have_insn = 1;
+			s->op = sgx_logicop_op(b->logicop_func, &ok);
+		} else {
+			s->op = SGX_BLEND_NONE;
+			s->have_insn = 0;
+			fprintf(stderr, "sgx: logic op %u is a bitwise "
+				"function of source and destination, which "
+				"this part has no instruction for; the draw "
+				"writes the source\n", b->logicop_func);
+		}
+		return s;
+	}
 	/* Built from the factors rather than matched against a named operator.
 	 * The named ones stay as the fallback for anything the encoder cannot
 	 * express - the constant-colour factors, which take a different
