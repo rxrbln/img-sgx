@@ -232,6 +232,11 @@ struct sgx_context {
 		unsigned fs_uni;	/* which fragment-uniform set */
 	} *range;
 	unsigned nrange;
+	/* The record width this frame's vertices were written at. One frame
+	 * names one width - the fields that carry it sit outside the state
+	 * block each record copies - so a draw that needs another ends the
+	 * frame rather than joining it at the wrong stride. */
+	unsigned frame_vtx_floats;
 	/* The distinct texture objects this frame samples. The submit names
 	 * them so the kernel keeps them mapped through the render, which
 	 * happens long after the draws that asked for them. The kernel takes
@@ -465,6 +470,7 @@ int sgx_fs_coord_split(const struct sgx_context *ctx, int *set,
 void sgx_dump_target(struct sgx_context *ctx, const char *path);
 int sgx_fs_fragcoord_set(const struct sgx_context *ctx);
 const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
+const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);
 void sgx_update_vtx_floats(struct sgx_context *ctx);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);

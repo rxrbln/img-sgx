@@ -720,6 +720,13 @@ unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx)
 
 /* What the bound fragment program needs iterated, or NULL when it reads the
  * packed colour and nothing else. */
+/* The bound fragment program, so a caller can tell whether the one it laid
+ * the record out for is the one the draw ran. */
+const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx)
+{
+	return ctx ? ctx->fs : NULL;
+}
+
 const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx)
 {
 	if (!ctx || !ctx->fs || !ctx->fs->attribs.nset)
@@ -2204,6 +2211,11 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				ctx->range[ctx->nrange].isp, ctx->blend_on,
 				ctx->fs ? (int)ctx->fs->needs_dst : -1);
 		ctx->range[ctx->nrange].fs = ctx->fs;
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: range %u opens with fs %p, "
+				"%u set(s)\n", ctx->nrange,
+				(const void *)ctx->fs,
+				ctx->fs ? ctx->fs->attribs.nset : 0);
 		ctx->range[ctx->nrange].blend = ctx->blend_on ? ctx->blend_op :
 							       SGX_BLEND_NONE;
 		ctx->range[ctx->nrange].blend_hi = ctx->blend_hi;
@@ -2342,6 +2354,10 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		ctx->dmg_on = -1;
 	}
 
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: draw: %u vert(s), fs %p, %u set(s)\n",
+			vertex_count, (const void *)ctx->fs,
+			ctx->fs ? ctx->fs->attribs.nset : 0);
 	/* No fixed-function path exists on this hardware, so a draw without
 	 * both programs has nothing to run. */
 	if (!ctx->vs || !ctx->fs)
@@ -2364,11 +2380,27 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		return -EFAULT;
 	}
 	ctx_update_state(ctx);
+	/* One frame, one record width. The vertex DMA's dword count, the byte
+	 * stride the fetch walks and the group-10 field all sit outside the
+	 * state block a record copies, so they cannot be made this record's
+	 * own - and vertices already written at the old width would be read
+	 * at the new one. A draw that needs a different width ends the frame
+	 * instead; -ENOSPC is the caller's cue, and its continuation loads
+	 * each tile back so the draws already in the frame survive. */
+	if (ctx->draws && ctx->frame_vtx_floats &&
+	    ctx->frame_vtx_floats != ctx->vtx_floats) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: draw: the record is %u floats "
+				"and the frame is %u, so the frame ends\n",
+				ctx->vtx_floats, ctx->frame_vtx_floats);
+		return -ENOSPC;
+	}
 	{
 		int ret = ctx_upload_vertices(ctx, vertex_count);
 
 		if (ret)
 			return ret;
+		ctx->frame_vtx_floats = ctx->vtx_floats;
 	}
 	ctx->draws++;
 	return 0;
@@ -2419,6 +2451,7 @@ void sgx_context_drop_frame(struct sgx_context *ctx)
 	ctx->draws = 0;
 	ctx->clear_pending = 0;
 	ctx->nrange = 0;
+	ctx->frame_vtx_floats = 0;
 	ctx->nframe_tex = 0;
 	ctx->nuni_set = 0;
 	ctx->nfs_uni_set = 0;
@@ -3283,6 +3316,9 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 
 	for (k = 0; k < ctx->nrange; k++) {
 		uint32_t *r = v + (at + k) * XPSB_DRAW_STRIDE;
+		/* Dwords in this record's own primary PDS program, when it
+		 * carries one rather than the frame's. */
+		unsigned rec_pri_dwords = 0;
 
 		memcpy(r, tmpl, sizeof tmpl);
 		r[2] = XPSB_DRAW_CMD_TAG | ctx->range[k].count;
@@ -3340,6 +3376,47 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			if (!heap || off + SGX_STATE_WINDOW >
 			    ctx->bo[SGX_CTX_BO_HEAP].size)
 				return -ENOSPC;
+			/* This record's own attribute configuration, put in
+			 * place before the window and the PDS data below are
+			 * copied out of it. The frame installs one, from
+			 * whatever program happened to be bound when it was
+			 * flushed - so a record whose program describes its
+			 * varyings differently read registers the iterator
+			 * never filled, which is a draw that renders flat.
+			 * The group-14 word, the group-10 width and the
+			 * primary program's pointer all live in the window,
+			 * so each record can carry its own.
+			 *
+			 * The record width does not: it is three fields
+			 * outside the window and one frame names one width,
+			 * which is what set_record_width puts back. Draws
+			 * that need different widths are kept out of one
+			 * frame by the stride check in sgx_draw(). */
+			if (getenv("SGX_DEBUG") && !ctx->range[k].fs)
+				fprintf(stderr, "sgx: record %u: no program, "
+					"so it keeps the frame's attribs\n", k);
+			if (ctx->range[k].fs &&
+			    ctx->range[k].fs->attribs.nset &&
+			    !getenv("SGX_NO_PER_RECORD_ATTRIBS")) {
+				unsigned dw = 0;
+
+				if (!xpsb_heap_set_attribs(heap,
+						&ctx->range[k].fs->attribs,
+						&dw)) {
+					rec_pri_dwords = dw;
+					xpsb_heap_set_record_width(heap,
+							ctx->vtx_floats);
+					if (getenv("SGX_DEBUG"))
+						fprintf(stderr, "sgx: record "
+							"%u: own attribs, %u "
+							"set(s), pri %u dw\n",
+							k, ctx->range[k].fs->
+							attribs.nset, dw);
+				} else if (getenv("SGX_DEBUG"))
+					fprintf(stderr, "sgx: record %u: "
+						"%u set(s) REFUSED\n", k,
+						ctx->range[k].fs->attribs.nset);
+			}
 			memcpy((char *)heap + off,
 			       (char *)heap + SGX_STATE_WINDOW_OFF,
 			       SGX_STATE_WINDOW);
@@ -3509,6 +3586,13 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						 SGX_STATE_PDS_PRI);
 				*w = (*w & 0xff000000u) |
 				     (uint32_t)(((va + pds) >> 4) & 0x00ffffffu);
+				/* And its size, which the frame's program set
+				 * and this record's own may not share: an
+				 * issue list of a different length runs short
+				 * or runs on. */
+				if (rec_pri_dwords)
+					*w = (*w & 0x00ffffffu) |
+					     ((rec_pri_dwords & 0xffu) << 24);
 			}
 
 			/* And its own uniforms. The secondary program names

@@ -66,6 +66,12 @@ struct sgx_vbuf {
 	float *line;			/* line segments widened to quads */
 	unsigned line_cap;		/* in vertices */
 	unsigned line_stride;		/* bytes per vertex it was sized for */
+	/* The clipper's two scratch polygons. Sized for the record actually
+	 * in use rather than for a fixed width: a three-set record is twenty
+	 * floats, and a fixed sixteen made the clipper drop every triangle
+	 * it was handed. */
+	float *clip_a, *clip_b;
+	unsigned clip_ab_floats;	/* floats per vertex they hold */
 };
 
 /* Three attributes, always, whether the shader produces them or not: the
@@ -133,9 +139,10 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 		unsigned q;
 
 		fprintf(stderr, "sgx: vbuf: pos %d nfound %d colour %d tex %d "
-			"attribs %d have_color %d have_tex %d\n", pos, nfound,
-			colour, tex, at ? (int)at->nset : -1, v->have_color,
-			v->have_tex);
+			"attribs %d have_color %d have_tex %d fs %p\n", pos,
+			nfound, colour, tex, at ? (int)at->nset : -1,
+			v->have_color, v->have_tex,
+			(const void *)sgx_ctx_fs(v->ctx));
 		for (q = 0; at && q < at->nset; q++)
 			fprintf(stderr, "sgx: vbuf: set %u width %u sampled %u"
 				" found %d\n", q, at->set[q].width,
@@ -368,6 +375,8 @@ static void sgx_vbuf_destroy(struct vbuf_render *r)
 	FREE(v->verts);
 	FREE(v->gather);
 	free(v->clip);
+	free(v->clip_a);
+	free(v->clip_b);
 	free(v->line);
 	FREE(v);
 }
@@ -437,11 +446,36 @@ static unsigned sgx_vbuf_scissor_tris(struct sgx_vbuf *v, const float *in,
 				      unsigned nverts, float *out)
 {
 	unsigned floats = v->vertex_size / 4;
-	float a[SGX_CLIP_MAX_VERTS * 16], b[SGX_CLIP_MAX_VERTS * 16];
+	float *a, *b;
 	unsigned t, n, k, m = 0;
 
-	if (floats > 16)
+	if (!floats)
 		return 0;
+	/* Grown to the record in use. It was a pair of fixed sixteen-float
+	 * arrays with a bail above them, so a record wider than that - which
+	 * is what a third coordinate set makes - had every one of its
+	 * triangles dropped here, silently: ioquake3's world was clipped away
+	 * in full, 1892 draws of a seventy-second run, and rendered flat. */
+	if (floats > v->clip_ab_floats || !v->clip_a || !v->clip_b) {
+		float *na = realloc(v->clip_a, (size_t)SGX_CLIP_MAX_VERTS *
+					       floats * sizeof *na);
+		float *nb = realloc(v->clip_b, (size_t)SGX_CLIP_MAX_VERTS *
+					       floats * sizeof *nb);
+
+		if (na)
+			v->clip_a = na;
+		if (nb)
+			v->clip_b = nb;
+		if (!na || !nb) {
+			fprintf(stderr, "sgx: the clipper cannot size itself "
+				"for a %u float record; the draw is dropped\n",
+				floats);
+			return 0;
+		}
+		v->clip_ab_floats = floats;
+	}
+	a = v->clip_a;
+	b = v->clip_b;
 	for (t = 0; t + 2 < nverts; t += 3) {
 		memcpy(a, in + (size_t)t * floats, floats * 4 * 3);
 		n = 3;
@@ -611,6 +645,15 @@ static int sgx_vbuf_is_line(const struct sgx_vbuf *v)
 static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 {
 	unsigned n;
+
+	if (getenv("SGX_DEBUG")) {
+		const struct xpsb_attribs *dat = sgx_fs_attribs(v->ctx);
+
+		fprintf(stderr, "sgx: vbuf: emit %u vert(s), prim %u, fs %p, "
+			"%d set(s)\n", count, (unsigned)v->prim,
+			(const void *)sgx_ctx_fs(v->ctx),
+			dat ? (int)dat->nset : -1);
+	}
 
 	if (sgx_vbuf_is_line(v) && count) {
 		float *wide = NULL;
