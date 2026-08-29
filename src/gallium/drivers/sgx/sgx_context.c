@@ -977,9 +977,12 @@ static const struct sgx_shader *sgx_frame_fs(const struct sgx_context *ctx)
  * Patching the fixed offsets left the sample reading the template's address -
  * the context's own texture, ninety-six kilobytes, described as the caller's
  * 512x512 - and the render faulted just past the end of it. */
-static unsigned ctx_tex_ds(const struct sgx_context *ctx, unsigned unit)
+/* Which dwords of a primary PDS program carry a unit's texture state. The
+ * issue list decides it, so it has to be read off the program that record
+ * actually runs - a record carries its own now, and taking the frame's here
+ * patched the descriptor into another program's slots. */
+static unsigned ctx_tex_ds_fs(const struct sgx_shader *fs, unsigned unit)
 {
-	const struct sgx_shader *fs = sgx_frame_fs(ctx);
 	unsigned char issue_of[XPSB_MAX_TEX];
 	unsigned nissue = 0, nu;
 
@@ -990,6 +993,11 @@ static unsigned ctx_tex_ds(const struct sgx_context *ctx, unsigned unit)
 	if (!nu || unit >= nu || unit >= XPSB_MAX_TEX)
 		return unit * 2u;
 	return (unsigned)issue_of[unit] * 2u;
+}
+
+static unsigned ctx_tex_ds(const struct sgx_context *ctx, unsigned unit)
+{
+	return ctx_tex_ds_fs(sgx_frame_fs(ctx), unit);
 }
 
 /* Group 8 of the MTE state block: six floats, offset then scale per axis,
@@ -2293,11 +2301,26 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				}
 			}
 		}
+		if (getenv("SGX_DEBUG") &&
+		    !((ctx->view_bound & 2u) && ctx->views[1].gpu_va))
+			fprintf(stderr, "sgx: unit 1 not bound: view_bound "
+				"0x%x, va 0x%x\n", ctx->view_bound,
+				(unsigned)ctx->views[1].gpu_va);
 		if ((ctx->view_bound & 2u) && ctx->views[1].gpu_va) {
 			uint32_t w0 = 0, w1 = 0;
+			enum sgx_sampler_status ss =
+				sgx_sampler_words(&ctx->views[1],
+						  &ctx->samplers[1], &w0, &w1);
 
-			if (sgx_sampler_words(&ctx->views[1], &ctx->samplers[1],
-					      &w0, &w1) == SGX_SAMPLER_OK) {
+			/* A unit the program samples but the record cannot
+			 * describe reads an all-zero descriptor, which comes
+			 * back black - so why it could not is said rather
+			 * than left to the picture. */
+			if (ss != SGX_SAMPLER_OK)
+				fprintf(stderr, "sgx: unit 1: no descriptor "
+					"(%d); the record samples it black\n",
+					(int)ss);
+			if (ss == SGX_SAMPLER_OK) {
 				ctx->range[ctx->nrange].tex1_w0 = w0;
 				ctx->range[ctx->nrange].tex1_w1 = w1;
 				ctx->range[ctx->nrange].tex1_va =
@@ -3491,7 +3514,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				memcpy(d, (char *)heap + SGX_PDS_DATA_OFF,
 				       SGX_PDS_COPY_BYTES);
 				if (ctx->range[k].has_tex) {
-					unsigned t0 = ctx_tex_ds(ctx, 0);
+					unsigned t0 = ctx_tex_ds_fs(
+						ctx->range[k].fs, 0);
 
 					d[SGX_PDS_TEX_CTL + t0] =
 						ctx->range[k].tex_w0;
@@ -3535,7 +3559,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * was rather than leaving the fault report to
 				 * name only the address. */
 				if (getenv("SGX_CHECK_TEX") &&
-				    !d[SGX_PDS_TEX_ADDR + ctx_tex_ds(ctx, 0)])
+				    !d[SGX_PDS_TEX_ADDR +
+				       ctx_tex_ds_fs(ctx->range[k].fs, 0)])
 					fprintf(stderr,
 						"sgx: record %u: zero texture address (has_tex %d, tex_va %08x, nviews %u)\n",
 						k, ctx->range[k].has_tex,
@@ -3554,10 +3579,30 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * Patched only when the frame does not already
 				 * name it, which keeps the common path exactly
 				 * as it was. */
-				if (ctx->range[k].has_tex1 &&
-				    ctx->range[k].tex1_va !=
-				    (uint32_t)ctx->bo[SGX_CTX_BO_TEX2].gpu_va) {
-					unsigned t1 = ctx_tex_ds(ctx, 1);
+				/* Whenever the record has one, not only when it
+				 * differs from the frame's: the frame is no
+				 * longer where this program's texture state
+				 * comes from. Each record builds its own
+				 * primary program now, out of heap state that
+				 * is zero for unit 1 - so skipping the patch
+				 * left the unit sampling an all-zero
+				 * descriptor, which reads back black. Unit 0
+				 * is patched unconditionally, which is why it
+				 * was the one that worked. */
+				if (getenv("SGX_DEBUG") &&
+				    ctx->range[k].fs &&
+				    ctx->range[k].fs->attribs.nset > 2)
+					fprintf(stderr, "sgx: record %u: 3-set, "
+						"has_tex %d has_tex1 %d t1 %u "
+						"va1 0x%x\n", k,
+						ctx->range[k].has_tex,
+						ctx->range[k].has_tex1,
+						ctx_tex_ds_fs(ctx->range[k].fs,
+							      1),
+						ctx->range[k].tex1_va);
+				if (ctx->range[k].has_tex1) {
+					unsigned t1 = ctx_tex_ds_fs(
+						ctx->range[k].fs, 1);
 
 					d[SGX_PDS_TEX_CTL + t1] =
 						ctx->range[k].tex1_w0;
@@ -3601,7 +3646,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 
 					for (uq = 0; uq < SGX_MAX_TEX_UNITS;
 					     uq++) {
-						unsigned tq = ctx_tex_ds(ctx, uq);
+						unsigned tq = ctx_tex_ds_fs(
+							ctx->range[k].fs, uq);
 
 						if (d[SGX_PDS_TEX_ADDR + tq])
 							continue;
