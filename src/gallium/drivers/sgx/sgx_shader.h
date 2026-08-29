@@ -94,6 +94,8 @@ struct sgx_shader {
 	 * 0 and 1 - a coordinate pushed to set 2 by an iterated colour ahead
 	 * of it was never observed to deliver. */
 	uint8_t set_varying[XPSB_NSET_MAX];
+	/* The input handed over as the packed colour, -1 for none. */
+	int packed_in;
 	/* Which two components of that varying carry the set's coordinate.
 	 * Normally 0 and 1; a coordinate Mesa packed behind another sits at
 	 * 2 and 3, and the record moves them to the front. */

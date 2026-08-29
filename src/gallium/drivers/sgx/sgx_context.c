@@ -820,6 +820,13 @@ int sgx_fs_set_varying(const struct sgx_context *ctx, unsigned set)
 	return (int)ctx->fs->set_varying[set];
 }
 
+/* Which fragment input is handed over as the packed colour, so the record can
+ * carry that one in the colour slot. */
+int sgx_fs_packed_in(const struct sgx_context *ctx)
+{
+	return (ctx && ctx->fs) ? ctx->fs->packed_in : -1;
+}
+
 int sgx_fs_sets_swapped(const struct sgx_context *ctx)
 {
 	return (ctx && ctx->fs) ? ctx->fs->sets_swapped : 0;

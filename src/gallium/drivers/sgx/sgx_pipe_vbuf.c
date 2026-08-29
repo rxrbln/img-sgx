@@ -41,6 +41,10 @@ static int sgx_vbuf_debug(void)
 
 #define sgx_dbg(...) do { if (sgx_vbuf_debug()) fprintf(stderr, "sgx: " __VA_ARGS__); } while (0)
 
+/* Fragment inputs the record can feed, the same sixteen the fragment side
+ * counts to. */
+#define SGX_VBUF_MAX_VARY	16u
+
 struct sgx_vbuf {
 	struct vbuf_render base;
 	struct sgx_context *ctx;
@@ -61,7 +65,9 @@ struct sgx_vbuf {
 	unsigned clip_stride;		/* bytes per vertex it was sized for */
 	size_t verts_used;
 	const struct xpsb_attribs *attribs;	/* the sets the program reads */
-	int found[5];			/* the varying feeding each set  */
+	/* The varying feeding each set, by fragment input number. Sixteen is
+	 * the bound the fragment side counts inputs to throughout. */
+	int found[SGX_VBUF_MAX_VARY];
 	int nfound;
 	float *line;			/* line segments widened to quads */
 	unsigned line_cap;		/* in vertices */
@@ -81,17 +87,11 @@ struct sgx_vbuf {
  * source, which leaves sgx_draw()'s defaults in place. */
 static void sgx_vbuf_layout(struct sgx_vbuf *v)
 {
-	static const struct { unsigned semantic; unsigned index; } order[] = {
-		{ TGSI_SEMANTIC_COLOR, 0 },
-		{ TGSI_SEMANTIC_GENERIC, 0 },
-		{ TGSI_SEMANTIC_TEXCOORD, 0 },
-		{ TGSI_SEMANTIC_GENERIC, 1 },
-		{ TGSI_SEMANTIC_TEXCOORD, 1 },
-	};
 	struct vertex_info *vi = &v->vinfo;
 	unsigned tex_mask = sgx_fs_tex_inputs(v->ctx);
 	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
-	int found[5], nfound = 0, colour = -1, tex = -1;
+	int found[SGX_VBUF_MAX_VARY], nfound = 0, colour = -1, tex = -1;
+	unsigned si;
 	int fcset = sgx_fs_fragcoord_set(v->ctx);
 	int pos, i;
 
@@ -100,12 +100,25 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	/* The varyings the vertex shader writes, in the order a fragment
 	 * program's inputs are declared, so that the n-th of them is the
 	 * program's input n. */
-	for (i = 0; i < (int)(sizeof(order) / sizeof(order[0])); i++) {
-		int at = draw_find_shader_output(v->draw, order[i].semantic,
-						 order[i].index);
+	/* Semantic index by semantic index rather than from a table of the
+	 * first two: Mesa packs a program's varyings into as many as it needs,
+	 * and alacritty's four become three - the third of which the two-entry
+	 * table never looked for, so it was never emitted and the record
+	 * carried the second twice. */
+	for (i = 0; i < (int)SGX_VBUF_MAX_VARY && nfound < (int)SGX_VBUF_MAX_VARY;
+	     i++) {
+		static const unsigned sem[3] = {
+			TGSI_SEMANTIC_COLOR, TGSI_SEMANTIC_GENERIC,
+			TGSI_SEMANTIC_TEXCOORD
+		};
 
-		if (at >= 0)
-			found[nfound++] = at;
+		for (si = i ? 1u : 0u; si < 3u; si++) {
+			int at = draw_find_shader_output(v->draw, sem[si],
+							 (unsigned)i);
+
+			if (at >= 0 && nfound < (int)SGX_VBUF_MAX_VARY)
+				found[nfound++] = at;
+		}
 	}
 
 	/* One of them is the colour the fragment program reads from pa0 and
@@ -123,6 +136,17 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	}
 	if (colour < 0 && tex < 0 && nfound)
 		colour = found[0];
+	/* The colour slot carries the input the fragment program was compiled
+	 * to unpack, not simply the first one nothing samples. Mesa packs four
+	 * of alacritty's varyings into three, and taking the first left the
+	 * third never emitted at all: the record carried the second twice and
+	 * the background colour lost the half that says how opaque it is. */
+	{
+		int pi = sgx_fs_packed_in(v->ctx);
+
+		if (pi >= 0 && pi < nfound)
+			colour = found[pi];
+	}
 
 	/* Both are off on the attribs path: a varying handed over as floats in
 	 * a coordinate set must not also be emitted as the packed colour. It

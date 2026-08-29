@@ -480,6 +480,7 @@ const struct sgx_shader *sgx_passthrough_vs(void);
 unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx);
 int sgx_fs_sets_swapped(const struct sgx_context *ctx);
 int sgx_fs_set_varying(const struct sgx_context *ctx, unsigned set);
+int sgx_fs_packed_in(const struct sgx_context *ctx);
 int sgx_fs_set_coord(const struct sgx_context *ctx, unsigned set,
 		     unsigned char *c0, unsigned char *c1);
 int sgx_fs_coord_split(const struct sgx_context *ctx, int *set,

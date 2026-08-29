@@ -1376,8 +1376,9 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 			break;
 		}
 		s->logicop_ok = ok;
-		if (ok && !sgx_blend_insn(src_f, dst_f, PIPE_BLEND_ADD,
-					  PIPE_BLEND_ADD, &s->hi, &s->lo)) {
+		if (ok && !sgx_blend_insn(src_f, dst_f, src_f, dst_f,
+					  PIPE_BLEND_ADD, PIPE_BLEND_ADD,
+					  &s->hi, &s->lo)) {
 			s->have_insn = 1;
 			s->op = sgx_logicop_op(b->logicop_func, &ok);
 		} else {
@@ -1414,7 +1415,10 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 				s->colormask, b->rt[0].rgb_src_factor,
 				b->rt[0].rgb_dst_factor);
 	} else if (b->rt[0].blend_enable &&
-		   !sgx_blend_insn(b->rt[0].rgb_src_factor, b->rt[0].rgb_dst_factor,
+		   !sgx_blend_insn(b->rt[0].rgb_src_factor,
+				   b->rt[0].rgb_dst_factor,
+				   b->rt[0].alpha_src_factor,
+				   b->rt[0].alpha_dst_factor,
 				   b->rt[0].rgb_func, b->rt[0].alpha_func,
 				   &s->hi, &s->lo)) {
 		s->have_insn = 1;

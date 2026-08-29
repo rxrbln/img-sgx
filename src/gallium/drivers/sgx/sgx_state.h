@@ -99,8 +99,9 @@ struct sgx_blend_state {
  * final instruction rather than a register - see GL-IMPLEMENTATION.md,
  * "Blending - decoded; the equation lives in the shader". Returns 0 and fills
  * hi/lo when the state is expressible, non-zero when it is not. */
-int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
-		   unsigned alpha_func, uint32_t *hi, uint32_t *lo);
+int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
+		   unsigned alpha_dst, unsigned rgb_func, unsigned alpha_func,
+		   uint32_t *hi, uint32_t *lo);
 
 /* The same, as a SOPWM carrying a per-channel write mask. SOP2 has no mask, so
  * anything short of all four channels has to be this form instead. `mask` is

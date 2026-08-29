@@ -788,6 +788,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				  !getenv("SGX_NO_AUTO_UNPACK")));
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
+		sh->packed_in = -1;
 		sh->fragcoord_set = -1;
 		sh->coord_split_in = -1;
 		sh->coord_split_set = -1;
@@ -841,6 +842,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			    (getenv("SGX_IN_UNPACK") ||
 			     (int)i >= XPSB_NSET_MAX)) {
 				opts.frag_in_packed |= 1u << i;
+				if (sh->packed_in < 0)
+					sh->packed_in = (int)i;
 				continue;
 			}
 			/* The frame describes two coordinate sets. A third

@@ -135,6 +135,12 @@ uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 #define SGX_BLEND_CMOD2		(1u << 15)
 #define SGX_BLEND_HI_FIELDS	(SGX_BLEND_CSEL1 | SGX_BLEND_CMOD1 | \
 				 SGX_BLEND_CSEL2 | SGX_BLEND_CMOD2)
+#define SGX_BLEND_ASEL1		(3u << 20)
+#define SGX_BLEND_AMOD1		(1u << 11)
+#define SGX_BLEND_ASEL2		(3u << 9)
+#define SGX_BLEND_AMOD2		(1u << 2)
+#define SGX_BLEND_A_FIELDS	(SGX_BLEND_ASEL1 | SGX_BLEND_AMOD1 | \
+				 SGX_BLEND_ASEL2 | SGX_BLEND_AMOD2)
 #define SGX_BLEND_COP		(3u << 18)
 #define SGX_BLEND_AOP		(3u << 16)
 
@@ -157,6 +163,28 @@ static int sgx_blend_factor(unsigned f, unsigned *sel, unsigned *inv)
 	}
 }
 
+/* The same, onto SOP2's two-bit *alpha* select. Its enum is a shorter one -
+ * 0 zero, 1 src.a, 2 dst.a - so a colour factor and its alpha counterpart both
+ * land on the alpha of the same operand, which is what the vendor's table
+ * does. */
+static int sgx_blend_afactor(unsigned f, unsigned *sel, unsigned *inv)
+{
+	switch (f) {
+	case 0x1:  *sel = 0; *inv = 1; return 0;	/* ONE */
+	case 0x6:  *sel = 0; *inv = 1; return 0;	/* SRC_ALPHA_SATURATE */
+	case 0x2:					/* SRC_COLOR */
+	case 0x3:  *sel = 1; *inv = 0; return 0;	/* SRC_ALPHA */
+	case 0x4:					/* DST_ALPHA */
+	case 0x5:  *sel = 2; *inv = 0; return 0;	/* DST_COLOR */
+	case 0x11: *sel = 0; *inv = 0; return 0;	/* ZERO */
+	case 0x12:					/* INV_SRC_COLOR */
+	case 0x13: *sel = 1; *inv = 1; return 0;	/* INV_SRC_ALPHA */
+	case 0x14:					/* INV_DST_ALPHA */
+	case 0x15: *sel = 2; *inv = 1; return 0;	/* INV_DST_COLOR */
+	default:   return -1;
+	}
+}
+
 /* PIPE_BLEND_*, onto the two-bit equation field. REVERSE_SUBTRACT is SUB with
  * the operands swapped, which the low word does. */
 static int sgx_blend_op_code(unsigned func, unsigned *op, int *swap)
@@ -172,10 +200,11 @@ static int sgx_blend_op_code(unsigned func, unsigned *op, int *swap)
 	}
 }
 
-int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
-		   unsigned alpha_func, uint32_t *hi, uint32_t *lo)
+int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
+		   unsigned alpha_dst, unsigned rgb_func, unsigned alpha_func,
+		   uint32_t *hi, uint32_t *lo)
 {
-	unsigned s1, i1, s2, i2, cop, aop;
+	unsigned s1, i1, s2, i2, cop, aop, a1, ai1, a2, ai2;
 	int swap, swap_a;
 
 	if (!hi || !lo)
@@ -198,11 +227,24 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 		return -1;
 	}
 
+	/* The alpha factors, which used to be whatever the captured word had.
+	 * glBlendFuncSeparate could not reach them at all, and even a plain
+	 * glBlendFunc got the capture's pair rather than its own. */
+	if (cop >= 2 || aop >= 2) {
+		a1 = 0; ai1 = 1;
+		a2 = 0; ai2 = 1;
+	} else if (sgx_blend_afactor(alpha_src, &a1, &ai1) ||
+		   sgx_blend_afactor(alpha_dst, &a2, &ai2)) {
+		return -1;
+	}
 	*lo = (swap ? SGX_BLEND_LO_REVSUB : SGX_BLEND_LO_NORMAL) |
 	      ((cop & 3u) << 18) | ((aop & 3u) << 16);
-	*hi = (SGX_BLEND_HI_CAPTURED & ~SGX_BLEND_HI_FIELDS) |
+	*hi = (SGX_BLEND_HI_CAPTURED & ~SGX_BLEND_HI_FIELDS &
+	       ~SGX_BLEND_A_FIELDS) |
 	      ((s1 & 7u) << 6) | (i1 ? SGX_BLEND_CMOD1 : 0u) |
-	      ((s2 & 7u) << 3) | (i2 ? SGX_BLEND_CMOD2 : 0u);
+	      ((s2 & 7u) << 3) | (i2 ? SGX_BLEND_CMOD2 : 0u) |
+	      ((a1 & 3u) << 20) | (ai1 ? SGX_BLEND_AMOD1 : 0u) |
+	      ((a2 & 3u) << 9) | (ai2 ? SGX_BLEND_AMOD2 : 0u);
 	return 0;
 }
 
