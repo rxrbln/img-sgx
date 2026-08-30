@@ -3346,6 +3346,30 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
 	sgx_dbg("bind fs: %s\n", state ? "a compiled program" : "none");
+	/* A frame carries one attribute configuration, and it is built from
+	 * whatever program is bound when the frame is flushed. So a program
+	 * whose varyings are laid out differently ends the frame rather than
+	 * joining it: alacritty draws its glyphs and then a rectangle whose
+	 * program has one input, and the glyph records were iterated with that
+	 * one - their packed colour never arrived, and the background colour
+	 * they read out of the stale register painted a blue rectangle behind
+	 * every run of text. */
+	if (c->ctx.draws && state && c->cur_fs && state != c->cur_fs &&
+	    !getenv("SGX_NO_ATTRIB_SPLIT")) {
+		const struct sgx_shader *ns = state, *os = c->cur_fs;
+
+		if (ns->attribs.nset != os->attribs.nset ||
+		    ns->packed_in != os->packed_in ||
+		    memcmp(ns->attribs.set, os->attribs.set,
+			   sizeof ns->attribs.set)) {
+			unsigned nd = c->ctx.draws;
+			int fret = sgx_flush(&c->ctx);
+
+			sgx_dbg("bind fs: sent %u draw(s) first; the frame "
+				"cannot carry both layouts: %d\n", nd, fret);
+			sgx_set_clear_enable(&c->ctx, 0);
+		}
+	}
 	c->cur_fs = state;
 	sgx_bind_fs(&c->ctx, (const struct sgx_shader *)state);
 	sgx_pipe_settle_hwtcl(c);
@@ -3993,6 +4017,11 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	}
 	draw_vbo(c->draw, info, drawid_offset, indirect, draws, num_draws, 0);
 	draw_flush(c->draw);
+	/* SGX_ONE_DRAW ends the frame after every draw, so a defect that only
+	 * shows when several records share a frame can be told from one in the
+	 * record itself. */
+	if (getenv("SGX_ONE_DRAW"))
+		sgx_flush(&c->ctx);
 }
 
 /* pipe_context::buffer_map and ::texture_map. */
