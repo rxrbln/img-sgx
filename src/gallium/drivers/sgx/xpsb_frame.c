@@ -1753,6 +1753,27 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 	s[7] = ((uint32_t)((w + 15) / 16) << 16) | (uint32_t)((h + 15) / 16);
 	/* 0x480: [23:16] depth format (0x45 = D24S8), [15:0] = (w-3) << 4 */
 	s[21] = 0x00450000u | ((uint32_t)((w - 3) << 4) & 0xffffu);
+	/* SGX_RASTER_SET=reg:val[,reg:val] overrides a register of this stream
+	 * in place, to sweep for the one that makes a pass load the depth it
+	 * stored rather than start from the background at 0x4b8. */
+	{
+		const char *e = getenv("SGX_RASTER_SET");
+
+		while (e && *e) {
+			unsigned long reg = strtoul(e, (char **)&e, 0);
+			unsigned long val;
+			unsigned i;
+
+			if (*e != ':')
+				break;
+			val = strtoul(e + 1, (char **)&e, 0);
+			for (i = 0; i + 1 < sizeof s / 4; i += 2)
+				if (s[i] == (uint32_t)reg)
+					s[i + 1] = (uint32_t)val;
+			if (*e == ',')
+				e++;
+		}
+	}
 	memcpy(p, s, sizeof s);
 	return sizeof s / 4;
 }

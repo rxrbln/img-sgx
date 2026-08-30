@@ -2353,6 +2353,38 @@ static int ctx_range_room(struct sgx_context *ctx)
 	return 0;
 }
 
+/* Why a frame ended early, tallied per reason. A split is not free: the next
+ * pass starts against a far background with none of this one's depth, so
+ * anything drawn after it is no longer occluded by anything drawn before.
+ * SGX_SPLIT_STATS=1 reports the tally every 256 splits. */
+static struct { const char *why; unsigned n; } sgx_split_reason[16];
+static unsigned sgx_split_nreason, sgx_split_total;
+
+static int ctx_split(const char *why)
+{
+	unsigned i;
+
+	for (i = 0; i < sgx_split_nreason; i++)
+		if (sgx_split_reason[i].why == why)
+			break;
+	if (i == sgx_split_nreason && i < 16) {
+		sgx_split_reason[i].why = why;
+		sgx_split_reason[i].n = 0;
+		sgx_split_nreason++;
+	}
+	if (i < 16)
+		sgx_split_reason[i].n++;
+	if ((++sgx_split_total == 1u || !(sgx_split_total % 256u)) &&
+	    SGX_ENV("SGX_SPLIT_STATS")) {
+		fprintf(stderr, "sgx: %u frame split(s):", sgx_split_total);
+		for (i = 0; i < sgx_split_nreason; i++)
+			fprintf(stderr, " %u x %s;", sgx_split_reason[i].n,
+				sgx_split_reason[i].why);
+		fputc('\n', stderr);
+	}
+	return -ENOSPC;
+}
+
 static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 {
 	char *b = ctx->bo[SGX_CTX_BO_VTX].map;
@@ -2367,11 +2399,11 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	if (count > XPSB_MAX_VTX) {
 		sgx_ctx_dbg("upload: %u vertices, past the %u a frame holds\n",
 			    count, (unsigned)XPSB_MAX_VTX);
-		return -ENOSPC;
+		return ctx_split("vertices past the frame's maximum");
 	}
 	if ((size_t)XPSB_IDX_OFF +
 	    ((size_t)ctx->vtx_uploaded + count) * 2 > ctx->bo[SGX_CTX_BO_VTX].size)
-		return -ENOSPC;
+		return ctx_split("the index array does not fit the buffer");
 
 	/* Draws accumulate into one frame: the state tracker issues several
 	 * per frame and each is appended, because a flush is a whole frame -
@@ -2380,7 +2412,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	if (base + count > XPSB_MAX_VTX) {
 		sgx_ctx_dbg("upload: %u + %u vertices, past the %u a frame "
 			    "holds\n", base, count, (unsigned)XPSB_MAX_VTX);
-		return -ENOSPC;
+		return ctx_split("vertices past the frame's maximum");
 	}
 	/* XPSB_MAX_VTX is derived from an eleven-float record, but the write
 	 * below strides by vtx_floats - fourteen under hardware transform, and
@@ -2392,7 +2424,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		sgx_ctx_dbg("upload: %u + %u vertices at %u floats runs into "
 			    "the index array\n", base, count,
 			    ctx->vtx_floats);
-		return -ENOSPC;
+		return ctx_split("the vertex buffer is full");
 	}
 	out = (float *)(b + XPSB_VTX_OFF) + (size_t)base * ctx->vtx_floats;
 	idx = (uint16_t *)(b + XPSB_IDX_OFF) + base;
@@ -2463,7 +2495,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		 * geometry silently. */
 		ctx->range_dropped++;
 		sgx_ctx_dbg("upload: no room for another record\n");
-		return -ENOSPC;
+		return ctx_split("no room for another record");
 	}
 	else {
 		ctx->range[ctx->nrange].first = base;
@@ -2471,13 +2503,13 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
 		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS) {
 			sgx_ctx_dbg("upload: vertex uniform sets spent\n");
-			return -ENOSPC;
+			return ctx_split("vertex uniform sets spent");
 		}
 		ctx->range[ctx->nrange].fs_uni = ctx_fs_uni_set(ctx);
 		if (ctx->range[ctx->nrange].fs_uni >= SGX_FS_MAX_UNI_SETS) {
 			sgx_ctx_dbg("upload: fragment uniform sets spent "
 				    "(%u)\n", ctx->range[ctx->nrange].fs_uni);
-			return -ENOSPC;
+			return ctx_split("fragment uniform sets spent");
 		}
 		/* The state as it is now: a record carries its own, so what
 		 * matters is what was bound when the group opened. */
@@ -2545,7 +2577,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				    -ENOSPC) {
 					sgx_ctx_dbg("upload: texture budget "
 						    "spent on unit 0\n");
-					return -ENOSPC;
+					return ctx_split("texture budget spent on unit 0");
 				}
 			}
 		}
@@ -2578,7 +2610,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				    -ENOSPC) {
 					sgx_ctx_dbg("upload: texture budget "
 						    "spent on unit 1\n");
-					return -ENOSPC;
+					return ctx_split("texture budget spent on unit 1");
 				}
 			}
 		}
@@ -2614,7 +2646,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 				"sgx: draw refused: %u triangles is past the "
 				"%u the parameter heap is sized for\n",
 				(ctx->nidx + vertex_count) / 3u, ctx->max_prims);
-		return -ENOSPC;
+		return ctx_split("past the triangles the heap is sized for");
 	}
 	/* The rectangle this frame is built for, taken from the first draw
 	 * that has one. A later draw wanting a different one gives it up and
@@ -2670,7 +2702,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 					sgx_ctx_dbg("damage: the region moved "
 						    "to %u,%u; the frame "
 						    "ends\n", x0, y0);
-					return -ENOSPC;
+					return ctx_split("the damage region moved");
 				}
 				ctx->dmg_x0 = x0;
 				ctx->dmg_y0 = y0;
@@ -2682,7 +2714,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
 				sgx_ctx_dbg("damage: no region now; the frame "
 					    "ends\n");
-				return -ENOSPC;
+				return ctx_split("no damage region now");
 			}
 			ctx->dmg_on = -1;
 		}
@@ -2691,7 +2723,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
 			sgx_ctx_dbg("damage: unscissored draw; the frame "
 				    "ends\n");
-			return -ENOSPC;
+			return ctx_split("an unscissored draw");
 		}
 		ctx->dmg_on = -1;
 	}
@@ -2738,8 +2770,13 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * rows, and renders in full without the split. The feature suite is
 	 * identical either way, 60 of 67, so the split was buying nothing
 	 * measurable. SGX_WIDTH_SPLIT restores it. */
+	/* Only onto a wider frame. The floats past what this program reads are
+	 * simply not read, but a frame narrower than the record the program
+	 * asks for truncates its last attributes - measured as an iterated set
+	 * arriving with its fourth component zero, and as a second set reading
+	 * the first one's registers. That ends the frame below instead. */
 	if (ctx->draws && ctx->frame_vtx_floats &&
-	    ctx->frame_vtx_floats != ctx->vtx_floats &&
+	    ctx->frame_vtx_floats > ctx->vtx_floats &&
 	    !SGX_ENV("SGX_WIDTH_SPLIT"))
 		ctx->vtx_floats = ctx->frame_vtx_floats;
 	if (ctx->draws && ctx->frame_vtx_floats &&
@@ -2748,7 +2785,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			fprintf(stderr, "sgx: draw: the record is %u floats "
 				"and the frame is %u, so the frame ends\n",
 				ctx->vtx_floats, ctx->frame_vtx_floats);
-		return -ENOSPC;
+		return ctx_split("the record is another width");
 	}
 	{
 		int ret = ctx_upload_vertices(ctx, vertex_count);

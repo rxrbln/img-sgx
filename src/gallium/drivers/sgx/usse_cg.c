@@ -1854,6 +1854,14 @@ static void emit_in_unpack(struct cg *c)
 			continue;
 		src = (uint8_t)(c->frag_in_bases ?
 				c->opts.frag_in_base[i] : QUAD * i);
+		/* SGX_PACKED_BASE sweeps the register the packed varying is
+		 * read from, to find where the iterator actually delivers it. */
+		{
+			const char *e = getenv("SGX_PACKED_BASE");
+
+			if (e && *e)
+				src = (uint8_t)strtoul(e, NULL, 0);
+		}
 		for (k = 0; k < QUAD; k++) {
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_UNPCKF32U8;
