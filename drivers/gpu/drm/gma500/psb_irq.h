@@ -7,6 +7,8 @@
  *    Benjamin Defnet <benjamin.r.defnet@intel.com>
  *    Rajesh Poornachandran <rajesh.poornachandran@intel.com>
  *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ *
  **************************************************************************/
 
 #ifndef _PSB_IRQ_H_
@@ -18,6 +20,7 @@ struct drm_device;
 void gma_irq_preinstall(struct drm_device *dev);
 void gma_irq_postinstall(struct drm_device *dev);
 int  gma_irq_install(struct drm_device *dev);
+void gma_sgx_irq_enable(struct drm_device *dev, u32 events);
 void gma_irq_uninstall(struct drm_device *dev);
 
 int  gma_crtc_enable_vblank(struct drm_crtc *crtc);

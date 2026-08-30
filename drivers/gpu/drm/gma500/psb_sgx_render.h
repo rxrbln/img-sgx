@@ -12,6 +12,9 @@
 #ifndef _PSB_SGX_RENDER_H_
 #define _PSB_SGX_RENDER_H_
 
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
@@ -46,6 +49,19 @@ struct sgx_device {
 	spinlock_t fence_lock;
 	u64 fence_ctx;
 	u64 fence_seqno;
+
+	/* Completion events delivered by the interrupt handler instead of
+	 * polled. gma_sgx_interrupt() records every bit it acknowledges here
+	 * and wakes the waiter, because acknowledging one is what takes it out
+	 * of EVENT_STATUS - a poll that ran afterwards would never see it.
+	 * event_irq_mask is what the driver asked the hardware to raise a line
+	 * for; a waiter for anything outside it still polls. */
+	wait_queue_head_t event_wq;
+	spinlock_t event_lock;
+	u32 event_pending;
+	u32 event_irq_mask;
+	u64 irq_events;		/* waits ended by the interrupt */
+	u64 poll_events;	/* waits ended by the status re-read */
 
 	/* The DPM's heap load is a handshake with no matching teardown, so the
 	 * state it leaves outlives the client that made it and accumulates:

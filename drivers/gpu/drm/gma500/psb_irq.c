@@ -6,6 +6,8 @@
  * Intel funded Tungsten Graphics (http://www.tungstengraphics.com) to
  * develop this driver.
  *
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
+ *
  **************************************************************************/
 
 #include <drm/drm_drv.h>
@@ -151,7 +153,7 @@ static void gma_vdc_interrupt(struct drm_device *dev, uint32_t vdc_stat)
 static void gma_sgx_interrupt(struct drm_device *dev, u32 stat_1, u32 stat_2)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-	u32 val, addr;
+	u32 val, addr, ack_1;
 
 	if (stat_1 & _PSB_CE_TWOD_COMPLETE)
 		val = PSB_RSGX32(PSB_CR_2D_BLIT_STATUS);
@@ -191,12 +193,51 @@ static void gma_sgx_interrupt(struct drm_device *dev, u32 stat_1, u32 stat_2)
 
 	/* Clear only what this handler is enabled for. Writing back every bit
 	 * read let a 2D blit acknowledge PIXELBE_END_RENDER out from under the
-	 * render wait, which polls for it. */
-	PSB_WSGX32(stat_1 & PSB_RSGX32(PSB_CR_EVENT_HOST_ENABLE),
-		   PSB_CR_EVENT_HOST_CLEAR);
+	 * render wait, which polls for it.
+	 *
+	 * Record what is about to be cleared before clearing it. The clear is
+	 * exactly what makes the bit invisible to a poll, so every bit this
+	 * handler takes out of EVENT_STATUS has to be handed to the waiter
+	 * some other way - which is what turns the hazard above into the
+	 * mechanism the sleeping render wait runs on. Recording the whole
+	 * cleared set rather than one chosen event keeps the invariant true
+	 * however the enable mask is changed, including while it is changing. */
+	ack_1 = stat_1 & PSB_RSGX32(PSB_CR_EVENT_HOST_ENABLE);
+	if (ack_1) {
+		spin_lock(&dev_priv->sgx.event_lock);
+		dev_priv->sgx.event_pending |= ack_1;
+		spin_unlock(&dev_priv->sgx.event_lock);
+	}
+
+	PSB_WSGX32(ack_1, PSB_CR_EVENT_HOST_CLEAR);
 	PSB_WSGX32(stat_2 & PSB_RSGX32(PSB_CR_EVENT_HOST_ENABLE2),
 		   PSB_CR_EVENT_HOST_CLEAR2);
 	PSB_RSGX32(PSB_CR_EVENT_HOST_CLEAR2);
+
+	/* After the acknowledge, so a waiter that runs immediately reads a
+	 * status word the hardware has already been told about. */
+	if (ack_1)
+		wake_up_all(&dev_priv->sgx.event_wq);
+}
+
+/* Which SGX events raise the host interrupt line. EVENT_HOST_ENABLE masks the
+ * line, not the status register, so an event left out of it is still polled
+ * for perfectly well - and one put into it can no longer be polled for,
+ * because this handler acknowledges it first.
+ *
+ * sgx_cold_init() clears both enable registers as part of bringing the core
+ * up, which runs after gma_irq_postinstall() and again after every recovery.
+ * Whatever wants an interrupt has to be re-armed there; this is what does it.
+ */
+void gma_sgx_irq_enable(struct drm_device *dev, u32 events)
+{
+	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	unsigned long irqflags;
+
+	spin_lock_irqsave(&dev_priv->irqmask_lock, irqflags);
+	PSB_WSGX32(events, PSB_CR_EVENT_HOST_ENABLE);
+	PSB_RSGX32(PSB_CR_EVENT_HOST_ENABLE); /* Post */
+	spin_unlock_irqrestore(&dev_priv->irqmask_lock, irqflags);
 }
 
 static irqreturn_t gma_irq_handler(int irq, void *arg)
@@ -287,9 +328,12 @@ void gma_irq_postinstall(struct drm_device *dev)
 
 	spin_lock_irqsave(&dev_priv->irqmask_lock, irqflags);
 
-	/* Enable 2D and MMU fault interrupts */
+	/* Enable 2D and MMU fault interrupts, plus whatever the 3D core has
+	 * asked for - it is armed from sgx_cold_init(), which runs later, but
+	 * carrying it here keeps the two from depending on that order. */
 	PSB_WSGX32(_PSB_CE2_BIF_REQUESTER_FAULT, PSB_CR_EVENT_HOST_ENABLE2);
-	PSB_WSGX32(_PSB_CE_TWOD_COMPLETE, PSB_CR_EVENT_HOST_ENABLE);
+	PSB_WSGX32(_PSB_CE_TWOD_COMPLETE | dev_priv->sgx.event_irq_mask,
+		   PSB_CR_EVENT_HOST_ENABLE);
 	PSB_RSGX32(PSB_CR_EVENT_HOST_ENABLE); /* Post */
 
 	/* This register is safe even if display island is off */

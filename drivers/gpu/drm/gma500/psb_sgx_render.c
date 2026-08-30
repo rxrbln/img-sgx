@@ -30,6 +30,7 @@
 
 #include <drm/drm_drv.h>
 #include "psb_drv.h"
+#include "psb_irq.h"
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_cache.h>
@@ -46,6 +47,8 @@
 #include <linux/sync_file.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
+#include <linux/jiffies.h>
+#include <linux/wait.h>
 
 
 #include "sgx_check.h"
@@ -1363,6 +1366,190 @@ static bool sgx_making_progress(struct sgx_device *sgx)
 	return !(a == b && b == c);
 }
 
+/* Whether a render sleeps on the interrupt or spins on EVENT_STATUS.
+ *
+ * Spinning out a 5.4 ms render costs the whole 5.4 ms of a core, and the
+ * vertex path this part runs is software on that same core: a perf profile of
+ * ioquake3 put 23.9% of all CPU time inside this module, nearly all of it
+ * under sgx_poll_reg(). The parameter is live - it is re-read once a frame and
+ * the hardware enable mask follows it - so the old behaviour is one write to
+ * sysfs away on a running machine. */
+static bool sgx_irq_wait = true;
+module_param_named(sgx_irq_wait, sgx_irq_wait, bool, 0644);
+MODULE_PARM_DESC(sgx_irq_wait,
+		 "sleep on the render-complete interrupt instead of polling "
+		 "for it (default on)");
+
+/* How often a sleeping wait re-reads EVENT_STATUS regardless. The interrupt is
+ * what normally ends the wait; this bounds the damage if one is lost, or if
+ * this part turns out not to raise the line for END_RENDER at all - the wait
+ * then degrades to a sleeping poll at this period instead of failing. */
+static unsigned int sgx_irq_recheck_us = 2000;
+module_param_named(sgx_irq_recheck_us, sgx_irq_recheck_us, uint, 0644);
+MODULE_PARM_DESC(sgx_irq_recheck_us,
+		 "how often a sleeping wait re-reads the status register "
+		 "(default 2000)");
+
+/* What the driver asks the interrupt line for. Only the render's completion:
+ * an event added here can no longer be polled for anywhere in the driver,
+ * because gma_sgx_interrupt() acknowledges it out of EVENT_STATUS before any
+ * poll can see it. TA_FINISHED, TA_TERMINATE, the DPM handshakes and the two
+ * out-of-memory bits stay polled and stay visible. */
+#define SGX_IRQ_EVENTS		SGX_F_EV_END_RENDER
+
+/* Line the hardware enable mask up with the parameter. Called under fire_lock
+ * from the arm, so it cannot race a wait of its own.
+ *
+ * The two orders are not interchangeable. Enabling publishes the software mask
+ * first, disabling takes the hardware down first, so the only state the window
+ * can be caught in is "hardware quiet, driver expecting an interrupt" - which
+ * the status re-read covers. The reverse, the handler acknowledging an event
+ * the driver has stopped listening for, would lose it outright. */
+static void sgx_irq_sync(struct sgx_device *sgx)
+{
+	u32 want = sgx_irq_wait ? SGX_IRQ_EVENTS : 0;
+
+	if (READ_ONCE(sgx->event_irq_mask) == want)
+		return;
+	if (want) {
+		WRITE_ONCE(sgx->event_irq_mask, want);
+		gma_sgx_irq_enable(sgx->ddev, want);
+	} else {
+		gma_sgx_irq_enable(sgx->ddev, 0);
+		WRITE_ONCE(sgx->event_irq_mask, 0);
+	}
+}
+
+/* Drop any record of the event before the fire that will raise it, and pick up
+ * a change to the parameter while there. The handler records every event it
+ * acknowledges, including ones nothing was waiting for, so a bit left here
+ * from an earlier frame would end the coming wait before it started. */
+static void sgx_event_arm(struct sgx_device *sgx, u32 ev)
+{
+	unsigned long flags;
+
+	sgx_irq_sync(sgx);
+	spin_lock_irqsave(&sgx->event_lock, flags);
+	sgx->event_pending &= ~ev;
+	spin_unlock_irqrestore(&sgx->event_lock, flags);
+}
+
+static bool sgx_event_take(struct sgx_device *sgx, u32 ev)
+{
+	unsigned long flags;
+	bool got;
+
+	spin_lock_irqsave(&sgx->event_lock, flags);
+	got = (sgx->event_pending & ev) == ev;
+	sgx->event_pending &= ~ev;
+	spin_unlock_irqrestore(&sgx->event_lock, flags);
+	return got;
+}
+
+/* The sleeping form of sgx_wait_event()/sgx_wait_event_oom(): give the core up
+ * until the interrupt handler records the event, waking every
+ * sgx_irq_recheck_us to read the status register as well.
+ *
+ * The race a sleeping wait has to survive is the event arriving before the
+ * sleeper is on the queue - between the fire and this call, or between two
+ * passes of the loop. It cannot be lost. The handler stores into event_pending
+ * under event_lock and only then wakes; wait_event_timeout() queues the task
+ * before it evaluates the condition. A record that lands before the queueing
+ * is read by the condition, one that lands after it delivers a wakeup, and one
+ * that landed for an earlier frame was dropped by sgx_event_arm(). The status
+ * re-read at the top of every pass covers the remaining case, an interrupt
+ * that never comes at all.
+ *
+ * oom_ok mirrors sgx_wait_event_oom(): report an exhausted parameter heap
+ * rather than waiting the timeout out on a tiler that is not going to finish.
+ */
+static int sgx_wait_event_sleep(struct sgx_device *sgx, u32 ev,
+				unsigned int timeout_us, bool oom_ok)
+{
+	const struct sgx_kick_env *e = &sgx->scene.k;
+	u64 start = ktime_to_us(ktime_get());
+
+	for (;;) {
+		bool irq = sgx_event_take(sgx, ev);
+		u32 st = e->rd(e->priv, SGX_K_EVENT_STATUS);
+		u64 waited;
+		unsigned int rest;
+		unsigned long tick;
+
+		if (irq || (st & ev) == ev) {
+			/* The handler acknowledged the event itself, so this
+			 * write is usually a no-op on a bit that is already
+			 * clear; the out-of-memory bits are not on the
+			 * interrupt line and are still latched, and they are
+			 * dropped here exactly as sgx_wait_event() does. */
+			e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR,
+			      ev | (st & SGX_F_EV_OOM_MASK));
+			if (irq)
+				sgx->irq_events++;
+			else
+				sgx->poll_events++;
+			return 0;
+		}
+		if (oom_ok) {
+			if (st & SGX_F_EV_OOM_HARD) {
+				e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR,
+				      st & SGX_F_EV_OOM_MASK);
+				return 1;
+			}
+			if (st & SGX_F_EV_DPM_MEM_THRESH)
+				e->wr(e->priv, SGX_K_EVENT_HOST_CLEAR,
+				      SGX_F_EV_DPM_MEM_THRESH);
+		}
+		waited = ktime_to_us(ktime_get()) - start;
+		if (waited >= timeout_us)
+			return -EBUSY;
+		rest = (unsigned int)(timeout_us - waited);
+		if (sgx_irq_recheck_us && sgx_irq_recheck_us < rest)
+			rest = sgx_irq_recheck_us;
+		/* At least one tick, so a sub-jiffy remainder still sleeps
+		 * rather than turning the loop back into a spin. The recheck
+		 * period is therefore a jiffy at best; that only bounds the
+		 * fallback, since the interrupt is what normally ends the
+		 * wait and does not wait for a tick. */
+		tick = usecs_to_jiffies(rest);
+		if (!tick)
+			tick = 1;
+		wait_event_timeout(sgx->event_wq,
+				   (READ_ONCE(sgx->event_pending) & ev) == ev,
+				   tick);
+	}
+}
+
+/* One wait for an event, sleeping when it is on the interrupt line and the
+ * parameter allows it and spinning as before when it is not. */
+static int sgx_wait_render(struct sgx_device *sgx, u32 ev,
+			   unsigned int timeout_us)
+{
+	if ((READ_ONCE(sgx->event_irq_mask) & ev) == ev)
+		return sgx_wait_event_sleep(sgx, ev, timeout_us, false);
+	return sgx_wait_event(&sgx->scene.k, ev, timeout_us);
+}
+
+/* sgx_wait_event_no_oom() with the same choice of wait: inside a recovery
+ * there is no tiler task to report an out-of-memory against, so it is re-armed
+ * a bounded number of times rather than answered. */
+static int sgx_wait_render_no_oom(struct sgx_device *sgx, u32 ev,
+				  unsigned int timeout_us)
+{
+	unsigned int tries;
+
+	if ((READ_ONCE(sgx->event_irq_mask) & ev) != ev)
+		return sgx_wait_event_no_oom(&sgx->scene.k, ev, timeout_us);
+
+	for (tries = 0; tries < SGX_F_NO_OOM_RETRIES; tries++) {
+		int ret = sgx_wait_event_sleep(sgx, ev, timeout_us, true);
+
+		if (ret <= 0)
+			return ret;
+	}
+	return -EBUSY;
+}
+
 /* One out-of-memory recovery: a partial render, then the tiler resumed.
  *
  * Transcribed from frame_oom_cycle() in tools/baremetal/sgxtri.c:4522-4609,
@@ -1422,14 +1609,15 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 	}
 
 	for (pass = 0; pass < 2; pass++) {
+		sgx_event_arm(sgx, SGX_F_EV_END_RENDER);
 		ret = sgx_fire_raster(&sgx->scene, sc->hw->context_number,
 				      ras, ras_dwords,
 				      cookie, heap_va, oom, oom_dwords,
 				      *fire_flags, &rca);
 		if (ret)
 			return ret;
-		if (sgx_wait_event_no_oom(&sgx->scene.k, SGX_F_EV_END_RENDER,
-					  SGX_FIRE_TIMEOUT_US)) {
+		if (sgx_wait_render_no_oom(sgx, SGX_F_EV_END_RENDER,
+					   SGX_FIRE_TIMEOUT_US)) {
 			drm_err(dev, "the partial render did not finish\n");
 			return -EBUSY;
 		}
@@ -1971,6 +2159,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		 * have left one in it - so without this the render's fault
 		 * report names an address the render never asked for. */
 		sgx_fault_clear(sgx);
+		/* Before the fire, not after it: the record the interrupt
+		 * handler leaves has to be empty when the event that fills it
+		 * is raised, and a render can finish inside the fire. */
+		sgx_event_arm(sgx, SGX_F_EV_END_RENDER);
 		ret = sgx_fire_raster(&sgx->scene, sc->hw->context_number, ras,
 				      args->raster_stream_count, cookie,
 				      (u32)heap_va, oom,
@@ -1979,8 +2171,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		if (ret)
 			goto unlock;
 		t_ras = ktime_get();
-		ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
-				     SGX_FIRE_SLICE_US);
+		ret = sgx_wait_render(sgx, SGX_F_EV_END_RENDER,
+				      SGX_FIRE_SLICE_US);
 		/* A render that is still advancing is slow, not stuck. It used
 		 * to be recovered anyway, which aborts the sweep part way: the
 		 * tiles that had finished kept their pixels and the rest kept
@@ -2008,9 +2200,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 					frozen = 0;
 				else if (++frozen >= SGX_FIRE_FROZEN_MAX)
 					break;
-				ret = sgx_wait_event(&sgx->scene.k,
-						     SGX_F_EV_END_RENDER,
-						     SGX_FIRE_SLICE_US);
+				ret = sgx_wait_render(sgx, SGX_F_EV_END_RENDER,
+						      SGX_FIRE_SLICE_US);
 				waited += SGX_FIRE_SLICE_US;
 			}
 			if (sgx_timing)
@@ -2036,12 +2227,13 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				sgx->t_ras_max = r;
 			if (++sgx->t_n >= 64) {
 				drm_info(dev,
-					 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us (min %lld max %lld, %ux%u)\n",
+					 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us (min %lld max %lld, %ux%u), %llu waits ended by the interrupt, %llu by the re-read\n",
 					 sgx->t_n, div_u64(sgx->t_pre, sgx->t_n),
 					 div_u64(sgx->t_ta, sgx->t_n),
 					 div_u64(sgx->t_ras, sgx->t_n),
 					 sgx->t_ras_min, sgx->t_ras_max,
-					 args->width, args->height);
+					 args->width, args->height,
+					 sgx->irq_events, sgx->poll_events);
 				sgx->t_pre = sgx->t_ta = sgx->t_ras = 0;
 				sgx->t_n = 0;
 			}
@@ -2489,6 +2681,22 @@ static void sgx_cold_init(struct sgx_device *sgx)
 	writel(readl(sgx->regs + SGX_CR_EVENT_STATUS2),
 	       sgx->regs + SGX_CR_EVENT_HOST_CLEAR2);
 	(void)readl(sgx->regs + SGX_CR_EVENT_STATUS);
+
+	/* The two writes above take the interrupt line down with them, and
+	 * this runs after gma_irq_postinstall() and again after every
+	 * recovery - which is why the SGX has had no interrupts at all since
+	 * the module started asking for them. Put back what the render wait
+	 * needs. The record goes with it: the status word was just wiped, so
+	 * anything still pending here has no hardware event behind it. */
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&sgx->event_lock, flags);
+		sgx->event_pending = 0;
+		sgx->event_irq_mask = 0;
+		spin_unlock_irqrestore(&sgx->event_lock, flags);
+	}
+	sgx_irq_sync(sgx);
 }
 
 /* A frame that did not finish leaves the core mid-scene: the TA still holds
@@ -2592,6 +2800,8 @@ int psb_sgx_init(struct drm_device *dev)
 	if (ret)
 		return ret;
 	spin_lock_init(&sgx->fence_lock);
+	spin_lock_init(&sgx->event_lock);
+	init_waitqueue_head(&sgx->event_wq);
 	sgx->fence_ctx = dma_fence_context_alloc(1);
 	sgx->regs = regs;
 
