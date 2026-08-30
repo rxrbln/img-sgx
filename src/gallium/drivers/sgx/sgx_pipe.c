@@ -2695,9 +2695,19 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 		int dead = insns[i].opcode == 1 &&
 			   insns[i].dst.file == TGSI_F_TEMPORARY;
 
-		for (j = 0; j < n && dead; j++) {
-			if (j == i)
-				continue;
+		/* Forward to the first read or the first overwrite, not
+		 * "is this register named anywhere". A sample writes its
+		 * result into the very temporary its coordinate came from -
+		 * "TXP TEMP[0], TEMP[0]" is what Mesa emits - so the whole
+		 * program still names that register, while what the move put
+		 * there died at the sample. Testing for any mention kept every
+		 * one of these moves alive, and with it the read of the
+		 * varying that forces the slow path. */
+		for (j = i + 1; j < n && dead; j++) {
+			if (sgx_fs_is_cf(insns[j].opcode)) {
+				dead = 0;
+				break;
+			}
 			for (k = 0; k < insns[j].nsrc; k++)
 				if (insns[j].src[k].file == TGSI_F_TEMPORARY &&
 				    insns[j].src[k].index ==
@@ -2705,6 +2715,14 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 					dead = 0;
 					break;
 				}
+			if (!dead)
+				break;
+			if (insns[j].dst.file == TGSI_F_TEMPORARY &&
+			    insns[j].dst.index == insns[i].dst.index &&
+			    (insns[j].dst.writemask &
+			     insns[i].dst.writemask) ==
+			    insns[i].dst.writemask)
+				break;	/* overwritten before it was read */
 		}
 		if (!dead)
 			insns[out++] = insns[i];

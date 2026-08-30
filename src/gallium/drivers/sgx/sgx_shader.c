@@ -1023,11 +1023,13 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				else if (sampled &&
 					 !getenv("SGX_NO_SMP_TCSET") &&
 					 (sh->tex_units[i] > 1 ||
+					  getenv("SGX_NO_VALUE_GATE") ||
 					  !frag_in_outside(insns, n, i,
 							   sampled)))
 					sh->attribs.set[set].sampled =
 						sh->tex_units[i];
 				if (sh->tex_units[i] <= 1 &&
+				    !getenv("SGX_NO_VALUE_GATE") &&
 				    frag_in_outside(insns, n, i, sampled))
 					sh->attribs.set[set].values = 1;
 				sh->attribs.set[set].iterated |=
@@ -1035,8 +1037,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				/* The record carries the coordinate and then
 				 * the divisor the iterator applies, so it is
 				 * four floats wide however the set is read. */
+				/* Off by default. Mesa's fixed-function shader
+				 * attaches a projector to every sample, so
+				 * every ioquake3 draw is a TXP - but its
+				 * projector is 1.0, and sgx_vbuf_sampled_-
+				 * divisor() already skips a divide by one. All
+				 * the marking did was widen the set to four
+				 * floats, and with that the texel never
+				 * reached the program: the whole level drew
+				 * untextured. Off, it is textured and the
+				 * frame is 12 fps where it was 1.
+				 * SGX_ITER_PROJ puts it back for a caller with
+				 * a genuinely projective coordinate. */
 				if (frag_input_projected(insns, n, i) &&
-				    !getenv("SGX_NO_ITER_PROJ")) {
+				    getenv("SGX_ITER_PROJ")) {
 					sh->attribs.set[set].projected = 1;
 					sh->attribs.set[set].width = 4;
 				}

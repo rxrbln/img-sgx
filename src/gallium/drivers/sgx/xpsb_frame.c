@@ -509,6 +509,32 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 					break;
 				}
 			}
+			/* SGX_DUMMY_ANY places it on the first issue whatever
+			 * its set carries. xpsb_attrib_bases() lays an issue
+			 * out as the iterated floats and then the texel, so
+			 * the texel follows the set rather than displacing it
+			 * - and a frame with no texture issue at all is the
+			 * 106 ms shape against 6.6 for the same shader. */
+			if (pick >= n && getenv("SGX_DUMMY_ANY"))
+				pick = 0;
+			/* SGX_DUMMY_TAIL gives it an issue of its own at the
+			 * end instead, which displaces no set. That issue is
+			 * a texture unit of its own, and the context always
+			 * has a buffer behind unit 1, so the descriptor and
+			 * the relocation both resolve. Only when the list has
+			 * room: a third issue can push the primary program
+			 * past XPSB_PDS_VTXDESC_OFF, and the frame then keeps
+			 * the template's iterators with nothing said. */
+			if (pick >= n && n + 1u < XPSB_PDS_MAX_ISSUE &&
+			    getenv("SGX_DUMMY_TAIL")) {
+				memset(&out[n], 0, sizeof out[n]);
+				out[n].texissue = 0;
+				out[n].texdim = 3;
+				out[n].useissue = XPSB_DOUTI_NONE;
+				out[n].usedim = 1;
+				pick = n;
+				n++;
+			}
 			if (pick < n) {
 				out[pick].texissue = 0;
 				out[pick].texdim = 3;
