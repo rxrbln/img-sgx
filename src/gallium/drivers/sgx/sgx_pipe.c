@@ -2503,6 +2503,13 @@ static void sgx_shader_refuse(const struct pipe_shader_state *st,
  * input's components carry it. Follows the temporary nir_to_tgsi routes the
  * coordinate through - the rule tex_coord_is_input() applies - but keeps the
  * components rather than insisting they are already x and y. */
+/* IF, ELSE, ENDIF, BRK, CONT, BGNLOOP, ENDLOOP in Mesa's numbering. */
+static int sgx_fs_is_cf(unsigned op)
+{
+	return op == 74u || op == 77u || op == 78u || op == 73u ||
+	       op == 96u || op == 99u || op == 101u;
+}
+
 static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 			    unsigned char *c0, unsigned char *c1)
 {
@@ -2523,32 +2530,44 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 	}
 	if (c->file != TGSI_F_TEMPORARY)
 		return -1;
-	for (i = 0; i < at; i++) {
+	/* The write that reaches this read, not every write that ever named
+	 * the same index. Mesa's TGSI recycles temporary numbers - a
+	 * lightmapped surface builds both of its coordinates in the same one,
+	 * because the first is dead by the time the second is built - so
+	 * scanning the whole prefix found two different varyings and gave up.
+	 * The sample then stayed unfolded, its dead move kept reading the
+	 * varying, and the program was put on the path that costs this part
+	 * 450 ns a shaded pixel against 25. That is ioquake3's whole world:
+	 * 3996 draws on the slow path against 120 on the fast one. */
+	i = at;
+	while (i--) {
 		const struct tgsi_insn *w = &insns[i];
-		unsigned char m0, m1;
 
+		/* Which write reaches a read is not a question this can answer
+		 * across a branch. */
+		if (sgx_fs_is_cf(w->opcode))
+			return -1;
 		if (w->dst.file != TGSI_F_TEMPORARY ||
 		    w->dst.index != c->index)
 			continue;
+		/* It has to define both components the sample reads. */
+		if ((w->dst.writemask & ((1u << s0) | (1u << s1))) !=
+		    ((1u << s0) | (1u << s1)))
+			return -1;
 		if (w->opcode != 1 || w->nsrc != 1 ||
 		    w->src[0].file != TGSI_F_INPUT ||
 		    w->src[0].negate || w->src[0].absolute)
 			return -1;
-		if (in >= 0 && in != (int)w->src[0].index)
-			return -1;
-		in = (int)w->src[0].index;
 		/* The move's swizzle read through the sample's: the sample
 		 * names channels of the temporary, the move says which input
 		 * component each of those holds. */
-		m0 = (unsigned char)((w->src[0].swizzle >> (2u * s0)) & 3u);
-		m1 = (unsigned char)((w->src[0].swizzle >> (2u * s1)) & 3u);
-		if (writes && (m0 != *c0 || m1 != *c1))
-			return -1;
-		writes++;
-		*c0 = m0;
-		*c1 = m1;
+		*c0 = (unsigned char)((w->src[0].swizzle >> (2u * s0)) & 3u);
+		*c1 = (unsigned char)((w->src[0].swizzle >> (2u * s1)) & 3u);
+		return (int)w->src[0].index;
 	}
-	return writes ? in : -1;
+	(void)in;
+	(void)writes;
+	return -1;
 }
 
 
@@ -2659,6 +2678,43 @@ static int sgx_fs_lay_coord(struct tgsi_insn *insns, unsigned n, int *in_out,
  * is not something it can check. Every sample whose coordinate is a plain
  * move of a varying's first two components is therefore that varying, and
  * saying so is what lets the iterator serve it. */
+/* The moves the fold above left behind. Their temporary was the sample's
+ * coordinate and nothing reads it any more, but frag_input_used() still counts
+ * their read of the varying - which says the program reads the coordinate for
+ * something other than sampling, and puts it on the shader-issued path. That
+ * path carries no texture issue and costs this part 450 ns a shaded pixel
+ * against 25, so ioquake3 drew a full-screen quad in 138 ms and its cinematic
+ * ran at one frame a second. */
+static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
+{
+	unsigned i, j, k, out = 0;
+
+	if (getenv("SGX_NO_DEAD_MOVE"))
+		return n;
+	for (i = 0; i < n; i++) {
+		int dead = insns[i].opcode == 1 &&
+			   insns[i].dst.file == TGSI_F_TEMPORARY;
+
+		for (j = 0; j < n && dead; j++) {
+			if (j == i)
+				continue;
+			for (k = 0; k < insns[j].nsrc; k++)
+				if (insns[j].src[k].file == TGSI_F_TEMPORARY &&
+				    insns[j].src[k].index ==
+					    insns[i].dst.index) {
+					dead = 0;
+					break;
+				}
+		}
+		if (!dead)
+			insns[out++] = insns[i];
+		else
+			sgx_dbg("coord: the move to temp %u is dead now\n",
+				insns[i].dst.index);
+	}
+	return out;
+}
+
 static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 {
 	unsigned i;
@@ -2840,6 +2896,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	if (stage == UIR_STAGE_FRAGMENT) {
 		(void)sgx_fs_lay_coord(insns, n, &coord_in, coord_c);
 		sgx_fs_fold_coord(insns, n);
+		n = sgx_fs_drop_dead_moves(insns, n);
 	}
 	/* What the backend is handed, which is what its refusals name. The
 	 * TGSI Mesa prints is not this: the driver parses it into its own
