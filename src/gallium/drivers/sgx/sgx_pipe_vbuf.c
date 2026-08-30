@@ -155,7 +155,13 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * and a program compiled to read floats there got an 8888 dword
 	 * reinterpreted as IEEE-754 - denormals near 1e-43, which write as
 	 * zero. glmark2's gouraud rendered its whole canvas black for it. */
-	v->have_color = colour >= 0 && !at;
+	/* A program with coordinate sets can still take one varying as the
+	 * packed colour, and then the record's colour slot has to be written.
+	 * Left at ctx_upload_vertices()' defaults it is four 1.0f, which the
+	 * iterator packs to ffffffff - alacritty's background pass read that
+	 * as an opaque blue and painted a rectangle behind every run of text
+	 * where it should have discarded. */
+	v->have_color = colour >= 0 && (!at || at->colour);
 	v->have_tex = tex >= 0 && !at;
 	v->attribs = at;
 	v->nfound = nfound;

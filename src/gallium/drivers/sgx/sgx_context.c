@@ -3503,55 +3503,59 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	}
 	/* A program that can discard ends on a *predicated* move, and the blend
 	 * cannot take that predicate: hi[24] is its own CMOD1, so this group
-	 * keeps no predicate where every other one does. Replacing the move
-	 * outright blended the fragments the shader discarded, which is most of
-	 * a terminal - every cell with no background of its own.
+	 * keeps no predicate where every other one does.
 	 *
-	 * SOP2 reads its own destination as the "dst" the factors select, so
-	 * aiming it at a temporary instead does not work either: that reads an
-	 * uninitialised register and alacritty's glyph cells filled with noise.
-	 * So the blend keeps o0, the destination is saved first, and the
-	 * fragments that did not survive have it put back. */
+	 * Three ways were measured. Replacing the move outright blends the
+	 * fragments the shader discarded. Aiming the blend at a temporary
+	 * fails because SOP2 reads its own destination as the "dst" its
+	 * factors select, so it reads an uninitialised register. Saving o0 and
+	 * putting it back for the discarded fragments fails too - o0 is not
+	 * readable as a source, so the restore wrote a constant over every
+	 * discarded fragment, which erased alacritty's glyphs the moment its
+	 * background pass started discarding as it should.
+	 *
+	 * What is left is to leave the blend unpredicated and make it a no-op
+	 * for the fragments that did not survive: with a source of zero, a
+	 * destination factor of ONE, 1 - src or 1 - src.a is one, and the
+	 * pixel keeps what it found. So the source is zeroed under the inverse
+	 * predicate, and a blend whose destination factor is anything else is
+	 * refused rather than drawn wrongly. */
 	if (tail && ((uint32_t)(fs->code[pm] >> 32) >> 24 & 7u)) {
 		static const unsigned char inv[5] = { 0, 5, 6, 0, 0 };
 		unsigned pred = (uint32_t)(fs->code[pm] >> 32) >> 24 & 7u;
-		unsigned save = fs->ntemps;
+		unsigned csel2 = (hi >> 3) & 7u, asel2 = (hi >> 9) & 3u;
 		uint32_t w0, w1;
 
 		if (pred > 2u || !inv[pred])
 			return -ENOTSUP;	/* no inverse for p2 and p3 */
-		if (fs->ninsns + 2u > cap ||
-		    fs->ntemps + 1u > SGX_TEMP_FIELD_MAX)
+		if (!(hi & (1u << 15)) ||	/* CMOD2, the invert */
+		    (csel2 != 0u && csel2 != 1u && csel2 != 3u) ||
+		    !(hi & (1u << 2)) ||	/* AMOD2 */
+		    (asel2 != 0u && asel2 != 1u))
+			return -ENOTSUP;
+		if (fs->ninsns + 1u > cap)
 			return -ENOSPC;
-		memmove(&out[(unsigned)pm + 3u], &out[(unsigned)pm + 1u],
-			(size_t)tail * sizeof *out);
+		memmove(&out[(unsigned)pm + 1u], &out[pm],
+			(size_t)(tail + 1u) * sizeof *out);
 
-		/* mov save, o0 - what the object type preloaded */
+		/* !P mov rS, c48 - the zero this part keeps in the constant
+		 * bank, bank 4 register 48. */
 		w0 = (uint32_t)(fs->code[pm] & 0xffffffffu);
 		w1 = (uint32_t)(fs->code[pm] >> 32);
-		w1 &= ~(0x00080003u | 0x00020000u | SGX_INSN_PRED_HI |
-			SGX_INSN_END_HI);
-		w0 = (w0 & ~0x0fe00000u) | ((save & 0x7fu) << 21);
-		w0 = (w0 & ~0x00007f80u) & ~0xc0000000u;
-		w0 |= 1u << 30;			/* source is the output bank */
+		w1 &= ~(0x00080003u | SGX_INSN_PRED_HI | SGX_INSN_END_HI);
+		w1 |= 0x00020000u;		/* source bank bit 2 */
+		w1 |= (uint32_t)inv[pred] << 24;
+		w0 = (w0 & ~0x0fe00000u) | ((reg & 0x7fu) << 21);
+		w0 = (w0 & ~0x00007f80u & ~0xc0000000u) | SGX_SRC_FIELD(48u);
 		out[pm] = ((uint64_t)w1 << 32) | w0;
 
-		/* the blend itself, into o0 */
+		/* and the blend, in the move's place, writing o0 */
 		out[(unsigned)pm + 1u] =
 			sgx_insn_take_pred(((uint64_t)hi << 32) |
 					   (lo | SGX_SRC_FIELD(reg)),
 					   fs->code[pm], 1u);
-
-		/* and back again where the fragment was discarded */
-		w0 = (uint32_t)(fs->code[pm] & 0xffffffffu);
-		w1 = (uint32_t)(fs->code[pm] >> 32);
-		w1 = (w1 & ~(SGX_INSN_PRED_HI | SGX_INSN_END_HI | 0x00020000u)) |
-		     ((uint32_t)inv[pred] << 24);
-		w0 = (w0 & ~0x00007f80u & ~0xc0000000u) | SGX_SRC_FIELD(save);
-		out[(unsigned)pm + 2u] = ((uint64_t)w1 << 32) | w0;
-
-		*n = fs->ninsns + 2u;
-		*ntemps = save + 1u;
+		*n = fs->ninsns + 1u;
+		*ntemps = fs->ntemps;
 		return 0;
 	}
 	out[pm] = sgx_insn_take_pred(((uint64_t)hi << 32) |

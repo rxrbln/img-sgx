@@ -1771,6 +1771,38 @@ static int alloc_regs(struct cg *c)
  * moves the value to the output can read the dword as it stands; one that
  * computes with it needs the four bytes as floats, which is the same unpack
  * the pre-iterated texel gets. */
+/* Which predicate carries "this fragment survives", p0..p3 as 1..4. */
+#define SGX_PRED_SURVIVE	2u
+
+/* "This fragment survives" is written by the kill test, which sits wherever
+ * the discard is - so a path that never reaches a discard never writes it, and
+ * the closing move into o0 is predicated on whatever the register held. It
+ * happened to read true often enough to look right; alacritty's glyph passes,
+ * which discard only on their background pass, then wrote nothing once that
+ * pass started discarding as it should. Zero plus zero is positive-or-zero, so
+ * the same test the kill uses sets it true at entry. */
+static void emit_kill_init(struct cg *c)
+{
+	struct usse_insn proto;
+
+	if (!c->fragment || !c->uses_kill)
+		return;
+	memset(&proto, 0, sizeof proto);
+	proto.op = USSE_TEST;
+	proto.skipinv = 1;
+	proto.mask = 1;
+	proto.test_type = USSE_TEST_POZ;
+	proto.test_alu = USSE_TEST_FADD;
+	proto.test_pdst = SGX_PRED_SURVIVE - 1;
+	proto.dst.bank = USSE_TEMP;
+	proto.dst.num = (uint8_t)c->killreg;
+	proto.src[1].bank = USSE_CONST;
+	proto.src[1].num = USSE_C_ZERO;
+	proto.src[2].bank = USSE_CONST;
+	proto.src[2].num = USSE_C_ZERO;
+	emit(c, &proto);
+}
+
 static void emit_in_unpack(struct cg *c)
 {
 	/* Measured: reading x from the low byte instead swaps red and blue on
@@ -1987,9 +2019,6 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 		}
 	}
 }
-
-/* Which predicate carries "this fragment survives", p0..p3 as 1..4. */
-#define SGX_PRED_SURVIVE	2u
 
 /* Ends a fragment program: the packed pixel moves into o0. A shader that
  * discards selects between it and o0's incoming value first - the destination,
@@ -3052,6 +3081,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 			reset_emit(&c);
 		c.relax_budget = (pass == 0);
 		alloc_regs(&c);
+		emit_kill_init(&c);
 		emit_in_unpack(&c);
 		for (i = 0; i < s->ninsns && !c.failed; i++)
 			lower_insn(&c, &s->insns[i], i);

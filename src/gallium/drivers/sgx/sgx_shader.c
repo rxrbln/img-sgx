@@ -865,8 +865,14 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			int issue = sampled && opts.frag_tex_preiterated;
 			unsigned set = nvary;
 
-			if (!sampled && in_packed)
+			if (!sampled && in_packed) {
+				/* Recorded here too, or the record's colour
+				 * slot is chosen by a different rule than the
+				 * one the program was compiled against. */
+				if (sh->packed_in < 0)
+					sh->packed_in = (int)i;
 				continue;	/* it is the packed colour */
+			}
 			/* Packed and unpacked at entry, so it costs the
 			 * colour register rather than a set. */
 			/* Only the varying that does not fit. There is one
