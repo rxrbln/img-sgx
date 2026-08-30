@@ -122,6 +122,34 @@ uint64_t sgx_window_size(uint32_t window);
  */
 void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo);
 
+/*
+ * Deferred waiting.
+ *
+ * With it on, the submit ioctl comes back once the render is fired rather than
+ * once it has ended, so the application builds the next frame while the core
+ * is still on this one. The wait does not go away, it moves: the kernel drains
+ * it at the head of the next submit, and sgx_wait_idle() is where userspace
+ * drains it before it touches anything the render may still be reading.
+ *
+ * That makes every caller of this layer responsible for one rule: nothing may
+ * read or overwrite GPU-visible memory between a submit and the next
+ * sgx_wait_idle(). sgx_resource_map() and sgx_flush() are where that is
+ * honoured, so a caller going through them does not have to think about it.
+ *
+ * Off unless asked for, and never on a winsys without a real device behind it.
+ */
+void sgx_winsys_set_async(struct sgx_winsys *ws, int on);
+
+/* Wait for a deferred render to end. A no-op when none is outstanding.
+ *
+ * The site name is not decoration: how much a frame actually overlaps is
+ * exactly the question of which of these ten places the wait lands in, and
+ * that cannot be reasoned about from the source - SGX_ASYNC_STATS=1 prints the
+ * tally when the winsys goes. The macro fills it in, so callers write
+ * sgx_wait_idle(ws) as they would any other. */
+int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where);
+#define sgx_wait_idle(ws) sgx_wait_idle_where((ws), __func__)
+
 /* A winsys on a real DRM file descriptor: the ioctl and mmap the tests
  * inject, done for real. Kept separate from sgx_winsys_create() so the tests
  * can supply their own without this file ever opening anything. */

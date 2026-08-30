@@ -112,6 +112,18 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 		if (!ctx->max_prims)
 			ctx->max_prims = SGX_DPM_DEFAULT_MAX_PRIMS;
 	}
+	/* The submit comes back once the render is fired, so the application
+	 * builds its next frame while the core is still on this one. Every
+	 * point that then has to see the result waits for it: the head of the
+	 * next flush, every resource map, and pipe_screen::fence_finish.
+	 *
+	 * SGX_ASYNC=0 puts the wait back inside the ioctl; sgx_async=0 on the
+	 * kernel module does the same for a machine that cannot be rebuilt. */
+	{
+		const char *e = getenv("SGX_ASYNC");
+
+		sgx_winsys_set_async(ws, !e || *e != '0');
+	}
 	ctx->clear_color = XPSB_CLEAR_DEFAULT;
 	ctx->blend_op = SGX_BLEND_NONE;
 	/* Off until a caller asks. Every frame used to begin by clearing the
@@ -307,6 +319,13 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	v    = ctx->bo[SGX_CTX_BO_VTX].map;
 	if (!heap || !use || !v)
 		return -EINVAL;
+	/* This rebuilds the template the render reads - the state windows and
+	 * the PDS programs in the heap, the clearing program in the USSE
+	 * buffer, the raster geometry - so a render still on the core has to
+	 * have ended. It is one of the three places a frame's memory is
+	 * written outside the flush, and so one of the three that limit how
+	 * far a deferred wait can be carried. */
+	sgx_wait_idle(ctx->ws);
 
 	/* Whether the frame carries a depth test at all follows the caller's
 	 * framebuffer. It was hard-coded on, and has_zsbuf was computed in
@@ -729,6 +748,9 @@ void sgx_dump_target(struct sgx_context *ctx, const char *path)
 
 	if (!ctx || !path)
 		return;
+	/* The pixels are only there once the render has ended, and with a
+	 * deferred wait the flush that produced them has already returned. */
+	sgx_wait_idle(ctx->ws);
 	/* The colour buffer is not mapped for the CPU in normal use. */
 	if (!ctx->bo[SGX_CTX_BO_TARGET].map &&
 	    sgx_bo_map(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET])) {
@@ -1942,6 +1964,11 @@ static void ctx_refresh_sampler_state(struct sgx_context *ctx)
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	if (!heap)
 		return;
+	/* The sampler descriptors are in the block the render's secondary PDS
+	 * program DMAs, so this cannot be written under a render that is still
+	 * sampling. After the early returns above, so a bind that writes
+	 * nothing costs nothing. */
+	sgx_wait_idle(ctx->ws);
 	ctx_write_sampler_slots(ctx, ctx->fs, NULL, heap + SGX_FS_CONST_OFF / 4,
 				SGX_FS_CONST_OFF);
 }
@@ -1987,6 +2014,8 @@ static void ctx_refresh_fs_constants(struct sgx_context *ctx)
 	if (SGX_FS_CONST_OFF + ctx->fs_const_dwords * 4u >
 	    ctx->bo[SGX_CTX_BO_HEAP].size)
 		return;
+	/* Same block, same reason as ctx_refresh_sampler_state(). */
+	sgx_wait_idle(ctx->ws);
 	/* What the caller bound, not what the program declared: the secondary
 	 * program DMAs pool_base + pool_dwords whatever this copies, so a
 	 * program reporting no uniforms read the block's previous contents.
@@ -4604,6 +4633,16 @@ int sgx_flush(struct sgx_context *ctx)
 		return 0;		/* nothing to do, and not an error */
 	if (!ctx->cookie_valid)
 		return -EINVAL;
+
+	/* The frame before this one may still be on the core, and everything
+	 * below overwrites what it reads: the state windows and the PDS
+	 * programs in the heap, the fragment code in the USSE buffer, the
+	 * shader constants. This is the wait the submit no longer does, put
+	 * where it costs the least - the application's draw calls for this
+	 * frame have already run against the GPU rather than after it. */
+	if (sgx_wait_idle(ctx->ws) && getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: flush: the frame before this one did not "
+			"finish; building this one anyway\n");
 
 	ctx_update_state(ctx);
 

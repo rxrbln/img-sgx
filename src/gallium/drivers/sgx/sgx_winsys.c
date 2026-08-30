@@ -43,11 +43,28 @@ struct sgx_vm_range {
 	struct sgx_vm_range *next;
 };
 
+/* One entry per place a wait came from, allocated as they turn up - the set is
+ * whatever the caller happens to have, not a table to be kept in step. The
+ * name is __func__, so it is a pointer comparison. */
+struct sgx_wait_site {
+	const char *where;
+	unsigned n;
+	struct sgx_wait_site *next;
+};
+
 struct sgx_winsys {
 	struct sgx_ioctl_ops ops;
 	struct sgx_vm_range *live[SGX_VM_COUNT];
 	uint64_t next[SGX_VM_COUNT];
 	int fd;			/* -1 unless a real device backs this */
+	/* Whether a submit may come back before the render has ended, and
+	 * whether one has. The pair is here rather than in the Gallium context
+	 * because the frame is not the only thing that reads GPU memory: every
+	 * resource map goes through this layer, and that is the choke point
+	 * where the wait has to happen. */
+	int async, busy;
+	unsigned deferred;		/* submits that did not wait */
+	struct sgx_wait_site *sites;	/* where the waits landed */
 };
 
 int sgx_winsys_fd(struct sgx_winsys *ws)
@@ -59,6 +76,74 @@ void sgx_winsys_set_fd(struct sgx_winsys *ws, int fd)
 {
 	if (ws)
 		ws->fd = fd;
+}
+
+/* Deferred waiting is opt-in, and only on a real device: a test's winsys has
+ * no kernel behind it to drain, and its mock would be asked for an ioctl it
+ * does not implement.
+ *
+ * And only on a kernel that has the drain, which is asked rather than assumed:
+ * an older module refuses the ioctl, and it would also refuse the submit flag -
+ * so without this probe a driver built against a new header and run on an old
+ * module would lose every frame instead of a little overlap. */
+void sgx_winsys_set_async(struct sgx_winsys *ws, int on)
+{
+	struct drm_sgx_wait a;
+
+	if (!ws || ws->fd < 0)
+		return;
+	ws->async = 0;
+	if (!on)
+		return;
+	memset(&a, 0, sizeof a);
+	if (ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_WAIT, &a)) {
+		if (getenv("SGX_DEBUG"))
+			fprintf(stderr, "sgx: the kernel has no drain; the "
+				"submit stays synchronous\n");
+		return;
+	}
+	ws->async = 1;
+}
+
+static void wait_count(struct sgx_winsys *ws, const char *where)
+{
+	struct sgx_wait_site *s;
+
+	for (s = ws->sites; s; s = s->next)
+		if (s->where == where) {
+			s->n++;
+			return;
+		}
+	s = calloc(1, sizeof *s);
+	if (!s)
+		return;
+	s->where = where;
+	s->n = 1;
+	s->next = ws->sites;
+	ws->sites = s;
+}
+
+/* Wait for the render the last submit fired, if the ioctl came back before it
+ * had ended. Everything that reads or overwrites memory the GPU may still be
+ * reading calls this first; it costs a branch when nothing is outstanding. */
+int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
+{
+	struct drm_sgx_wait a;
+	int ret;
+
+	if (!ws || !ws->busy)
+		return 0;
+	if (getenv("SGX_ASYNC_STATS"))
+		wait_count(ws, where ? where : "?");
+	memset(&a, 0, sizeof a);
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_WAIT, &a);
+	/* Cleared either way: a failed wait is a frame that will not arrive,
+	 * and the kernel has already dropped it. Leaving the flag set would
+	 * make every later map retry a wait for nothing. */
+	ws->busy = 0;
+	if (ret && getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: the deferred render reported %d\n", ret);
+	return ret;
 }
 
 uint64_t sgx_window_start(uint32_t w)
@@ -121,6 +206,20 @@ void sgx_winsys_destroy(struct sgx_winsys *ws)
 
 	if (!ws)
 		return;
+	if (getenv("SGX_ASYNC_STATS") && ws->deferred) {
+		const struct sgx_wait_site *s;
+
+		fprintf(stderr, "sgx: %u deferred submit(s); the waits landed "
+			"at:\n", ws->deferred);
+		for (s = ws->sites; s; s = s->next)
+			fprintf(stderr, "sgx:   %-28s %u\n", s->where, s->n);
+	}
+	while (ws->sites) {
+		struct sgx_wait_site *d = ws->sites;
+
+		ws->sites = d->next;
+		free(d);
+	}
 	for (w = 0; w < SGX_VM_COUNT; w++)
 		while (ws->live[w]) {
 			struct sgx_vm_range *d = ws->live[w];
@@ -431,13 +530,23 @@ int sgx_submit_oom(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords
 	a.oom_stream_count = oom_dwords;
 	a.width = width;
 	a.height = height;
-	/* No fence is asked for: the fire is synchronous, so one would be a
-	 * descriptor per frame with nothing ever waiting on it. */
+	/* No fence is asked for: nothing here waits on one, and asking makes
+	 * the kernel wait in line for the render so it can hand out a fence
+	 * that is already signalled - which is exactly what this is avoiding.
+	 * sgx_wait_idle() is the wait instead. */
 	a.in_sync_fd = -1;
 	a.out_sync_fd = -1;
+	if (ws->async)
+		a.flags |= SGX_SUBMIT_DEFER_WAIT;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_SUBMIT, &a);
 	if (!ret && out_fence)
 		*out_fence = a.out_sync_fd;
+	/* Only on success: a submit that failed fired nothing, and the kernel
+	 * has already drained whatever was outstanding before it refused. */
+	if (!ret && ws->async) {
+		ws->busy = 1;
+		ws->deferred++;
+	}
 	free(handles);
 	return ret;
 }

@@ -714,3 +714,53 @@ interleave at frame granularity, one frame in the part at a time. The vendor
 stack multiplexes scenes over two hardware scene contexts and completes from
 the interrupt handler; what of that is worth adopting without a microkernel is
 a separate question.
+
+
+## The submit does not wait for the render any more
+
+The ioctl used to fire the tiler, fire the render and poll for END_RENDER
+before it came back, so nothing in the application ever ran while the core was
+working. A frame of ioquake3 is ~67 ms: ~24 ms of GPU and kernel over 3.8
+submits - 53 us of setup, 884 us of tiler and 5432 us of render each - against
+~43 ms of application CPU, and none of the two overlapped. The render wait is a
+register poll, so those milliseconds were also spent spinning.
+
+The wait is not removed, it is moved. `SGX_SUBMIT_DEFER_WAIT` makes the ioctl
+return once `sgx_fire_raster()` has the render on the core; what would have
+followed it is `sgx_render_wait()`, and the device carries the one frame that
+owes a wait in `sgx_device::pend`. Every path that can touch what that render
+is still reading drains it first: the head of the next submit, before it rearms
+the MMU or clears a scene; `DRM_IOCTL_SGX_WAIT`, which is where userspace says
+it needs the answer; a rebind, because a page-table change moves a translation
+the render is walking; `GEM_WAIT`; close; and module teardown. The tiler is
+already finished when the ioctl returns - the fire path waits for
+`TA_FINISHED` before it fires the render - so the vertex buffer and the draw
+records are free the moment the submit comes back, which is what lets the draw
+module keep working into the same buffers.
+
+Userspace drains through `sgx_wait_idle()`. It is called at the head of
+`sgx_flush()` (before the heap, the shader code and the constants are rewritten
+for the next frame), inside `sgx_resource_map()` (every CPU access to a
+resource, whichever entry point it arrived through), at `fence_finish`, at
+`resource_get_handle`, and when a resource or a context is destroyed.
+
+What actually overlaps, then, is the submit up to the first of those - and
+that is less than a whole frame, because this driver writes GPU-visible state
+eagerly. `ctx_build_frame()`, `ctx_refresh_sampler_state()` and
+`ctx_refresh_fs_constants()` write the heap outside the flush, so each of them
+waits before it does, and a texture bind or a `glUniform` between two frames
+ends the overlap early. Mid-frame submits - the ones a full vertex buffer
+forces, which are most of ioquake3's - overlap with everything up to the next
+texture change. `SGX_ASYNC_STATS=1` prints which of the wait sites the frames
+actually landed in, which is the measurement to take before deciding whether
+deferring those three writes to the flush is worth its risk.
+
+Two switches, because a machine that stops booting is expensive: `SGX_ASYNC=0`
+in the environment keeps userspace on the synchronous path, and `sgx_async=0`
+on the module refuses every deferred submit whatever userspace asks for. The
+userspace side also probes: if `DRM_IOCTL_SGX_WAIT` is not there, the submit
+stays synchronous rather than failing against an older module.
+
+Fences stay honest. A submit that asks for `SGX_SUBMIT_FENCE_OUT` waits in line
+for its render whatever the deferral flag says, because the fence is created
+already signalled and everything that reads one takes it for done.

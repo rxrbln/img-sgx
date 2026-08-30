@@ -712,6 +712,10 @@ static bool sgx_pipe_resource_get_handle(struct pipe_screen *ps,
 	 * worse than refusing. */
 	if (whandle->plane || whandle->layer)
 		return false;
+	/* The buffer is about to be someone else's - a compositor's texture,
+	 * a scanout - and what is in it has to be the frame that was drawn,
+	 * not the one before. */
+	sgx_wait_idle(s->ws);
 
 	whandle->stride = r->r.stride;
 	whandle->offset = 0;
@@ -830,6 +834,10 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 	(void)ps;
 	if (!r)
 		return;
+	/* Before anything is unbound or freed: the render on the core names
+	 * this buffer by address, and taking the address away underneath it
+	 * faults rather than skips. */
+	sgx_wait_idle(r->ws);
 	/* A resource still bound somewhere must be taken out of it first. A
 	 * pixmap glamor drops while it is the frame's texture left the unit's
 	 * fixed address unmapped, and the frame samples that address whatever
@@ -892,9 +900,16 @@ static bool sgx_pipe_fence_finish(struct pipe_screen *ps,
 				  struct pipe_fence_handle *fence,
 				  uint64_t timeout)
 {
-	(void)ps; (void)pc; (void)fence; (void)timeout;
-	/* The submit ioctl returns when the render has ended, so a fence that
-	 * exists is a fence that has already passed. */
+	struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)ps;
+
+	(void)pc; (void)fence; (void)timeout;
+	/* There is one fence and it stands for "everything submitted so far",
+	 * because the driver submits a whole frame at a time. What it costs is
+	 * the render the last submit left running: this is where glFinish and
+	 * the frontend's end-of-frame synchronisation land, so it is the last
+	 * point before a presenting compositor reads the pixels. */
+	if (s)
+		sgx_wait_idle(s->ws);
 	return true;
 }
 
@@ -925,6 +940,9 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 		if (*pp)
 			*pp = c->next;
 	}
+	/* Nothing the context owns may go while the core is still reading it,
+	 * and everything a frame is built from is the context's. */
+	sgx_wait_idle(c->ctx.ws);
 	if (c->base.stream_uploader)
 		u_upload_destroy(c->base.stream_uploader);
 	if (c->draw)
