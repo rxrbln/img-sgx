@@ -538,7 +538,13 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 
 	c->max_render_targets = sgx_screen_cap(SGX_CAP_MAX_RENDER_TARGETS);
 	c->npot_textures = sgx_screen_cap(SGX_CAP_NPOT_TEXTURES) != 0;
-	c->occlusion_query = sgx_screen_cap(SGX_CAP_OCCLUSION_QUERY) != 0;
+	/* The part has the counter - VISTEST_RESULT, eight dwords - but this
+	 * driver implements no query entry points at all, so the vtable has no
+	 * create_query/begin_query/end_query/get_query_result. Advertising the
+	 * capability makes the first glBeginQuery(GL_SAMPLES_PASSED), which is
+	 * core GL 1.5, call through a null pointer. The screen's own table
+	 * still records what the hardware can do. */
+	c->occlusion_query = false;
 	c->texture_swizzle = false;
 	/* Without this Mesa never calls the driver's own reduction and falls
 	 * back to rendering into each level, which a twiddled surface cannot
@@ -2213,6 +2219,16 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	if (dst->target == PIPE_BUFFER || src->target == PIPE_BUFFER) {
 		unsigned bytes = box->width;
 
+		/* A buffer's width0 is its size in bytes, and box->width here
+		 * is a byte count the caller chose. Unchecked, this overwrites
+		 * the heap past either mapping. */
+		if ((size_t)dstx + bytes > dst->width0 ||
+		    (size_t)box->x + bytes > src->width0) {
+			sgx_dbg("copy: %u byte(s) at %u/%d is past the %u/%u "
+				"the buffers hold\n", bytes, dstx, box->x,
+				dst->width0, src->width0);
+			goto out;
+		}
 		memcpy((char *)dp + dstx, (const char *)sp + box->x, bytes);
 		goto out;
 	}
@@ -3969,6 +3985,12 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	}
 	if (info->instance_count > 1 || info->index_size > 4)
 		return 0;
+	/* A restart index is a value inside the index buffer, not a count, so
+	 * the fetch would take 0xffff or 0xffffffff for a vertex number and
+	 * read far outside the buffer - a bad submit, which on this part is a
+	 * lock that needs the power button. The draw module honours it. */
+	if (info->primitive_restart)
+		return 0;
 	if (!sgx_hwtcl_prim_ok(info->mode))
 		return 0;
 	/* The record is fourteen dwords and attribute i sits at 4*i, so what
@@ -4159,12 +4181,32 @@ attribs:
 					sgx_pipe_resource_cpu(&c->base,
 							      vb->buffer.resource);
 
+				size_t at, end;
+
 				if (!p || !stride) {
 					free(rec);
 					return -EINVAL;
 				}
-				p += vb->buffer_offset + el->src_offset +
+				at = vb->buffer_offset + el->src_offset +
 				     (size_t)src * stride;
+				end = at + nc * sizeof(float);
+				/* The index comes from the caller's buffer, so
+				 * it names any vertex it likes; without this
+				 * the fetch reads outside the vertex buffer
+				 * and the record it builds locks the part. A
+				 * resource knows its size; a user buffer does
+				 * not carry one, and the draw module - which
+				 * bounds its own fetch - takes those. */
+				if (!vb->is_user_buffer) {
+					const struct pipe_resource *res =
+						vb->buffer.resource;
+
+					if (!res || end > res->width0) {
+						free(rec);
+						return -EINVAL;
+					}
+				}
+				p += at;
 				memcpy(o + 4 * e, p, nc * sizeof(float));
 				/* A three-component position still needs its
 				 * w, and the program reads all four. */
@@ -4318,6 +4360,14 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		 * draw module applies to an index read, and a count past
 		 * the end of the buffer walked off it. A user pointer
 		 * carries no size, so only a resource can be bounded. */
+		/* A resource that would not map leaves this null, and the
+		 * module then fetches every index through it. There is no
+		 * meaningful draw to make without the indices. */
+		if (!p) {
+			sgx_dbg("draw: the index buffer would not map; the "
+				"draw is dropped\n");
+			return;
+		}
 		draw_set_indexes(c->draw, p, info->index_size,
 				 (!info->has_user_indices &&
 				  info->index.resource) ?

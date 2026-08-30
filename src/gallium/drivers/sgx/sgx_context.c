@@ -181,8 +181,22 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 {
 	int ret;
 
-	if (ctx->bound[which])
-		return 0;
+	if (ctx->bound[which]) {
+		if (ctx->bo[which].size >= size)
+			return 0;
+		/* The caller's window grew. These live at fixed addresses and
+		 * the raster pass writes the whole target, so keeping the
+		 * smaller buffer means writing past the end of its mapping -
+		 * an MMU fault, which on this part is a lock that needs the
+		 * power button. Replace it at the size now asked for. */
+		if (SGX_ENV("SGX_DEBUG"))
+			fprintf(stderr, "sgx: ctx_alloc: slot %d grows from "
+				"%llu to %llu byte(s)\n", (int)which,
+				(unsigned long long)ctx->bo[which].size,
+				(unsigned long long)size);
+		sgx_bo_free(ctx->ws, &ctx->bo[which]);
+		ctx->bound[which] = 0;
+	}
 	ret = sgx_bo_new(ctx->ws, &ctx->bo[which], size, 0);
 	if (ret) {
 		if (SGX_ENV("SGX_DEBUG"))
