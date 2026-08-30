@@ -19,7 +19,18 @@
 #include <errno.h>
 #include <stdarg.h>
 
-/* SGX535 rev 1.2.1 enables neither workaround; see sgx_cookie.h. */
+/* SGX535 rev 1.2.1 enables neither workaround; see sgx_cookie.h. *//* getenv() is a linear scan of the environment, and this file asks it about
+ * twenty times per draw record. What it answers cannot change during a run, so
+ * each site remembers it. Measured on ioquake3, where the per-draw and
+ * per-record diagnostics were a large part of a frame's CPU time. */
+#define SGX_ENV(name) __extension__({					\
+	static int sgx_env_cached_ = -1;				\
+	if (sgx_env_cached_ < 0)					\
+		sgx_env_cached_ = getenv(name) != NULL;			\
+	sgx_env_cached_;						\
+})
+
+
 static const struct sgx_cookie_caps sgx_caps = { 0, 0 };
 
 /* Which window each object belongs in. Not an allocator choice - the hardware
@@ -162,7 +173,7 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 		return 0;
 	ret = sgx_bo_new(ctx->ws, &ctx->bo[which], size, 0);
 	if (ret) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: ctx_alloc: slot %d, %llu bytes: "
 				"allocation refused %d\n", (int)which,
 				(unsigned long long)size, ret);
@@ -171,7 +182,7 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 	ret = sgx_bo_bind_at(ctx->ws, &ctx->bo[which], sgx_ctx_window[which],
 			     sgx_ctx_va[which]);
 	if (ret) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: ctx_alloc: slot %d, %llu bytes "
 				"at 0x%llx: bind refused %d\n", (int)which,
 				(unsigned long long)size,
@@ -307,8 +318,8 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * rasterise without one apart from a geometry problem. */
 	xpsb_gen_heap(heap, (int)ctx->fb.width, (int)ctx->fb.height,
 		      ctx->stride,
-		      (ctx->fb.has_zsbuf || getenv("SGX_FORCE_DEPTH")) ? 1 : 0);
-	if (getenv("SGX_DUMP_BG")) {
+		      (ctx->fb.has_zsbuf || SGX_ENV("SGX_FORCE_DEPTH")) ? 1 : 0);
+	if (SGX_ENV("SGX_DUMP_BG")) {
 		unsigned k;
 
 		fprintf(stderr, "sgx: heap 0x0c0 (clear object):");
@@ -457,7 +468,7 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * what the heap actually holds: glmark2's models are seven thousand
 	 * triangles and every scene using one was refused outright, so the
 	 * frame was dropped and the clear was all that reached the screen. */
-	if (!getenv("SGX_MAX_PRIMS")) {
+	if (!SGX_ENV("SGX_MAX_PRIMS")) {
 		uint64_t avail = (uint64_t)(SGX_PARAM_HEAP_PAGES /
 					    SGX_DPM_CAP_MULTIPLIER);
 
@@ -540,7 +551,7 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * them: stride rounded to 32, and 32 rows beyond the height. */
 	ctx->stride = ctx->target_is_scanout ? ctx->scanout_pitch / 4
 					     : ((ctx->fb.width + 31u) & ~31u);
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr, "sgx: stride %u for %ux%u (scanout %d, "
 			"scanout_pitch %u)\n", ctx->stride, ctx->fb.width,
 			ctx->fb.height, ctx->target_is_scanout,
@@ -721,7 +732,7 @@ void sgx_dump_target(struct sgx_context *ctx, const char *path)
 	/* The colour buffer is not mapped for the CPU in normal use. */
 	if (!ctx->bo[SGX_CTX_BO_TARGET].map &&
 	    sgx_bo_map(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET])) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: dump: the target would not map\n");
 		return;
 	}
@@ -773,7 +784,7 @@ static void sgx_ctx_dbg(const char *fmt, ...)
 {
 	va_list ap;
 
-	if (!getenv("SGX_DEBUG"))
+	if (!SGX_ENV("SGX_DEBUG"))
 		return;
 	va_start(ap, fmt);
 	fprintf(stderr, "sgx: ");
@@ -1013,7 +1024,7 @@ static int ctx_emit_state(struct sgx_context *ctx)
 	 * discarded whichever winding was selected. SGX_NO_CULL puts it back
 	 * to ignoring glCullFace, which is what this did before. */
 	ctx_set_mte_viewport(ctx);
-	if (!getenv("SGX_NO_CULL")) {
+	if (!SGX_ENV("SGX_NO_CULL")) {
 		uint32_t rw = ctx->raster_word;
 		int on = rw != 0;
 
@@ -1116,7 +1127,7 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 		memcpy(&heap[SGX_HEAP_STATE_G8 + i * 2u], &t, 4);
 		memcpy(&heap[SGX_HEAP_STATE_G8 + i * 2u + 1u], &sc, 4);
 	}
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr, "sgx: mte viewport: %g+%g %g+%g %g+%g\n",
 			ctx->vp_translate[0], ctx->vp_scale[0],
 			ctx->vp_translate[1], ctx->vp_scale[1],
@@ -1138,7 +1149,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	if (!ctx->bo[SGX_CTX_BO_HEAP].map)
 		return -EINVAL;
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr, "sgx: emit samplers: fs %p nset %u nprimattr "
 			"%u preiter %u hwtcl %d\n", (const void *)fs,
 			fs ? fs->attribs.nset : 0, fs ? fs->nprimattr : 0,
@@ -1209,7 +1220,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		/* What the hardware will actually fetch, read back through the
 		 * object's own map: a descriptor that names the right address
 		 * says nothing about what is in the memory at it. */
-		if (getenv("SGX_DUMP_TEXELS") && i == 0 &&
+		if (SGX_ENV("SGX_DUMP_TEXELS") && i == 0 &&
 		    ctx->bo[SGX_CTX_BO_TEX].map)
 			fprintf(stderr, "sgx: ctx own TEX at 0x%llx: "
 				"%08x %08x %08x %08x\n",
@@ -1218,7 +1229,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				((const uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[1],
 				((const uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[2],
 				((const uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[3]);
-		if (getenv("SGX_DUMP_TEXELS") && ctx->tex_bo[i] &&
+		if (SGX_ENV("SGX_DUMP_TEXELS") && ctx->tex_bo[i] &&
 		    ctx->tex_bo[i]->map)
 			fprintf(stderr, "sgx: unit %u texels at 0x%llx: "
 				"%08x %08x %08x %08x\n", i,
@@ -1227,14 +1238,14 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				((const uint32_t *)ctx->tex_bo[i]->map)[1],
 				((const uint32_t *)ctx->tex_bo[i]->map)[2],
 				((const uint32_t *)ctx->tex_bo[i]->map)[3]);
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: unit %u descriptor %08x %08x "
 				"(va 0x%08x, %s)\n", i, w0, w1,
 				(unsigned)v->gpu_va,
 				v == &dv ? "the context's own" : "a view");
 	}
 
-	if (getenv("SGX_DUMP_PDS")) {
+	if (SGX_ENV("SGX_DUMP_PDS")) {
 		const uint32_t *d = (const uint32_t *)((const char *)heap +
 						       XPSB_PRI_PDS_OFF);
 		unsigned q;
@@ -1303,8 +1314,8 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * thin wedges: a scrolled list drawn as streaks. */
 		if (ctx->frame_vtx_floats &&
 		    ctx->frame_vtx_floats != ctx->vtx_floats &&
-		    !getenv("SGX_NO_FRAME_STRIDE")) {
-			if (getenv("SGX_DEBUG"))
+		    !SGX_ENV("SGX_NO_FRAME_STRIDE")) {
+			if (SGX_ENV("SGX_DEBUG"))
 				fprintf(stderr, "sgx: attribs: the records are "
 					"%u floats, not the %u this program "
 					"asks for\n", ctx->frame_vtx_floats,
@@ -1312,7 +1323,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			ctx->vtx_floats = ctx->frame_vtx_floats;
 			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
 		}
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: attribs: %u set(s), stride %u, "
 				"regs %u, g10 %08x, g14 %08x, itr %08x\n",
 				a->nset, ctx->vtx_floats,
@@ -1327,7 +1338,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * program with none: the frame then keeps the template's
 		 * iterators and the fragment task waits on issues its program
 		 * never asks for. */
-		if (fs && fs->attribs.nset && getenv("SGX_DEBUG"))
+		if (fs && fs->attribs.nset && SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: attribs: %u set(s) refused; the "
 				"frame keeps the template's iterators\n",
 				fs->attribs.nset);
@@ -1353,8 +1364,8 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * askew, and the triangles come out as long thin wedges. */
 		if (ctx->frame_vtx_floats &&
 		    ctx->frame_vtx_floats != ctx->vtx_floats &&
-		    !getenv("SGX_NO_FRAME_STRIDE")) {
-			if (getenv("SGX_DEBUG"))
+		    !SGX_ENV("SGX_NO_FRAME_STRIDE")) {
+			if (SGX_ENV("SGX_DEBUG"))
 				fprintf(stderr, "sgx: hwtcl: the records are "
 					"%u floats, not the %u the transform "
 					"asks for\n", ctx->frame_vtx_floats,
@@ -1369,13 +1380,13 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * field's name suggests, but it stops the flat-colour fans and
 		 * the mat4 cases rendering, so it is not what the field means
 		 * on this path. SGX_MTE_OUT_DW sets it to measure. */
-		if (ctx->vs && ctx->vs->nvtxout && getenv("SGX_MTE_OUT_DW")) {
+		if (ctx->vs && ctx->vs->nvtxout && SGX_ENV("SGX_MTE_OUT_DW")) {
 			r = sgx_hwtcl_set_out_dwords(heap,
 						     ctx->vs->nvtxout * 4u);
 			if (r)
 				return r;
 		}
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: hwtcl: record %u dword(s), the "
 				"vertex program writes %u\n", ctx->vtx_floats,
 				ctx->vs ? ctx->vs->nvtxout * 4u : 0);
@@ -1405,7 +1416,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 
 	if (!ctx || !bo)
 		return -EINVAL;
-	if (getenv("SGX_DUMP_CMD"))
+	if (SGX_ENV("SGX_DUMP_CMD"))
 		fprintf(stderr, "sgx: target bo %p size %llu (was %p)\n",
 			(void *)bo, (unsigned long long)bo->size,
 			(void *)ctx->target_bo);
@@ -1455,7 +1466,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 					sgx_ctx_window[SGX_CTX_BO_TARGET],
 					prev_va)) &&
 	    sgx_bo_bind(ctx->ws, prev, sgx_ctx_window[SGX_CTX_BO_TARGET]) &&
-	    getenv("SGX_DEBUG"))
+	    SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr, "sgx: the previous target kept no address; "
 			"a draw naming it will be refused\n");
 	/* A view of the object that just stopped being the target still names
@@ -1476,7 +1487,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 			     (uint32_t)sgx_ctx_va[SGX_CTX_BO_TARGET]) &&
 			    ctx->views[u].gpu_va) {
 				ctx->views[u].gpu_va = (uint32_t)prev->gpu_va;
-				if (getenv("SGX_DEBUG"))
+				if (SGX_ENV("SGX_DEBUG"))
 					fprintf(stderr, "sgx: unit %u follows "
 						"the old target to 0x%llx\n", u,
 						(unsigned long long)prev->gpu_va);
@@ -1492,7 +1503,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	}
 	if (ret)
 		return ret;
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr, "sgx: bind target bo %p -> 0x%llx (tex0 bo %p "
 			"at 0x%llx)\n", (void *)bo,
 			(unsigned long long)bo->gpu_va,
@@ -1550,7 +1561,7 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 	else if (unit == 1)
 		slot = SGX_CTX_BO_TEX2;
 	else {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: notsup: texture unit %u\n",
 				unit);
 		return -ENOTSUP;
@@ -1592,7 +1603,7 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 		 * comes out untextured rather than stopping the core. */
 		ctx->tex_bo[unit] = NULL;
 		ctx->view_bound &= ~(1u << unit);
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: tex%u would not bind at "
 				"0x%llx (%d); the unit keeps its own\n", unit,
 				(unsigned long long)sgx_ctx_va[slot], ret);
@@ -1602,7 +1613,7 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 	}
 	ctx->tex_bo[unit] = bo;
 	ctx->bo[slot] = *bo;
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr, "sgx: bind tex%u bo %p -> 0x%llx size %llu\n",
 			unit, (void *)bo, (unsigned long long)bo->gpu_va,
 			(unsigned long long)bo->size);
@@ -1818,7 +1829,7 @@ static unsigned fs_smp_base(const struct sgx_shader *fs, unsigned nu)
 	 * the descriptor went on top of the uniform quad the shader samples
 	 * with, and the sample read zeros from the block the code names, so
 	 * every pixel came back the same and the menu was a flat fill. */
-	if (fs->smp_base && !getenv("SGX_NO_SMP_BASE"))
+	if (fs->smp_base && !SGX_ENV("SGX_NO_SMP_BASE"))
 		return fs->smp_base;
 	if (fs->pool_base >= quads)
 		return fs->pool_base - quads;
@@ -1899,7 +1910,7 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 				   SGX_SAMPLER_OK) {
 				continue;
 			}
-			if (getenv("SGX_DEBUG"))
+			if (SGX_ENV("SGX_DEBUG"))
 				fprintf(stderr,
 					"sgx: smp unit %u: %s va 0x%x (nviews %u, bound 0x%x, nu %u, base %u)\n",
 					u, rva ? "record" :
@@ -2009,7 +2020,7 @@ int sgx_set_fs_constants(struct sgx_context *ctx, const uint32_t *v,
 	if (!ctx)
 		return -EINVAL;
 	if (n > SGX_MAX_FS_CONST_DW) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: fragment uniforms: %u dwords "
 				"truncated to %u\n", n, SGX_MAX_FS_CONST_DW);
 		n = SGX_MAX_FS_CONST_DW;
@@ -2420,13 +2431,13 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 					(ctx->blend_on ||
 					 (ctx->fs && ctx->fs->needs_dst)) ?
 					SGX_ISP_OBJ_RMW : SGX_ISP_OBJ_OPAQUE);
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: range %u isp %08x (blend %d, "
 				"needs_dst %d)\n", ctx->nrange,
 				ctx->range[ctx->nrange].isp, ctx->blend_on,
 				ctx->fs ? (int)ctx->fs->needs_dst : -1);
 		ctx->range[ctx->nrange].fs = ctx->fs;
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: range %u opens with fs %p, "
 				"%u set(s)\n", ctx->nrange,
 				(const void *)ctx->fs,
@@ -2481,7 +2492,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				}
 			}
 		}
-		if (getenv("SGX_DEBUG") &&
+		if (SGX_ENV("SGX_DEBUG") &&
 		    !((ctx->view_bound & 2u) && ctx->views[1].gpu_va))
 			fprintf(stderr, "sgx: unit 1 not bound: view_bound "
 				"0x%x, va 0x%x\n", ctx->view_bound,
@@ -2541,7 +2552,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * machine with it. */
 	if (ctx->max_prims &&
 	    (ctx->nidx + vertex_count) / 3u > ctx->max_prims) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr,
 				"sgx: draw refused: %u triangles is past the "
 				"%u the parameter heap is sized for\n",
@@ -2559,7 +2570,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * hardware ends up with is not, so an xterm at +200+300 lands near
 	 * the top-left corner. SGX_DAMAGE=1 turns it on. */
 	if (ctx->scissor_on && ctx->scissor_enable && !ctx->clear_on &&
-	    getenv("SGX_DAMAGE")) {
+	    SGX_ENV("SGX_DAMAGE")) {
 		unsigned x0 = (unsigned)(ctx->scissor_x0 < 0.0f ? 0.0f :
 					 ctx->scissor_x0) / 16u * 16u;
 		unsigned y0 = (unsigned)(ctx->scissor_y0 < 0.0f ? 0.0f :
@@ -2598,7 +2609,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 				 * loads each tile back, so what is already
 				 * drawn survives. */
 				if (ctx->draws &&
-				    !getenv("SGX_NO_DAMAGE_SPLIT")) {
+				    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
 					sgx_ctx_dbg("damage: the region moved "
 						    "to %u,%u; the frame "
 						    "ends\n", x0, y0);
@@ -2611,7 +2622,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			}
 		} else {
 			if (ctx->dmg_on > 0 && ctx->draws &&
-			    !getenv("SGX_NO_DAMAGE_SPLIT")) {
+			    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
 				sgx_ctx_dbg("damage: no region now; the frame "
 					    "ends\n");
 				return -ENOSPC;
@@ -2620,7 +2631,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		}
 	} else if (ctx->nrange || ctx->draws) {
 		if (ctx->dmg_on > 0 && ctx->draws &&
-		    !getenv("SGX_NO_DAMAGE_SPLIT")) {
+		    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
 			sgx_ctx_dbg("damage: unscissored draw; the frame "
 				    "ends\n");
 			return -ENOSPC;
@@ -2628,7 +2639,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		ctx->dmg_on = -1;
 	}
 
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr, "sgx: draw: %u vert(s), fs %p, %u set(s)\n",
 			vertex_count, (const void *)ctx->fs,
 			ctx->fs ? ctx->fs->attribs.nset : 0);
@@ -2640,7 +2651,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * vertex fetch faults there and stops the core rather than failing the
 	 * frame - which under X takes every later frame with it. */
 	if (!ctx->bo[SGX_CTX_BO_TARGET].gpu_va) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: draw refused: the render target "
 				"has no address\n");
 		return -EFAULT;
@@ -2648,7 +2659,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	/* The frame samples one unit whatever the program does, so the unit
 	 * has to hold an address even when nothing is bound to it. */
 	if (!ctx->bo[SGX_CTX_BO_TEX].gpu_va) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: draw refused: texture unit 0 has "
 				"no address\n");
 		return -EFAULT;
@@ -2672,11 +2683,11 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * measurable. SGX_WIDTH_SPLIT restores it. */
 	if (ctx->draws && ctx->frame_vtx_floats &&
 	    ctx->frame_vtx_floats != ctx->vtx_floats &&
-	    !getenv("SGX_WIDTH_SPLIT"))
+	    !SGX_ENV("SGX_WIDTH_SPLIT"))
 		ctx->vtx_floats = ctx->frame_vtx_floats;
 	if (ctx->draws && ctx->frame_vtx_floats &&
 	    ctx->frame_vtx_floats != ctx->vtx_floats) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: draw: the record is %u floats "
 				"and the frame is %u, so the frame ends\n",
 				ctx->vtx_floats, ctx->frame_vtx_floats);
@@ -2764,7 +2775,7 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
 {
 	unsigned k, tot = 0;
 
-	if (!ctx || !getenv("SGX_DEBUG"))
+	if (!ctx || !SGX_ENV("SGX_DEBUG"))
 		return;
 	for (k = 0; k < ctx->nrange; k++)
 		tot += ctx->range[k].count;
@@ -2813,7 +2824,7 @@ static int ctx_write_fs_code(struct sgx_context *ctx, const uint64_t *code,
 	unsigned room = small, i;
 	uint32_t *slot;
 
-	if (n * 2u > small || getenv("SGX_FS_FORCE_LONG")) {
+	if (n * 2u > small || SGX_ENV("SGX_FS_FORCE_LONG")) {
 		uo = SGX_USSE_FRAG_LONG;
 		room = (SGX_USSE_FRAG_LONG_END - SGX_USSE_FRAG_LONG) / 4;
 		if (n * 2u > room)
@@ -2939,7 +2950,7 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 
 		if (r)
 			return r;
-		if (getenv("SGX_DEBUG")) {
+		if (SGX_ENV("SGX_DEBUG")) {
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 			uint32_t w0 = 0, w1 = 0;
 
@@ -2972,7 +2983,7 @@ temps:
 			t = (unsigned)atoi(e);
 		n = sgx_temp_field(t);
 		hi = sgx_temp_field_hi(t);
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: fs temps %u -> field %u, %u "
 				"insn(s), preiter %u, nuniform %u, pool_base "
 				"%u, smp_base %u\n", t, n,
@@ -3066,7 +3077,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 		if (!sgx_hwtcl_dma_ctl(n, 0))
 			n = (n + 15u) & ~15u;
 		if (n > SGX_SEC_PDS_MAX_DW || n > SGX_MAX_FS_CONST_DW) {
-			if (getenv("SGX_DEBUG"))
+			if (SGX_ENV("SGX_DEBUG"))
 				fprintf(stderr, "sgx: sec pds: %u dwords is "
 					"past what one transfer describes\n", n);
 			return 0;
@@ -3082,7 +3093,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	heap[XPSB_SEC_PDS_OFF / 4 + 1] = ctl;
 	heap[XPSB_SEC_PDS_OFF / 4 + 2] = SGX_PDS_DOUTD_0;
 	heap[XPSB_SEC_PDS_OFF / 4 + 3] = XPSB_PDS_HALT;
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr, "sgx: sec pds: %u dwords from sa0 (%u uniform "
 			"quads, pool at sa%u, %u dwords), ctl 0x%08x, "
 			"uni %g %g %g %g\n", n, fs->nuniform, fs->pool_base,
@@ -3443,7 +3454,7 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 
 	if (!have_insn && !logicop) {
 		if (op != SGX_BLEND_OVER) {
-			if (getenv("SGX_DEBUG"))
+			if (SGX_ENV("SGX_DEBUG"))
 				fprintf(stderr, "sgx: notsup: blend op %d "
 					"without an insn, %u insn(s)\n",
 					(int)op, fs ? fs->ninsns : 0);
@@ -3468,7 +3479,7 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	 * rather than quietly corrupt. */
 	pm = sgx_pixel_move_at(fs);
 	if (pm < 0) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: notsup: no pixel move: %u "
 				"insn(s), last %016llx\n", fs->ninsns,
 				(unsigned long long)fs->code[fs->ninsns - 1]);
@@ -3553,7 +3564,7 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		for (q = 0; q < ln; q++)
 			out[(unsigned)pm + q] =
 				sgx_insn_take_pred(ins[q], fs->code[pm], tail);
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: logicop %u: %u insn(s) from "
 				"reg %u, first %016llx\n", logicop_func, ln,
 				reg, (unsigned long long)out[pm]);
@@ -3675,7 +3686,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 				n = ctx->range[k].fs->ninsns;
 				nt = ctx->range[k].fs->ntemps;
 				src = ctx->range[k].fs->code;
-				if (getenv("SGX_DEBUG"))
+				if (SGX_ENV("SGX_DEBUG"))
 					fprintf(stderr, "sgx: blend operator %d "
 						"is not built; drawing "
 						"unblended\n",
@@ -3742,7 +3753,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	 * the context's own buffer. A record whose texture is somewhere else
 	 * has to carry its own copy or it samples that empty buffer - which
 	 * is a black texture, with everything else about the draw correct. */
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(stderr,
 			"sgx: records: nrange %u, hwtcl %d, nlimm %u, tex %d va 0x%x/0x%x, tex1 %d va 0x%x/0x%x\n",
 			ctx->nrange, ctx->hwtcl,
@@ -3756,7 +3767,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	/* SGX_FORCE_PER_RECORD takes the per-record path even when the frame
 	 * could serve the one record itself, which separates that path from
 	 * the addressing change that normally selects it. */
-	if (!getenv("SGX_FORCE_PER_RECORD") &&
+	if (!SGX_ENV("SGX_FORCE_PER_RECORD") &&
 	    ctx->nrange < 2 && !(ctx->hwtcl && ctx->vs && ctx->vs->nlimm) &&
 	    !(ctx->nrange && ctx->range[0].has_tex &&
 	      ctx->range[0].tex_va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX].gpu_va) &&
@@ -3871,7 +3882,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		 * PDS program, which tells a defect in the per-record copy
 		 * from one in the uniforms it was made to carry. */
 		if (ctx->hwtcl && ctx->vs && ctx->vs->nlimm &&
-		    !getenv("SGX_NO_VPDS_COPY")) {
+		    !SGX_ENV("SGX_NO_VPDS_COPY")) {
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 			uint64_t end = (uint64_t)SGX_HWTCL_VPDS_COPY_OFF +
 				(uint64_t)(ctx->range[k].uni + 1) *
@@ -3924,12 +3935,12 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			 * which is what set_record_width puts back. Draws
 			 * that need different widths are kept out of one
 			 * frame by the stride check in sgx_draw(). */
-			if (getenv("SGX_DEBUG") && !ctx->range[k].fs)
+			if (SGX_ENV("SGX_DEBUG") && !ctx->range[k].fs)
 				fprintf(stderr, "sgx: record %u: no program, "
 					"so it keeps the frame's attribs\n", k);
 			if (ctx->range[k].fs &&
 			    ctx->range[k].fs->attribs.nset &&
-			    !getenv("SGX_NO_PER_RECORD_ATTRIBS")) {
+			    !SGX_ENV("SGX_NO_PER_RECORD_ATTRIBS")) {
 				unsigned dw = 0;
 
 				if (!xpsb_heap_set_attribs(heap,
@@ -3938,13 +3949,13 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					rec_pri_dwords = dw;
 					xpsb_heap_set_record_width(heap,
 							ctx->vtx_floats);
-					if (getenv("SGX_DEBUG"))
+					if (SGX_ENV("SGX_DEBUG"))
 						fprintf(stderr, "sgx: record "
 							"%u: own attribs, %u "
 							"set(s), pri %u dw\n",
 							k, ctx->range[k].fs->
 							attribs.nset, dw);
-				} else if (getenv("SGX_DEBUG"))
+				} else if (SGX_ENV("SGX_DEBUG"))
 					fprintf(stderr, "sgx: record %u: "
 						"%u set(s) REFUSED\n", k,
 						ctx->range[k].fs->attribs.nset);
@@ -3998,7 +4009,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					d[SGX_PDS_TEX_ADDR + t0] =
 						ctx->range[k].tex_va;
 				}
-				if (getenv("SGX_DUMP_PDS")) {
+				if (SGX_ENV("SGX_DUMP_PDS")) {
 					const uint32_t *fr = (const uint32_t *)
 						((const char *)heap +
 						 SGX_PDS_DATA_OFF);
@@ -4016,7 +4027,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 							fr[z]);
 					fprintf(stderr, "\n");
 				}
-				if (getenv("SGX_DUMP_PDS")) {
+				if (SGX_ENV("SGX_DUMP_PDS")) {
 					unsigned q;
 
 					fprintf(stderr, "sgx: pds data k=%u:", k);
@@ -4032,7 +4043,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * when the core stops. Say which record it
 				 * was rather than leaving the fault report to
 				 * name only the address. */
-				if (getenv("SGX_CHECK_TEX") &&
+				if (SGX_ENV("SGX_CHECK_TEX") &&
 				    !d[SGX_PDS_TEX_ADDR +
 				       ctx_tex_ds_fs(ctx->range[k].fs, 0)])
 					fprintf(stderr,
@@ -4063,7 +4074,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * descriptor, which reads back black. Unit 0
 				 * is patched unconditionally, which is why it
 				 * was the one that worked. */
-				if (getenv("SGX_DEBUG") &&
+				if (SGX_ENV("SGX_DEBUG") &&
 				    ctx->range[k].fs &&
 				    ctx->range[k].fs->attribs.nset > 2)
 					fprintf(stderr, "sgx: record %u: 3-set, "
@@ -4135,7 +4146,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * own check cannot see, because it looks at
 				 * the frame's data and bounds itself by the
 				 * views the caller bound. */
-				if (getenv("SGX_DEBUG")) {
+				if (SGX_ENV("SGX_DEBUG")) {
 					unsigned uq;
 
 					for (uq = 0; uq < SGX_MAX_TEX_UNITS;
@@ -4157,7 +4168,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 							: -1);
 					}
 				}
-				if (getenv("SGX_DUMP_PDS")) {
+				if (SGX_ENV("SGX_DUMP_PDS")) {
 					unsigned q0 = ctx_tex_ds_fs(
 						ctx->range[k].fs, 0);
 					unsigned q1 = ctx_tex_ds_fs(
@@ -4204,7 +4215,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			if (ctx->range[k].fs_uni < ctx->nfs_uni_set &&
 			    ctx->fs_uni_set &&
 			    ctx->fs_uni_set_dwords[ctx->range[k].fs_uni] &&
-			    !getenv("SGX_NO_PER_RECORD_UNI")) {
+			    !SGX_ENV("SGX_NO_PER_RECORD_UNI")) {
 				unsigned set = ctx->range[k].fs_uni;
 				/* The record's own program. The frame's is a
 				 * different one with a different uniform count
@@ -4301,7 +4312,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						  SGX_STATE_PDS_SEC);
 				*ws = ((ctx->sec_pds_dwords & 0xffu) << 24) |
 				      (uint32_t)(((va + sp) >> 4) & 0x00ffffffu);
-				if (getenv("SGX_DEBUG")) {
+				if (SGX_ENV("SGX_DEBUG")) {
 					const uint32_t *rb =
 						(const uint32_t *)
 						((const char *)heap + cb);
@@ -4354,7 +4365,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						fprintf(stderr, "\n");
 					}
 				}
-			} else if (getenv("SGX_DEBUG")) {
+			} else if (SGX_ENV("SGX_DEBUG")) {
 				fprintf(stderr, "sgx: record %u: no uniforms "
 					"of its own (set %u of %u, %u dword(s))"
 					"\n", k, ctx->range[k].fs_uni,
@@ -4363,7 +4374,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					ctx->fs_uni_set_dwords ?
 					ctx->fs_uni_set_dwords[ctx->range[k].fs_uni] : 0);
 			}
-			if (getenv("SGX_DUMP_STATEBLK") && k == 0) {
+			if (SGX_ENV("SGX_DUMP_STATEBLK") && k == 0) {
 				const uint32_t *o = (const uint32_t *)
 					((const char *)heap +
 					 SGX_STATE_WINDOW_OFF);
@@ -4392,7 +4403,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	/* The stream as the tiler will read it: the captured prefix, our
 	 * records, then the terminator. A record the hardware is never told
 	 * about looks exactly like one that rasterised nothing. */
-	if (getenv("SGX_DUMP_RECORDS")) {
+	if (SGX_ENV("SGX_DUMP_RECORDS")) {
 		unsigned r, q;
 
 		fprintf(stderr, "sgx: records: prefix %u, at %u, nrange %u, "
@@ -4475,7 +4486,7 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 		sgx_hwtcl_default_program(use);
 		sgx_hwtcl_set_temps(heap, 0);
 	}
-	if (getenv("SGX_DUMP_VPDS")) {
+	if (SGX_ENV("SGX_DUMP_VPDS")) {
 		const uint32_t *d = heap + SGX_HWTCL_VPDS_DATA_OFF / 4;
 		unsigned q;
 
@@ -4486,7 +4497,7 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 			fprintf(stderr, " %s%08x", q % 4 ? "" : "| ", d[q]);
 		fprintf(stderr, "\n");
 	}
-	if (getenv("SGX_DEBUG")) {
+	if (SGX_ENV("SGX_DEBUG")) {
 		unsigned q;
 
 		fprintf(stderr, "sgx: vs uniforms: %u dwords, limm %u, %u "
@@ -4556,14 +4567,14 @@ int sgx_flush(struct sgx_context *ctx)
 	int fence = -1;
 	int ret;
 
-	if (ctx && getenv("SGX_CHECK_TEX"))
+	if (ctx && SGX_ENV("SGX_CHECK_TEX"))
 		ctx_check_tex_addrs(ctx);
 	if (ctx && ctx->frame_invalid) {
 		/* A draw was refused after some of this frame had already
 		 * been built, so the records no longer describe the geometry.
 		 * Drop it rather than hand the tiler a frame that disagrees
 		 * with itself. */
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: flush: the frame was marked "
 				"invalid, dropping %u draw(s), %u range(s)\n",
 				ctx->draws, ctx->nrange);
@@ -4676,7 +4687,7 @@ int sgx_flush(struct sgx_context *ctx)
 			   ctx->dmg_x0) * 4u;
 		ctx->bo[SGX_CTX_BO_TARGET].gpu_va += dmg_off;
 		ctx->bo[SGX_CTX_BO_DEPTH].gpu_va += dmg_off;
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr,
 				"sgx: damage: %ux%u at %u,%u of %ux%u\n",
 				ctx->dmg_w, ctx->dmg_h, ctx->dmg_x0,
@@ -4731,7 +4742,7 @@ int sgx_flush(struct sgx_context *ctx)
 				cfg.nissue = 0;
 			}
 		}
-		if (getenv("SGX_DUMP_CMD")) {
+		if (SGX_ENV("SGX_DUMP_CMD")) {
 			unsigned k;
 
 			fprintf(stderr,
@@ -4881,7 +4892,7 @@ int sgx_flush(struct sgx_context *ctx)
 					goto drop;
 				if (ctx->draw_cmd_off >= at * 4u)
 					ctx->draw_cmd_off += 2u * 4u;
-				if (getenv("SGX_DUMP_RECORDS")) {
+				if (SGX_ENV("SGX_DUMP_RECORDS")) {
 					unsigned z;
 
 					fprintf(stderr, "sgx: spliced at %u:",
@@ -4902,7 +4913,7 @@ int sgx_flush(struct sgx_context *ctx)
 				ctx->vs_const, ctx->vs_const_dwords);
 			if (ret)
 				goto drop;
-			if (getenv("SGX_DUMP_VPDS")) {
+			if (SGX_ENV("SGX_DUMP_VPDS")) {
 				const uint32_t *ip = (const uint32_t *)
 					ctx->bo[SGX_CTX_BO_HEAP].map +
 					SGX_HWTCL_SEC_PDS_OFF / 4;
@@ -4940,7 +4951,7 @@ int sgx_flush(struct sgx_context *ctx)
 	}
 
 	ret = ctx_emit_draw_records(ctx);
-	if (!ret && getenv("SGX_DUMP_RECORDS")) {
+	if (!ret && SGX_ENV("SGX_DUMP_RECORDS")) {
 		const uint32_t *dv = ctx->bo[SGX_CTX_BO_VTX].map;
 		unsigned r, q;
 
@@ -4963,7 +4974,7 @@ int sgx_flush(struct sgx_context *ctx)
 			}
 		}
 	}
-	if (!ret && getenv("SGX_DUMP_DRAW")) {
+	if (!ret && SGX_ENV("SGX_DUMP_DRAW")) {
 		const uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 		unsigned pre = ctx_ta_prefix(ctx), r, w;
 
@@ -4982,7 +4993,7 @@ int sgx_flush(struct sgx_context *ctx)
 			fputc('\n', stderr);
 		}
 	}
-	if (!ret && getenv("SGX_DUMP_STATE") && ctx->nrange > 1) {
+	if (!ret && SGX_ENV("SGX_DUMP_STATE") && ctx->nrange > 1) {
 		const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 		const uint32_t *a = heap + SGX_STATE_WINDOW_OFF / 4;
 		const uint32_t *b = heap + (SGX_STATE_COPY_OFF +
@@ -5003,7 +5014,7 @@ int sgx_flush(struct sgx_context *ctx)
 		fprintf(stderr, "sgx: state window: %u of %u dwords differ\n",
 			diff, n);
 	}
-	if (!ret && getenv("SGX_DUMP_RECORDS")) {
+	if (!ret && SGX_ENV("SGX_DUMP_RECORDS")) {
 		const uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 		unsigned r, w;
 
@@ -5024,7 +5035,7 @@ int sgx_flush(struct sgx_context *ctx)
 	 * case that renders against one that does not. */
 	/* One settled frame's worth of what actually reaches the kernel, to
 	 * diff a case that renders against one that does not. */
-	if (getenv("SGX_DUMP_CMD") && ctx->dumped_cmd++ == 3) {
+	if (SGX_ENV("SGX_DUMP_CMD") && ctx->dumped_cmd++ == 3) {
 		unsigned k;
 
 		for (k = 0; k + 1 < nta; k += 2)
@@ -5109,7 +5120,7 @@ int sgx_flush(struct sgx_context *ctx)
 		 * which is the whole of what a failed submit means here.
 		 * Refusing every draw after it turned one bad frame into a
 		 * client that stayed black for the rest of its life. */
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(stderr, "sgx: submit failed with %d; the next "
 				"frame is built from scratch\n", ret);
 		return ret;
@@ -5124,7 +5135,7 @@ drop:
 		return ret;
 	}
 
-	if (getenv("SGX_DUMP_STATE")) {
+	if (SGX_ENV("SGX_DUMP_STATE")) {
 		const uint32_t *h = ctx->bo[SGX_CTX_BO_HEAP].map;
 		static const unsigned w[] = { 0x1147, 0x1148, XPSB_HEAP_PDS_SEC,
 					      XPSB_HEAP_PDS_CTL,
