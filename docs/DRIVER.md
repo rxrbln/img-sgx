@@ -764,3 +764,255 @@ stays synchronous rather than failing against an older module.
 Fences stay honest. A submit that asks for `SGX_SUBMIT_FENCE_OUT` waits in line
 for its render whatever the deferral flag says, because the fence is created
 already signalled and everything that reads one takes it for done.
+
+
+## The 2D overlay's vertex colour, and what it is not
+
+ioquake3's status bar flickers: the ammo counter is missing from most frames,
+and the counters that do appear are sometimes the wrong colour. It is not a
+HUD defect - the whole frame differs between the two states, the world's
+shading included - but the HUD is where it can be read off a picture.
+
+`SGX_HUD_TRACE=1` reports every draw the draw module hands over whose first
+vertex lands within `SGX_HUD_EDGE` pixels of the top or the bottom of the
+framebuffer, with the record the frame will carry for it, plus every draw the
+hardware path could not place, every frame dropped for being invalid and every
+submit the kernel refused. What it says about a 55-second ioquake3 run:
+
+* 6378 status-bar draws, every one of them `ret 0`, `nset 2`, `vtx_floats 15`.
+  Nothing is refused, nothing is dropped, no submit fails and no frame is
+  marked invalid. Whatever goes wrong happens after the driver has handed the
+  frame over.
+* The ammo counter is handed the colour (1, 0.686, 0, 1) in all 429 frames -
+  the application never asks for anything else - and the health counter is
+  handed white in 255 of them and that same orange in 174, which is
+  `CG_DrawStatusBar()` picking `colors[3]` above 100 health. A colour metric
+  taken off the health counter alone therefore measures the game, not the
+  driver; the ammo counter is the one that is unconfounded.
+* The ammo and health counters are records 2..3 and 4..6 of the same submit in
+  all 429 frames, running the same fragment program.
+
+On screen those two groups do not agree. Against a digit texture of
+(247, 247, 0) the counter renders (247, 170, 0) when the colour arrives,
+(169, 0, 0) when it is read one register high - that is (0.686, 0, ...) -
+and (247, 247, 0) when it is read one register low, the vacated component
+reading 1.0. Exactly one of the two groups is right in any frame, and which
+one changes from frame to frame. So the fragment program's primary-attribute
+base for its iterated colour set does not always match where the frame's
+iterator put it, and the error is one register in either direction.
+
+Measured and ruled out, eight settled frames each unless said otherwise, on
+"is the ammo counter drawn in its own colour":
+
+| what was changed              | correct |
+|-------------------------------|---------|
+| nothing                       | 0 of 8  |
+| `SGX_HWTCL=0`                 | 0 of 8  |
+| `SGX_ASYNC=0`                 | 0 of 8  |
+| `SGX_WIDTH_SPLIT=1`           | 0 of 8  |
+| `SGX_FS_SPLIT_ALL=1`          | 6 of 8  |
+| the same rule made default    | 0 of 24 |
+
+The last two lines are the warning. Ending the frame on any fragment-program
+change looked like the answer, and two fresh runs with that rule as the
+default were 0 of 24 - so the 6 of 8 was the spread of the measurement and not
+the switch. Nothing here is a fix yet.
+
+`SGX_HWTCL=0` rules out the mid-frame move between the part's transform and
+the draw module, and with it the two paths' disagreement about the order the
+record's colour components go in. `SGX_ASYNC=0` rules out the deferred render
+wait. `SGX_WIDTH_SPLIT=1` rules out a draw joining a frame at another record
+width.
+
+The reproducer: `sh /root/q3win.sh 55`, then a dozen `xdump 320 120 640 480`
+captures, and count how many of them draw the ammo counter with G/R near 0.686
+in a 90 by 34 pixel box at 0,432. Take at least eight settled frames - the
+first few after the map loads have no status bar at all - and repeat the whole
+run before believing a difference.
+
+
+## Frame-wide state a record cannot see
+
+Three things a frame decides once, from record 0's program, while every record
+carries code compiled against its own:
+
+* the secondary program's transfer size, built by `ctx_sec_pds()` and copied
+  verbatim into every record - a record whose pool reaches further reads the
+  bank's leftovers;
+* the USE partition split in `XPSB_HEAP_PDS_CTL`, sized from record 0's
+  register demand - a record whose program names more gets a task share too
+  small for it;
+* the iterator configuration, written by `ctx_emit_samplers()` from
+  `sgx_frame_fs()` - a record whose program lays its issues out differently
+  reads its colour, or a coordinate set, at the wrong register.
+
+All three are silent. `ctx_check_record_fits()` counts the first two and
+`ctx_record_bases_differ()` the third, both per record at flush, reported once
+per frame and rate limited. Measured over 100 s of ioquake3 plus the X server,
+the first two fire zero times - real in shape, but not what these workloads
+hit. The third is the one that matches the symptom in the section above.
+
+## Nondeterminism found by audit, and what was ruled out
+
+Fixed:
+
+* `sgx_flush()` copied seven dwords of a terminator `put_draw_record()` fills
+  four of - three uninitialised stack dwords per frame into the record the
+  tiler stops on. The only true run-to-run nondeterminism found in what
+  reaches the GPU. It presents as a stall, not as a wrong colour.
+* `ctx_build_frame()` generated the built-in quad at eleven floats and copied
+  it at fourteen: wrong stride plus twelve uninitialised floats. Overwritten
+  by any draw of four or more vertices, so low impact.
+* The fragment uniform layout was two fixed sixteen-entry arrays while
+  `nuniform` was unbounded, so a seventeenth uniform was placed by the backend,
+  read by the code and never uploaded. The layout is allocated to `nuniform`
+  now, end to end, and released by `uir_codegen_result_fini()` and
+  `sgx_shader_fini()`.
+
+Ruled out, so they need not be looked at again:
+
+* The async submit is not a userspace race. The kernel waits for
+  `SGX_F_EV_TA_FINISHED` before it returns, so only the raster is outstanding
+  and the vertex buffer is free; every userspace write to the heap or the USSE
+  outside the flush drains first.
+* Rebinding a texture is not a race: the bind ioctl takes `fire_lock` and
+  waits for the render.
+* The sa bank overflow is closed for fragment programs -
+  `sgx_pipe_create_shader()` refuses past 32, `ctx_sec_pds()` rounds within it,
+  `ctx_smp_units()` clamps. The vertex stage is still unchecked, which is
+  latent while `SGX_VTX_LIMM` stays on.
+* A vertex literal pool cannot reach the heap header today, because
+  `opts.vtx_no_literal_pool` is unconditional. Guarded anyway.
+
+Known and not fixed:
+
+* `ctx_write_sampler_slots()` carries captured words for texture units 0 and 1
+  only, so a unit at 2 or above always samples the binding present at flush
+  rather than the one its record captured. Deterministic, and wrong for any
+  frame using a third unit.
+* `hwtcl_ok` is not re-settled after `sgx_shader_retarget_srgb()` rebuilds
+  `cur_fs` in `draw_vbo()`. glamor only.
+* `ctx->fs_use_off` and `fs_use_size` are stale when `ctx_upload_fs()` returns
+  early, naming the previous frame's program. Reachable only on a clear-only
+  frame, which carries no indices, so inert today.
+* `ctx->draw_cmd_off` grows eight bytes per frame and is never reset, and the
+  same block reads the previous frame's `ctx->ndraw`. Gated behind
+  `SGX_TA_INBLOCK`, which is off.
+
+## The vertex colour's channel order on the two paths
+
+The draw module writes the record's colour slot blue first: the iterator packs
+the slot's four floats into one 8888 dword, first float into the low byte, and
+an A8R8G8B8 target reads that byte as blue (measured - 0.758 arrived as 0xc1).
+A hardware vertex program instead writes the slot in the order the shader
+computed it, which puts red in the low byte. The fragment stage reads one
+convention for both.
+
+`SGX_VS_BGRA=1` permutes the vertex program's colour output to match the draw
+module. It is off by default and unconfirmed: no workload that reaches the
+part with an iterated colour could be found to test the corrected order -
+ioquake3 never takes the hardware path for a coloured draw, which is also why
+this is not the cause of its tint.
+
+`SGX_SET_ALIGN4=1` declares every coordinate set four floats wide. A recorded
+negative: it does not align the sets, it shifts the iterated colour a second
+register. The sets are packed by width.
+
+
+# Open defects
+
+Ordered by how much each one blocks. Each says what is established, what is
+still hypothesis, and what would settle it.
+
+## 1. The iterated set's base register, and the three symptoms it pays for
+
+The whole scene is sometimes tinted blue, the status bar flickers, and
+textures are not perspective corrected. These are one defect: the fragment
+program's base for its iterated set does not match where the frame's iterator
+put it.
+
+Established:
+
+* The world is blue-dominant at set width three and green-only at width four -
+  `SGX_ITER_PROJ=1` renders the level black but for one green polygon, and
+  `SGX_SET_ALIGN4=1` produces the same picture. Blue to green is one channel
+  step, so the width of the set decides how far the read is displaced.
+* On the status bar the displacement is one register in either direction, and
+  exactly one of the ammo and health groups is right in any frame although both
+  are records of the same submit running the same fragment program. So it is
+  per record, not per frame.
+* `ctx_record_bases_differ()` counts zero over a run, which does not clear the
+  base: both the program's expectation and the frame's iterator are computed by
+  `xpsb_attrib_bases()`, so a model that is off by one for a three-wide set
+  makes the two agree and both wrong.
+
+Perspective correction is unavailable *because* of this: the fourth float
+cannot be afforded while the base is wrong.
+
+Next: `driver/test/sgx_egl_glyph.c` reports what a shader actually received
+rather than what we predicted. Pin the true base for a three- and a four-wide
+set against it.
+
+## 2. Records fetched at a width they were not written at
+
+`sgx: attribs: the records are 14 floats, not the 11 this program asks for`
+fires seven to sixteen times in an ioquake3 run. Those draws' vertices were
+written at eleven floats and are fetched at fourteen, so every attribute after
+the first is read from the wrong place. Confirmed on hardware; the cause is not
+traced. Distinct from defect 1 - three floats, not one register.
+
+## 3. Light effects are not occluded by geometry
+
+ioquake3's fires draw through walls. Not the per-draw depth state: each record
+carries its own ISP word, captured when its group opened.
+
+Hypothesis, unconfirmed: depth is not preserved across the submits a split
+frame is broken into. The kernel's Z load and store - `SGX_TA_ZLS_BASE` and
+`SGX_R_DPM_ZLS_ENABLE` - appear to serve the out-of-memory resume rather than
+ordinary splits, and a transparent pass submitted after the world would then
+have nothing to test against. Count the submits per frame and check whether
+depth survives one.
+
+## 4. The menu text is lost by the coordinate fold
+
+`SGX_NO_COORD_FOLD=1` restores it - 13814 menu-yellow pixels against none. The
+vertex records are provably correct, so it is lost on the pre-iterated path.
+The fold is also most of a forty-seven-fold gain in render time, so it cannot
+simply be reverted.
+
+## 5. The loading screen draws no progress textures
+
+Unresolved. One lead: the loading screen samples B8G8R8A8 (format 12) where
+gameplay samples R8G8B8A8 (format 13). Which of the two matches the texel bytes
+in memory was not established. See also the sampler unit limit below - a third
+unit would explain it too.
+
+## 6. Nineteen frames a second against a target of sixty
+
+The frame splits - fifteen thousand in a run - are the lever that has not been
+pulled. Per-record attributes was tried and reverted: it removed the splits and
+cost frame rate either way.
+
+## 7. X with glamor, reported visually regressed, not reproduced
+
+`dragbench` measures 8.6 ms/step against a known-good of about ten, and
+captures of a scrolling xterm look correct with and without hardware transform.
+The reported distortion was not reproduced here and needs a description of what
+it looks like before more capture-guessing is worth anything.
+
+## 8. Known, and left alone deliberately
+
+* `ctx_write_sampler_slots()` carries captured words for units zero and one
+  only, so a unit at two or above samples the binding present at flush rather
+  than its record's. Deterministic. Possibly defect 5.
+* `hwtcl_ok` is not re-settled after `sgx_shader_retarget_srgb()` rebuilds
+  `cur_fs`. glamor only.
+* `ctx->fs_use_off` and `fs_use_size` are stale when `ctx_upload_fs()` returns
+  early. Inert: only a clear-only frame reaches it, and it carries no indices.
+* `ctx->draw_cmd_off` grows eight bytes a frame and is never reset, and the
+  same block reads the previous frame's `ctx->ndraw`. Gated behind
+  `SGX_TA_INBLOCK`, which is off.
+* The vertex stage's sa bank is unchecked. Latent while `SGX_VTX_LIMM` is on.
+* `SGX_VS_BGRA` corrects a real disagreement between the two vertex paths about
+  the record colour's channel order, and is off because no workload could be
+  found that reaches the part with an iterated colour to confirm it.

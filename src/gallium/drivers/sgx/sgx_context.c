@@ -448,10 +448,18 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	q.y1 = (float)ctx->fb.height - 8.0f;
 	q.u1 = 1.0f; q.v1 = 1.0f;
 	q.r = 1.0f; q.g = 1.0f; q.b = 1.0f; q.a = 1.0f;
-	if (!xpsb_gen_quad_n(vtx, idx, &q, 1, NULL))
-		return -EINVAL;
-	memcpy(v + XPSB_VTX_OFF, vtx,
-	       4 * xpsb_vtx_stride(ctx->hwtcl ? 2u : 1u) * sizeof vtx[0]);
+	/* One width for both: generated at eleven floats and copied at
+	 * fourteen, the wide record's vertices were laid out at the wrong
+	 * stride and its tail came from uninitialised stack. */
+	{
+		unsigned ntex = ctx->hwtcl ? 2u : 1u;
+
+		memset(vtx, 0, sizeof vtx);
+		if (!xpsb_gen_quad_n(vtx, idx, &q, ntex, NULL))
+			return -EINVAL;
+		memcpy(v + XPSB_VTX_OFF, vtx,
+		       4 * xpsb_vtx_stride(ntex) * sizeof vtx[0]);
+	}
 	memcpy(v + XPSB_IDX_OFF, idx, sizeof idx);
 	ctx->nidx = 3;
 	*(uint32_t *)(v + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | ctx->nidx;
@@ -1346,7 +1354,13 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		if (ctx->frame_vtx_floats &&
 		    ctx->frame_vtx_floats != ctx->vtx_floats &&
 		    !SGX_ENV("SGX_NO_FRAME_STRIDE")) {
-			if (SGX_ENV("SGX_DEBUG"))
+			/* Rate limited rather than behind SGX_DEBUG: joining
+			 * at another width puts every attribute after the
+			 * first at the wrong register for the draws written
+			 * at this program's width. */
+			static unsigned said;
+
+			if (said++ < 16u)
 				fprintf(stderr, "sgx: attribs: the records are "
 					"%u floats, not the %u this program "
 					"asks for\n", ctx->frame_vtx_floats,
@@ -1986,7 +2000,7 @@ static unsigned ctx_pack_uniforms(const struct sgx_shader *fs,
 
 	if (!fs || !src || !dst)
 		return 0;
-	for (i = 0; i < fs->nuniform && i < 16; i++) {
+	for (i = 0; i < fs->nuniform; i++) {
 		unsigned b = fs->uni_base[i], k;
 		unsigned w = fs->uni_width[i] ? fs->uni_width[i] : 4u;
 
@@ -3062,6 +3076,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	/* Not only uniforms and constants: a program that samples for itself
 	 * reads the unit's state out of this bank too, and pool_base already
 	 * counts the quad the backend reserves for each sampler. */
+	ctx->sec_sa_dwords = 0;
 	if (!heap || !fs || (!fs->pool_dwords && !fs->nuniform && !fs->pool_base))
 		return 0;
 	/* One transfer for the whole block, from sa0: the uniforms the caller
@@ -3129,6 +3144,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	ctl = sgx_hwtcl_dma_ctl(n, 0);
 	if (!ctl)
 		return 0;
+	ctx->sec_sa_dwords = n;
 	/* Two data dwords, then the code: the binding says the code segment
 	 * starts at data + 4 * size. Dword 0 is the source address and is a
 	 * placeholder the relocation fills. */
@@ -3222,6 +3238,14 @@ static int ctx_upload_pools(struct sgx_context *ctx)
 		base = (i == 1) ? SGX_FS_CONST_OFF / 4 : sh[i]->pool_base;
 		if (i == 1)
 			base += sh[i]->pool_base;
+		/* The vertex stage has no block of its own, so its pool_base
+		 * is an sa register number and lands on the frame's own heap
+		 * header - dword 0 is the render target's descriptor. The
+		 * driver asks for no vertex literal pool, so this cannot
+		 * happen; refuse rather than overwrite the frame silently if
+		 * that ever changes. */
+		else if (base * 4u < XPSB_PRI_PDS_OFF)
+			return -EINVAL;
 		end = (uint64_t)(base + sh[i]->pool_dwords) * 4;
 		if (end > ctx->bo[SGX_CTX_BO_HEAP].size)
 			return -ENOSPC;
@@ -3776,6 +3800,71 @@ static int fs_samples(const struct sgx_shader *fs)
 	return fs && !fs->tex_preiterated;
 }
 
+/* Whether record k's program fits the two things the frame decided for it.
+ *
+ * ctx_sec_pds() sizes one transfer from record 0's program and every record
+ * copies that program verbatim; the same word carries the USE partition
+ * split, sized from record 0's register demand. Both are silent when they are
+ * too small: the first leaves the top of the bank holding whatever the last
+ * program left there, the second gives a task less of the register file than
+ * its program names. Counted rather than printed per record, because a frame
+ * carries hundreds. */
+static unsigned nfit_said;
+
+/* Where a record's own program expects the frame to have put its attributes,
+ * against where the frame actually put them. The iterator is configured once
+ * per frame from record 0's program, while each record's code was compiled
+ * against its own - so a record whose program lays its issues out differently
+ * reads its colour, or a coordinate set, at the wrong register. */
+static int ctx_record_bases_differ(const struct sgx_shader *fs,
+				   const struct sgx_shader *r0,
+				   unsigned *mine, unsigned *frames)
+{
+	unsigned c0 = 0, c1 = 0, sb0[XPSB_NSET_MAX], sb1[XPSB_NSET_MAX];
+	unsigned tb0[XPSB_NSET_MAX], tb1[XPSB_NSET_MAX], q;
+
+	if (!fs || !r0 || fs == r0)
+		return 0;
+	memset(sb0, 0, sizeof sb0); memset(sb1, 0, sizeof sb1);
+	memset(tb0, 0, sizeof tb0); memset(tb1, 0, sizeof tb1);
+	xpsb_attrib_bases(&fs->attribs, &c0, sb0, tb0);
+	xpsb_attrib_bases(&r0->attribs, &c1, sb1, tb1);
+	*mine = c0;
+	*frames = c1;
+	if (fs->attribs.colour && r0->attribs.colour && c0 != c1)
+		return 1;
+	for (q = 0; q < fs->attribs.nset && q < XPSB_NSET_MAX; q++)
+		if (q < r0->attribs.nset && sb0[q] != sb1[q]) {
+			*mine = sb0[q];
+			*frames = sb1[q];
+			return 1;
+		}
+	return 0;
+}
+
+static void ctx_check_record_fits(const struct sgx_context *ctx, unsigned k,
+				  unsigned *nsa, unsigned *nsplit)
+{
+	const struct sgx_shader *fs = ctx->range[k].fs ? ctx->range[k].fs :
+							 ctx->fs;
+	const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	unsigned split, want;
+
+	if (!fs)
+		return;
+	/* Zero included: a frame whose first program has no constants keeps
+	 * the captured bare HALT, and then no record's constants are loaded
+	 * at all. */
+	if (fs->pool_base + fs->pool_dwords > ctx->sec_sa_dwords)
+		(*nsa)++;
+	if (!heap)
+		return;
+	split = (heap[XPSB_HEAP_PDS_CTL] >> 25) & 0x1fu;
+	want = fs->ntemps + fs->nprimattr;
+	if (split && want && want > SGX_USE_REG_POOL / split)
+		(*nsplit)++;
+}
+
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
@@ -3785,6 +3874,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	uint32_t idx_base;
 	uint32_t usse_next;
 	unsigned k, nrec = 0;
+	unsigned nsa_short = 0, nsplit_short = 0, nbase_off = 0;
+	unsigned base_mine = 0, base_frame = 0;
 	int only, upto, skip;
 
 	/* One record still needs writing when it is bound to a copy of the
@@ -3906,6 +3997,17 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		if (only >= 0 && (int)k != only)
 			continue;
 		nrec++;
+		/* Two of the fields a record copies are built once per frame
+		 * from record 0's program: the secondary program's transfer
+		 * size and the USE partition split. A record whose own
+		 * program reaches further than either gets no diagnostic
+		 * otherwise - its constants come from whatever the bank held,
+		 * or its task cannot fit its share of the register file. */
+		ctx_check_record_fits(ctx, k, &nsa_short, &nsplit_short);
+		if (ctx_record_bases_differ(ctx->range[k].fs,
+					    sgx_frame_fs(ctx), &base_mine,
+					    &base_frame))
+			nbase_off++;
 		memcpy(r, tmpl, sizeof tmpl);
 		r[2] = XPSB_DRAW_CMD_TAG | ctx->range[k].count;
 		r[3] = idx_base + ctx->range[k].first * 2u;
@@ -4441,6 +4543,19 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					  0x0fffffffu);
 		}
 	}
+	/* Rate limited: the condition holds for every frame of a client that
+	 * meets it, and this is a diagnostic, not a log. */
+	if (nbase_off && nfit_said++ < 16u)
+		fprintf(stderr, "sgx: frame: %u of %u record(s) run a program "
+			"whose attribute bases differ from the frame's - reg "
+			"%u against %u\n", nbase_off, ctx->nrange, base_mine,
+			base_frame);
+	if ((nsa_short || nsplit_short) && nfit_said++ < 16u)
+		fprintf(stderr, "sgx: frame: %u of %u record(s) reach past the "
+			"%u sa dword(s) the frame's secondary program loads, "
+			"%u past its register split - those draws render with "
+			"the bank's leftovers\n", nsa_short, ctx->nrange,
+			ctx->sec_sa_dwords, nsplit_short);
 	memcpy(v + (at + nrec) * XPSB_DRAW_STRIDE, term, sizeof term);
 	ctx->ndraw = at + nrec + 1;
 	/* The stream as the tiler will read it: the captured prefix, our
@@ -4617,7 +4732,7 @@ int sgx_flush(struct sgx_context *ctx)
 		 * been built, so the records no longer describe the geometry.
 		 * Drop it rather than hand the tiler a frame that disagrees
 		 * with itself. */
-		if (SGX_ENV("SGX_DEBUG"))
+		if (SGX_ENV("SGX_DEBUG") || SGX_ENV("SGX_HUD_TRACE"))
 			fprintf(stderr, "sgx: flush: the frame was marked "
 				"invalid, dropping %u draw(s), %u range(s)\n",
 				ctx->draws, ctx->nrange);
@@ -4876,7 +4991,13 @@ int sgx_flush(struct sgx_context *ctx)
 		if (ctx->bo[SGX_CTX_BO_VTX].map) {
 			uint32_t *dv = (uint32_t *)ctx->bo[SGX_CTX_BO_VTX].map +
 				       ctx_ta_prefix(ctx);
-			uint32_t fresh[(XPSB_NUM_DRAW + 1) * XPSB_DRAW_STRIDE];
+			/* Zeroed: put_draw_record() writes four of the
+			 * terminator's seven dwords, and the copy below took
+			 * the other three from the stack - three
+			 * nondeterministic dwords per frame into the record
+			 * the tiler stops on. */
+			uint32_t fresh[(XPSB_NUM_DRAW + 1) *
+				       XPSB_DRAW_STRIDE] = { 0 };
 
 			/* The terminator slot alone. The records ahead of it
 			 * are the frame's own clearing pair and the caller's
@@ -5168,14 +5289,18 @@ int sgx_flush(struct sgx_context *ctx)
 			ctx->bo[SGX_CTX_BO_DEPTH].gpu_va -= dmg_off;
 		}
 		ctx->dmg_on = 0;
-		sgx_context_drop_frame(ctx);
 		/* The frame is gone and the next one is built from scratch,
 		 * which is the whole of what a failed submit means here.
 		 * Refusing every draw after it turned one bad frame into a
 		 * client that stayed black for the rest of its life. */
-		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: submit failed with %d; the next "
-				"frame is built from scratch\n", ret);
+		/* Reported before the frame is dropped, because dropping it is
+		 * what zeroes the counts. */
+		if (SGX_ENV("SGX_DEBUG") || SGX_ENV("SGX_HUD_TRACE"))
+			fprintf(stderr, "sgx: submit failed with %d; %u draw(s)"
+				" in %u record(s) are lost and the next frame "
+				"is built from scratch\n", ret, ctx->draws,
+				ctx->nrange);
+		sgx_context_drop_frame(ctx);
 		return ret;
 	}
 	if (0) {

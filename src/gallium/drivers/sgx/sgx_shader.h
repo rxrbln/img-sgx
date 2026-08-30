@@ -60,9 +60,10 @@ struct sgx_shader {
 	unsigned nuniform;		/* uniforms the program reads */
 	/* Where each uniform sits in the bank and how wide it is. Mesa lays
 	 * constants out a vec4 apiece; the bank packs them to the components
-	 * actually read, so uploading means gathering into this. */
-	unsigned char uni_base[16];
-	unsigned char uni_width[16];
+	 * actually read, so uploading means gathering into this. Both hold
+	 * nuniform entries and are released by sgx_shader_fini(). */
+	unsigned char *uni_base;
+	unsigned char *uni_width;
 	/* Ends by selecting against o0's incoming value (it discards), so the
 	 * draw needs the read-modify-write object type. */
 	unsigned needs_dst;

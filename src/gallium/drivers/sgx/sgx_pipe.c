@@ -153,6 +153,21 @@ static int sgx_debug(void)
 	return on;
 }
 
+/* SGX_HUD_TRACE=1 reports the draws that make up a 2D overlay: the ones the
+ * draw module hands over inside a band of the window, and every draw the
+ * hardware path could not place. */
+static int sgx_hud_trace(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SGX_HUD_TRACE");
+
+		on = e && *e && *e != '0';
+	}
+	return on;
+}
+
 /* Arguments are evaluated only when debugging is on, so nothing that has to
  * happen may be written as one. That is not a style note: a call passed to
  * this as an argument stops happening the moment SGX_DEBUG is unset, and this
@@ -3524,7 +3539,21 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 	    !getenv("SGX_NO_ATTRIB_SPLIT")) {
 		const struct sgx_shader *ns = state, *os = c->cur_fs;
 
-		if (ns->attribs.nset != os->attribs.nset ||
+		/* SGX_FS_SPLIT_ALL ends the frame on any program change, not
+		 * only on a layout change. A frame also carries one fragment
+		 * literal pool - ctx_upload_pools() writes the bound program's
+		 * into the single constant block - and one iterator
+		 * configuration, which ctx_emit_samplers() builds from the
+		 * first record's program, so two programs sharing a frame is
+		 * a real hazard.
+		 *
+		 * A recorded negative, and a warning about how noisy this
+		 * measurement is: on ioquake3's ammo counter it looked like
+		 * the fix - 6 of 8 frames correct against 0 of 32 for four
+		 * other configurations - and two fresh runs with the same
+		 * rule made default were 0 of 24. Off. */
+		if (getenv("SGX_FS_SPLIT_ALL") ||
+		    ns->attribs.nset != os->attribs.nset ||
 		    ns->packed_in != os->packed_in ||
 		    memcmp(ns->attribs.set, os->attribs.set,
 			   sizeof ns->attribs.set)) {
@@ -4069,6 +4098,16 @@ attribs:
 			fprintf(stderr, "\n");
 		}
 	}
+	if (sgx_hud_trace() && nout && nout <= 6u) {
+		unsigned q;
+
+		fprintf(stderr, "sgx: hud: hwtcl draw %u vtx ret %d records %u "
+			"vtx_floats %u | v0", nout, ret, c->ctx.nrange,
+			c->ctx.vtx_floats);
+		for (q = 0; q < stride_dw; q++)
+			fprintf(stderr, " %g", rec[q]);
+		fputc('\n', stderr);
+	}
 	sgx_dbg("hwtcl: the part ran the vertex program, %u element(s), %d\n",
 		c->velems->n, ret);
 	free(rec);
@@ -4208,6 +4247,12 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			ret = sgx_hwtcl_draw(c, info, &draws[i]);
 		if (!ret)
 			return;
+		/* The draw module's path flushes and retries here; this one
+		 * has never had a continuation, so the geometry is gone. */
+		if (sgx_hud_trace())
+			fprintf(stderr, "sgx: hud: the hardware path dropped a "
+				"draw of %u vertices: %d\n",
+				draws[0].count, ret);
 		sgx_dbg("draw_vbo: the hardware path returned %d\n", ret);
 		return;
 	}

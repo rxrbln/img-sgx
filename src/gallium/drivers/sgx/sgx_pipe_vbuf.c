@@ -58,6 +58,23 @@ static int sgx_vbuf_canary(void)
 	return sgx_vbuf_env_set("SGX_VBUF_CANARY", &on);
 }
 
+/* SGX_HUD_TRACE=1 reports every draw whose first vertex lands within
+ * SGX_HUD_EDGE pixels of the top or the bottom of the framebuffer, which is
+ * where a 2D overlay sits whichever way the viewport puts y. */
+static int sgx_vbuf_hud_trace(void)
+{
+	static signed char on = -1;
+
+	return sgx_vbuf_env_set("SGX_HUD_TRACE", &on);
+}
+
+static float sgx_vbuf_env_f(const char *name, float def)
+{
+	const char *e = getenv(name);
+
+	return e && *e ? (float)atof(e) : def;
+}
+
 /* Fragment inputs the record can feed, the same sixteen the fragment side
  * counts to. */
 #define SGX_VBUF_MAX_VARY	16u
@@ -101,6 +118,18 @@ struct sgx_vbuf {
 	unsigned *order;
 	size_t order_cap;		/* in indices */
 };
+
+static int sgx_vbuf_in_band(const struct sgx_vbuf *v, const void *data,
+			    unsigned count)
+{
+	float edge = sgx_vbuf_env_f("SGX_HUD_EDGE", 60.0f);
+	float h = (float)v->ctx->fb.height, y;
+
+	if (!count || !data || !v->vertex_size)
+		return 0;
+	y = ((const float *)data)[1];
+	return y <= edge || y >= h - edge;
+}
 
 /* Three attributes, always, whether the shader produces them or not: the
  * vertex is a fixed record on this part, so a missing colour is a colour the
@@ -844,6 +873,14 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 		}
 	}
 
+	if (sgx_vbuf_hud_trace() && sgx_vbuf_in_band(v, data, count))
+		fprintf(stderr, "sgx: hud: emit %u vtx at %.1f,%.1f prim %u "
+			"scissor %d %g,%g..%g,%g\n", count,
+			((const float *)data)[0], ((const float *)data)[1],
+			(unsigned)v->prim, sgx_vbuf_scissoring(v),
+			v->ctx->scissor_x0, v->ctx->scissor_y0,
+			v->ctx->scissor_x1, v->ctx->scissor_y1);
+
 	if (sgx_vbuf_is_line(v) && count) {
 		float *wide = NULL;
 
@@ -1022,6 +1059,11 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		if (rb || re) {
 			unsigned q;
 
+			if (sgx_vbuf_hud_trace())
+				fprintf(stderr, "sgx: hud: the vertex layout "
+					"was refused: buffers %d, elements %d, "
+					"%u element(s), record %u float(s)\n",
+					rb, re, n, v->ctx->vtx_floats);
 			sgx_dbg("draw: the vertex layout was refused: "
 				"buffers %d, elements %d, %u element(s), "
 				"record %u float(s)\n", rb, re, n,
@@ -1037,6 +1079,23 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 	}
 	{
 		int ret = sgx_draw(v->ctx, count);
+		const float *p0 = (const float *)data;
+
+		if (sgx_vbuf_hud_trace() && sgx_vbuf_in_band(v, data, count)) {
+			unsigned q, fl = v->vertex_size / 4u;
+
+			fprintf(stderr, "sgx: hud: draw %u vtx at %.1f,%.1f "
+				"vsz %u nset %d colour %d hc %d ret %d "
+				"records %u vtx_floats %u | v0",
+				count, p0[0], p0[1], v->vertex_size,
+				v->attribs ? (int)v->attribs->nset : -1,
+				v->attribs ? (int)v->attribs->colour : -1,
+				v->have_color, ret, v->ctx->nrange,
+				v->ctx->vtx_floats);
+			for (q = 0; q < fl; q++)
+				fprintf(stderr, " %g", p0[q]);
+			fputc('\n', stderr);
+		}
 
 		/* One frame holds a bounded number of vertices, and a model
 		 * that outgrows it used to lose every draw past the boundary.

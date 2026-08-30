@@ -278,6 +278,10 @@ struct sgx_context {
 	/* The data-segment size ctx_sec_pds() laid out for the secondary
 	 * program, which a per-record copy of that program has to carry. */
 	unsigned sec_pds_dwords;
+	/* And the sa registers that program's one transfer loads. It is built
+	 * from record 0's program and every record copies it, so a record
+	 * whose own program reaches further reads the bank's leftovers. */
+	unsigned sec_sa_dwords;
 	struct sgx_vertex_buffer vb[SGX_MAX_VERTEX_ELEMENTS];
 	unsigned nvb;
 	struct sgx_vertex_element ve[SGX_MAX_VERTEX_ELEMENTS];

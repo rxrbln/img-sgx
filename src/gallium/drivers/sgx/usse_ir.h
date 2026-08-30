@@ -298,9 +298,10 @@ struct uir_codegen_result {
 	/* Where each uniform sits in the secondary attribute bank and how many
 	 * registers it takes. Uniforms are packed to the components they are
 	 * read through rather than a quad apiece, so the driver has to gather
-	 * them into this layout instead of copying the block. */
-	uint8_t uni_base[16];
-	uint8_t uni_width[16];
+	 * them into this layout instead of copying the block. Both hold
+	 * nuniform entries and are released by uir_codegen_result_fini(). */
+	uint8_t *uni_base;
+	uint8_t *uni_width;
 
 	/* Uniforms materialised as immediates, when vtx_uniform_limm was on.
 	 * They are emitted first and in order, so instruction 4 * i + c
@@ -315,6 +316,10 @@ struct uir_codegen_result {
 	 * destination. */
 	uint32_t needs_dst;
 };
+
+/* Releases what a result carries. Safe on a zeroed result and on one from a
+ * failed codegen, and idempotent. */
+void uir_codegen_result_fini(struct uir_codegen_result *res);
 
 int uir_codegen(const struct uir_shader *s,
 		const struct uir_codegen_opts *opts,

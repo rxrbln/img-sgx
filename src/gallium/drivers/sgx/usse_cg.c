@@ -64,8 +64,9 @@ struct cg {
 	uint32_t *vbase, *vfirst, *vlast;
 	uint8_t *vwidth;
 	uint8_t *vused;		/* components any def writes or any read selects */
-	uint8_t uni_reach[16];	/* components of each uniform that are read */
-	uint8_t uni_base[16];	/* sa register each uniform starts at */
+	uint8_t *uni_reach;	/* components of each uniform that are read */
+	uint8_t *uni_base;	/* sa register each uniform starts at */
+	uint32_t uni_cap;	/* entries each of the two holds */
 	uint32_t uni_regs;	/* registers the uniforms take together */
 	int relax_budget;	/* measuring pass: do not enforce max_temps */
 	uint32_t *scratch_at;	/* scratch base per instruction */
@@ -1060,6 +1061,35 @@ static void free_scan(struct cg *c)
 	c->vused = NULL;
 }
 
+/* Uniform indices arrive one at a time during the scan, so the two per-uniform
+ * arrays grow to the highest index seen rather than being sized up front. */
+static int uni_room(struct cg *c, unsigned index)
+{
+	unsigned want = index + 1, cap = c->uni_cap;
+	uint8_t *p;
+
+	if (want <= c->uni_cap)
+		return 1;
+	while (cap < want)
+		cap = cap ? 2u * cap : 8u;
+	p = realloc(c->uni_reach, cap);
+	if (!p) {
+		fail(c, "out of memory");
+		return 0;
+	}
+	memset(p + c->uni_cap, 0, cap - c->uni_cap);
+	c->uni_reach = p;
+	p = realloc(c->uni_base, cap);
+	if (!p) {
+		fail(c, "out of memory");
+		return 0;
+	}
+	memset(p + c->uni_cap, 0, cap - c->uni_cap);
+	c->uni_base = p;
+	c->uni_cap = cap;
+	return 1;
+}
+
 static void scan(struct cg *c)
 {
 	const struct uir_shader *s = c->s;
@@ -1139,7 +1169,9 @@ static void scan(struct cg *c)
 
 				if (r->index + 1 > c->nuni)
 					c->nuni = r->index + 1;
-				if (r->index < 16 && w > c->uni_reach[r->index])
+				if (!uni_room(c, r->index))
+					return;
+				if (w > c->uni_reach[r->index])
 					c->uni_reach[r->index] = (uint8_t)w;
 				break;
 			}
@@ -1709,8 +1741,10 @@ static int alloc_regs(struct cg *c)
 
 		int nopack = getenv("SGX_NO_UNI_PACK") != NULL;
 
+		if (c->nuni && !uni_room(c, c->nuni - 1))
+			return -1;
 		for (i = 0; i < c->nuni; i++) {
-			unsigned w = (!nopack && i < 16 && c->uni_reach[i]) ?
+			unsigned w = (!nopack && c->uni_reach[i]) ?
 				     c->uni_reach[i] : (unsigned)QUAD;
 
 			if (!c->fragment && c->vtx_uniform_pa_base) {
@@ -1718,14 +1752,13 @@ static int alloc_regs(struct cg *c)
 					 c->vtx_uniform_pa_base + QUAD * i);
 				continue;
 			}
-			if (i < 16)
-				c->uni_base[i] = (uint8_t)b;
+			c->uni_base[i] = (uint8_t)b;
 			note_map(c, UIR_REG_UNIFORM, i, b);
 			b += w;
 		}
 		c->uni_regs = b;
 		if (getenv("SGX_DUMP_UNI"))
-			for (i = 0; i < c->nuni && i < 16; i++)
+			for (i = 0; i < c->nuni; i++)
 				fprintf(stderr, "sgx: uniform %u reach %u at "
 					"%u\n", i, c->uni_reach[i],
 					c->uni_base[i]);
@@ -2876,8 +2909,16 @@ smp_unpack:
 				if (c->out_slot_written & (1u << sl))
 					top = sl;
 			for (sl = 0; sl < top; sl++) {
+				static const uint16_t reset[4] = {
+					MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+				};
+
 				if (c->out_slot_written & (1u << sl))
 					continue;
+				/* Emitted straight, so a swizzle the last
+				 * vector instruction left in the MOE would
+				 * read these constants one register apart. */
+				set_moe(c, reset);
 				memset(&proto, 0, sizeof proto);
 				proto.op = USSE_MOV;
 				proto.mask = 0xf;
@@ -2948,6 +2989,16 @@ static void reset_emit(struct cg *c)
 
 /* --- entry points ------------------------------------------------------ */
 
+void uir_codegen_result_fini(struct uir_codegen_result *res)
+{
+	if (!res)
+		return;
+	free(res->uni_base);
+	free(res->uni_width);
+	res->uni_base = NULL;
+	res->uni_width = NULL;
+}
+
 int usse_codegen_ex(const struct uir_shader *s,
 		    const struct uir_codegen_opts *opts,
 		    uint64_t *out, size_t out_cap,
@@ -2963,6 +3014,11 @@ int usse_codegen_ex(const struct uir_shader *s,
 	unsigned pass;
 	int rc;
 
+	/* Zeroed here rather than where it is filled: res carries allocations
+	 * and the caller releases them on every path, including the failures
+	 * that return before the fill. */
+	if (res)
+		memset(res, 0, sizeof *res);
 	if (!s) {
 		if (err && errn) snprintf(err, errn, "no shader");
 		return -1;
@@ -3151,10 +3207,17 @@ int usse_codegen_ex(const struct uir_shader *s,
 		res->pool_base = c.pool_base;
 		res->smp_base = c.smp_base;
 		res->nuniform = c.nuni;
-		for (i = 0; i < 16; i++) {
-			res->uni_base[i] = c.uni_base[i];
-			res->uni_width[i] = c.uni_reach[i] ? c.uni_reach[i] :
-					    (uint8_t)QUAD;
+		res->uni_base = c.nuni ? calloc(c.nuni, 1) : NULL;
+		res->uni_width = c.nuni ? calloc(c.nuni, 1) : NULL;
+		if (c.nuni && (!res->uni_base || !res->uni_width)) {
+			fail(&c, "out of memory");
+		} else {
+			for (i = 0; i < c.nuni; i++) {
+				res->uni_base[i] = c.uni_base[i];
+				res->uni_width[i] = c.uni_reach[i] ?
+						    c.uni_reach[i] :
+						    (uint8_t)QUAD;
+			}
 		}
 		res->pool_dwords = QUAD * c.npool;
 		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);
@@ -3171,6 +3234,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 	}
 	rc = c.failed ? -1 : (int)c.n;
 
+	free(c.uni_reach);
+	free(c.uni_base);
 	free(c.vbase);
 	free(c.vfirst);
 	free(c.vlast);

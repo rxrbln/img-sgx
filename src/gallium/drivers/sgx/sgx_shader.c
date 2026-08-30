@@ -530,6 +530,72 @@ static int sgx_srgb_decode(struct uir_shader *s, unsigned mask)
 	return 0;
 }
 
+/* The record's colour slot goes out blue first.
+ *
+ * The frame's iterator packs the colour slot's four floats into one 8888
+ * dword, first float into the low byte, and an A8R8G8B8 target reads that
+ * byte as blue - so the draw module writes its record z,y,x,w
+ * (sgx_pipe_vbuf.c, measured). A hardware vertex program writes the slot in
+ * the order the shader computed it, which put red in the low byte instead
+ * and swapped red and blue on every draw the part transformed. The fragment
+ * stage reads one convention for both paths, so the swap belongs here.
+ *
+ * The colour output is renamed to a virtual register and a closing move
+ * permutes it, rather than the writes being permuted in place: only a
+ * component-wise operation can carry the permutation in its own operands,
+ * and what writes the slot is not restricted to those. */
+static int sgx_vs_colour_bgra(struct uir_shader *s, uint32_t out_index)
+{
+	size_t i, at, orig;
+	unsigned mask = 0;
+	uint32_t t;
+	struct uir_insn *n;
+
+	for (i = 0; i < s->ninsns; i++)
+		if (s->insns[i].dst.cls == UIR_REG_OUT &&
+		    s->insns[i].dst.index == out_index)
+			mask |= s->insns[i].writemask;
+	if (!mask)
+		return 0;
+
+	t = uir_alloc_virt(s);
+	for (i = 0; i < s->ninsns; i++) {
+		struct uir_insn *o = &s->insns[i];
+		unsigned k;
+
+		if (o->dst.cls == UIR_REG_OUT && o->dst.index == out_index) {
+			o->dst.cls = UIR_REG_VIRT;
+			o->dst.index = t;
+		}
+		for (k = 0; k < o->nsrc; k++)
+			if (o->src[k].cls == UIR_REG_OUT &&
+			    o->src[k].index == out_index) {
+				o->src[k].cls = UIR_REG_VIRT;
+				o->src[k].index = t;
+			}
+	}
+
+	orig = s->ninsns;
+	at = orig;
+	while (at > 0 && s->insns[at - 1].op == UIR_EMIT)
+		at--;
+	if (!uir_emit(s, UIR_MOV))
+		return -1;
+	memmove(&s->insns[at + 1], &s->insns[at],
+		(orig - at) * sizeof s->insns[0]);
+	n = &s->insns[at];
+	memset(n, 0, sizeof *n);
+	n->op = UIR_MOV;
+	n->type = UIR_F32;
+	n->dst = uir_reg(UIR_REG_OUT, out_index);
+	/* x and z trade places, so the channels written trade with them. */
+	n->writemask = (uint8_t)((mask & 0xau) | ((mask & 1u) << 2) |
+				 ((mask >> 2) & 1u));
+	n->nsrc = 1;
+	n->src[0] = uir_swz(uir_reg(UIR_REG_VIRT, t), UIR_SWZ(2, 1, 0, 3));
+	return 0;
+}
+
 enum sgx_shader_status
 sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			const struct tgsi_insn *insns, unsigned n,
@@ -732,6 +798,25 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				if (opts.vtx_out_slot[i] > top)
 					top = opts.vtx_out_slot[i];
 			sh->nvtxout = top + 1u;
+		}
+		/* Off by default. The mismatch it corrects is real and the two
+		 * paths disagree in the tree, but no workload that reaches the
+		 * part with an iterated colour could be run to confirm the
+		 * corrected order on hardware - ioquake3 never takes the
+		 * hardware path for a coloured draw. */
+		if (getenv("SGX_VS_BGRA")) {
+			unsigned i;
+
+			for (i = 0; i < io->nout && i < 16; i++)
+				if (opts.vtx_out_slot[i] == 1 &&
+				    sgx_vs_colour_bgra(s, i)) {
+					uir_shader_free(s);
+					if (err && errn)
+						snprintf(err, errn, "the "
+							 "colour slot could "
+							 "not be reordered");
+					return SGX_SHADER_TRANSLATE_FAILED;
+				}
 		}
 	}
 
@@ -981,7 +1066,16 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				sh->attribs.set[set].sampled = sh->tex_units[i];
 				sh->attribs.set[set].iterated = 1;
 			} else {
-				sh->attribs.set[set].width = issue ? 3 : 4;
+				/* SGX_SET_ALIGN4 declares every set four floats
+				 * wide, to tell a record packed by width apart
+				 * from one on fixed four-dword slots. Measured on
+				 * ioquake3: it does not align them, it shifts the
+				 * iterated colour a second register - the world
+				 * goes from blue-dominant to green-only, the same
+				 * picture SGX_ITER_PROJ produces. A recorded
+				 * negative; the sets are packed by width. */
+				sh->attribs.set[set].width =
+					(issue && !getenv("SGX_SET_ALIGN4")) ? 3 : 4;
 				/* A four-float iterated set renders the same
 				 * geometry eighteen times slower than a frame
 				 * that also carries a three-float one, so how
@@ -1313,6 +1407,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * refused, and how long a shader may be is not something the caller
 	 * can be expected to know. Each attempt is a fresh codegen because the
 	 * backend writes as it goes and cannot be resumed. */
+	memset(&res, 0, sizeof res);
 	for (;;) {
 		unsigned cap = sh->code_cap ? sh->code_cap * 2u :
 					      SGX_SHADER_CODE_INITIAL;
@@ -1323,11 +1418,13 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		code = realloc(sh->code, (size_t)cap * sizeof *sh->code);
 		if (!code) {
 			uir_shader_free(s);
+			uir_codegen_result_fini(&res);
 			return SGX_SHADER_TOO_BIG;
 		}
 		sh->code = code;
 		sh->code_cap = cap;
 
+		uir_codegen_result_fini(&res);
 		memset(&res, 0, sizeof(res));
 		cgerr[0] = 0;
 		/* uir_codegen() returns the instruction count; negative is
@@ -1343,6 +1440,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	if (rc < 0) {
 		if (err)
 			snprintf(err, errn, "%s", cgerr);
+		uir_codegen_result_fini(&res);
 		return SGX_SHADER_CODEGEN_FAILED;
 	}
 	if (getenv("SGX_DEBUG")) {
@@ -1360,8 +1458,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				(unsigned long long)sh->code[k], text);
 		}
 	}
-	if (res.ninsns > sh->code_cap)
+	if (res.ninsns > sh->code_cap) {
+		uir_codegen_result_fini(&res);
 		return SGX_SHADER_TOO_BIG;
+	}
 
 	sh->ninsns = res.ninsns;
 	sh->ntemps = res.ntemps;
@@ -1374,8 +1474,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	/* Truncating here would hand the hardware a program whose constants
 	 * are partly whatever was in the bank, which renders wrongly rather
 	 * than failing - so a pool that does not fit is an error. */
-	if (res.npool > UIR_MAX_POOL)
+	if (res.npool > UIR_MAX_POOL) {
+		uir_codegen_result_fini(&res);
 		return SGX_SHADER_TOO_BIG;
+	}
 	for (i = 0; i < res.npool; i++) {
 		memcpy(&sh->pool[d], res.pool[i].bits, 4 * sizeof(uint32_t));
 		d += 4;
@@ -1384,14 +1486,21 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->pool_base = res.pool_base;
 	sh->smp_base = res.smp_base;
 	sh->nuniform = res.nuniform;
-	{
-		unsigned q;
-
-		for (q = 0; q < 16; q++) {
-			sh->uni_base[q] = res.uni_base[q];
-			sh->uni_width[q] = res.uni_width[q];
+	free(sh->uni_base);
+	free(sh->uni_width);
+	sh->uni_base = NULL;
+	sh->uni_width = NULL;
+	if (res.nuniform) {
+		sh->uni_base = malloc(res.nuniform);
+		sh->uni_width = malloc(res.nuniform);
+		if (!sh->uni_base || !sh->uni_width) {
+			uir_codegen_result_fini(&res);
+			return SGX_SHADER_TOO_BIG;
 		}
+		memcpy(sh->uni_base, res.uni_base, res.nuniform);
+		memcpy(sh->uni_width, res.uni_width, res.nuniform);
 	}
+	uir_codegen_result_fini(&res);
 	sh->needs_dst = res.needs_dst;
 	sh->tex_preiterated = (unsigned)opts.frag_tex_preiterated;
 
@@ -1415,7 +1524,12 @@ void sgx_shader_fini(struct sgx_shader *sh)
 	if (!sh)
 		return;
 	free(sh->code);
+	free(sh->uni_base);
+	free(sh->uni_width);
 	sh->code = NULL;
+	sh->uni_base = NULL;
+	sh->uni_width = NULL;
+	sh->nuniform = 0;
 	sh->code_cap = 0;
 	sh->ninsns = 0;
 	sh->compiled = 0;
