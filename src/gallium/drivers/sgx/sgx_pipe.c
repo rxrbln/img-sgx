@@ -3421,30 +3421,29 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
 	sgx_dbg("bind fs: %s\n", state ? "a compiled program" : "none");
-	/* A frame used to carry one attribute configuration, built from
-	 * whatever program was bound when it was flushed, so a program whose
-	 * varyings are laid out differently ended the frame: alacritty draws
-	 * its glyphs and then a rectangle whose program has one input, and the
-	 * glyph records were iterated with that one - their packed colour
-	 * never arrived, and the background colour they read out of the stale
-	 * register painted a blue rectangle behind every run of text.
-	 *
-	 * Each record carries its own configuration now, so what is left to
-	 * split on is the record's width alone - sgx_fs_joins_frame() knows
-	 * which fields are the frame's. ioquake3 alternates between three
-	 * fragment programs and spent 15152 splits, one whole render pass
-	 * each, on differences the records now carry themselves. */
+	/* A frame carries one attribute configuration, and it is built from
+	 * whatever program is bound when the frame is flushed. So a program
+	 * whose varyings are laid out differently ends the frame rather than
+	 * joining it: alacritty draws its glyphs and then a rectangle whose
+	 * program has one input, and the glyph records were iterated with that
+	 * one - their packed colour never arrived, and the background colour
+	 * they read out of the stale register painted a blue rectangle behind
+	 * every run of text. */
 	if (c->ctx.draws && state && c->cur_fs && state != c->cur_fs &&
-	    !sgx_fs_joins_frame(&c->ctx, (const struct sgx_shader *)state)) {
-		unsigned nd = c->ctx.draws;
-		unsigned fw = c->ctx.frame_vtx_floats;
-		unsigned nw = sgx_fs_record_floats(state);
-		int fret = sgx_flush(&c->ctx);
+	    !getenv("SGX_NO_ATTRIB_SPLIT")) {
+		const struct sgx_shader *ns = state, *os = c->cur_fs;
 
-		sgx_dbg("bind fs: sent %u draw(s) first; the frame cannot "
-			"carry both layouts (frame %u floats, program %u): "
-			"%d\n", nd, fw, nw, fret);
-		sgx_set_clear_enable(&c->ctx, 0);
+		if (ns->attribs.nset != os->attribs.nset ||
+		    ns->packed_in != os->packed_in ||
+		    memcmp(ns->attribs.set, os->attribs.set,
+			   sizeof ns->attribs.set)) {
+			unsigned nd = c->ctx.draws;
+			int fret = sgx_flush(&c->ctx);
+
+			sgx_dbg("bind fs: sent %u draw(s) first; the frame "
+				"cannot carry both layouts: %d\n", nd, fret);
+			sgx_set_clear_enable(&c->ctx, 0);
+		}
 	}
 	c->cur_fs = state;
 	sgx_bind_fs(&c->ctx, (const struct sgx_shader *)state);

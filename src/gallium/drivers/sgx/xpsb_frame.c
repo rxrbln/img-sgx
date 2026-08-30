@@ -809,15 +809,9 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 }
 
 /* The record's width, in the three places that describe it: the vertex DMA's
- * dword count at heap 0x3a4, the byte stride the fetch walks at 0x3c0 and the
- * group-10 field the MTE reads at 0x454c. They have to name one width, and a
- * caller that writes its vertices at a wider record than its attributes need
- * says so here.
- *
- * Only the third is inside the 0x4500..0x4600 state window a draw record can
- * be given a copy of; the first two are frame-global however many records the
- * frame carries. That is why records of different layouts can share a frame
- * only when they share a width - see sgx_fs_joins_frame() in the driver. */
+ * dword count, the byte stride the fetch walks and the group-10 field the MTE
+ * reads. They have to name one width, and a caller that writes its vertices
+ * at a wider record than its attributes need says so here. */
 int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
 {
 	uint32_t ctl = xpsb_dma_ctl(nfloat, 0);
@@ -834,13 +828,6 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
 	return 0;
 }
 
-/* Everything this writes is inside the state window - the primary-attribute
- * count and the SA block at 0x4528, the primary program's descriptor at
- * 0x452c, the group-14 set widths at 0x4554 (0x4558 while culling) - and the
- * primary PDS program itself at 0x340..0x3a0, which a record copies whole.
- * The exception is the record width it derives at the end: two of that width's
- * three fields are frame-global, so a per-record caller has to put the frame's
- * width back with xpsb_heap_set_record_width() afterwards. */
 int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			  unsigned *pri_dwords)
 {

@@ -122,7 +122,6 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	ctx->clear_on = 0;
 	ctx->line_width = 1.0f;
 	ctx->vtx_floats = SGX_VTX_FLOATS;
-	ctx->vtx_floats_wide = SGX_VTX_FLOATS;
 	/* The render target, the depth buffer and the frame's own texture have
 	 * fixed addresses in the surface window, and the frame's relocations
 	 * name them. Anything the caller allocates - a texture of its own -
@@ -875,85 +874,9 @@ void sgx_update_vtx_floats(struct sgx_context *ctx)
 {
 	if (!ctx || ctx->hwtcl)
 		return;
-	ctx->vtx_floats = sgx_fs_record_floats(ctx->fs);
-	/* The high-water mark an empty frame opens at. Taken at bind, because
-	 * the frame's width has to be settled before its first vertex is
-	 * written and the program that needs the wider record may be bound
-	 * only later in the frame. */
-	if (ctx->vtx_floats > ctx->vtx_floats_wide &&
-	    ctx->vtx_floats <= XPSB_VTX_STRIDE_WIDEST)
-		ctx->vtx_floats_wide = ctx->vtx_floats;
-}
-
-/* The record width a fragment program's attributes need.
- *
- * This is the one part of an attribute configuration a record cannot carry
- * itself. xpsb_heap_set_attribs() writes the primary-attribute count and the
- * primary program's descriptor (heap 0x4528 and 0x452c), the MTE's group-10
- * record width (0x454c) and its group-14 set widths (0x4554, or 0x4558 while
- * culling) - all inside the 0x4500..0x4600 state window each record copies -
- * but the width it derives also goes to the vertex fetch's DMA control word
- * (heap 0x3a4) and the byte stride the fetch multiplies the index by (heap
- * 0x3c0), and ctx_flush() puts the same width into the pass-through vertex
- * program's emit count. Those three are frame-global, so one frame names one
- * record width and the vertices in it are all that width. */
-unsigned sgx_fs_record_floats(const struct sgx_shader *fs)
-{
-	if (!fs || !fs->attribs.nset)
-		return SGX_VTX_FLOATS;
-	return xpsb_attrib_stride(&fs->attribs);
-}
-
-/* Whether binding this program can join the frame already open.
- *
- * Records carry their own attributes, so two programs that differ only in what
- * the state window holds - the set count, their widths, the iterated colour,
- * the issue list the primary program runs - share a frame. What they may not
- * differ in is the record's width, because the vertices already written would
- * then be fetched at another stride.
- *
- * SGX_ATTRIB_SPLIT_ALL restores the old rule, which ended the frame on any
- * layout difference at all: 15152 of those in one ioquake3 run, each costing a
- * whole render pass. SGX_NO_ATTRIB_SPLIT keeps the frame whatever differs,
- * which is a diagnostic only - it iterates records with another program's
- * sets. */
-int sgx_fs_joins_frame(const struct sgx_context *ctx,
-		       const struct sgx_shader *fs)
-{
-	const struct sgx_shader *cur;
-
-	if (!ctx || !ctx->draws || !fs)
-		return 1;
-	cur = ctx->fs;
-	if (!cur || fs == cur)
-		return 1;
-	if (fs->attribs.nset == cur->attribs.nset &&
-	    fs->packed_in == cur->packed_in &&
-	    !memcmp(fs->attribs.set, cur->attribs.set, sizeof fs->attribs.set))
-		return 1;
-	if (SGX_ENV("SGX_NO_ATTRIB_SPLIT"))
-		return 1;
-	/* Under the part's transform the record is the transform's rather than
-	 * the fragment program's, and a record's own attributes are not
-	 * installed from it, so there one frame is still one layout. */
-	if (ctx->hwtcl || SGX_ENV("SGX_ATTRIB_SPLIT_ALL") ||
-	    SGX_ENV("SGX_NO_PER_RECORD_ATTRIBS"))
-		return 0;
-	/* Only a program that declares a set of its own gets its own
-	 * configuration in ctx_emit_draw_records(); one that declares none
-	 * takes the frame's, which is built from the record that opened it.
-	 * So a program with no set may only join a frame of programs with no
-	 * set - alacritty's rectangle behind its glyphs is that case. */
-	if (!fs->attribs.nset || !cur->attribs.nset)
-		return 0;
-	if (ctx->frame_vtx_floats &&
-	    sgx_fs_record_floats(fs) > ctx->frame_vtx_floats)
-		return 0;
-	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: attribs: %u set(s) join a frame of %u "
-			"set(s) at %u floats\n", fs->attribs.nset,
-			cur->attribs.nset, ctx->frame_vtx_floats);
-	return 1;
+	ctx->vtx_floats = (ctx->fs && ctx->fs->attribs.nset) ?
+			  xpsb_attrib_stride(&ctx->fs->attribs) :
+			  SGX_VTX_FLOATS;
 }
 
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx)
@@ -2742,15 +2665,13 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		return -EFAULT;
 	}
 	ctx_update_state(ctx);
-	/* One frame, one record width. The vertex DMA's dword count and the
-	 * byte stride the fetch walks sit outside the state block a record
-	 * copies, so they cannot be made this record's own - and vertices
-	 * already written at the old width would be read at the new one. The
-	 * group-10 field is inside that window and is per record, but it names
-	 * the same fetch, so it follows the frame. A draw that needs a wider
-	 * record ends the frame; -ENOSPC is the caller's cue, and its
-	 * continuation loads each tile back so the draws already in the frame
-	 * survive. */
+	/* One frame, one record width. The vertex DMA's dword count, the byte
+	 * stride the fetch walks and the group-10 field all sit outside the
+	 * state block a record copies, so they cannot be made this record's
+	 * own - and vertices already written at the old width would be read
+	 * at the new one. A draw that needs a different width ends the frame
+	 * instead; -ENOSPC is the caller's cue, and its continuation loads
+	 * each tile back so the draws already in the frame survive. */
 	/* A draw whose record is a different width joins the frame at the
 	 * width the frame already has, rather than ending it. ctx_emit_samplers()
 	 * already forces the frame's width onto whatever program is bound at
@@ -2760,23 +2681,8 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * rows, and renders in full without the split. The feature suite is
 	 * identical either way, 60 of 67, so the split was buying nothing
 	 * measurable. SGX_WIDTH_SPLIT restores it. */
-	/* An empty frame opens at the widest record any program on this context
-	 * has asked for. The width is frame-global, so a frame that opens
-	 * narrow has to end as soon as a wider program draws into it; opening
-	 * wide instead pads the narrow records - each set keeps the base it
-	 * always had, and a record's own group-14 word describes only its own
-	 * sets - and the two layouts share one submit. SGX_NO_ATTRIB_WIDEN
-	 * leaves the frame at the bound program's width. */
-	if (!ctx->draws && !ctx->hwtcl &&
-	    ctx->vtx_floats_wide > ctx->vtx_floats &&
-	    ctx->vtx_floats_wide <= XPSB_VTX_STRIDE_WIDEST &&
-	    !SGX_ENV("SGX_NO_ATTRIB_WIDEN"))
-		ctx->vtx_floats = ctx->vtx_floats_wide;
-	/* Only a narrower record joins the frame padded. A wider one cannot:
-	 * ctx_upload_vertices() strides by the frame's width, so the set past
-	 * it would be written over the next vertex's position. */
 	if (ctx->draws && ctx->frame_vtx_floats &&
-	    ctx->vtx_floats < ctx->frame_vtx_floats &&
+	    ctx->frame_vtx_floats != ctx->vtx_floats &&
 	    !SGX_ENV("SGX_WIDTH_SPLIT"))
 		ctx->vtx_floats = ctx->frame_vtx_floats;
 	if (ctx->draws && ctx->frame_vtx_floats &&
@@ -3837,16 +3743,6 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	uint32_t usse_next;
 	unsigned k, nrec = 0;
 	int only, upto, skip;
-	/* The frame's own attribute configuration, as ctx_emit_samplers() left
-	 * it. A record installs its own into the heap before its state window
-	 * and PDS data are copied out, so the heap no longer holds the frame's
-	 * once the first such record has been built - and a record that
-	 * declares no set of its own would then be iterated with whichever
-	 * program came before it. Both regions are of a size the hardware
-	 * fixes, so they are snapshot whole. */
-	uint32_t base_win[SGX_STATE_WINDOW / 4];
-	uint32_t base_pds[SGX_PDS_COPY_BYTES / 4];
-	int base_saved = 0;
 
 	/* One record still needs writing when it is bound to a copy of the
 	 * vertex PDS program rather than to the frame's own. */
@@ -3935,18 +3831,6 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	usse_next = SGX_USSE_GROUP_OFF;
 	upto = -1;
 	skip = -1;
-
-	{
-		const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-
-		if (heap) {
-			memcpy(base_win, (const char *)heap +
-			       SGX_STATE_WINDOW_OFF, sizeof base_win);
-			memcpy(base_pds, (const char *)heap + SGX_PDS_DATA_OFF,
-			       sizeof base_pds);
-			base_saved = 1;
-		}
-	}
 
 	/* SGX_ONLY_RECORD=n emits just that one record of the frame. A record
 	 * that renders alone but not beside another says the defect is in
@@ -4075,17 +3959,6 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					fprintf(stderr, "sgx: record %u: "
 						"%u set(s) REFUSED\n", k,
 						ctx->range[k].fs->attribs.nset);
-			} else if (base_saved) {
-				/* No set of its own, so it takes the frame's -
-				 * which the record before it may have replaced,
-				 * since set_attribs works in the heap in place.
-				 * Without this a flat-colour draw behind a
-				 * textured one iterated the textured program's
-				 * sets. */
-				memcpy((char *)heap + SGX_STATE_WINDOW_OFF,
-				       base_win, sizeof base_win);
-				memcpy((char *)heap + SGX_PDS_DATA_OFF,
-				       base_pds, sizeof base_pds);
 			}
 			memcpy((char *)heap + off,
 			       (char *)heap + SGX_STATE_WINDOW_OFF,
@@ -4524,17 +4397,6 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			       (uint32_t)(((va + off + SGX_STATE_IN_WINDOW) >> 4) &
 					  0x0fffffffu);
 		}
-	}
-	/* And the frame's own configuration back, because the last record left
-	 * its own in the heap. Nothing the frame still points at the window
-	 * for may be read through another record's layout. */
-	if (base_saved) {
-		uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-
-		memcpy((char *)heap + SGX_STATE_WINDOW_OFF, base_win,
-		       sizeof base_win);
-		memcpy((char *)heap + SGX_PDS_DATA_OFF, base_pds,
-		       sizeof base_pds);
 	}
 	memcpy(v + (at + nrec) * XPSB_DRAW_STRIDE, term, sizeof term);
 	ctx->ndraw = at + nrec + 1;
