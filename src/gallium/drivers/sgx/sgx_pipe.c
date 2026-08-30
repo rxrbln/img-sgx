@@ -455,7 +455,13 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 	c->max_const_buffers = 1;
 	c->max_texture_samplers = sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
 	c->max_sampler_views = sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
-	c->indirect_const_addr = true;
+	/* The parser refuses indirect addressing and the compiler has no form
+	 * for it, so claiming it leaves the indirection in the TGSI, the
+	 * shader is refused, and every draw using it is silently skipped -
+	 * which is why a uniform array renders nothing while the same shader
+	 * with named uniforms is correct. Declining it makes the state tracker
+	 * lower the indexing into something this driver can compile. */
+	c->indirect_const_addr = false;
 	c->tgsi_any_inout_decl_range = true;
 }
 
@@ -2978,7 +2984,14 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 						      &io);
 
 			if (pr != TGSI_PARSE_OK) {
-				sgx_dbg("stage %d: %u tokens did not parse: %s\n",
+				/* Unconditionally: refusing the shader means
+				 * every draw that uses it is skipped and the
+				 * picture is silently missing whatever it drew.
+				 * Behind SGX_DEBUG this looked like a driver
+				 * that renders nothing for no reason. */
+				fprintf(stderr, "sgx: stage %d: %u tokens did "
+					"not parse: %s - the shader is refused "
+					"and its draws will not appear\n",
 					stage, ntok, tgsi_parse_status_name(pr));
 				free(insns);
 				return NULL;
