@@ -140,6 +140,38 @@ module_param_named(sgx_scanout_cached, sgx_scanout_cached, bool, 0644);
 static bool sgx_isp_reset = true;
 module_param_named(sgx_isp_reset, sgx_isp_reset, bool, 0644);
 
+/* Make an ordinary pass reuse the depth its predecessor stored instead of
+ * starting every tile at the background depth. A bitmask so each half can be
+ * measured on its own: 1 arms the DPM's Z load/store the way a recovery does,
+ * 2 logs the region headers the tiler wrote, 4 sets
+ * EURASIA_REGIONHEADER0_ZLOADENABLE in them - the hardware's only per-region
+ * depth load switch, and one the command stream cannot reach because the
+ * tiler writes those headers itself. */
+static unsigned int sgx_zls;
+module_param_named(sgx_zls, sgx_zls, uint, 0644);
+MODULE_PARM_DESC(sgx_zls,
+	"1 DPM Z load/store on ordinary submits, 2 log region headers, 4 set their Z load bit");
+
+#define SGX_ZLS_DPM		1u
+#define SGX_ZLS_LOG_RGN		2u
+#define SGX_ZLS_MARK_RGN	4u
+#define SGX_ZLS_BASE_TILED	8u
+#define SGX_ZLS_BASE_LINEAR	16u
+
+/* GPU address of the depth surface, for the two region-header ZLS base
+ * layouts above. Only a probe: the address belongs in the submit, not in a
+ * parameter. */
+static unsigned int sgx_zls_base;
+module_param_named(sgx_zls_base, sgx_zls_base, uint, 0644);
+
+/* Region headers are twelve bytes: dword 0 carries the position, the macro
+ * tile and the load/store bits, dword 1 the control base, dword 2 the ZLS
+ * base. sgx_scene_info() puts the array at cookie[7] with one entry per
+ * parameter tile - four or sixteen per macro tile, by cookie[0]. */
+#define SGX_RH_DWORDS		3u
+#define SGX_RH_ZLOADENABLE	0x20000000u
+#define SGX_RH_ZSTOREENABLE	0x40000000u
+
 static bool sgx_timing;
 module_param_named(sgx_timing, sgx_timing, bool, 0644);
 
@@ -1104,10 +1136,6 @@ static int sgx_open(struct drm_device *dev, struct drm_file *file)
 
 	if (!sf)
 		return -ENOMEM;
-	mutex_lock(&sgx->fire_lock);
-	sgx->open_count++;
-	list_add_tail(&sf->node, &sgx->files);
-	mutex_unlock(&sgx->fire_lock);
 	mutex_init(&sf->vm_lock);
 	for (i = 0; i < ARRAY_SIZE(sf->vm); i++)
 		sf->vm[i] = RB_ROOT;
@@ -1116,6 +1144,16 @@ static int sgx_open(struct drm_device *dev, struct drm_file *file)
 		kfree(sf);
 		return -ENOMEM;
 	}
+	/* Published only once it is whole. It was on sgx->files and counted in
+	 * open_count before the page tables existed, and the failure path then
+	 * freed it while it was still linked and without dropping the count -
+	 * and DRM does not call postclose for an open that failed. A later
+	 * client that stalls walks sgx->files and reads the freed file, and
+	 * the leaked count defeats the last-client reset for good. */
+	mutex_lock(&sgx->fire_lock);
+	sgx->open_count++;
+	list_add_tail(&sf->node, &sgx->files);
+	mutex_unlock(&sgx->fire_lock);
 	file->driver_priv = sf;
 	return 0;
 }
@@ -1603,6 +1641,20 @@ static int sgx_wait_render_no_oom(struct sgx_device *sgx, u32 ev,
  * records that on hardware it made no measurable difference; it is transcribed
  * because leaving it out is a divergence, not because it is known to matter.
  */
+/* The tiler writes the region headers, so a depth load can only be asked for
+ * between the tiler finishing and the render firing. Returns 0 if the array is
+ * not reachable. */
+static u32 *sgx_scene_regions(struct sgx_scene *sc, const u32 *cookie, u32 *n)
+{
+	u32 count = (cookie[0] ? 16u : 4u) * cookie[1];
+
+	if (!sc->cpu || !count ||
+	    (u64)cookie[7] + (u64)count * SGX_RH_DWORDS * 4u > sc->size)
+		return NULL;
+	*n = count;
+	return (u32 *)((char *)sc->cpu + cookie[7]);
+}
+
 static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 			 struct sgx_file *sf, struct sgx_scene *sc,
 			 const u32 *ras, u32 ras_dwords,
@@ -2212,6 +2264,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	ret = 0;
 	sgx_kick_env_init(&sgx->scene.k, sgx, sgx->use_ctrl);
 	sgx->scene.isp_reset = sgx_isp_reset;
+	sgx->scene.zls = (sgx_zls & SGX_ZLS_DPM) != 0;
 	/* Point the hardware at this file's address space. Every submit does
 	 * it: another file may have run in between, and its directory is not
 	 * this one. */
@@ -2448,6 +2501,40 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		sgx_report_faults(sgx, "tiler");
 		sgx_stall_recover(sgx, sf, "a tiler that did not finish");
 		goto unlock;
+	}
+
+	if (sgx_zls & (SGX_ZLS_LOG_RGN | SGX_ZLS_MARK_RGN)) {
+		u32 nrgn = 0, *rh = sgx_scene_regions(sc, cookie, &nrgn);
+		u32 i;
+
+		for (i = 0; rh && i < nrgn; i++) {
+			u32 *r = rh + i * SGX_RH_DWORDS;
+
+			if ((sgx_zls & SGX_ZLS_LOG_RGN) &&
+			    (r[0] | r[1] | r[2]))
+				drm_info(dev, "region %u: %08x %08x %08x\n",
+					 i, r[0], r[1], r[2]);
+			if (sgx_zls & SGX_ZLS_MARK_RGN)
+				r[0] |= SGX_RH_ZLOADENABLE;
+			/* Region header 2 names where this region's Z lives,
+			 * as (addr >> 4) in 24 bits under the BIF's ZLS
+			 * window. The tiler leaves it zero. */
+			if (sgx_zls & SGX_ZLS_BASE_TILED)
+				r[2] = ((sgx_zls_base + i * 1024u) >> 4) &
+				       0x00ffffffu;
+			else if (sgx_zls & SGX_ZLS_BASE_LINEAR) {
+				u32 x = (r[0] >> 16) & 0xffu, y = r[0] & 0xffu;
+				u32 at = sgx_zls_base +
+					 (y << 3) * args->width * 4u +
+					 ((x << 3) << 2);
+
+				r[2] = (at >> 4) & 0x00ffffffu;
+			}
+		}
+		/* The scene is cached and the GPU does not snoop. */
+		if (rh && (sgx_zls & SGX_ZLS_MARK_RGN))
+			drm_clflush_virt_range(rh,
+					       nrgn * SGX_RH_DWORDS * 4u);
 	}
 
 	if (args->raster_stream_count) {
