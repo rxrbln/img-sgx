@@ -1335,6 +1335,34 @@ MODULE_PARM_DESC(sgx_fire_timeout_ms,
 
 #define SGX_FIRE_TIMEOUT_US	(sgx_fire_timeout_ms * 1000u)
 
+/* How many further waits a render may have while it is visibly still
+ * advancing. A locked core is still noticed in one timeout, because its
+ * progress signature does not move; a slow one is no longer destroyed. */
+/* One wait slice, and how many consecutive frozen checks declare the core
+ * stopped. A stall is then noticed in about a tenth of a second rather than at
+ * the whole timeout, and a slow render is never cut off while it advances. */
+#define SGX_FIRE_SLICE_US	20000u
+#define SGX_FIRE_FROZEN_MAX	3u
+
+static unsigned int sgx_fire_extensions = 16;
+module_param_named(sgx_fire_extensions, sgx_fire_extensions, uint, 0644);
+MODULE_PARM_DESC(sgx_fire_extensions,
+		 "further timeouts a render that is still advancing may have "
+		 "(default 16)");
+
+/* Whether the core is getting anywhere: the progress signature sampled three
+ * times over 400 us. Identical three times is a core that has stopped. */
+static bool sgx_making_progress(struct sgx_device *sgx)
+{
+	u32 a = sgx_progress_sig(sgx), b, c;
+
+	udelay(200);
+	b = sgx_progress_sig(sgx);
+	udelay(200);
+	c = sgx_progress_sig(sgx);
+	return !(a == b && b == c);
+}
+
 /* One out-of-memory recovery: a partial render, then the tiler resumed.
  *
  * Transcribed from frame_oom_cycle() in tools/baremetal/sgxtri.c:4522-4609,
@@ -1952,7 +1980,45 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			goto unlock;
 		t_ras = ktime_get();
 		ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
-				     SGX_FIRE_TIMEOUT_US);
+				     SGX_FIRE_SLICE_US);
+		/* A render that is still advancing is slow, not stuck. It used
+		 * to be recovered anyway, which aborts the sweep part way: the
+		 * tiles that had finished kept their pixels and the rest kept
+		 * what was loaded back, so the frame came out split down the
+		 * middle with the far side wrong. That is what ioquake3's
+		 * heaviest frames looked like - and they need several seconds
+		 * at this part's fill rate. Ten seconds outright was tried
+		 * before and reverted because it delays noticing a core that
+		 * really is stuck; extending only while the signature moves
+		 * keeps that notice at one timeout. */
+		if (ret) {
+			unsigned int waited = SGX_FIRE_SLICE_US;
+			unsigned int cap = SGX_FIRE_TIMEOUT_US *
+					   (1u + sgx_fire_extensions);
+			unsigned int frozen = 0;
+
+			/* Short slices with a progress check between them.
+			 * A core that has stopped is then noticed in tens of
+			 * milliseconds instead of at the timeout - there is no
+			 * interrupt for a stall, only the BIF fault has one -
+			 * while a render that is merely slow is left alone for
+			 * as long as its signature keeps moving. */
+			while (ret && waited < cap) {
+				if (sgx_making_progress(sgx))
+					frozen = 0;
+				else if (++frozen >= SGX_FIRE_FROZEN_MAX)
+					break;
+				ret = sgx_wait_event(&sgx->scene.k,
+						     SGX_F_EV_END_RENDER,
+						     SGX_FIRE_SLICE_US);
+				waited += SGX_FIRE_SLICE_US;
+			}
+			if (sgx_timing)
+				drm_info(dev, "render %s after %u us\n",
+					 ret ? (frozen >= SGX_FIRE_FROZEN_MAX ?
+						"stopped" : "timed out") :
+					       "finished", waited);
+		}
 		if (sgx_timing) {
 			ktime_t now = ktime_get();
 
