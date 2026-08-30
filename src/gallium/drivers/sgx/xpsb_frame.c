@@ -741,6 +741,17 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex)
  * four. The captured word is 0x00000005, one projected set. */
 static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 {
+	/* SGX_TCSET_WORD overrides group 14 outright. The codes below past
+	 * 5 and 7 are extrapolation - no capture has a second three-bit
+	 * field set at all - so a sweep is the only way to tell whether this
+	 * word is what a two-set frame gets wrong. */
+	{
+		const char *e = getenv("SGX_TCSET_WORD");
+
+		if (e && *e)
+			return (uint32_t)strtoul(e, NULL, 0);
+	}
+
 	uint32_t w = 0;
 	unsigned i;
 
