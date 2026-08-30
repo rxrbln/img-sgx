@@ -166,12 +166,17 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 #define XPSB_VID_SRC_PA      1
 
 /* ds0[1] of the primary PDS program: the USE task's temporary-register
- * allocation, at [31:27]. Measured on hardware: at zero the sampler's read of
- * a coordinate register lands nowhere, at 1 << 27 a three-register program
- * sees r2 alias r0, and 4 << 27 samples correctly - so it is a real
- * allocation, not a hint. The exact granularity is still open; it is finer
- * than a quad. This is what made every earlier SMP experiment appear to show
- * that the register file was not consulted at all. */
+ * allocation, at [31:27], with the rest of the count in XPSB_HEAP_USE_TEMPS_HI.
+ *
+ * [corrected 2026-08] An earlier note here read this field as gating access to
+ * the register file - "at 1 << 27 a three-register program sees r2 alias r0".
+ * That measurement is retracted: re-run with a known-good frame before each
+ * reading, r0..r31 are writable at ds0[1] = 0 exactly as at 4, and the original
+ * numbers were each reading what the previous measurement left behind. See
+ * work/usse-hwexec/README.md, "A claim that did not survive checking".
+ * What the pair does do is carry a count past 31: a fragment program needing
+ * exactly 32 - low five bits zero, so the whole count is in the high word -
+ * renders correctly, which it cannot do if the high word is ignored. */
 #define XPSB_HEAP_USE_TEMPS  0xd1
 #define XPSB_HEAP_USE_TEMPS_HI 0xd8
 #define XPSB_VID_TEMPS       0x30000000u
@@ -499,6 +504,14 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
 /* Tell the render pass whether its background object loads the tile back or
  * clears it; goes with the RC_BG relocation. */
 void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
+
+/* The same question for depth: whether the pass loads the depth buffer back
+ * or starts every tile at the background depth. Rewrites register 0x0480.
+ * Still the identity - the load enable is not in that register; see the
+ * function's comment for what its bits were measured to do. */
+#define XPSB_ZLS_LOAD_AND	0xffffffffu
+#define XPSB_ZLS_LOAD_OR	0x00000000u
+void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on);
 
 /* The pixel extent the ISP iterates is SGX_S_TA_PIXEL_EXTENT (0x0248), which
  * the kernel programs from the scene cookie - it is not in this stream, so

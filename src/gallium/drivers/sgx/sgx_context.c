@@ -672,7 +672,8 @@ static void ctx_update_state(struct sgx_context *ctx)
 	ctx->isp_dirty = 0;
 }
 
-/* The task's temporary-register count goes in five bits, which caps it at 31.
+/* The task's temporary-register count, low five bits. The rest is in
+ * sgx_temp_field_hi(), so 31 is not the ceiling.
  * The unit is one register per count, not a quad of them: the closed driver's
  * packed-YUV blit uses r0..r5 and writes 6 (XPSB_VID_TEMPS), its composite
  * programs use none and write 0, and its hardware-transform vertex program
@@ -680,11 +681,10 @@ static void ctx_update_state(struct sgx_context *ctx)
  * it. SGX_TEMP_UNIT=quad exists only to re-run that comparison; it would
  * under-allocate fourfold and is contradicted by the evidence above.
  *
- * Thirty-one is therefore the real ceiling. What a fragment program pays
- * before its own values is the scratch it actually reaches plus the output
- * stand-in, in alloc_regs(); that used to be a flat twenty registers, which
- * is where the headroom for the X server's shaders came from.
- * Zero means the count cannot be expressed. */
+ * What a fragment program pays before its own values is the scratch it
+ * actually reaches plus the output stand-in, in alloc_regs(); that used to be
+ * a flat twenty registers, which is where the headroom for the X server's
+ * shaders came from. */
 unsigned sgx_temp_field(unsigned ntemps)
 {
 	return ntemps & 0x1fu;
@@ -701,13 +701,16 @@ unsigned sgx_temp_field_hi(unsigned ntemps)
 	return 0x20u | (ntemps >> 5);
 }
 
-/* How many temporaries a task may be told about. The closed driver's own
- * colour count is ninety-six and it programs the count across two PDS data
- * dwords, which is reversed in gl-re/usse-register-pressure/. Writing both
- * does let a larger program link, but the two glamor cases in the feature
- * suite then render the wrong colour rather than being refused - so the wide
- * count is not yet correct end to end and is not the default. SGX_TEMPS_WIDE
- * turns it on for the canary probe that has to come before it is believed. */
+/* How many temporaries a task may be told about: the closed driver's own
+ * budget of ninety-six, programmed across two PDS data dwords as reversed in
+ * gl-re/usse-register-pressure/.
+ *
+ * The feature suite's hitemp case settles that the pair is honoured. It needs
+ * exactly 32, so the low five bits are zero and the whole count rides in the
+ * high word, and it renders its expected colour to the byte - which it could
+ * not do if that word were ignored. Capping at 31 refused such a program
+ * instead, and that is what took X down: glamor's composite needs 40, its link
+ * failed, and the block handler then ran against a torn-down GL context. */
 /* SGX_SA_MAX raises the bank size the driver believes in, so a program that
  * overflows it can be run anyway - which says whether fitting a shader into
  * the bank would help a caller, before the work of making it fit. */
@@ -727,11 +730,7 @@ unsigned sgx_sa_max(void)
 
 unsigned sgx_temp_max(void)
 {
-	static int wide = -1;
-
-	if (wide < 0)
-		wide = getenv("SGX_TEMPS_WIDE") != NULL;
-	return wide ? SGX_TEMP_FIELD_MAX : 31u;
+	return SGX_TEMP_FIELD_MAX;
 }
 
 int sgx_temp_ok(unsigned ntemps)
