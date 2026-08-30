@@ -874,9 +874,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * other's value; the ones that fit keep sets of their
 			 * own. SGX_IN_UNPACK still packs every one, which is
 			 * the speed experiment this began as. */
-			if (!sampled && unpack_in &&
+			/* By the sets already spoken for, not by the input's
+			 * own number. Sampled inputs are numbered first, so
+			 * by the time an iterated one is reached every
+			 * coordinate has its set - and a program whose
+			 * coordinates come after its colour was refused for
+			 * "3 varyings" when three is exactly what the frame
+			 * carries. ioquake3's lit surfaces are that shape.
+			 * Only one can be packed: there is one colour
+			 * register. */
+			if (!sampled && unpack_in && sh->packed_in < 0 &&
 			    (getenv("SGX_IN_UNPACK") ||
-			     (int)i >= XPSB_NSET_MAX)) {
+			     nvary >= XPSB_NSET_MAX)) {
 				opts.frag_in_packed |= 1u << i;
 				if (sh->packed_in < 0)
 					sh->packed_in = (int)i;
@@ -887,11 +896,12 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * wrong register, which is a shader that renders
 			 * wrongly with nothing said - so it is refused. */
 			if (set >= XPSB_NSET_MAX) {
-				if (getenv("SGX_DEBUG"))
-					fprintf(stderr, "sgx: notsup: %u "
-						"varyings, the frame carries "
-						"%u\n", io->nin,
-						(unsigned)XPSB_NSET_MAX);
+				if (err && errn)
+					snprintf(err, errn, "%u varyings, and "
+						 "the frame carries %u "
+						 "coordinate sets and one "
+						 "packed colour", io->nin,
+						 (unsigned)XPSB_NSET_MAX);
 				uir_shader_free(s);
 				return SGX_SHADER_TRANSLATE_FAILED;
 			}
