@@ -919,18 +919,40 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * menu reads correctly. SGX_NO_SMP_PACK puts it back. */
 		/* Only when it is the one varying nothing samples: there is a
 		 * single colour register, and packing the first of two took it
-		 * from the one that had no set left to go in. */
+		 * from the one that had no set left to go in.
+		 *
+		 * And only a colour. The packed path is an 8888 dword clamped
+		 * to zero..one, which is what a colour is and what a
+		 * coordinate is not: packing ioquake3's animated logo
+		 * coordinate quantised it and the flame came out scaled over
+		 * the whole screen instead of its banner. */
 		int has_sampled = sh->tex_inputs != 0;
-		int nunsampled = 0, uq;
+		int nunsampled = 0, ncolour = 0, last_sampled = -1, uq;
 
 		for (uq = 0; uq < nvarying; uq++)
-			if (!((sh->tex_inputs >> uq) & 1))
+			if (!((sh->tex_inputs >> uq) & 1)) {
 				nunsampled++;
+				if (io->in_semantic[uq] == SGX_SEM_COLOR)
+					ncolour++;
+			} else {
+				last_sampled = uq;
+			}
+		/* A colour every sampled input is declared before.
+		 *
+		 * Packing one that leads them is measurably wrong and not yet
+		 * understood: the colour comes back with red and blue
+		 * exchanged, which the suite reproduces in two seconds as
+		 * "colfirst" under SGX_IN_UNPACK, and ioquake3's world - whose
+		 * colour is input 0 and whose coordinate is input 1 - loses
+		 * its textures frame to frame, 8401 colours in a frame against
+		 * 50176. Giving the packed colour an issue of its own in
+		 * attrib_issues() was necessary and is not sufficient. */
+		int beside = has_sampled && nunsampled == 1 && ncolour == 1 &&
+			     last_sampled >= 0 && last_sampled < nvarying - 1 &&
+			     !getenv("SGX_NO_SMP_PACK");
 		int unpack_in = !in_packed &&
 				(getenv("SGX_IN_UNPACK") != NULL ||
-				 ((nvarying > XPSB_NSET_MAX ||
-				   (has_sampled && nunsampled == 1 &&
-				    !getenv("SGX_NO_SMP_PACK"))) &&
+				 ((nvarying > XPSB_NSET_MAX || beside) &&
 				  !getenv("SGX_NO_AUTO_UNPACK")));
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
@@ -1001,7 +1023,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * register. */
 			if (!sampled && unpack_in && sh->packed_in < 0 &&
 			    (getenv("SGX_IN_UNPACK") ||
-			     (has_sampled && nunsampled == 1) ||
+			     (beside && io->in_semantic[i] == SGX_SEM_COLOR &&
+			      (int)i > last_sampled) ||
 			     nvary >= XPSB_NSET_MAX)) {
 				opts.frag_in_packed |= 1u << i;
 				if (sh->packed_in < 0)

@@ -136,6 +136,26 @@ static int sgx_vbuf_in_band(const struct sgx_vbuf *v, const void *data,
  * hardware still reads. Emitting them unconditionally keeps the record's
  * offsets constant, and the elements below simply omit the ones that have no
  * source, which leaves sgx_draw()'s defaults in place. */
+/* Where the layout put an emitted attribute, in bytes into the draw module's
+ * vertex. The record's own offsets were literals - 16 for the colour, eight
+ * floats for the first set - which are only right while the emit order below
+ * never changes. Asking the layout is the same answer and cannot drift from
+ * it. */
+static unsigned sgx_vbuf_emit_off(const struct sgx_vbuf *v, unsigned k)
+{
+	static const unsigned char sz[] = {
+		[EMIT_1F] = 4, [EMIT_2F] = 8, [EMIT_3F] = 12, [EMIT_4F] = 16,
+	};
+	unsigned i, off = 0;
+
+	for (i = 0; i < k && i < v->vinfo.num_attribs; i++) {
+		unsigned e = v->vinfo.attrib[i].emit;
+
+		off += e < sizeof sz / sizeof sz[0] && sz[e] ? sz[e] : 16u;
+	}
+	return off;
+}
+
 static void sgx_vbuf_layout(struct sgx_vbuf *v)
 {
 	struct vertex_info *vi = &v->vinfo;
@@ -1004,11 +1024,18 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		 * Measured: 0.758 arrived as 0xc1 in byte 0, the right value in
 		 * the wrong place. Four single-component elements rather than
 		 * one of four, because the order is what is being changed. */
-		static const unsigned char src[4] = { 24, 20, 16, 28 };
+		/* The colour's own bytes, found in the layout rather than
+		 * written out: these were the literal offsets of the second
+		 * emitted attribute, which is only where the colour is while
+		 * nothing changes the order it is emitted in. ord[] is the
+		 * permutation, z y x w, and the base is where the layout put
+		 * it. */
+		static const unsigned char ord[4] = { 8, 4, 0, 12 };
+		unsigned base = sgx_vbuf_emit_off(v, 1);
 		unsigned c;
 
 		for (c = 0; c < 4; c++) {
-			ve[n].src_offset = src[c]; ve[n].vb_index = 0;
+			ve[n].src_offset = base + ord[c]; ve[n].vb_index = 0;
 			ve[n].ncomp = 1; ve[n].stride = v->vertex_size;
 			ve[n].slot = 4 + c; n++;
 		}
