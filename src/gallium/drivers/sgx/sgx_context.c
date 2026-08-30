@@ -1825,8 +1825,17 @@ static unsigned fs_smp_base(const struct sgx_shader *fs, unsigned nu)
 	return fs->nuniform * 4u;
 }
 
+/* The record's own textures when it has them, the bound ones otherwise. The
+ * iterated path already describes each record's textures separately, and this
+ * one did not: it read ctx->views[] at flush, so every draw in a frame sampled
+ * with the dimensions of whichever texture happened to be bound last. There is
+ * no pitch in a descriptor - the address of a texel is computed from the
+ * declared width - so a wrong width does not merely pick the wrong picture, it
+ * repeats it. That is ioquake3's HUD and font drawn as grids of their whole
+ * atlas over a correct 3D scene. */
 static void ctx_write_sampler_slots(struct sgx_context *ctx,
 				    const struct sgx_shader *fs,
+				    const struct sgx_ctx_range *r,
 				    uint32_t *blk, uint32_t blk_off)
 {
 	unsigned u, nu;
@@ -1877,17 +1886,30 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 			v = &dv;
 			st = &dst;
 		}
-		if (sgx_sampler_words(v, st, &w0, &w1) != SGX_SAMPLER_OK)
-			continue;
-		if (getenv("SGX_DEBUG"))
-			fprintf(stderr,
-				"sgx: smp unit %u: %s va 0x%x (nviews %u, bound 0x%x, nu %u, base %u)\n",
-				u, v == &dv ? "FALLBACK" : "caller",
-				(uint32_t)v->gpu_va, ctx->nviews,
-				ctx->view_bound, nu, base);
-		blk[base + 0] = w0;
-		blk[base + 1] = w1;
-		blk[base + 2] = (uint32_t)v->gpu_va;
+		{
+			uint32_t rva = 0;
+
+			if (r && u == 0 && r->has_tex && r->tex_va) {
+				w0 = r->tex_w0; w1 = r->tex_w1;
+				rva = r->tex_va;
+			} else if (r && u == 1 && r->has_tex1 && r->tex1_va) {
+				w0 = r->tex1_w0; w1 = r->tex1_w1;
+				rva = r->tex1_va;
+			} else if (sgx_sampler_words(v, st, &w0, &w1) !=
+				   SGX_SAMPLER_OK) {
+				continue;
+			}
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr,
+					"sgx: smp unit %u: %s va 0x%x (nviews %u, bound 0x%x, nu %u, base %u)\n",
+					u, rva ? "record" :
+					    v == &dv ? "FALLBACK" : "caller",
+					rva ? rva : (uint32_t)v->gpu_va,
+					ctx->nviews, ctx->view_bound, nu, base);
+			blk[base + 0] = w0;
+			blk[base + 1] = w1;
+			blk[base + 2] = rva ? rva : (uint32_t)v->gpu_va;
+		}
 	}
 }
 
@@ -1900,7 +1922,7 @@ static void ctx_refresh_sampler_state(struct sgx_context *ctx)
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	if (!heap)
 		return;
-	ctx_write_sampler_slots(ctx, ctx->fs, heap + SGX_FS_CONST_OFF / 4,
+	ctx_write_sampler_slots(ctx, ctx->fs, NULL, heap + SGX_FS_CONST_OFF / 4,
 				SGX_FS_CONST_OFF);
 }
 
@@ -3745,6 +3767,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		/* And the descriptors back, in case the copy reached them. */
 		if (heap && r0 && !r0->tex_preiterated)
 			ctx_write_sampler_slots(ctx, r0,
+						ctx->nrange ? &ctx->range[0] :
+							      NULL,
 						heap + SGX_FS_CONST_OFF / 4,
 						SGX_FS_CONST_OFF);
 	}
@@ -4215,6 +4239,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * uniforms, which may cover the same dwords. */
 				if (fs_samples(rfs))
 					ctx_write_sampler_slots(ctx, rfs,
+						&ctx->range[k],
 						(uint32_t *)((char *)heap + cb),
 						cb);
 				d = (uint32_t *)((char *)heap + sp);

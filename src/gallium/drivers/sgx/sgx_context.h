@@ -203,7 +203,7 @@ struct sgx_context {
 	unsigned nuni_set, uni_set_cap;
 	/* One entry per group of draws that share their state: where its
 	 * indices start and how many there are. */
-	struct {
+	struct sgx_ctx_range {
 		unsigned first, count;
 		unsigned uni;		/* which uniform set it was opened with */
 		uint32_t isp;
