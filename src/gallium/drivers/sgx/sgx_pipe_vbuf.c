@@ -41,6 +41,23 @@ static int sgx_vbuf_debug(void)
 
 #define sgx_dbg(...) do { if (sgx_vbuf_debug()) fprintf(stderr, "sgx: " __VA_ARGS__); } while (0)
 
+/* getenv() walks the whole environment. The knobs below sit in per-draw and
+ * per-vertex paths, so each is read once into a caller-owned cache; the test
+ * stays "is it set at all", which is what these were. */
+static int sgx_vbuf_env_set(const char *name, signed char *cache)
+{
+	if (*cache < 0)
+		*cache = getenv(name) != NULL;
+	return *cache;
+}
+
+static int sgx_vbuf_canary(void)
+{
+	static signed char on = -1;
+
+	return sgx_vbuf_env_set("SGX_VBUF_CANARY", &on);
+}
+
 /* Fragment inputs the record can feed, the same sixteen the fragment side
  * counts to. */
 #define SGX_VBUF_MAX_VARY	16u
@@ -78,6 +95,11 @@ struct sgx_vbuf {
 	 * it was handed. */
 	float *clip_a, *clip_b;
 	unsigned clip_ab_floats;	/* floats per vertex they hold */
+	/* The index order a strip, fan or quad expands into. Kept on the
+	 * struct and grown on demand rather than allocated per draw: it was a
+	 * MALLOC and a FREE on every draw_elements() and draw_arrays(). */
+	unsigned *order;
+	size_t order_cap;		/* in indices */
 };
 
 /* Three attributes, always, whether the shader produces them or not: the
@@ -165,7 +187,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	v->have_tex = tex >= 0 && !at;
 	v->attribs = at;
 	v->nfound = nfound;
-	if (getenv("SGX_DEBUG")) {
+	if (sgx_vbuf_debug()) {
 		unsigned q;
 
 		fprintf(stderr, "sgx: vbuf: pos %d nfound %d colour %d tex %d "
@@ -263,7 +285,7 @@ static bool sgx_vbuf_allocate_vertices(struct vbuf_render *r,
 		v->verts = MALLOC(want + 64u);
 		v->verts_size = v->verts ? want : 0;
 	}
-	if (v->verts && getenv("SGX_VBUF_CANARY"))
+	if (v->verts && sgx_vbuf_canary())
 		memset((char *)v->verts + want, 0xa5, 64u);
 	v->vertex_size = vertex_size;
 	v->verts_used = want;
@@ -301,7 +323,10 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 	int preiter = !fs || fs->tex_preiterated;
 	unsigned off = 8, s, i;
 
-	if (!at || !v->verts || !v->vertex_size || getenv("SGX_NO_DIVISOR"))
+	static signed char nodiv = -1;
+
+	if (!at || !v->verts || !v->vertex_size ||
+	    sgx_vbuf_env_set("SGX_NO_DIVISOR", &nodiv))
 		return;
 	for (s = 0; s < at->nset; s++) {
 		unsigned w = at->set[s].width & 7u;
@@ -364,7 +389,7 @@ static void sgx_vbuf_pair_coords(struct sgx_vbuf *v, uint16_t min,
 		unsigned w = at->set[s].width & 7u;
 		unsigned char c0 = 0, c1 = 1;
 
-		if (getenv("SGX_DEBUG"))
+		if (sgx_vbuf_debug())
 			fprintf(stderr, "sgx: pair: set %u w %u coord %u,%u "
 				"(rc %d) off %u of %u\n", s, w, c0, c1,
 				sgx_fs_set_coord(v->ctx, s, &c0, &c1), off,
@@ -432,7 +457,7 @@ static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 	{
 		struct sgx_vbuf *cv = (struct sgx_vbuf *)r;
 
-		if (cv->verts && getenv("SGX_VBUF_CANARY")) {
+		if (cv->verts && sgx_vbuf_canary()) {
 			const unsigned char *g =
 				(const unsigned char *)cv->verts + cv->verts_used;
 			unsigned i;
@@ -467,6 +492,7 @@ static void sgx_vbuf_destroy(struct vbuf_render *r)
 
 	FREE(v->verts);
 	FREE(v->gather);
+	FREE(v->order);
 	free(v->clip);
 	free(v->clip_a);
 	free(v->clip_b);
@@ -539,6 +565,8 @@ static unsigned sgx_vbuf_scissor_tris(struct sgx_vbuf *v, const float *in,
 				      unsigned nverts, float *out)
 {
 	unsigned floats = v->vertex_size / 4;
+	const float sx0 = v->ctx->scissor_x0, sx1 = v->ctx->scissor_x1;
+	const float sy0 = v->ctx->scissor_y0, sy1 = v->ctx->scissor_y1;
 	float *a, *b;
 	unsigned t, n, k, m = 0;
 
@@ -570,15 +598,58 @@ static unsigned sgx_vbuf_scissor_tris(struct sgx_vbuf *v, const float *in,
 	a = v->clip_a;
 	b = v->clip_b;
 	for (t = 0; t + 2 < nverts; t += 3) {
-		memcpy(a, in + (size_t)t * floats, floats * 4 * 3);
+		const float *p0 = in + (size_t)t * floats;
+		const float *p1 = p0 + floats;
+		const float *p2 = p1 + floats;
+		float lo_x, hi_x, lo_y, hi_y;
+
+		/* Trivially accepted: every vertex inside all four edges, by
+		 * the clipper's own test (inside is clip_dist() >= 0) on the
+		 * same floats and the same window space - x is [0], y is [1],
+		 * whatever the winding. Each pass would then copy the polygon
+		 * through untouched and the fan below would emit these three
+		 * vertices in this order, so the memcpy is the same bytes.
+		 * Read per vertex rather than off a box: a box built with
+		 * min/max ignores a NaN coordinate, and this must not. Any
+		 * comparison against NaN is false, so such a triangle falls
+		 * through to the full clipper, which is where it was. */
+		if (p0[0] >= sx0 && p0[0] <= sx1 &&
+		    p0[1] >= sy0 && p0[1] <= sy1 &&
+		    p1[0] >= sx0 && p1[0] <= sx1 &&
+		    p1[1] >= sy0 && p1[1] <= sy1 &&
+		    p2[0] >= sx0 && p2[0] <= sx1 &&
+		    p2[1] >= sy0 && p2[1] <= sy1) {
+			memcpy(out + (size_t)m * floats, p0, floats * 4 * 3);
+			m += 3;
+			continue;
+		}
+		/* Trivially rejected: the triangle's box wholly beyond one
+		 * edge. That pass then finds no vertex inside and no crossing
+		 * and returns nothing; every later pass only shrinks the
+		 * polygon back into the box, so the box answers for all four.
+		 * A NaN vertex is outside every edge here too, so leaving it
+		 * out of the box is the same answer. */
+		lo_x = hi_x = p0[0];
+		if (p1[0] < lo_x) lo_x = p1[0];
+		if (p1[0] > hi_x) hi_x = p1[0];
+		if (p2[0] < lo_x) lo_x = p2[0];
+		if (p2[0] > hi_x) hi_x = p2[0];
+		lo_y = hi_y = p0[1];
+		if (p1[1] < lo_y) lo_y = p1[1];
+		if (p1[1] > hi_y) hi_y = p1[1];
+		if (p2[1] < lo_y) lo_y = p2[1];
+		if (p2[1] > hi_y) hi_y = p2[1];
+		if (hi_x < sx0 || lo_x > sx1 || hi_y < sy0 || lo_y > sy1)
+			continue;
+		memcpy(a, p0, floats * 4 * 3);
 		n = 3;
-		n = clip_poly_edge(a, n, b, floats, 0, v->ctx->scissor_x0, 1);
+		n = clip_poly_edge(a, n, b, floats, 0, sx0, 1);
 		if (!n) continue;
-		n = clip_poly_edge(b, n, a, floats, 0, v->ctx->scissor_x1, 0);
+		n = clip_poly_edge(b, n, a, floats, 0, sx1, 0);
 		if (!n) continue;
-		n = clip_poly_edge(a, n, b, floats, 1, v->ctx->scissor_y0, 1);
+		n = clip_poly_edge(a, n, b, floats, 1, sy0, 1);
 		if (!n) continue;
-		n = clip_poly_edge(b, n, a, floats, 1, v->ctx->scissor_y1, 0);
+		n = clip_poly_edge(b, n, a, floats, 1, sy1, 0);
 		if (n < 3) continue;
 		/* Fan the polygon back into triangles. */
 		for (k = 1; k + 1 < n; k++) {
@@ -679,13 +750,21 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 	unsigned pt, m = 0;
 	float hw = v->ctx->point_size * 0.5f;
 	/* SGX_PT_MIN raises the square's half-width, to tell a square that is
-	 * too small for the tiler from one the tiler simply will not take. */
-	const char *mn = getenv("SGX_PT_MIN");
+	 * too small for the tiler from one the tiler simply will not take.
+	 * Read and converted once: this runs for every batch of points. */
+	static float mn = -1.0f;
 
+	if (mn < 0.0f) {
+		const char *e = getenv("SGX_PT_MIN");
+
+		mn = e && *e ? (float)atof(e) : 0.0f;
+		if (mn < 0.0f)
+			mn = 0.0f;
+	}
 	if (!nverts)
 		return 0;
-	if (mn && *mn && (float)atof(mn) > hw)
-		hw = (float)atof(mn);
+	if (mn > hw)
+		hw = mn;
 	if (nverts * 6u > v->line_cap || v->vertex_size > v->line_stride) {
 		float *p = realloc(v->line,
 				   (size_t)nverts * 6u * v->vertex_size);
@@ -737,9 +816,10 @@ static int sgx_vbuf_is_line(const struct sgx_vbuf *v)
 
 static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 {
+	static signed char dump = -1;
 	unsigned n;
 
-	if (getenv("SGX_DEBUG")) {
+	if (sgx_vbuf_debug()) {
 		const struct xpsb_attribs *dat = sgx_fs_attribs(v->ctx);
 
 		fprintf(stderr, "sgx: vbuf: emit %u vert(s), prim %u, fs %p, "
@@ -750,7 +830,7 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 	/* The record as the iterator will read it. A coordinate that never
 	 * varies, or one that is not a number, is a texture fetch at an
 	 * address nothing maps. */
-	if (getenv("SGX_DUMP_VERTS") && data && v->vertex_size) {
+	if (sgx_vbuf_env_set("SGX_DUMP_VERTS", &dump) && data && v->vertex_size) {
 		unsigned q, e, nf = v->vertex_size / 4u;
 
 		for (q = 0; q < count && q < 3; q++) {
@@ -1099,6 +1179,21 @@ static float *sgx_vbuf_gather_room(struct sgx_vbuf *v, unsigned verts)
 	return v->gather;
 }
 
+/* The same grown-on-demand pattern for the expanded index order. It was a
+ * MALLOC and a FREE per draw, which is per primitive batch and shows up in a
+ * profile of anything that draws strips. */
+static unsigned *sgx_vbuf_order_room(struct sgx_vbuf *v, unsigned nr)
+{
+	size_t want = (size_t)nr * 3u + 3u;
+
+	if (want > v->order_cap) {
+		FREE(v->order);
+		v->order = MALLOC(want * sizeof *v->order);
+		v->order_cap = v->order ? want : 0;
+	}
+	return v->order;
+}
+
 static void sgx_vbuf_draw_elements(struct vbuf_render *r,
 				   const uint16_t *indices, unsigned nr)
 {
@@ -1106,20 +1201,36 @@ static void sgx_vbuf_draw_elements(struct vbuf_render *r,
 	unsigned *order, n, i;
 	float *g;
 
-	order = MALLOC(sizeof(*order) * (nr * 3 + 3));
-	if (!order)
-		return;
-	n = sgx_vbuf_tris(v, nr, order);
+	/* A triangle list expands into the identity, so the order pass and the
+	 * indirection through it are both skipped: the gather reads the
+	 * caller's indices straight, which is what draw_arrays() already does
+	 * for the same primitive. */
+	if (v->prim == MESA_PRIM_TRIANGLES) {
+		order = NULL;
+		n = nr - nr % 3;
+	} else {
+		order = sgx_vbuf_order_room(v, nr);
+		if (!order)
+			return;
+		n = sgx_vbuf_tris(v, nr, order);
+	}
 	g = n ? sgx_vbuf_gather_room(v, n) : NULL;
 	if (g) {
-		for (i = 0; i < n; i++)
-			memcpy((char *)g + (size_t)i * v->vertex_size,
-			       (const char *)v->verts +
-			       (size_t)indices[order[i]] * v->vertex_size,
-			       v->vertex_size);
+		const char *src = (const char *)v->verts;
+		unsigned stride = v->vertex_size;
+
+		if (order)
+			for (i = 0; i < n; i++)
+				memcpy((char *)g + (size_t)i * stride,
+				       src + (size_t)indices[order[i]] * stride,
+				       stride);
+		else
+			for (i = 0; i < n; i++)
+				memcpy((char *)g + (size_t)i * stride,
+				       src + (size_t)indices[i] * stride,
+				       stride);
 		sgx_vbuf_emit(v, g, n);
 	}
-	FREE(order);
 }
 
 static void sgx_vbuf_draw_arrays(struct vbuf_render *r, unsigned start,
@@ -1135,19 +1246,19 @@ static void sgx_vbuf_draw_arrays(struct vbuf_render *r, unsigned start,
 		sgx_vbuf_emit(v, base, nr - nr % 3);
 		return;
 	}
-	order = MALLOC(sizeof(*order) * (nr * 3 + 3));
+	order = sgx_vbuf_order_room(v, nr);
 	if (!order)
 		return;
 	n = sgx_vbuf_tris(v, nr, order);
 	g = n ? sgx_vbuf_gather_room(v, n) : NULL;
 	if (g) {
+		unsigned stride = v->vertex_size;
+
 		for (i = 0; i < n; i++)
-			memcpy((char *)g + (size_t)i * v->vertex_size,
-			       base + (size_t)order[i] * v->vertex_size,
-			       v->vertex_size);
+			memcpy((char *)g + (size_t)i * stride,
+			       base + (size_t)order[i] * stride, stride);
 		sgx_vbuf_emit(v, g, n);
 	}
-	FREE(order);
 }
 
 struct vbuf_render *sgx_vbuf_create(struct sgx_context *ctx,
