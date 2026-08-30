@@ -1311,6 +1311,19 @@ static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
 
 	if (!n || !vp)
 		return;
+	/* One frame carries one viewport: ctx_set_mte_viewport() writes it
+	 * into the frame's own state at flush, so whichever is bound last
+	 * would win for every draw already in it. ioquake3's main menu renders
+	 * its logo model into a 640x120 band at the top and its text over the
+	 * whole 640x480, and the logo came out stretched four times down the
+	 * screen - 480 over 120 - when the two shared a frame. */
+	if (c->ctx.draws && memcmp(&c->viewport, &vp[0], sizeof vp[0]) &&
+	    !getenv("SGX_NO_VP_SPLIT")) {
+		sgx_dbg("viewport changed with %u draw(s) in the frame; it "
+			"ends here\n", c->ctx.draws);
+		sgx_flush(&c->ctx);
+		sgx_set_clear_enable(&c->ctx, 0);
+	}
 	c->viewport = vp[0];
 	sgx_set_viewport(&c->ctx, vp[0].scale, vp[0].translate);
 	draw_set_viewport_states(c->draw, start, n, vp);
