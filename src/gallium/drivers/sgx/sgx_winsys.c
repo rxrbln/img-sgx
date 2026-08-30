@@ -63,6 +63,10 @@ struct sgx_winsys {
 	 * resource map goes through this layer, and that is the choke point
 	 * where the wait has to happen. */
 	int async, busy;
+	/* A wait that failed means a frame the core never finished. It is
+	 * sticky because that is what GL asks about: a context wants to know
+	 * that it lost work at some point, not whether the last wait failed. */
+	int lost;
 	unsigned deferred;		/* submits that did not wait */
 	struct sgx_wait_site *sites;	/* where the waits landed */
 };
@@ -141,8 +145,13 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
 	 * and the kernel has already dropped it. Leaving the flag set would
 	 * make every later map retry a wait for nothing. */
 	ws->busy = 0;
-	if (ret && getenv("SGX_DEBUG"))
-		fprintf(stderr, "sgx: the deferred render reported %d\n", ret);
+	if (ret) {
+		/* Unconditionally: this is a frame that will not arrive, and
+		 * behind SGX_DEBUG a locked core looked like a slow one. */
+		ws->lost = 1;
+		fprintf(stderr, "sgx: the render did not finish: %d - the "
+			"frame is lost\n", ret);
+	}
 	return ret;
 }
 
@@ -558,4 +567,9 @@ int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 {
 	return sgx_submit_oom(ws, ta, ta_dwords, raster, raster_dwords,
 			      NULL, 0, bos, nbo, width, height, out_fence);
+}
+
+int sgx_winsys_lost(const struct sgx_winsys *ws)
+{
+	return ws ? ws->lost : 0;
 }

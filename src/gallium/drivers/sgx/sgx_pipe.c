@@ -958,9 +958,24 @@ static bool sgx_pipe_fence_finish(struct pipe_screen *ps,
 	 * the render the last submit left running: this is where glFinish and
 	 * the frontend's end-of-frame synchronisation land, so it is the last
 	 * point before a presenting compositor reads the pixels. */
-	if (s)
-		sgx_wait_idle(s->ws);
+	/* The result matters: returning true after a failed wait tells the
+	 * frontend the frame arrived, and a locked core then looks like a
+	 * healthy one that is merely slow. */
+	if (s && sgx_wait_idle(s->ws))
+		return false;
 	return true;
+}
+
+/* GL asks this after a wait fails, and it is how an application learns its
+ * context lost work rather than guessing from a frozen picture. */
+static enum pipe_reset_status sgx_pipe_get_device_reset_status(
+	struct pipe_context *pc)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (c && c->ctx.ws && sgx_winsys_lost(c->ctx.ws))
+		return PIPE_UNKNOWN_CONTEXT_RESET;
+	return PIPE_NO_RESET;
 }
 
 static int sgx_pipe_get_screen_fd(struct pipe_screen *ps)
@@ -4673,6 +4688,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.buffer_map = sgx_pipe_buffer_map;
 	c->base.buffer_unmap = sgx_pipe_buffer_unmap;
 	c->base.flush = sgx_pipe_flush;
+	c->base.get_device_reset_status = sgx_pipe_get_device_reset_status;
 	sgx_dbg("context create\n");
 	c->base.destroy = sgx_pipe_context_destroy;
 	c->base.clear = sgx_pipe_clear;
