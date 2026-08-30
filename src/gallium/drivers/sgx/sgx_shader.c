@@ -55,6 +55,10 @@ static int ends(const uint64_t *code, unsigned n)
 #define SGX_SEM_GENERIC		5
 #define SGX_SEM_TEXCOORD	19
 
+/* Where the frame puts a varying of this semantic, or -1 when no pairing has
+ * been settled; see sgx_shader_vtx_layout(). */
+static int sgx_vtx_slot_of(unsigned sem);
+
 /* Which record slot each vertex output belongs in: position, colour, then the
  * coordinate sets. Returns 0 if an output has nowhere to go. */
 static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
@@ -81,10 +85,26 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 			slot[i] = 0;
 			break;
 		case SGX_SEM_COLOR:
+			{
+				int want = sgx_vtx_slot_of(SGX_SEM_COLOR);
+
+				if (want >= 0) {
+					slot[i] = (unsigned char)want;
+					break;
+				}
+			}
 			slot[i] = 1;
 			break;
 		case SGX_SEM_GENERIC:
 		case SGX_SEM_TEXCOORD:
+			{
+				int want = sgx_vtx_slot_of(io->out_semantic[i]);
+
+				if (want >= 0) {
+					slot[i] = (unsigned char)want;
+					break;
+				}
+			}
 			if (next_tc > 3) {
 				/* The record holds two coordinate sets and a
 				 * colour. A varying past the sets rides in the
@@ -443,6 +463,42 @@ static int sgx_vtx_pack_colour;
 void sgx_shader_vtx_pack_colour(int on)
 {
 	sgx_vtx_pack_colour = on;
+}
+
+/* Where the frame puts each varying, by the semantic that carries it.
+ *
+ * The frame numbers its coordinate sets sampled first, because the set index
+ * is the texissue and the part samples only the low sets. Numbering the
+ * transform's outputs by semantic in declaration order instead agrees with
+ * that only while the sampled varyings happen to be declared first, and where
+ * it does not the transform writes each varying into the other's place. The
+ * driver knows both programs when it binds them, so it says here which slot
+ * each semantic belongs in and the transform follows the frame rather than
+ * guessing. Empty means no pairing has been settled and the old numbering
+ * stands. */
+static unsigned char sgx_vtx_sem[16], sgx_vtx_slot[16];
+static unsigned sgx_vtx_nmap;
+
+void sgx_shader_vtx_layout(const unsigned char *sem,
+			   const unsigned char *slot, unsigned n)
+{
+	sgx_vtx_nmap = 0;
+	if (!sem || !slot)
+		return;
+	for (; sgx_vtx_nmap < n && sgx_vtx_nmap < 16; sgx_vtx_nmap++) {
+		sgx_vtx_sem[sgx_vtx_nmap] = sem[sgx_vtx_nmap];
+		sgx_vtx_slot[sgx_vtx_nmap] = slot[sgx_vtx_nmap];
+	}
+}
+
+static int sgx_vtx_slot_of(unsigned sem)
+{
+	unsigned q;
+
+	for (q = 0; q < sgx_vtx_nmap; q++)
+		if (sgx_vtx_sem[q] == sem)
+			return sgx_vtx_slot[q];
+	return -1;
 }
 
 /* c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ^ 2.4, on rgb only -

@@ -171,6 +171,8 @@ void sgx_shader_prefer_preiterated(int on);
 void sgx_shader_srgb_units(unsigned mask);
 int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
 unsigned sgx_shader_srgb_units_get(void);
+void sgx_shader_vtx_layout(const unsigned char *sem, const unsigned char *slot,
+			   unsigned n);
 void sgx_shader_vtx_pack_colour(int on);
 
 enum sgx_shader_status
