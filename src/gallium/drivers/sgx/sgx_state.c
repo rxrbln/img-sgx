@@ -217,6 +217,12 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
 	 * reverses the alpha subtraction alone and this does not build. */
 	if (swap != swap_a)
 		return -1;
+	/* One equation of the pair cannot be MIN or MAX while the other is
+	 * ADD: the forcing below applies to both factor pairs at once, so
+	 * glBlendEquationSeparate(ADD, MAX) silently replaced the colour
+	 * factors the caller chose. Refused rather than blended wrongly. */
+	if ((cop >= 2) != (aop >= 2))
+		return -1;
 	/* MIN and MAX force the factors to ONE/ONE whatever glBlendFunc said,
 	 * which the captures show the hardware doing regardless. */
 	if (cop >= 2 || aop >= 2) {

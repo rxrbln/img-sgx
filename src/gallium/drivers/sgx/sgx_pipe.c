@@ -1297,6 +1297,27 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	}
 }
 
+/* State the driver cannot honour.
+ *
+ * Unconditional: the consequence is a wrong picture, and behind SGX_DEBUG that
+ * was invisible - a caller saw unblended or unmasked output with nothing to
+ * say why. Reported once per site, keyed on the literal, because these sit on
+ * the state-change path and would otherwise repeat per draw. */
+static void sgx_unsupported(const char *what)
+{
+	static const char *said[16];
+	static unsigned n;
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if (said[i] == what)
+			return;
+	if (n < sizeof said / sizeof said[0])
+		said[n++] = what;
+	fprintf(stderr, "sgx: %s - what is drawn will not match what was "
+		"asked for\n", what);
+}
+
 /* pipe_context::clear. The frame clears as it begins - the clearing draws are
  * part of it - so this is the colour they write rather than a separate pass.
  * Depth and stencil are cleared by the same frame whenever depth is on, which
@@ -1307,11 +1328,19 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 			   const union pipe_color_union *color,
 			   double depth, unsigned stencil)
 {
-	(void)color_mask; (void)stencil_mask;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	uint32_t packed;
 
 	(void)scissor; (void)depth; (void)stencil;
+	/* color_mask is a per-channel write mask, so all four channels is 0xf;
+	 * stencil_mask is the bits of the stencil buffer to clear. Neither is
+	 * honoured here - the frame clears as it begins, with one colour and
+	 * no mask - so say so where the caller asked for either. */
+	if ((buffers & PIPE_CLEAR_COLOR) && (color_mask & 0xfu) != 0xfu)
+		sgx_unsupported("a colour clear with a write mask clears "
+				"every channel");
+	if (buffers & PIPE_CLEAR_STENCIL)
+		sgx_unsupported("a stencil clear is not performed");
 	sgx_dbg("clear: buffers 0x%x, colour %s\n", buffers,
 		color ? "given" : "none");
 	if (!(buffers & PIPE_CLEAR_COLOR) || !color)
@@ -1395,8 +1424,11 @@ static enum sgx_blend_op sgx_blend_op_of(const struct pipe_blend_state *b)
 
 	if (!rt->blend_enable)
 		return SGX_BLEND_NONE;
-	if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD)
+	if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD) {
+		sgx_unsupported("a blend equation other than ADD has no named "
+				"operator and the draw is not blended");
 		return SGX_BLEND_NONE;
+	}
 
 	/* Premultiplied over: what every compositor and every Qt scene graph
 	 * asks for. */
@@ -1415,6 +1447,8 @@ static enum sgx_blend_op sgx_blend_op_of(const struct pipe_blend_state *b)
 	if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ZERO &&
 	    rt->rgb_dst_factor == PIPE_BLENDFACTOR_ZERO)
 		return SGX_BLEND_CLEAR;
+	sgx_unsupported("this pair of blend factors has no named operator and "
+			"the draw is not blended");
 	return SGX_BLEND_NONE;
 }
 
@@ -1521,10 +1555,14 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 				       b->rt[0].blend_enable ? b->rt[0].alpha_func : 0u,
 				       s->colormask, &s->hi, &s->lo))
 			s->have_insn = 1;
-		else
+		else {
+			sgx_unsupported("a colour write mask this blend cannot "
+					"carry is dropped and every channel is "
+					"written");
 			sgx_dbg("colour mask 0x%x with %u/%u cannot be built\n",
 				s->colormask, b->rt[0].rgb_src_factor,
 				b->rt[0].rgb_dst_factor);
+		}
 	} else if (b->rt[0].blend_enable &&
 		   !sgx_blend_insn(b->rt[0].rgb_src_factor,
 				   b->rt[0].rgb_dst_factor,
