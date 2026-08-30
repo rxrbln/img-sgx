@@ -911,9 +911,26 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * set index no capture exercises, and nothing is delivered -
 		 * ioquake3's lit surfaces came out black for it. */
 		int nvarying = (int)(io->nin < 16 ? io->nin : 16);
+		/* A varying that shares the program with a sampled one is
+		 * packed too, not only one past the sets. Measured on
+		 * ioquake3's menu: its text is a glyph coordinate and a
+		 * colour, the colour took a set of its own and never arrived -
+		 * 180 lit pixels where the packed path gives 13279 and the
+		 * menu reads correctly. SGX_NO_SMP_PACK puts it back. */
+		/* Only when it is the one varying nothing samples: there is a
+		 * single colour register, and packing the first of two took it
+		 * from the one that had no set left to go in. */
+		int has_sampled = sh->tex_inputs != 0;
+		int nunsampled = 0, uq;
+
+		for (uq = 0; uq < nvarying; uq++)
+			if (!((sh->tex_inputs >> uq) & 1))
+				nunsampled++;
 		int unpack_in = !in_packed &&
 				(getenv("SGX_IN_UNPACK") != NULL ||
-				 (nvarying > XPSB_NSET_MAX &&
+				 ((nvarying > XPSB_NSET_MAX ||
+				   (has_sampled && nunsampled == 1 &&
+				    !getenv("SGX_NO_SMP_PACK"))) &&
 				  !getenv("SGX_NO_AUTO_UNPACK")));
 
 		memset(&sh->attribs, 0, sizeof sh->attribs);
@@ -984,6 +1001,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * register. */
 			if (!sampled && unpack_in && sh->packed_in < 0 &&
 			    (getenv("SGX_IN_UNPACK") ||
+			     (has_sampled && nunsampled == 1) ||
 			     nvary >= XPSB_NSET_MAX)) {
 				opts.frag_in_packed |= 1u << i;
 				if (sh->packed_in < 0)
