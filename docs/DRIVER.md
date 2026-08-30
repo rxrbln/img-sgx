@@ -453,12 +453,70 @@ Two other candidates were considered and are *not* established:
 
 * A `DRM_ERROR` flood from hard IRQ context - `psb_irq.c:159-190` emits up to
   eleven lines per interrupt on a BIF fault and never pulses `CLEAR_FAULT`, so
-  the fault stays latched. Against it: `sgx_cold_init()` masks the SGX events
-  (`psb_sgx_render.c:1747-1750`) after `gma_irq_install()`, so they should not
-  assert. Reading `EVENT_HOST_ENABLE`/`ENABLE2` on the live machine settles it.
+  the fault stays latched. Against it, and now settled by reading the code
+  rather than the machine: `sgx_cold_init()` writes zero to both
+  `EVENT_HOST_ENABLE` and `EVENT_HOST_ENABLE2`, and it runs from
+  `psb_sgx_init()` - which `psb_driver_load()` calls at `psb_drv.c:418`, after
+  `gma_irq_install()` at `:390`. The mask `gma_irq_postinstall()` programs is
+  therefore overwritten before any frame is submitted, and again after every
+  recovery, so the SGX raised no interrupt at all. `sgx_cold_init()` now
+  re-arms what the render wait needs; see the next section.
 * A stalled BIF blocking the memory arbiter. Physically plausible on a part
   that shares the memory path with the display engine; **no evidence either
   way in this tree**.
+
+## The render wait sleeps on an interrupt
+
+Measured symptom: a perf profile of ioquake3 put **23.9% of all CPU time inside
+`gma500_gfx`**, nearly all of it under `sgx_poll_reg()`. A render on this part
+takes about 5.4 ms and the wait spun through the whole of it, on the only core
+Mesa's software vertex path has.
+
+`EVENT_HOST_ENABLE` (`0x0130`) masks the interrupt *line*, not the status
+register, and its bit layout is the same as `EVENT_STATUS`'s:
+`EUR_CR_EVENT_HOST_ENABLE_PIXELBE_END_RENDER_MASK` is `0x00040000`
+(`upstream/openpvrsgx/.../hwdefs/sgx535defs.h:273-274`), the same bit the render
+wait polls for as `SGX_F_EV_END_RENDER` (`sgx_fire.h:53`). So END_RENDER *can*
+be delivered as an interrupt on this part; nothing had asked for it.
+
+Enabling it is not free, because the two mechanisms are exclusive per event.
+`gma_sgx_interrupt()` acknowledges every bit it is enabled for, and the
+acknowledge is exactly what takes the bit out of `EVENT_STATUS` - an event on
+the line can no longer be polled for. That is the hazard already recorded in
+that function: a 2D-complete interrupt acknowledged `PIXELBE_END_RENDER` out
+from under a render wait that was polling for it.
+
+The handler therefore records what it acknowledges before acknowledging it,
+into `sgx->event_pending` under `sgx->event_lock`, and wakes `sgx->event_wq`.
+It records the whole acknowledged set rather than one chosen event, so the
+invariant "nothing the handler clears is lost" holds however the enable mask is
+changed, including while it is being changed.
+
+Three races, and what closes each:
+
+* **The event arrives before the sleeper is queued.** `wait_event_timeout()`
+  queues the task before evaluating its condition, and the handler stores under
+  the lock before it wakes. A record that lands before the queueing is read by
+  the condition; one that lands after it delivers a wakeup.
+* **A record left over from an earlier frame.** `sgx_event_arm()` drops the bit
+  immediately before the fire that will raise it - before, because a render can
+  finish inside the fire sequence.
+* **No interrupt at all**, whether lost, masked, or because the part turns out
+  not to raise the line. Every pass of the wait re-reads `EVENT_STATUS` as
+  well, at `sgx_irq_recheck_us` (default 2000, rounded up to a jiffy). The wait
+  then degrades to a *sleeping* poll rather than failing, and the counters in
+  the `sgx_timing` line say which of the two ended each wait.
+
+What is still polled, and could follow: `TA_FINISHED` (`psb_sgx_render.c:2075`)
+is the tiler pass and is the same shape of wait; the `DPM_3D_MEM_FREE` drain
+(`:2368`) and `TA_TERMINATE` (`:1605`) are short handshakes where a sleep would
+cost more than it saves. The DPM handshakes inside `sgx_scene.h` and the kick
+preamble in `sgx_kick.h` answer in microseconds and must stay spinning - an
+earlier attempt to reschedule in `sgx_poll_reg()` on every pass made the DPM's
+heap load fail outright.
+
+`sgx_irq_wait=0` puts the driver back on the polling path, hardware mask and
+all, on the next frame.
 
 ## What the draw module hands the vertex backend
 
