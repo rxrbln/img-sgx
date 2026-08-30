@@ -950,19 +950,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			} else {
 				last_sampled = uq;
 			}
-		/* A colour every sampled input is declared before.
+		/* A colour beside a sampled input.
 		 *
-		 * Such a colour rides the frame's own colour issue rather than
-		 * being reordered into the record by the draw module, so it
-		 * arrives in the shader's order and the unpack reads it that
-		 * way - frag_packed_rgba below. That much is fixed and the
-		 * suite's "colfirst" passes for it.
-		 *
-		 * Packing one the sampled inputs come after is still refused.
-		 * With the byte order right and this condition dropped, the
-		 * suite passes twelve of twelve and ioquake3 renders a black
-		 * screen with 38 recoveries - so the order was one defect and
-		 * whatever this refuses is another. */
+		 * Restricted to one the sampled inputs are declared before,
+		 * and that restriction is a refusal rather than a rule: it
+		 * says where the packed colour is known to work, not where it
+		 * ought to. Dropping it renders ioquake3's world at about
+		 * 4500 colours a frame against 50000, stable, from a clean
+		 * boot with no recoveries - so the remaining defect is real
+		 * and is not the declaration order, which every step below
+		 * now settles by semantic. SGX_NO_SMP_PACK turns the packing
+		 * off entirely. */
 		int beside = has_sampled && nunsampled == 1 && ncolour == 1 &&
 			     last_sampled >= 0 && last_sampled < nvarying - 1 &&
 			     !getenv("SGX_NO_SMP_PACK");
