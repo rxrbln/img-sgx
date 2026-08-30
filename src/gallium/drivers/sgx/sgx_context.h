@@ -74,6 +74,12 @@ struct sgx_framebuffer {
 /* Registers in the secondary attribute bank. Measured: a shader whose only
  * variable is how many constants it reads is steady at 32 and unreliable at
  * 36 - see scratchpad note and the `manyconst` feature test. */
+/* Registers the USE divides between the tasks it runs at once. Derived, not
+ * measured: the captured split of 24 serves a task of seventeen registers and
+ * not one of thirty-nine, which puts the pool between 408 and 936; 512 is the
+ * power of two in that range. */
+#define SGX_USE_REG_POOL	512u
+
 #define SGX_SA_MAX			32u
 /* Registers a sampler's state block takes in the sa bank. Must match
  * SMP_SLOT in the backend (tools/usse-cc/backend/usse_cg.c). */
