@@ -207,6 +207,24 @@ struct sgx_pipe_vs {
 	 * write both forms, and which is wanted belongs to the pair, so both
 	 * are compiled and the bind picks one. */
 	struct sgx_shader *hw_packed;
+	/* And the same program numbered for the frame a particular fragment
+	 * program builds: the frame numbers sampled sets first, so which slot
+	 * a varying belongs in is a property of the pair and is not known when
+	 * the vertex shader is created. Compiled when the two are first bound
+	 * together and kept while the pairing holds. src is the shader as it
+	 * arrived, to compile from again - only a cloned NIR, because the
+	 * caller's tokens are freed once create returns. */
+	struct pipe_shader_state src;
+	int have_src;
+	/* A few, kept rather than replaced: a frame already submitted can
+	 * still be reading the one a new pairing would displace, and freeing
+	 * it under the X server is a use-after-free that took it down. Four
+	 * covers the shapes a client actually cycles through; past that the
+	 * forms compiled at create time serve. */
+#define SGX_VS_VARIANTS 4
+	struct sgx_shader *hw_var[SGX_VS_VARIANTS];
+	unsigned var_key[SGX_VS_VARIANTS];
+	unsigned nvar;
 };
 
 struct sgx_pipe_fence {
@@ -3481,7 +3499,14 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 		 * that was already gone. */
 		pcopy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
 		pcloned = pcopy.ir.nir != NULL;
+		/* And one kept whole, to compile a variant from later. Here
+		 * with the others: the draw module below consumes what it is
+		 * handed, so a clone taken afterwards reads a shader that is
+		 * already gone. */
+		v->src.ir.nir = nir_shader_clone(NULL, st->ir.nir);
+		v->have_src = v->src.ir.nir != NULL;
 	}
+	v->src.type = st->type;
 	v->draw_vs = draw_create_vertex_shader(c->draw, st);
 	if (!v->draw_vs) {
 		free(v);
@@ -3510,6 +3535,72 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
  * applying the viewport (the default now) they are the caller's again, and
  * what is left to decide is only whether the vertex program has a hardware
  * form. It keeps the old rule when SGX_MTE_VP=0 puts the epilogue back. */
+/* The vertex program numbered for the frame this fragment program builds.
+ *
+ * Compiled once per pairing and kept; the key changes only when the fragment
+ * program's sampled inputs, packed colour or set assignment do. */
+static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
+					 struct sgx_pipe_vs *v,
+					 const struct sgx_shader *fs)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	const unsigned char *fsem = NULL, *fidx = NULL;
+	unsigned char sem[16], idx[16], slot[16];
+	struct pipe_shader_state copy;
+	struct sgx_shader *sh;
+	unsigned key, n, i, q;
+
+	if (!v->have_src || !fs)
+		return NULL;
+	n = sgx_fs_inputs(&c->ctx, &fsem, &fidx);
+	if (!n || !fsem)
+		return NULL;
+	key = ((unsigned)fs->tex_inputs << 8) ^ (unsigned)(fs->packed_in + 1) ^
+	      ((unsigned)fs->attribs.nset << 24);
+	for (q = 0; q < fs->attribs.nset && q < XPSB_NSET_MAX; q++)
+		key ^= (unsigned)fs->set_varying[q] << (4 * q + 16);
+	for (i = 0; i < v->nvar; i++)
+		if (v->var_key[i] == key)
+			return v->hw_var[i];
+	if (v->nvar >= SGX_VS_VARIANTS)
+		return NULL;
+
+	for (i = 0; i < n && i < 16; i++) {
+		int at = -1;
+
+		sem[i] = fsem[i];
+		idx[i] = fidx ? fidx[i] : 0;
+		if (fs->packed_in >= 0 && (int)i == fs->packed_in) {
+			slot[i] = 1;
+			continue;
+		}
+		for (q = 0; q < fs->attribs.nset && q < XPSB_NSET_MAX; q++)
+			if (fs->set_varying[q] == (unsigned char)i) {
+				at = (int)q;
+				break;
+			}
+		slot[i] = (unsigned char)(at < 0 ? 2 : 2 + at);
+	}
+
+	copy = v->src;
+	copy.ir.nir = nir_shader_clone(NULL, v->src.ir.nir);
+	if (!copy.ir.nir)
+		return NULL;
+	sgx_shader_vtx_layout(sem, idx, slot, n < 16 ? n : 16);
+	if (fs->packed_in >= 0)
+		sgx_shader_vtx_pack_colour(1);
+	sh = sgx_pipe_compile_vs(pc, &copy);
+	sgx_shader_vtx_pack_colour(0);
+	sgx_shader_vtx_layout(NULL, NULL, NULL, 0);
+	if (!sh)
+		return NULL;
+	v->hw_var[v->nvar] = sh;
+	v->var_key[v->nvar] = key;
+	v->nvar++;
+	sgx_dbg("vs variant %u: key %08x for %u input(s)\n", v->nvar, key, n);
+	return sh;
+}
+
 static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 {
 	const struct sgx_shader *fs = c->cur_fs;
@@ -3617,10 +3708,13 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 	 * without one or the other. */
 	if (c->hwtcl && v && v->hw) {
 		const struct sgx_shader *fs = c->cur_fs;
-		struct sgx_shader *pick = (fs && fs->packed_in >= 0 &&
-					   v->hw_packed) ? v->hw_packed :
-					  v->hw;
+		/* Numbered for this pairing where one can be built; the forms
+		 * compiled at create time are the fallback. */
+		struct sgx_shader *pick = sgx_vs_variant(pc, v, fs);
 
+		if (!pick)
+			pick = (fs && fs->packed_in >= 0 && v->hw_packed) ?
+			       v->hw_packed : v->hw;
 		sgx_bind_vs(&c->ctx, pick);
 	}
 	else
@@ -3633,6 +3727,7 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_vs *v = state;
+	unsigned i;
 
 	if (!v)
 		return;
@@ -3642,11 +3737,19 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 	 * the upload path would still read the freed hardware shader. */
 	sgx_forget_vs(&c->ctx, v->hw);
 	sgx_forget_vs(&c->ctx, v->hw_packed);
+	for (i = 0; i < v->nvar; i++)
+		sgx_forget_vs(&c->ctx, v->hw_var[i]);
 	draw_delete_vertex_shader(c->draw, v->draw_vs);
 	sgx_shader_fini(v->hw);
 	free(v->hw);
 	sgx_shader_fini(v->hw_packed);
 	free(v->hw_packed);
+	for (i = 0; i < v->nvar; i++) {
+		sgx_shader_fini(v->hw_var[i]);
+		free(v->hw_var[i]);
+	}
+	if (v->have_src && v->src.ir.nir)
+		ralloc_free(v->src.ir.nir);
 	free(v);
 }
 

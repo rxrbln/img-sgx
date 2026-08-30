@@ -57,7 +57,7 @@ static int ends(const uint64_t *code, unsigned n)
 
 /* Where the frame puts a varying of this semantic, or -1 when no pairing has
  * been settled; see sgx_shader_vtx_layout(). */
-static int sgx_vtx_slot_of(unsigned sem);
+static int sgx_vtx_slot_of(unsigned sem, unsigned idx);
 
 /* Which record slot each vertex output belongs in: position, colour, then the
  * coordinate sets. Returns 0 if an output has nowhere to go. */
@@ -86,7 +86,8 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 			break;
 		case SGX_SEM_COLOR:
 			{
-				int want = sgx_vtx_slot_of(SGX_SEM_COLOR);
+				int want = sgx_vtx_slot_of(SGX_SEM_COLOR,
+							   io->out_index[i]);
 
 				if (want >= 0) {
 					slot[i] = (unsigned char)want;
@@ -98,7 +99,8 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 		case SGX_SEM_GENERIC:
 		case SGX_SEM_TEXCOORD:
 			{
-				int want = sgx_vtx_slot_of(io->out_semantic[i]);
+				int want = sgx_vtx_slot_of(io->out_semantic[i],
+							   io->out_index[i]);
 
 				if (want >= 0) {
 					slot[i] = (unsigned char)want;
@@ -476,27 +478,31 @@ void sgx_shader_vtx_pack_colour(int on)
  * each semantic belongs in and the transform follows the frame rather than
  * guessing. Empty means no pairing has been settled and the old numbering
  * stands. */
-static unsigned char sgx_vtx_sem[16], sgx_vtx_slot[16];
+static unsigned char sgx_vtx_sem[16], sgx_vtx_idx[16], sgx_vtx_slot[16];
 static unsigned sgx_vtx_nmap;
 
-void sgx_shader_vtx_layout(const unsigned char *sem,
+void sgx_shader_vtx_layout(const unsigned char *sem, const unsigned char *idx,
 			   const unsigned char *slot, unsigned n)
 {
 	sgx_vtx_nmap = 0;
-	if (!sem || !slot)
+	if (!sem || !idx || !slot)
 		return;
 	for (; sgx_vtx_nmap < n && sgx_vtx_nmap < 16; sgx_vtx_nmap++) {
 		sgx_vtx_sem[sgx_vtx_nmap] = sem[sgx_vtx_nmap];
+		sgx_vtx_idx[sgx_vtx_nmap] = idx[sgx_vtx_nmap];
 		sgx_vtx_slot[sgx_vtx_nmap] = slot[sgx_vtx_nmap];
 	}
 }
 
-static int sgx_vtx_slot_of(unsigned sem)
+/* The semantic index as well as the name: two varyings of one semantic -
+ * generic 0 and generic 1, which is most of what Mesa emits - both matched the
+ * first entry and were given the same slot. */
+static int sgx_vtx_slot_of(unsigned sem, unsigned idx)
 {
 	unsigned q;
 
 	for (q = 0; q < sgx_vtx_nmap; q++)
-		if (sgx_vtx_sem[q] == sem)
+		if (sgx_vtx_sem[q] == sem && sgx_vtx_idx[q] == idx)
 			return sgx_vtx_slot[q];
 	return -1;
 }
