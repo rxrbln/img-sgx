@@ -248,9 +248,10 @@ struct sgx_context {
 	} *range;
 	unsigned nrange;
 	/* The record width this frame's vertices were written at. One frame
-	 * names one width - the fields that carry it sit outside the state
-	 * block each record copies - so a draw that needs another ends the
-	 * frame rather than joining it at the wrong stride. */
+	 * names one width - the vertex fetch's dword count, the byte stride it
+	 * walks and the pass-through program's emit count all sit outside the
+	 * state block each record copies - so a narrower draw joins it padded
+	 * and a wider one ends it. */
 	unsigned frame_vtx_floats;
 	/* The distinct texture objects this frame samples. The submit names
 	 * them so the kernel keeps them mapped through the render, which
@@ -284,6 +285,11 @@ struct sgx_context {
 	unsigned nve;
 	int hwtcl;		/* the transform runs on the USSE */
 	unsigned vtx_floats;	/* the record's stride, 11 or 14 */
+	/* The widest record a fragment program on this context has asked for.
+	 * An empty frame opens at this width so programs of different layouts
+	 * share it: the width is the only part of an attribute configuration a
+	 * record cannot carry itself. */
+	unsigned vtx_floats_wide;
 	unsigned pri_pds_dwords;/* size of the primary program the issues built */
 	unsigned prim_dropped;	/* primitives with no path on this part */
 	float line_width;	/* what a widened line segment is drawn at */
@@ -497,6 +503,12 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
 const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);
 void sgx_update_vtx_floats(struct sgx_context *ctx);
+/* The record width a fragment program's attributes need. */
+unsigned sgx_fs_record_floats(const struct sgx_shader *fs);
+/* Whether binding this program can join the frame already open, or has to end
+ * it first. */
+int sgx_fs_joins_frame(const struct sgx_context *ctx,
+		       const struct sgx_shader *fs);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);
 
 /* pipe_context::set_sampler_views and ::bind_sampler_states. A NULL view
