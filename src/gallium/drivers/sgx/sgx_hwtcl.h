@@ -97,6 +97,14 @@ int sgx_hwtcl_limm_uniforms(void);
 /* Whether the part is to run the vertex program. Constant for a context. */
 int sgx_hwtcl_wanted(void);
 
+/* The largest vertex program the part is known to run: temporaries and
+ * instructions. A program past either is refused at compile time and runs on
+ * the draw module instead, because a vertex task that cannot run does not
+ * fail - it stops the core, and the machine has to be power-cycled.
+ * SGX_HWTCL_MAX_TEMPS and SGX_HWTCL_MAX_INSNS override them. */
+unsigned sgx_hwtcl_max_temps(void);
+unsigned sgx_hwtcl_max_insns(void);
+
 /* Uniforms carried in the vertex record, one copy per vertex, at the dwords
  * just past the record's own fourteen - which is where the uniform DMA used to
  * put them, so the compiled program and the epilogue are unchanged.

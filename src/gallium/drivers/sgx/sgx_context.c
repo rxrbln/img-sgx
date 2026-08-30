@@ -1113,6 +1113,15 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 	for (i = 0; i < 3; i++) {
 		float t = ctx->vp_translate[i], sc = ctx->vp_scale[i];
 
+		/* A damaged render draws the damage rectangle at the target's
+		 * origin, so the window coordinate the MTE produces has to
+		 * move with it - which on this scheme is the translate, the
+		 * last thing applied, rather than the record dword the
+		 * epilogue scheme shifts (ctx_upload_vertices). */
+		if (ctx->hwtcl && ctx->dmg_on > 0 && i == 0)
+			t -= (float)ctx->dmg_x0;
+		if (ctx->hwtcl && ctx->dmg_on > 0 && i == 1)
+			t -= (float)ctx->dmg_y0;
 		memcpy(&heap[SGX_HEAP_STATE_G8 + i * 2u], &t, 4);
 		memcpy(&heap[SGX_HEAP_STATE_G8 + i * 2u + 1u], &sc, 4);
 	}
@@ -2374,8 +2383,13 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		/* The hardware path uploads pre-transform attributes, so the
 		 * origin has to come off the viewport translate the vertex
 		 * program applies last - taking it off the attribute shifts a
-		 * coordinate that has not been transformed yet. */
-		if (ctx->hwtcl && ctx->dmg_on > 0) {
+		 * coordinate that has not been transformed yet.
+		 *
+		 * Only while the viewport rides in the record: under the MTE
+		 * scheme it is in group 8, ctx_set_mte_viewport() takes the
+		 * origin off it there, and these dwords are a third
+		 * attribute's. */
+		if (ctx->hwtcl && ctx->dmg_on > 0 && !sgx_mte_viewport()) {
 			o[SGX_HWTCL_VP_AO + 1] -= (float)ctx->dmg_x0;
 			o[SGX_HWTCL_VP_AO + 3] -= (float)ctx->dmg_y0;
 		}
