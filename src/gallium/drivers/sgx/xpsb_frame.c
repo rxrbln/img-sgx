@@ -387,7 +387,12 @@ static unsigned pri_pds_dwords(unsigned ntex)
 static unsigned attrib_issues(const struct xpsb_attribs *a,
 			      struct xpsb_pds_issue *out)
 {
-	unsigned i, n = 0, j, carried = 0;
+	unsigned i, n = 0, j, carried = 0, colour_done = 0;
+	/* The frame carries XPSB_NSET_MAX sets and a->set[] holds that
+	 * many, so a program reporting more would be read past the end of
+	 * it and would name a set index the caller's per-set arrays do not
+	 * have either. */
+	unsigned nset = a->nset > XPSB_NSET_MAX ? XPSB_NSET_MAX : a->nset;
 
 	/* An iterated set rides on a sampled set's issue rather than taking
 	 * one of its own. The captured two-unit frame carries the iterated
@@ -398,7 +403,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	 * the extra one as inert however it is placed. That is what left a
 	 * second sampled unit reading state nothing ever wrote, and ioquake3
 	 * drew its lit surfaces black. */
-	for (i = 0; i < a->nset; i++) {
+	for (i = 0; i < nset; i++) {
 		unsigned u, nu = a->set[i].sampled ? a->set[i].sampled : 1u;
 
 		if (!a->set[i].sampled && !a->set[i].iterated)
@@ -436,7 +441,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			out[n].useissue = XPSB_DOUTI_NONE;
 			out[n].usedim = 1;
 			if (!u) {
-				unsigned it = a->nset;
+				unsigned it = nset;
 
 				/* This set's own iterated value first, then
 				 * the next set that is iterated and not
@@ -445,17 +450,33 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 				if (a->set[i].iterated)
 					it = i;
 				else
-					for (j = carried; j < a->nset; j++)
+					for (j = carried; j < nset; j++)
 						if (a->set[j].iterated &&
 						    !a->set[j].sampled) {
 							it = j;
 							carried = j + 1;
 							break;
 						}
-				if (it < a->nset) {
+				if (it < nset) {
 					out[n].useissue = (uint8_t)it;
 					out[n].usedim = a->set[it].width;
 					out[n].unpacked = 1;
+				} else if (a->colour && !colour_done) {
+					/* The packed colour, when no set
+					 * carries an iterated value. Without
+					 * this it was given no issue and no
+					 * register at all, and
+					 * xpsb_attrib_bases() left its base at
+					 * zero - the sampled set's own - so
+					 * the program unpacked the coordinate
+					 * as a colour. The captured two-unit
+					 * frame carries it exactly here, on
+					 * the first unit's DOUTI as useissue
+					 * ten. */
+					out[n].useissue = XPSB_DOUTI_COLOUR0;
+					out[n].usedim = 1;
+					out[n].unpacked = 0;
+					colour_done = 1;
 				}
 			}
 			n++;
@@ -464,7 +485,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	/* Whatever no sampled set could carry - a program with no textures at
 	 * all, or with more iterated sets than sampled ones - still needs an
 	 * iterator, so it takes an issue of its own here. */
-	for (i = carried; i < a->nset && n < XPSB_PDS_MAX_ISSUE; i++) {
+	for (i = carried; i < nset && n < XPSB_PDS_MAX_ISSUE; i++) {
 		if (!a->set[i].iterated || a->set[i].sampled)
 			continue;
 		memset(&out[n], 0, sizeof out[n]);
@@ -504,7 +525,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 				unsigned u = out[q].useissue;
 
 				if (u == XPSB_DOUTI_NONE ||
-				    u >= a->nset || !a->set[u].values) {
+				    u >= nset || !a->set[u].values) {
 					pick = q;
 					break;
 				}
@@ -576,14 +597,14 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	 * where the compiled program looks for its input. It read an 8888
 	 * dword as floats - denormals near 1e-43 - and glmark2's gouraud
 	 * rendered its whole canvas black. */
-	for (i = 0; i < a->nset; i++)
+	for (i = 0; i < nset; i++)
 		if (a->set[i].iterated)
 			break;
 	/* An iterated set already holds issue 0, so a colour the program reads
 	 * takes one of its own at the end - in front, it moved the set every
 	 * read is based on. With no issue at all its base stayed 0, which is
 	 * set 0's, and alacritty read its background out of the coordinates. */
-	if (i < a->nset) {
+	if (i < nset) {
 		if (!a->colour || n >= XPSB_PDS_MAX_ISSUE)
 			return n;	/* no room: the sets still stand */
 		memset(&out[n], 0, sizeof out[n]);
@@ -663,7 +684,17 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 	for (i = 0; i < n; i++) {
 		if (issue[i].useissue != XPSB_DOUTI_NONE) {
 			if (issue[i].unpacked) {
-				if (set_base)
+				/* The caller's array holds one base per set,
+				 * so an issue naming anything else - a colour
+				 * on useissue ten, or a set index past the two
+				 * the frame carries - would write past the end
+				 * of it. It is a stack array in both callers,
+				 * which is a corrupted return address rather
+				 * than a wrong picture. The texture bases below
+				 * have carried this guard since three samplers
+				 * on one varying did exactly that. */
+				if (set_base &&
+				    issue[i].useissue < XPSB_NSET_MAX)
 					set_base[issue[i].useissue] = reg;
 				reg += issue[i].usedim;
 			} else {
@@ -1751,7 +1782,13 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 	 * two disagreed for exactly those sizes - 600 gave 37 here against 38
 	 * there. A target whose height divides by sixteen never showed it. */
 	s[7] = ((uint32_t)((w + 15) / 16) << 16) | (uint32_t)((h + 15) / 16);
-	/* 0x480: [23:16] depth format (0x45 = D24S8), [15:0] = (w-3) << 4 */
+	/* 0x480 is the ISP's Z load/store control - see
+	 * xpsb_ta_raster_set_z_load() for the decode. [17:16] is the load
+	 * format and [19:18] the store format, both 1 (I24ZI8S) here; [15:8]
+	 * is the extent in sixteen-pixel tiles, one less than the width in
+	 * them; bits 4 and 6 enable the store and bit 22 comes from the
+	 * vendor's scene terminate. (w - 3) << 4 is that extent plus the
+	 * constant 0xd0 low byte, for any width that divides by sixteen. */
 	s[21] = 0x00450000u | ((uint32_t)((w - 3) << 4) & 0xffffu);
 	/* SGX_RASTER_SET=reg:val[,reg:val] overrides a register of this stream
 	 * in place, to sweep for the one that makes a pass load the depth it
@@ -1820,6 +1857,77 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on)
 			p[i + 1] = (p[i + 1] & 0xffu) | (on ? 0x300u : 0x200u);
 			return;
 		}
+}
+
+/* Register 0x0480 is the ISP's Z load/store control. Its layout, and what is
+ * still missing from it.
+ *
+ * psb_dri.so builds the word at 0x2ab70: ((depth_rb->width >> 4) - 1) << 8,
+ * then 0x50000 for a four-byte depth buffer, 0xa0000 for a narrower one and a
+ * literal 0xf0000 when there is no depth buffer at all; psb_scene_terminate
+ * (0x2a3c2) ORs 0x004000d0 into the emitted word. The captured 0x004507d0 at
+ * 128 pixels and this generator's (w - 3) << 4 are the same number for any
+ * width that divides by sixteen - the low byte is that 0xd0, not part of the
+ * extent - so the stream always carries the terminate bits.
+ *
+ * Measured against the depth buffer read back after a render, with
+ * SGX_DEPTH_DUMP, at 64x64 and a window depth of 0.25:
+ *
+ *   [19:18]  store format, exactly the DDK's SGX535 enumeration:
+ *            0 F32Z stores 0xbe800000, 1 I24ZI8S stores 0x00400000,
+ *            2 I16ZI16Z stores 0xc000c000, 3 F32ZI8S1V renders nothing.
+ *   [17:16]  load format, the same encoding - the vendor's 0x05/0x0a/0x0f
+ *            are the pairs (1,1), (2,2) and (3,3).
+ *   bit 4    Z store enable: clearing it leaves the depth buffer untouched.
+ *   bit 6    likewise - the store needs both.
+ *   [15:8]   extent in sixteen-pixel tiles, one less than the width in them.
+ *   bits 0-3, 5, 7, 20-31: no measured effect on the store or on a load.
+ *
+ * There is no depth LOAD enable in this register. Every one of its 32 bits
+ * was set and cleared on a continuation pass against driver/test's depth
+ * oracle and none of them made a pass reuse the depth already in the buffer,
+ * so XPSB_ZLS_LOAD_AND and XPSB_ZLS_LOAD_OR are still the identity.
+ * SGX_ZLS_AND, SGX_ZLS_OR and SGX_ZLS_SET rewrite the stream for the next
+ * search; SGX_ZLS_ALL applies the rewrite to a clearing pass too, and
+ * SGX_ZLS_BG replaces the background depth at 0x4b8 for this pass only. */
+void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on)
+{
+	const char *ea = getenv("SGX_ZLS_AND"), *eo = getenv("SGX_ZLS_OR");
+	uint32_t and_m = ea ? (uint32_t)strtoul(ea, NULL, 0) : XPSB_ZLS_LOAD_AND;
+	uint32_t or_m = eo ? (uint32_t)strtoul(eo, NULL, 0) : XPSB_ZLS_LOAD_OR;
+	unsigned i;
+
+	if (!p || (!on && !getenv("SGX_ZLS_ALL")))
+		return;
+	for (i = 0; i + 1 < n; i += 2) {
+		if (p[i] == 0x0480)
+			p[i + 1] = (p[i + 1] & and_m) | or_m;
+		/* The background object's depth, per pass: whether it writes
+		 * the tile depth here is what decides if a load could survive
+		 * it. */
+		else if (p[i] == 0x04b8 && getenv("SGX_ZLS_BG"))
+			p[i + 1] = (uint32_t)strtoul(getenv("SGX_ZLS_BG"),
+						     NULL, 0);
+	}
+	/* SGX_ZLS_SET=reg:val[,reg:val] is SGX_RASTER_SET restricted to this
+	 * pass, so a candidate can be tried on the continuation without also
+	 * changing the pass that clears. */
+	{
+		const char *e = getenv("SGX_ZLS_SET");
+
+		while (e && *e) {
+			unsigned long reg = strtoul(e, (char **)&e, 0), val;
+
+			if (*e != ':')
+				break;
+			val = strtoul(e + 1, (char **)&e, 0);
+			for (i = 0; i + 1 < n; i += 2)
+				if (p[i] == (uint32_t)reg)
+					p[i + 1] = (uint32_t)val;
+			if (*e == ',')
+				e++;
+		}
+	}
 }
 
 unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
