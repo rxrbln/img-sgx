@@ -168,27 +168,29 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 
 	pos = draw_find_shader_output(v->draw, TGSI_SEMANTIC_POSITION, 0);
 
-	/* The varyings the vertex shader writes, in the order a fragment
-	 * program's inputs are declared, so that the n-th of them is the
-	 * program's input n. */
-	/* Semantic index by semantic index rather than from a table of the
-	 * first two: Mesa packs a program's varyings into as many as it needs,
-	 * and alacritty's four become three - the third of which the two-entry
-	 * table never looked for, so it was never emitted and the record
-	 * carried the second twice. */
-	for (i = 0; i < (int)SGX_VBUF_MAX_VARY && nfound < (int)SGX_VBUF_MAX_VARY;
-	     i++) {
-		static const unsigned sem[3] = {
-			TGSI_SEMANTIC_COLOR, TGSI_SEMANTIC_GENERIC,
-			TGSI_SEMANTIC_TEXCOORD
-		};
+	/* The vertex output each fragment input reads, looked up by the
+	 * semantic that input carries.
+	 *
+	 * This walked the semantics instead - colour, then generic, then
+	 * texcoord, by semantic index - and called the result "the order a
+	 * fragment program's inputs are declared". Nothing requires the two to
+	 * agree: a program declaring a coordinate before a colour is numbered
+	 * the other way round by that walk, and every later step indexes this
+	 * by the input number, so the record carried one input's data where
+	 * another's was read. Asking for each input's own semantic is the same
+	 * answer wherever they do agree and the right one where they do not. */
+	{
+		const unsigned char *fsem = NULL, *fidx = NULL;
+		unsigned nin = sgx_fs_inputs(v->ctx, &fsem, &fidx);
 
-		for (si = i ? 1u : 0u; si < 3u; si++) {
-			int at = draw_find_shader_output(v->draw, sem[si],
-							 (unsigned)i);
+		for (i = 0; i < (int)nin && nfound < (int)SGX_VBUF_MAX_VARY;
+		     i++) {
+			int at = draw_find_shader_output(v->draw, fsem[i],
+							 fidx[i]);
 
-			if (at >= 0 && nfound < (int)SGX_VBUF_MAX_VARY)
-				found[nfound++] = at;
+			/* A fragment input the vertex program does not write
+			 * still takes its place, so input n stays found[n]. */
+			found[nfound++] = at;
 		}
 	}
 

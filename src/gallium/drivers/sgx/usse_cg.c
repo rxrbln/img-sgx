@@ -2942,6 +2942,47 @@ smp_unpack:
 				proto.src[1].num = USSE_C_ZERO;
 				emit(c, &proto);
 			}
+			/* The colour slot as one 8888 dword, which is what a
+			 * frame carrying a packed colour reads from it. Two
+			 * packs, the same pair and byte masks the fragment
+			 * output uses, reading o[4..7] and writing o[4]:
+			 * each reads its sources before it writes, and the
+			 * second reads +2 and +3, which the first leaves
+			 * alone. Emitted straight, so the MOE is reset first
+			 * or a swizzle left by the last vector instruction
+			 * would move the operands. */
+			if (c->opts.vtx_pack_colour &&
+			    (c->out_slot_written & (1u << 1))) {
+				/* Blue first, which is the order the draw
+				 * module reorders the record's colour slot
+				 * into - so a packed colour reads the same
+				 * whichever stage filled it and the unpack
+				 * needs to know only one. */
+				static const struct { unsigned bm, s1, s2; }
+				vpk[2] = { { 0x6, 1, 2 }, { 0x9, 0, 3 } };
+				static const uint16_t reset[4] = {
+					MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+				};
+				unsigned k;
+
+				set_moe(c, reset);
+				for (k = 0; k < 2; k++) {
+					memset(&proto, 0, sizeof proto);
+					proto.op = USSE_PCKU8F32;
+					proto.mask = 1;
+					proto.scale = 1;
+					proto.bytemask = (uint8_t)vpk[k].bm;
+					proto.dst.bank = USSE_OUT;
+					proto.dst.num = QUAD;
+					proto.src[1].bank = USSE_OUT;
+					proto.src[1].num =
+						(uint8_t)(QUAD + vpk[k].s1);
+					proto.src[2].bank = USSE_OUT;
+					proto.src[2].num =
+						(uint8_t)(QUAD + vpk[k].s2);
+					emit(c, &proto);
+				}
+			}
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_EMIT;
 			proto.emit_target = USSE_EMIT_VTX;

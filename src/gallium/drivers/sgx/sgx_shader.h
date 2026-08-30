@@ -73,6 +73,14 @@ struct sgx_shader {
 	int fragcoord_set;	/* which set carries gl_FragCoord, or -1 */
 	/* How many texture units sample each input, indexed by TGSI input. */
 	unsigned char tex_units[16];
+	/* Each input's own semantic and semantic index, as TGSI names them.
+	 * The record is filled from the vertex program's outputs, and which
+	 * output feeds which input is a question about semantics: matching
+	 * them by position instead assumes the two stages declare things in
+	 * the same order, which nothing requires. */
+	unsigned char in_sem[16];
+	unsigned char in_sem_idx[16];
+	unsigned nin;
 	/* The texture unit iterates the coordinate and hands over a texel;
 	 * clear when the program samples for itself, which needs the unit's
 	 * state in the secondary attribute bank instead. */
@@ -163,6 +171,7 @@ void sgx_shader_prefer_preiterated(int on);
 void sgx_shader_srgb_units(unsigned mask);
 int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
 unsigned sgx_shader_srgb_units_get(void);
+void sgx_shader_vtx_pack_colour(int on);
 
 enum sgx_shader_status
 sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,

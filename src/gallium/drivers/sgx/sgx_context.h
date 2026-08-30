@@ -488,6 +488,8 @@ const struct sgx_shader *sgx_passthrough_vs(void);
  * record has one coordinate slot and one colour slot, so whoever fills the
  * record has to know which varying belongs in which. */
 unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx);
+unsigned sgx_fs_inputs(const struct sgx_context *ctx,
+		       const unsigned char **sem, const unsigned char **idx);
 int sgx_fs_sets_swapped(const struct sgx_context *ctx);
 int sgx_fs_set_varying(const struct sgx_context *ctx, unsigned set);
 int sgx_fs_packed_in(const struct sgx_context *ctx);

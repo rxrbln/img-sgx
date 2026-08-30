@@ -387,7 +387,7 @@ static unsigned pri_pds_dwords(unsigned ntex)
 static unsigned attrib_issues(const struct xpsb_attribs *a,
 			      struct xpsb_pds_issue *out)
 {
-	unsigned i, n = 0, j, carried = 0, colour_done = 0;
+	unsigned i, n = 0, j, carried = 0;
 	/* The frame carries XPSB_NSET_MAX sets and a->set[] holds that
 	 * many, so a program reporting more would be read past the end of
 	 * it and would name a set index the caller's per-set arrays do not
@@ -461,22 +461,6 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 					out[n].useissue = (uint8_t)it;
 					out[n].usedim = a->set[it].width;
 					out[n].unpacked = 1;
-				} else if (a->colour && !colour_done) {
-					/* The packed colour, when no set
-					 * carries an iterated value. Without
-					 * this it was given no issue and no
-					 * register at all, and
-					 * xpsb_attrib_bases() left its base at
-					 * zero - the sampled set's own - so
-					 * the program unpacked the coordinate
-					 * as a colour. The captured two-unit
-					 * frame carries it exactly here, on
-					 * the first unit's DOUTI as useissue
-					 * ten. */
-					out[n].useissue = XPSB_DOUTI_COLOUR0;
-					out[n].usedim = 1;
-					out[n].unpacked = 0;
-					colour_done = 1;
 				}
 			}
 			n++;
@@ -613,6 +597,21 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 		out[n].usedim = 4;
 		out[n].unpacked = 0;
 		return n + 1;
+	}
+	/* And when issue 0 iterates nothing of its own it carries the colour
+	 * rather than needing one inserted - which is what the comment above
+	 * describes and what the captured two-unit frame does, useissue ten
+	 * beside its texissue. Nothing reached that case: the insert below
+	 * fires only when there is no issue at all or when issue 0's useissue
+	 * is already taken, so a lone sampled set - whose useissue is none -
+	 * left the colour with no issue and no register, and
+	 * xpsb_attrib_bases() then left its base at zero, which is that set's
+	 * own. The program unpacked the coordinate as a colour for it. */
+	if (n && a->colour && out[0].useissue == XPSB_DOUTI_NONE) {
+		out[0].useissue = XPSB_DOUTI_COLOUR0;
+		out[0].usedim = 4;
+		out[0].unpacked = 0;
+		return n;
 	}
 	if (!n || out[0].useissue != XPSB_DOUTI_NONE) {
 		if (n >= XPSB_PDS_MAX_ISSUE)

@@ -433,6 +433,18 @@ unsigned sgx_shader_srgb_units_get(void)
 	return sgx_srgb_mask;
 }
 
+/* Whether a vertex program compiled now should pack its colour output into
+ * one dword. It belongs to the pair rather than to the program - the same
+ * vertex shader is right either way and only a fragment program that takes a
+ * packed colour needs it - so the driver compiles a second form with this set,
+ * the same way the sRGB mask is handed over rather than threaded through. */
+static int sgx_vtx_pack_colour;
+
+void sgx_shader_vtx_pack_colour(int on)
+{
+	sgx_vtx_pack_colour = on;
+}
+
 /* c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ^ 2.4, on rgb only -
  * alpha is linear by definition. Seven instructions, and the power is
  * exp2(2.4 * log2(x)) because that is what the part has. The argument to the
@@ -876,6 +888,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				break;
 		smp_and_read = q < io_nin && q < 16;
 	}
+	opts.vtx_pack_colour = stage == UIR_STAGE_VERTEX && sgx_vtx_pack_colour;
 	opts.frag_tex_preiterated = getenv("SGX_NO_SMP") ? 1 :
 				    getenv("SGX_FORCE_SMP") ? 0 :
 				    smp_and_read ? 0 :
@@ -958,6 +971,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 ((nvarying > XPSB_NSET_MAX || beside) &&
 				  !getenv("SGX_NO_AUTO_UNPACK")));
 
+		{
+			unsigned q;
+
+			sh->nin = io->nin < 16 ? io->nin : 16;
+			for (q = 0; q < sh->nin; q++) {
+				sh->in_sem[q] = io->in_semantic[q];
+				sh->in_sem_idx[q] = io->in_index[q];
+			}
+		}
 		memset(&sh->attribs, 0, sizeof sh->attribs);
 		sh->packed_in = -1;
 		sh->fragcoord_set = -1;
@@ -1030,8 +1052,6 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			      (int)i > last_sampled) ||
 			     nvary >= XPSB_NSET_MAX)) {
 				opts.frag_in_packed |= 1u << i;
-				if (beside)
-					opts.frag_packed_rgba = 1;
 				if (sh->packed_in < 0)
 					sh->packed_in = (int)i;
 				continue;

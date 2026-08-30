@@ -808,6 +808,21 @@ unsigned sgx_fs_tex_inputs(const struct sgx_context *ctx)
 	return (ctx && ctx->fs) ? ctx->fs->tex_inputs : 0;
 }
 
+/* The bound fragment program's inputs, by the semantic each one carries. The
+ * record is filled from the vertex program's outputs and this is what says
+ * which output belongs to which input. */
+unsigned sgx_fs_inputs(const struct sgx_context *ctx,
+		       const unsigned char **sem, const unsigned char **idx)
+{
+	if (!ctx || !ctx->fs)
+		return 0;
+	if (sem)
+		*sem = ctx->fs->in_sem;
+	if (idx)
+		*idx = ctx->fs->in_sem_idx;
+	return ctx->fs->nin;
+}
+
 /* What the bound fragment program needs iterated, or NULL when it reads the
  * packed colour and nothing else. */
 static void sgx_ctx_dbg(const char *fmt, ...)
@@ -1173,6 +1188,27 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 			ctx->vp_translate[2], ctx->vp_scale[2]);
 }
 
+/* The record the part's transform writes and the frame's iterator reads.
+ *
+ * sgx_hwtcl_record_dwords() sizes it at three floats a set, which is what a
+ * sampled set carries, but the vertex program writes its outputs into o[] four
+ * apart - sgx_vs_out_slots() puts slot k at 4 * k - so a second set was written
+ * at the fourth float and read at the third. Off by one register, which is a
+ * varying arriving with the neighbouring set's value or with its own fourth
+ * component zero. The fragment program's own stride is the one both agree on. */
+static unsigned ctx_hwtcl_record_floats(const struct sgx_context *ctx,
+					unsigned uni_dwords)
+{
+	unsigned w = sgx_hwtcl_record_dwords(uni_dwords);
+	const struct sgx_shader *fs = sgx_frame_fs(ctx);
+	unsigned need;
+
+	if (!fs || !fs->attribs.nset)
+		return w;
+	need = xpsb_attrib_stride(&fs->attribs);
+	return need > w ? need : w;
+}
+
 static int ctx_emit_samplers(struct sgx_context *ctx,
 			     const struct sgx_shader *fs)
 {
@@ -1339,6 +1375,24 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		}
 		a = &hw;
 	}
+	/* Under the part's transform every set is four floats, because that is
+	 * what the transform writes: sgx_vs_out_slots() gives each output a
+	 * slot and the backend emits it at QUAD * slot. The frame declares the
+	 * widths in group 14 - attrib_tcset_word() - and derives the record
+	 * stride and the iterator's bases from the same numbers, so declaring
+	 * a sampled set at three floats where the transform wrote four left
+	 * every one of them disagreeing with the vertex. Normalising here
+	 * rather than at each of those four means none of them needs to know
+	 * which stage filled the record. */
+	if (ctx->hwtcl && a && a->nset) {
+		unsigned q;
+
+		if (a != &hw)
+			hw = *a;
+		for (q = 0; q < hw.nset && q < XPSB_NSET_MAX; q++)
+			hw.set[q].width = 4;
+		a = &hw;
+	}
 	if (a && a->nset &&
 	    !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
 		ctx->vtx_floats = xpsb_attrib_stride(a);
@@ -1397,7 +1451,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	if (ctx->hwtcl) {
 		int r;
 
-		ctx->vtx_floats = sgx_hwtcl_record_dwords(ctx->vs_const_dwords);
+		ctx->vtx_floats = ctx_hwtcl_record_floats(ctx, ctx->vs_const_dwords);
 		/* And here too the width the records were written at wins.
 		 * This branch sizes the fetch from the transform that is
 		 * bound when the frame is flushed, while the vertices in the
@@ -2160,7 +2214,7 @@ int sgx_set_hwtcl(struct sgx_context *ctx, int on)
 	if (ctx->hwtcl == on)
 		return 0;
 	ctx->hwtcl = on;
-	ctx->vtx_floats = on ? sgx_hwtcl_record_dwords(ctx->vs_const_dwords) :
+	ctx->vtx_floats = on ? ctx_hwtcl_record_floats(ctx, ctx->vs_const_dwords) :
 			 SGX_VTX_FLOATS;
 	/* The record's width is built into the frame - the vertex DMA's
 	 * control word and the fetch program's stride both carry it - so
@@ -2190,7 +2244,7 @@ int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n)
 	memcpy(ctx->vs_const, v, n * sizeof *v);
 	ctx->vs_const_dwords = n;
 	if (ctx->hwtcl)
-		ctx->vtx_floats = sgx_hwtcl_record_dwords(n);
+		ctx->vtx_floats = ctx_hwtcl_record_floats(ctx, n);
 	return 0;
 }
 
@@ -4860,6 +4914,11 @@ int sgx_flush(struct sgx_context *ctx)
 	 * clearing it. */
 	xpsb_ta_raster_set_bg_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 				   !ctx->clear_on);
+	/* And the same for depth, or a pass that continues a frame starts every
+	 * tile at the background depth and occludes nothing its predecessor
+	 * drew. */
+	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
+				  !ctx->clear_on);
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
@@ -5348,6 +5407,22 @@ int sgx_flush(struct sgx_context *ctx)
 drop:
 		sgx_context_drop_frame(ctx);
 		return ret;
+	}
+
+	/* Whether the ISP wrote the depth surface at all: how many dwords of it
+	 * are not the value the buffer was allocated with, after the render. */
+	if (SGX_ENV("SGX_DEPTH_DUMP")) {
+		const uint32_t *d = ctx->bo[SGX_CTX_BO_DEPTH].map;
+		uint64_t n = ctx->bo[SGX_CTX_BO_DEPTH].size / 4u, q, nz = 0;
+
+		for (q = 0; d && q < n; q++)
+			if (d[q])
+				nz++;
+		fprintf(stderr, "sgx: depth buffer %llu of %llu dwords set,"
+			" [0..3] %08x %08x %08x %08x\n",
+			(unsigned long long)nz, (unsigned long long)n,
+			d ? d[0] : 0, d ? d[1] : 0, d ? d[2] : 0,
+			d ? d[3] : 0);
 	}
 
 	if (SGX_ENV("SGX_DUMP_STATE")) {

@@ -202,6 +202,11 @@ struct sgx_pipe_velems {
 struct sgx_pipe_vs {
 	void *draw_vs;
 	struct sgx_shader *hw;
+	/* The same program with its colour output packed into one dword, for
+	 * a fragment program that takes a packed colour. The transform cannot
+	 * write both forms, and which is wanted belongs to the pair, so both
+	 * are compiled and the bind picks one. */
+	struct sgx_shader *hw_packed;
 };
 
 struct sgx_pipe_fence {
@@ -3454,8 +3459,8 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_vs *v = calloc(1, sizeof(*v));
-	struct pipe_shader_state copy;
-	int cloned = 0;
+	struct pipe_shader_state copy, pcopy;
+	int cloned = 0, pcloned = 0;
 
 	if (!v || !st) {
 		free(v);
@@ -3466,9 +3471,16 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 	 * draw module has taken it reads a shader that is already gone -
 	 * which is exactly what it did, as a segfault inside nir_to_tgsi. */
 	copy = *st;
+	pcopy = *st;
 	if (st->type == PIPE_SHADER_IR_NIR && st->ir.nir) {
 		copy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
 		cloned = copy.ir.nir != NULL;
+		/* Both clones before the draw module takes the original, for
+		 * the same reason the first one is taken here: it consumes
+		 * what it is handed, and cloning afterwards read a shader
+		 * that was already gone. */
+		pcopy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
+		pcloned = pcopy.ir.nir != NULL;
 	}
 	v->draw_vs = draw_create_vertex_shader(c->draw, st);
 	if (!v->draw_vs) {
@@ -3477,8 +3489,13 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 	}
 	v->hw = (st->type != PIPE_SHADER_IR_NIR || cloned) ?
 		sgx_pipe_compile_vs(pc, &copy) : NULL;
-	sgx_dbg("create vs: draw module yes, hardware %s\n",
-		v->hw ? "yes" : "no");
+	if (v->hw && (st->type != PIPE_SHADER_IR_NIR || pcloned)) {
+		sgx_shader_vtx_pack_colour(1);
+		v->hw_packed = sgx_pipe_compile_vs(pc, &pcopy);
+		sgx_shader_vtx_pack_colour(0);
+	}
+	sgx_dbg("create vs: draw module yes, hardware %s, packed %s\n",
+		v->hw ? "yes" : "no", v->hw_packed ? "yes" : "no");
 	return v;
 }
 
@@ -3598,8 +3615,14 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 	 * otherwise it runs the frame's pass-through, because what reaches it
 	 * has already been through the draw module. The context refuses a draw
 	 * without one or the other. */
-	if (c->hwtcl && v && v->hw)
-		sgx_bind_vs(&c->ctx, v->hw);
+	if (c->hwtcl && v && v->hw) {
+		const struct sgx_shader *fs = c->cur_fs;
+		struct sgx_shader *pick = (fs && fs->packed_in >= 0 &&
+					   v->hw_packed) ? v->hw_packed :
+					  v->hw;
+
+		sgx_bind_vs(&c->ctx, pick);
+	}
 	else
 		sgx_bind_vs(&c->ctx, sgx_passthrough_vs());
 	sgx_dbg("bind vs: %s\n", (c->hwtcl && v && v->hw) ? "on the part" :
@@ -3618,9 +3641,12 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 	/* ctx->vs points at v->hw, not at v, so clearing c->vs is not enough:
 	 * the upload path would still read the freed hardware shader. */
 	sgx_forget_vs(&c->ctx, v->hw);
+	sgx_forget_vs(&c->ctx, v->hw_packed);
 	draw_delete_vertex_shader(c->draw, v->draw_vs);
 	sgx_shader_fini(v->hw);
 	free(v->hw);
+	sgx_shader_fini(v->hw_packed);
+	free(v->hw_packed);
 	free(v);
 }
 
