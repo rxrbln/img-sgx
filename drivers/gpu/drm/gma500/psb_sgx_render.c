@@ -294,6 +294,7 @@ static void sgx_core_restart(struct sgx_device *sgx);
 static void sgx_dpm_reset(struct sgx_device *sgx);
 static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 			      const char *what);
+static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx);
 
 static bool sgx_recover = true;
 module_param_named(sgx_recover, sgx_recover, bool, 0644);
@@ -315,6 +316,16 @@ MODULE_PARM_DESC(sgx_max_stalls,
 		 "consecutive failed frames after which the warning is logged");
 MODULE_PARM_DESC(recover, "reset the core after a frame that did not finish");
 
+/* Whether a submit may come back once the render is fired instead of once it
+ * has ended. The master switch: userspace asks per submit with
+ * SGX_SUBMIT_DEFER_WAIT, and clearing this refuses every such request, so a
+ * machine can be booted back onto the synchronous path without rebuilding
+ * anything above the kernel. */
+static bool sgx_async = true;
+module_param_named(sgx_async, sgx_async, bool, 0644);
+MODULE_PARM_DESC(sgx_async,
+	"let a submit return once the render is fired, with the wait deferred");
+
 static bool sgx_reset = true;
 module_param_named(sgx_reset, sgx_reset, bool, 0644);
 MODULE_PARM_DESC(reset,
@@ -325,8 +336,8 @@ static const char *sgx_fence_get_name(struct dma_fence *f)
 	return DRIVER_NAME;
 }
 
-/* Frames are fired synchronously and the fence is signalled before it is
- * handed out, so there is no timeline to wait on beyond the ioctl itself.
+/* A fence is signalled before it is handed out and a submit that asks for one
+ * waits in line, so there is no timeline to wait on beyond the ioctl itself.
  * That is honest rather than convenient: the hardware has no completion
  * interrupt wired up here, so a fence that claimed to be pending would be a
  * fence nothing could ever signal. */
@@ -517,6 +528,17 @@ static int sgx_ioctl_gem_wait(struct drm_device *dev, void *data,
 	obj = drm_gem_object_lookup(file, args->handle);
 	if (!obj)
 		return -ENOENT;
+	/* A deferred render is the one thing on this device that can still be
+	 * reading the object, and it hangs off no reservation - so waiting on
+	 * the reservation alone would report an object idle while the core has
+	 * it. */
+	{
+		struct sgx_device *sgx = psb_sgx_of(dev);
+
+		mutex_lock(&sgx->fire_lock);
+		(void)sgx_render_wait(dev, sgx);
+		mutex_unlock(&sgx->fire_lock);
+	}
 	ret = dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_READ, true,
 				    args->timeout_ns < 0 ? MAX_SCHEDULE_TIMEOUT
 				    : nsecs_to_jiffies(args->timeout_ns));
@@ -1110,6 +1132,9 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 		struct sgx_device *sgx = psb_sgx_of(dev);
 
 		mutex_lock(&sgx->fire_lock);
+		/* A render still on the core reads this file's page tables and
+		 * the objects below, and both go away here. */
+		(void)sgx_render_wait(dev, sgx);
 		list_del(&sf->node);
 		mutex_unlock(&sgx->fire_lock);
 	}
@@ -1222,6 +1247,10 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 	 * takes fire_lock and then vm_lock, so this order is the only one. */
 	mutex_lock(&sf->vm_lock);
 	mutex_lock(&sgx->fire_lock);
+	/* And against a render that was fired and not waited for: holding
+	 * fire_lock no longer means the core is idle, so the translation this
+	 * is about to change could still be one a render is walking. */
+	(void)sgx_render_wait(dev, sgx);
 	if (args->flags & SGX_BIND_UNBIND) {
 		b = sgx_vm_find(&sf->vm[args->window], args->gpu_va, args->size);
 		if (!b || b->obj != obj) {
@@ -1476,8 +1505,9 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 	return 0;
 }
 
-/* Hand back a fence for the frame just fired. It is created signalled: the
- * fire above was synchronous, so by here the work is done. */
+/* Hand back a fence for the frame just fired. It is created signalled, which
+ * is only true because asking for one makes the submit wait in line for the
+ * render however SGX_SUBMIT_DEFER_WAIT was set - see the fire path. */
 static int sgx_submit_fence(struct sgx_device *sgx, struct drm_sgx_submit *args)
 {
 	struct dma_fence *f;
@@ -1508,6 +1538,257 @@ static int sgx_submit_fence(struct sgx_device *sgx, struct drm_sgx_submit *args)
 	return 0;
 }
 
+/* Wait out a render the submit fired but did not stay for.
+ *
+ * Everything that has to follow the fire is here: the progress-checked wait
+ * for END_RENDER, the fault report and the recovery when it never arrives, the
+ * timing, and the dealloc handshake the next frame's tiler depends on.
+ * Splitting it from the fire is what lets the ioctl come back once the work is
+ * queued.
+ *
+ * Called with fire_lock held, and with no other lock: the recovery inside it
+ * takes the same ones the fire path does. Every path that can touch what the
+ * render is still reading goes through here first - the next submit before it
+ * reprograms anything, a rebind, the wait ioctl, close. */
+static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx)
+{
+	struct sgx_file *sf = sgx->pend.sf;
+	struct sgx_scene *sc = sgx->pend.sc;
+	ktime_t t_in = sgx->pend.t_in;
+	ktime_t t_ta = sgx->pend.t_ta;
+	ktime_t t_ras = sgx->pend.t_ras;
+	u32 rca = sgx->pend.rca;
+	u32 width = sgx->pend.w, height = sgx->pend.h;
+	int ret;
+
+	if (!sgx->pend.active)
+		return 0;
+	/* The mapping can go away while a frame is outstanding, and the wait
+	 * is nothing but register reads. Nothing is recoverable from here, so
+	 * the frame is dropped rather than polled at an unmapped address. */
+	if (!sgx->regs) {
+		sgx->pend.active = false;
+		return -ENODEV;
+	}
+	sgx_kick_env_init(&sgx->scene.k, sgx, sgx->use_ctrl);
+
+	ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
+			     SGX_FIRE_SLICE_US);
+	/* A render that is still advancing is slow, not stuck. It used
+	 * to be recovered anyway, which aborts the sweep part way: the
+	 * tiles that had finished kept their pixels and the rest kept
+	 * what was loaded back, so the frame came out split down the
+	 * middle with the far side wrong. That is what ioquake3's
+	 * heaviest frames looked like - and they need several seconds
+	 * at this part's fill rate. Ten seconds outright was tried
+	 * before and reverted because it delays noticing a core that
+	 * really is stuck; extending only while the signature moves
+	 * keeps that notice at one timeout. */
+	if (ret) {
+		unsigned int waited = SGX_FIRE_SLICE_US;
+		unsigned int cap = SGX_FIRE_TIMEOUT_US *
+				   (1u + sgx_fire_extensions);
+		unsigned int frozen = 0;
+
+		/* Short slices with a progress check between them.
+		 * A core that has stopped is then noticed in tens of
+		 * milliseconds instead of at the timeout - there is no
+		 * interrupt for a stall, only the BIF fault has one -
+		 * while a render that is merely slow is left alone for
+		 * as long as its signature keeps moving. */
+		while (ret && waited < cap) {
+			if (sgx_making_progress(sgx))
+				frozen = 0;
+			else if (++frozen >= SGX_FIRE_FROZEN_MAX)
+				break;
+			ret = sgx_wait_event(&sgx->scene.k,
+					     SGX_F_EV_END_RENDER,
+					     SGX_FIRE_SLICE_US);
+			waited += SGX_FIRE_SLICE_US;
+		}
+		if (sgx_timing)
+			drm_info(dev, "render %s after %u us\n",
+				 ret ? (frozen >= SGX_FIRE_FROZEN_MAX ?
+					"stopped" : "timed out") :
+				       "finished", waited);
+	}
+	if (sgx_timing) {
+		ktime_t now = ktime_get();
+
+		s64 r = ktime_us_delta(now, t_ras);
+
+		sgx->t_pre += ktime_us_delta(t_ta, t_in);
+		sgx->t_ta += ktime_us_delta(t_ras, t_ta);
+		sgx->t_ras += r;
+		/* An average over submits of two different jobs - a
+		 * client's scene and the server's composite of it -
+		 * hides which one costs. */
+		if (!sgx->t_n || r < sgx->t_ras_min)
+			sgx->t_ras_min = r;
+		if (!sgx->t_n || r > sgx->t_ras_max)
+			sgx->t_ras_max = r;
+		if (++sgx->t_n >= 64) {
+			/* Named, because a deferred wait does not measure the
+			 * render: it measures the fire to whenever something
+			 * came back for it, and the caller's own CPU work is
+			 * inside that. */
+			drm_info(dev,
+				 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us (min %lld max %lld, %ux%u, %s wait)\n",
+				 sgx->t_n, div_u64(sgx->t_pre, sgx->t_n),
+				 div_u64(sgx->t_ta, sgx->t_n),
+				 div_u64(sgx->t_ras, sgx->t_n),
+				 sgx->t_ras_min, sgx->t_ras_max,
+				 width, height,
+				 sgx_async ? "deferred" : "in-line");
+			sgx->t_pre = sgx->t_ta = sgx->t_ras = 0;
+			sgx->t_n = 0;
+		}
+	}
+	if (sgx_regdump &&
+	    (!sgx_regdump_w || width == sgx_regdump_w) &&
+	    sc->cpu) {
+		const u32 *p = (const u32 *)((char *)sc->cpu +
+					     ((size_t)sc->clear_start << 12));
+		size_t k, dw = (size_t)sc->clear_pages << 10;
+		struct iosys_map pm;
+		const u32 *heap = NULL;
+		unsigned int shown = 0;
+
+		if (sgx->param_obj &&
+		    !drm_gem_shmem_vmap_locked(
+			    to_drm_gem_shmem_obj(sgx->param_obj), &pm))
+			heap = pm.vaddr;
+
+		for (k = 0; k < dw; k++) {
+			if (!p[k])
+				continue;
+			drm_info(dev, "rgn %u %08x\n",
+				 (unsigned)k, p[k]);
+			/* The record's low 24 bits name parameter
+			 * memory in 32-byte units; show what the ISP
+			 * reads from the block. */
+			if (heap && shown < 3) {
+				u64 at = (u64)(p[k] & 0x00ffffffu) << 5;
+				unsigned int q;
+
+				shown++;
+				if (at + 64 > sgx->param_size)
+					continue;
+				for (q = 0; q < 16; q++)
+					drm_info(dev,
+						 "par %llu+%u %08x\n",
+						 at, q * 4,
+						 heap[(at >> 2) + q]);
+			}
+		}
+		if (heap) {
+			iosys_map_set_vaddr(&pm, (void *)heap);
+			drm_gem_shmem_vunmap_locked(
+				to_drm_gem_shmem_obj(sgx->param_obj),
+				&pm);
+		}
+	}
+	if (sgx_regdump &&
+	    (!sgx_regdump_w || width == sgx_regdump_w)) {
+		static const struct { u32 first, last; } blk[] = {
+			{ 0x0000, 0x00fc }, { 0x0150, 0x03fc },
+			{ 0x0400, 0x0bfc }, { 0x0c00, 0x0ffc },
+		};
+		unsigned int b, o;
+
+		for (b = 0; b < ARRAY_SIZE(blk); b++)
+			for (o = blk[b].first; o <= blk[b].last; o += 4)
+				drm_info(dev, "pre %04x %08x\n", o,
+					 readl(sgx->regs + o));
+		sgx_regdump = false;
+	}
+
+	if (ret) {
+		u32 ev = readl(sgx->regs + SGX_K_EVENT_STATUS);
+		u32 s1 = sgx_progress_sig(sgx), s2, s3;
+
+		udelay(200);
+		s2 = sgx_progress_sig(sgx);
+		udelay(200);
+		s3 = sgx_progress_sig(sgx);
+
+		if (ev & SGX_F_EV_OOM_MASK)
+			drm_err(dev,
+				"render ran out of parameter memory (events 0x%08x)\n",
+				ev);
+		else
+			drm_err(dev,
+				"render did not finish (events 0x%08x), core %s: 0x%08x 0x%08x 0x%08x\n",
+				ev,
+				(s1 == s2 && s2 == s3) ?
+				"stalled" : "still working",
+				s1, s2, s3);
+		drm_err(dev,
+			"  frame %llu for %s[%d]; DPM free 0x%08x state 0x%08x, TA state 0x%08x, ISP ctrl 0x%08x\n",
+			sgx->frames, current->comm, current->pid,
+			readl(sgx->regs + SGX_S_DPM_FREE),
+			readl(sgx->regs + SGX_S_DPM_STATE),
+			readl(sgx->regs + SGX_S_TA_STATE),
+			readl(sgx->regs + SGX_S_ISP_CTRL));
+		drm_err(dev, "  events2 0x%08x events3 0x%08x\n",
+			readl(sgx->regs + SGX_CR_EVENT_STATUS2),
+			readl(sgx->regs + 0x0138));
+		/* CLKGATESTATUS names the block that still has work,
+		 * which is what tells a stalled unit from an idle
+		 * core; the rest say what it is waiting on. */
+		drm_err(dev,
+			"  clkgate 0x%08x (isp %u tsp %u ta %u dpm %u use %u), bif req 0x%08x bank 0x%08x, pds pc 0x%08x, 3d 0x%08x, 2d 0x%08x\n",
+			readl(sgx->regs + SGX_CR_CLKGATESTATUS),
+			!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_ISP),
+			!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_TSP),
+			!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_TA),
+			!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_DPM),
+			!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_USE),
+			readl(sgx->regs + SGX_CR_BIF_MEM_REQ_STAT),
+			readl(sgx->regs + SGX_CR_BIF_BANK_STATUS),
+			readl(sgx->regs + SGX_CR_PDS_PC_BASE),
+			readl(sgx->regs + SGX_S_3D_STATUS),
+			readl(sgx->regs + SGX_CR_2D_BLIT_STATUS));
+		sgx_report_faults(sgx, "render");
+		sgx_stall_recover(sgx, sf,
+				  "a render that did not finish");
+		goto done;
+	}
+
+	/* The render ending is only half of a frame. psb_raster_done()
+	 * runs when RASTER_DONE and DEALLOC have both arrived, and
+	 * DEALLOC is DPM_3D_MEM_FREE: the 3D core telling the DPM it
+	 * has finished handing parameter pages back. Without this wait
+	 * the next frame's tiler bins into pages still being reclaimed
+	 * underneath it. A fire that answered RASTER frees nothing, so
+	 * that case is skipped - psb_schedule.c:718-720 synthesises it
+	 * rather than waiting. */
+	if (sgx_dpm_watch)
+		drm_info(dev,
+			 "frame %llu ended: DPM free 0x%08x state 0x%08x\n",
+			 sgx->frames,
+			 readl(sgx->regs + SGX_S_DPM_FREE),
+			 readl(sgx->regs + SGX_S_DPM_STATE));
+	if (rca != SGX_S_RASTER) {
+		ret = sgx_wait_event(&sgx->scene.k,
+				     SGX_F_EV_DPM_3D_MEM_FREE,
+				     SGX_FIRE_TIMEOUT_US);
+		if (ret) {
+			drm_err(dev,
+				"the 3D core never freed its parameter memory\n");
+			sgx_report_faults(sgx, "dealloc");
+			sgx_stall_recover(sgx, sf,
+					  "a deallocation that did not finish");
+			goto done;
+		}
+	}
+
+	sgx->stalls = 0;
+done:
+	sgx->pend.active = false;
+	return ret;
+}
+
 static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			    struct drm_file *file)
 {
@@ -1516,7 +1797,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	struct sgx_file *sf = file->driver_priv;
 	struct sgx_cookie_caps caps = { 0, 0 };	/* SGX535 rev 1.2.1 */
 	struct sgx_scene *sc;
-	ktime_t t_in = ktime_get(), t_ta = 0, t_ras = 0;
+	ktime_t t_in = ktime_get(), t_ta = 0;
 	u32 *cookie;
 	u32 scene_size;
 	u32 *ta = NULL, *ras = NULL, *oom = NULL;
@@ -1527,7 +1808,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	int ret;
 
 	if (!sgx_flags_ok(args->flags, SGX_SUBMIT_NO_PRESENT |
-				       SGX_SUBMIT_FENCE_OUT))
+				       SGX_SUBMIT_FENCE_OUT |
+				       SGX_SUBMIT_DEFER_WAIT))
 		return -EINVAL;
 	if (!args->width || !args->height ||
 	    args->width > 2048 || args->height > 2048)
@@ -1640,6 +1922,21 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	if (!sgx->regs) {
 		mutex_unlock(&sgx->fire_lock);
 		ret = -ENODEV;
+		goto out;
+	}
+	/* The frame before this one may still be on the core. Everything below
+	 * rearms the MMU, clears a scene and reprograms the DPM out from under
+	 * it, so it is drained here - before the first of that, and not at the
+	 * "unlock" label, which is only reachable once this frame owns a
+	 * hardware scene.
+	 *
+	 * A failure is the *previous* frame's, and its recovery has already
+	 * reset the core; this frame is refused rather than fired into the
+	 * middle of that, which is what a failed submit has always meant here -
+	 * the caller drops it and builds the next one from scratch. */
+	ret = sgx_render_wait(dev, sgx);
+	if (ret) {
+		mutex_unlock(&sgx->fire_lock);
 		goto out;
 	}
 	/* psb_schedule.c:150-188: a scene keeps the hardware context it last
@@ -1978,215 +2275,31 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				      &rca);
 		if (ret)
 			goto unlock;
-		t_ras = ktime_get();
-		ret = sgx_wait_event(&sgx->scene.k, SGX_F_EV_END_RENDER,
-				     SGX_FIRE_SLICE_US);
-		/* A render that is still advancing is slow, not stuck. It used
-		 * to be recovered anyway, which aborts the sweep part way: the
-		 * tiles that had finished kept their pixels and the rest kept
-		 * what was loaded back, so the frame came out split down the
-		 * middle with the far side wrong. That is what ioquake3's
-		 * heaviest frames looked like - and they need several seconds
-		 * at this part's fill rate. Ten seconds outright was tried
-		 * before and reverted because it delays noticing a core that
-		 * really is stuck; extending only while the signature moves
-		 * keeps that notice at one timeout. */
-		if (ret) {
-			unsigned int waited = SGX_FIRE_SLICE_US;
-			unsigned int cap = SGX_FIRE_TIMEOUT_US *
-					   (1u + sgx_fire_extensions);
-			unsigned int frozen = 0;
-
-			/* Short slices with a progress check between them.
-			 * A core that has stopped is then noticed in tens of
-			 * milliseconds instead of at the timeout - there is no
-			 * interrupt for a stall, only the BIF fault has one -
-			 * while a render that is merely slow is left alone for
-			 * as long as its signature keeps moving. */
-			while (ret && waited < cap) {
-				if (sgx_making_progress(sgx))
-					frozen = 0;
-				else if (++frozen >= SGX_FIRE_FROZEN_MAX)
-					break;
-				ret = sgx_wait_event(&sgx->scene.k,
-						     SGX_F_EV_END_RENDER,
-						     SGX_FIRE_SLICE_US);
-				waited += SGX_FIRE_SLICE_US;
-			}
-			if (sgx_timing)
-				drm_info(dev, "render %s after %u us\n",
-					 ret ? (frozen >= SGX_FIRE_FROZEN_MAX ?
-						"stopped" : "timed out") :
-					       "finished", waited);
-		}
-		if (sgx_timing) {
-			ktime_t now = ktime_get();
-
-			s64 r = ktime_us_delta(now, t_ras);
-
-			sgx->t_pre += ktime_us_delta(t_ta, t_in);
-			sgx->t_ta += ktime_us_delta(t_ras, t_ta);
-			sgx->t_ras += r;
-			/* An average over submits of two different jobs - a
-			 * client's scene and the server's composite of it -
-			 * hides which one costs. */
-			if (!sgx->t_n || r < sgx->t_ras_min)
-				sgx->t_ras_min = r;
-			if (!sgx->t_n || r > sgx->t_ras_max)
-				sgx->t_ras_max = r;
-			if (++sgx->t_n >= 64) {
-				drm_info(dev,
-					 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us (min %lld max %lld, %ux%u)\n",
-					 sgx->t_n, div_u64(sgx->t_pre, sgx->t_n),
-					 div_u64(sgx->t_ta, sgx->t_n),
-					 div_u64(sgx->t_ras, sgx->t_n),
-					 sgx->t_ras_min, sgx->t_ras_max,
-					 args->width, args->height);
-				sgx->t_pre = sgx->t_ta = sgx->t_ras = 0;
-				sgx->t_n = 0;
-			}
-		}
-		if (sgx_regdump &&
-		    (!sgx_regdump_w || args->width == sgx_regdump_w) &&
-		    sc->cpu) {
-			const u32 *p = (const u32 *)((char *)sc->cpu +
-						     ((size_t)sc->clear_start << 12));
-			size_t k, dw = (size_t)sc->clear_pages << 10;
-			struct iosys_map pm;
-			const u32 *heap = NULL;
-			unsigned int shown = 0;
-
-			if (sgx->param_obj &&
-			    !drm_gem_shmem_vmap_locked(
-				    to_drm_gem_shmem_obj(sgx->param_obj), &pm))
-				heap = pm.vaddr;
-
-			for (k = 0; k < dw; k++) {
-				if (!p[k])
-					continue;
-				drm_info(dev, "rgn %u %08x\n",
-					 (unsigned)k, p[k]);
-				/* The record's low 24 bits name parameter
-				 * memory in 32-byte units; show what the ISP
-				 * reads from the block. */
-				if (heap && shown < 3) {
-					u64 at = (u64)(p[k] & 0x00ffffffu) << 5;
-					unsigned int q;
-
-					shown++;
-					if (at + 64 > sgx->param_size)
-						continue;
-					for (q = 0; q < 16; q++)
-						drm_info(dev,
-							 "par %llu+%u %08x\n",
-							 at, q * 4,
-							 heap[(at >> 2) + q]);
-				}
-			}
-			if (heap) {
-				iosys_map_set_vaddr(&pm, (void *)heap);
-				drm_gem_shmem_vunmap_locked(
-					to_drm_gem_shmem_obj(sgx->param_obj),
-					&pm);
-			}
-		}
-		if (sgx_regdump &&
-		    (!sgx_regdump_w || args->width == sgx_regdump_w)) {
-			static const struct { u32 first, last; } blk[] = {
-				{ 0x0000, 0x00fc }, { 0x0150, 0x03fc },
-				{ 0x0400, 0x0bfc }, { 0x0c00, 0x0ffc },
-			};
-			unsigned int b, o;
-
-			for (b = 0; b < ARRAY_SIZE(blk); b++)
-				for (o = blk[b].first; o <= blk[b].last; o += 4)
-					drm_info(dev, "pre %04x %08x\n", o,
-						 readl(sgx->regs + o));
-			sgx_regdump = false;
-		}
-
-		if (ret) {
-			u32 ev = readl(sgx->regs + SGX_K_EVENT_STATUS);
-			u32 s1 = sgx_progress_sig(sgx), s2, s3;
-
-			udelay(200);
-			s2 = sgx_progress_sig(sgx);
-			udelay(200);
-			s3 = sgx_progress_sig(sgx);
-
-			if (ev & SGX_F_EV_OOM_MASK)
-				drm_err(dev,
-					"render ran out of parameter memory (events 0x%08x)\n",
-					ev);
-			else
-				drm_err(dev,
-					"render did not finish (events 0x%08x), core %s: 0x%08x 0x%08x 0x%08x\n",
-					ev,
-					(s1 == s2 && s2 == s3) ?
-					"stalled" : "still working",
-					s1, s2, s3);
-			drm_err(dev,
-				"  frame %llu for %s[%d]; DPM free 0x%08x state 0x%08x, TA state 0x%08x, ISP ctrl 0x%08x\n",
-				sgx->frames, current->comm, current->pid,
-				readl(sgx->regs + SGX_S_DPM_FREE),
-				readl(sgx->regs + SGX_S_DPM_STATE),
-				readl(sgx->regs + SGX_S_TA_STATE),
-				readl(sgx->regs + SGX_S_ISP_CTRL));
-			drm_err(dev, "  events2 0x%08x events3 0x%08x\n",
-				readl(sgx->regs + SGX_CR_EVENT_STATUS2),
-				readl(sgx->regs + 0x0138));
-			/* CLKGATESTATUS names the block that still has work,
-			 * which is what tells a stalled unit from an idle
-			 * core; the rest say what it is waiting on. */
-			drm_err(dev,
-				"  clkgate 0x%08x (isp %u tsp %u ta %u dpm %u use %u), bif req 0x%08x bank 0x%08x, pds pc 0x%08x, 3d 0x%08x, 2d 0x%08x\n",
-				readl(sgx->regs + SGX_CR_CLKGATESTATUS),
-				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_ISP),
-				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_TSP),
-				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_TA),
-				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_DPM),
-				!!(readl(sgx->regs + SGX_CR_CLKGATESTATUS) & SGX_CR_CLKGATE_USE),
-				readl(sgx->regs + SGX_CR_BIF_MEM_REQ_STAT),
-				readl(sgx->regs + SGX_CR_BIF_BANK_STATUS),
-				readl(sgx->regs + SGX_CR_PDS_PC_BASE),
-				readl(sgx->regs + SGX_S_3D_STATUS),
-				readl(sgx->regs + SGX_CR_2D_BLIT_STATUS));
-			sgx_report_faults(sgx, "render");
-			sgx_stall_recover(sgx, sf,
-					  "a render that did not finish");
-			goto unlock;
-		}
-
-		/* The render ending is only half of a frame. psb_raster_done()
-		 * runs when RASTER_DONE and DEALLOC have both arrived, and
-		 * DEALLOC is DPM_3D_MEM_FREE: the 3D core telling the DPM it
-		 * has finished handing parameter pages back. Without this wait
-		 * the next frame's tiler bins into pages still being reclaimed
-		 * underneath it. A fire that answered RASTER frees nothing, so
-		 * that case is skipped - psb_schedule.c:718-720 synthesises it
-		 * rather than waiting. */
-		if (sgx_dpm_watch)
-			drm_info(dev,
-				 "frame %llu ended: DPM free 0x%08x state 0x%08x\n",
-				 sgx->frames,
-				 readl(sgx->regs + SGX_S_DPM_FREE),
-				 readl(sgx->regs + SGX_S_DPM_STATE));
-		if (rca != SGX_S_RASTER) {
-			ret = sgx_wait_event(&sgx->scene.k,
-					     SGX_F_EV_DPM_3D_MEM_FREE,
-					     SGX_FIRE_TIMEOUT_US);
-			if (ret) {
-				drm_err(dev,
-					"the 3D core never freed its parameter memory\n");
-				sgx_report_faults(sgx, "dealloc");
-				sgx_stall_recover(sgx, sf,
-						  "a deallocation that did not finish");
+		/* The render is on the core. What the wait needs goes with it,
+		 * because the thread that comes back for it is whichever one
+		 * takes fire_lock next and that may be another client's. */
+		sgx->pend.active = true;
+		sgx->pend.sf = sf;
+		sgx->pend.sc = sc;
+		sgx->pend.rca = rca;
+		sgx->pend.w = args->width;
+		sgx->pend.h = args->height;
+		sgx->pend.t_in = t_in;
+		sgx->pend.t_ta = t_ta;
+		sgx->pend.t_ras = ktime_get();
+		/* Deferred only when the caller asked for it and nothing in
+		 * this submit needs the answer now. A fence handed out before
+		 * the render has ended would be a lie, and everything that
+		 * reads one takes it for done. */
+		if (!sgx_async || !(args->flags & SGX_SUBMIT_DEFER_WAIT) ||
+		    (args->flags & SGX_SUBMIT_FENCE_OUT)) {
+			ret = sgx_render_wait(dev, sgx);
+			if (ret)
 				goto unlock;
-			}
 		}
+	} else {
+		sgx->stalls = 0;
 	}
-
-	sgx->stalls = 0;
 
 unlock:
 	/* Back on the tail, least recently used, and the pool moves on so the
@@ -2238,6 +2351,29 @@ static int sgx_ioctl_use_base(struct drm_device *dev, void *data,
 	args->reg = reg;
 	args->offset = off;
 	return 0;
+}
+
+/* Drain the device: come back once the render the last submit fired has ended.
+ *
+ * This is the other half of SGX_SUBMIT_DEFER_WAIT. The submit no longer waits,
+ * so userspace has to say where it needs the result - before it reads a
+ * surface back, before it overwrites the state, the shader code or a texture
+ * the render is still reading, and before it hands a buffer to anything else.
+ * Cheap when nothing is outstanding: the wait returns on the first test. */
+static int sgx_ioctl_wait(struct drm_device *dev, void *data,
+			  struct drm_file *file)
+{
+	struct drm_sgx_wait *args = data;
+	struct sgx_device *sgx = psb_sgx_of(dev);
+	int ret;
+
+	(void)file;
+	if (!sgx_flags_ok(args->flags, 0) || !sgx_pad_ok(args->pad))
+		return -EINVAL;
+	mutex_lock(&sgx->fire_lock);
+	ret = sgx_render_wait(dev, sgx);
+	mutex_unlock(&sgx->fire_lock);
+	return ret;
 }
 
 static int sgx_ioctl_get_param(struct drm_device *dev, void *data,
@@ -2297,6 +2433,7 @@ static int sgx_ioctl_scanout(struct drm_device *dev, void *data,
 
 	mutex_lock(&sf->vm_lock);
 	mutex_lock(&psb_sgx_of(dev)->fire_lock);
+	(void)sgx_render_wait(dev, psb_sgx_of(dev));
 	ret = sgx_mmu_bind_phys(&sf->mmu, va, phys, size);
 	mutex_unlock(&psb_sgx_of(dev)->fire_lock);
 	mutex_unlock(&sf->vm_lock);
@@ -2325,6 +2462,7 @@ const struct drm_ioctl_desc psb_sgx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SGX_GET_PARAM, sgx_ioctl_get_param, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_USE_BASE,  sgx_ioctl_use_base,  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_SCANOUT,   sgx_ioctl_scanout,   DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_WAIT,      sgx_ioctl_wait,      DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(sgx_fops);
@@ -2640,6 +2778,15 @@ void psb_sgx_fini(struct drm_device *dev)
 {
 	struct sgx_device *sgx = psb_sgx_of(dev);
 
+	/* The register mapping goes away below, and a deferred render is
+	 * waited for by reading registers. On ddev, because a probe that
+	 * failed before psb_sgx_init() got to drmm_mutex_init() still comes
+	 * through here and that mutex is then only zeroes. */
+	if (sgx->ddev) {
+		mutex_lock(&sgx->fire_lock);
+		(void)sgx_render_wait(dev, sgx);
+		mutex_unlock(&sgx->fire_lock);
+	}
 	if (sgx->regs && sgx->hw_up)
 		sgx_spank(sgx);
 	sgx->hw_up = false;

@@ -47,6 +47,7 @@ extern "C" {
 #define DRM_SGX_GET_PARAM		0x05
 #define DRM_SGX_USE_BASE		0x06
 #define DRM_SGX_SCANOUT			0x07
+#define DRM_SGX_WAIT			0x08
 
 /*
  * A buffer object. Nothing here is SGX specific except the flags: the display
@@ -138,6 +139,17 @@ struct drm_sgx_submit {
  * synchronous and the fence is signalled before it is handed out, so a caller
  * that does not wait on one was only leaking it. */
 #define SGX_SUBMIT_FENCE_OUT	(1 << 1)
+/* Come back once the render is fired rather than once it has ended, so the
+ * caller can build the next frame while this one is on the core. Nothing about
+ * the frame changes; what changes is who waits for it and when.
+ *
+ * The wait is not skipped, it is moved: the next submit drains it before it
+ * reprograms anything, and DRM_IOCTL_SGX_WAIT is where userspace drains it
+ * before it reads a surface back or overwrites state the render is still
+ * reading. A caller that sets this and then writes into its heap, its shader
+ * code or a bound texture without waiting is racing the core, and the
+ * corruption that follows is its own. */
+#define SGX_SUBMIT_DEFER_WAIT	(1 << 2)
 
 	/* The render target's geometry, which the kernel needs to size the
 	 * scene and the parameter heap - xpsb_scene_info() and
@@ -195,6 +207,19 @@ struct drm_sgx_scanout {
 };
 
 /*
+ * Drain the device: return once the render the last submit fired has ended.
+ *
+ * Only meaningful with SGX_SUBMIT_DEFER_WAIT, and cheap when nothing is
+ * outstanding. There is no handle: the core runs one frame at a time, so
+ * "the pending frame" is unambiguous and waiting for it is waiting for all of
+ * it - the tiler, the render and the parameter-memory dealloc.
+ */
+struct drm_sgx_wait {
+	__u32 flags;
+	__u32 pad;
+};
+
+/*
  * Parameters. Kept small on purpose: anything userspace can derive, it should.
  */
 struct drm_sgx_get_param {
@@ -215,6 +240,7 @@ struct drm_sgx_get_param {
 #define DRM_IOCTL_SGX_GET_PARAM	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_GET_PARAM, struct drm_sgx_get_param)
 #define DRM_IOCTL_SGX_USE_BASE	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_USE_BASE,  struct drm_sgx_use_base)
 #define DRM_IOCTL_SGX_SCANOUT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_SCANOUT,   struct drm_sgx_scanout)
+#define DRM_IOCTL_SGX_WAIT	 DRM_IOW (DRM_COMMAND_BASE + DRM_SGX_WAIT,      struct drm_sgx_wait)
 
 #if defined(__cplusplus)
 }

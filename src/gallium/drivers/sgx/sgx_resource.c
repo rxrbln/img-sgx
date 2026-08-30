@@ -373,6 +373,12 @@ sgx_resource_map(struct sgx_resource *r, struct sgx_winsys *ws, void **out)
 	 * mappable throughout. */
 	if (!r || !ws || !out || !r->bo.handle)
 		return SGX_RESOURCE_NOT_MAPPED;
+	/* Every CPU access to a resource comes through here - a transfer map,
+	 * a subdata upload, a copy, an export - so this is where a deferred
+	 * render is waited for. Reading before it has ended returns the frame
+	 * before; writing into a texture it is still sampling corrupts the
+	 * frame on the core. A no-op unless a frame is outstanding. */
+	sgx_wait_idle(ws);
 	if (!r->map) {
 		if (sgx_bo_map(ws, &r->bo))
 			return SGX_RESOURCE_NOMEM;

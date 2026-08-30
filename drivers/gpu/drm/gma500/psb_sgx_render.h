@@ -12,6 +12,8 @@
 #ifndef _PSB_SGX_RENDER_H_
 #define _PSB_SGX_RENDER_H_
 
+#include <linux/ktime.h>
+
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
@@ -23,6 +25,7 @@
 #define SGX_NUM_HW_SCENES	2
 
 struct sgx_scene;
+struct sgx_file;
 
 struct sgx_hw_scene {
 	struct list_head head;
@@ -96,6 +99,22 @@ struct sgx_device {
 	s64 t_ras_min, t_ras_max;
 	unsigned int t_n;
 
+	/* A render that was fired and not waited for.
+	 *
+	 * The core runs one frame at a time, so there is at most one, and it
+	 * belongs to the device rather than to the file that fired it: the
+	 * thread that comes back for it is whichever one takes fire_lock next,
+	 * and that may be another client. Everything the wait needs is here
+	 * because the submit that recorded it has long returned. */
+	struct {
+		bool active;
+		struct sgx_file *sf;
+		struct sgx_scene *sc;
+		u32 rca;
+		u32 w, h;
+		ktime_t t_in, t_ta, t_ras;
+	} pend;
+
 	u32 dpm_pages;
 	u32 dpm_cookie[16];
 
@@ -123,7 +142,7 @@ extern const struct drm_ioctl_desc psb_sgx_ioctls[];
 
 /* drm_driver is const, so the count has to be a constant too. The definition
  * carries a BUILD_BUG_ON against ARRAY_SIZE, so the two cannot drift. */
-#define PSB_SGX_NUM_IOCTLS	8
+#define PSB_SGX_NUM_IOCTLS	9
 int psb_sgx_open(struct drm_device *dev, struct drm_file *file);
 void psb_sgx_postclose(struct drm_device *dev, struct drm_file *file);
 
