@@ -939,14 +939,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			}
 		/* A colour every sampled input is declared before.
 		 *
-		 * Packing one that leads them is measurably wrong and not yet
-		 * understood: the colour comes back with red and blue
-		 * exchanged, which the suite reproduces in two seconds as
-		 * "colfirst" under SGX_IN_UNPACK, and ioquake3's world - whose
-		 * colour is input 0 and whose coordinate is input 1 - loses
-		 * its textures frame to frame, 8401 colours in a frame against
-		 * 50176. Giving the packed colour an issue of its own in
-		 * attrib_issues() was necessary and is not sufficient. */
+		 * Such a colour rides the frame's own colour issue rather than
+		 * being reordered into the record by the draw module, so it
+		 * arrives in the shader's order and the unpack reads it that
+		 * way - frag_packed_rgba below. That much is fixed and the
+		 * suite's "colfirst" passes for it.
+		 *
+		 * Packing one the sampled inputs come after is still refused.
+		 * With the byte order right and this condition dropped, the
+		 * suite passes twelve of twelve and ioquake3 renders a black
+		 * screen with 38 recoveries - so the order was one defect and
+		 * whatever this refuses is another. */
 		int beside = has_sampled && nunsampled == 1 && ncolour == 1 &&
 			     last_sampled >= 0 && last_sampled < nvarying - 1 &&
 			     !getenv("SGX_NO_SMP_PACK");
@@ -1027,6 +1030,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			      (int)i > last_sampled) ||
 			     nvary >= XPSB_NSET_MAX)) {
 				opts.frag_in_packed |= 1u << i;
+				if (beside)
+					opts.frag_packed_rgba = 1;
 				if (sh->packed_in < 0)
 					sh->packed_in = (int)i;
 				continue;

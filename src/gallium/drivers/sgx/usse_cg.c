@@ -1842,6 +1842,11 @@ static void emit_in_unpack(struct cg *c)
 	 * every packed varying - "glamor mask" then wants ff0000 and gets
 	 * 0000ff. The iterator packs in the texel's order. */
 	static const uint8_t byte[4] = { 2, 1, 0, 3 };
+	/* SGX_PACKED_ORDER=rgba reads x from the low byte instead, which says
+	 * which order the record's colour slot is actually packed in. */
+	static const uint8_t rgba[4] = { 0, 1, 2, 3 };
+	const uint8_t *ord = (c->opts.frag_packed_rgba ||
+			      getenv("SGX_PACKED_ORDER")) ? rgba : byte;
 	struct usse_insn proto;
 	unsigned i, k;
 
@@ -1872,7 +1877,7 @@ static void emit_in_unpack(struct cg *c)
 			proto.dst.num = (uint8_t)(c->in_unpack[i] + k);
 			proto.src[1].bank = USSE_PA;
 			proto.src[1].num = src;
-			proto.src[1].comp = byte[k];
+			proto.src[1].comp = ord[k];
 			proto.src[2] = proto.src[1];
 			emit(c, &proto);
 		}
