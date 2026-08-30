@@ -96,9 +96,16 @@ struct sgx_pipe_context {
 	/* Hardware transform. Off unless the caller's vertex shader compiled
 	 * and its uniforms fit the primary attribute bank; see sgx_hwtcl.h. */
 	int hwtcl;
+	/* What the caller asked for, kept apart from `hwtcl` above: a draw the
+	 * part cannot take turns the transform off for the rest of the frame,
+	 * and this is what turns it back on for the next one. */
+	int hwtcl_want, hwtcl_rearm;
 	unsigned split_every, draws_seen;
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];
 	unsigned vs_const_n;
+	/* The caller's buffer was longer than vs_const_n; the hardware path
+	 * would render with values it never received. */
+	int vs_const_trunc;
 
 	/* What a frame can hold one of. A frame is a whole render with one
 	 * fragment program, one texture and one blend, so a draw that needs a
@@ -152,6 +159,14 @@ static int sgx_debug(void)
  * driver has lost a framebuffer bind and a sampler view to exactly that, each
  * time appearing as a feature that worked under debugging and not otherwise. */
 #define sgx_dbg(...) do { if (sgx_debug()) fprintf(stderr, "sgx: " __VA_ARGS__); } while (0)
+
+/* Whether a switch that is on by default was turned off. */
+static int sgx_pipe_env_off(const char *name)
+{
+	const char *e = getenv(name);
+
+	return e && *e == '0';
+}
 
 struct sgx_pipe_rast {
 	struct pipe_rasterizer_state pipe;
@@ -1530,6 +1545,7 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 				want, n);
 		memcpy(c->vs_const, p, n * 4);
 		c->vs_const_n = n;
+		c->vs_const_trunc = want != n;
 		sgx_set_vs_constants(&c->ctx, c->vs_const, n);
 	}
 	/* The fragment stage's uniforms live in the secondary attribute bank,
@@ -2475,13 +2491,23 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 /* Whether the MTE applies the viewport, rather than a shader epilogue reading
  * it out of the vertex record. The vendor programs group 8 of the state block
  * and clears bit 16 of group 12; the transform then happens in fixed function
- * after emitvtx (gl-re/hw-tcl-enabling.md). */
+ * after emitvtx (gl-re/hw-tcl-enabling.md).
+ *
+ * On by default. It is proven in circuit - scaling the group 8 floats by half
+ * halves the rendered box, while the same perturbation on the software path
+ * changes nothing - and it is what frees record dwords 8..13, so a fragment
+ * program with a varying no longer has to be kept off the part's transform.
+ * SGX_MTE_VP=0 puts the viewport back in the shader epilogue, which is the
+ * arrangement every measurement before 2026-08-28 was taken on. */
 int sgx_mte_viewport(void)
 {
 	static int v = -1;
 
-	if (v < 0)
-		v = getenv("SGX_MTE_VP") != NULL;
+	if (v < 0) {
+		const char *e = getenv("SGX_MTE_VP");
+
+		v = !(e && *e == '0');
+	}
 	return v;
 }
 
@@ -3350,11 +3376,31 @@ static struct sgx_shader *sgx_pipe_compile_vs(struct pipe_context *pc,
 	if (sh->nprimattr > SGX_HWTCL_PA_DEPTH) {
 		sgx_dbg("vs: %u primary attributes is past the bank\n",
 			sh->nprimattr);
-		sgx_shader_fini(sh);
-		free(sh);
-		return NULL;
+		goto refuse;
+	}
+	/* A program the vertex task cannot run stops the core, and a stopped
+	 * core needs the machine power-cycled - so the budget is applied here,
+	 * where the answer is "the draw module runs it", rather than being
+	 * discovered by the part. glxgears' lighting program is the measured
+	 * case: 87 to 95 instructions and 28 temporaries, engaged, and stalled
+	 * on its first frame with no fault reported; the cases that pass use a
+	 * handful of instructions at sixteen temporaries. See
+	 * sgx_hwtcl_max_temps(). */
+	if (sh->ntemps > sgx_hwtcl_max_temps()) {
+		sgx_dbg("vs: %u temporaries is past the %u a vertex task is "
+			"known to run\n", sh->ntemps, sgx_hwtcl_max_temps());
+		goto refuse;
+	}
+	if (sh->ninsns > sgx_hwtcl_max_insns()) {
+		sgx_dbg("vs: %u instructions is past the %u a vertex task is "
+			"known to run\n", sh->ninsns, sgx_hwtcl_max_insns());
+		goto refuse;
 	}
 	return sh;
+refuse:
+	sgx_shader_fini(sh);
+	free(sh);
+	return NULL;
 }
 
 static void *sgx_pipe_create_vs(struct pipe_context *pc,
@@ -3392,10 +3438,15 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 
 /* Whether this pair of programs can run the transform on the part. Both binds
  * settle it, because the record's width is built into the frame and switching
- * it once a frame has content loses the geometry already in it. A fragment
- * program that iterates - a varying, a sampled coordinate set - cannot: the
- * record's slots 8..13 carry the viewport, which is where its second
- * coordinate set would go. */
+ * it once a frame has content loses the geometry already in it.
+ *
+ * A fragment program that iterates anything used to be refused outright, which
+ * is every textured or Gouraud-shaded draw there is - so the CPU ran the
+ * vertex stage for all of them. That exclusion existed because the record's
+ * dwords 8..13 carried the viewport for the shader epilogue; with the MTE
+ * applying the viewport (the default now) they are the caller's again, and
+ * what is left to decide is only whether the vertex program has a hardware
+ * form. It keeps the old rule when SGX_MTE_VP=0 puts the epilogue back. */
 static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 {
 	const struct sgx_shader *fs = c->cur_fs;
@@ -3403,16 +3454,38 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	/* nprimattr, not just the coordinate sets: a fragment program that
 	 * reads an interpolated colour has no coordinate set of its own and
 	 * would slip past a test on those alone. */
-	/* A fragment program with varyings was excluded because the record's
-	 * dwords 8..13 carried the viewport for the shader epilogue to read.
-	 * With the MTE applying the viewport those dwords are free, so the
-	 * only thing left to check is that the vertex program has a hardware
-	 * form at all. */
 	int on = c->hwtcl && v && v->hw &&
 		 (sgx_mte_viewport() ||
 		  !(fs && (fs->attribs.nset || fs->nprimattr)));
 
+	/* Where the two stages disagree about a second coordinate set. The
+	 * vertex program writes output slot k at emitted dword 4*k - position,
+	 * colour, then a set per slot - while the iterator packs the sets by
+	 * their own widths behind the eight fixed dwords. They agree on the
+	 * first set, and on any set that is four floats wide; a three-float
+	 * set 0 puts everything after it two dwords out, and the second set
+	 * would be iterated from the wrong place. */
+	if (on && fs && fs->attribs.nset > 1 && fs->attribs.set[0].width != 4) {
+		sgx_dbg("settle hwtcl: %u coordinate set(s), the first %u "
+			"float(s) wide - the second would not line up with "
+			"the vertex program's slots\n", fs->attribs.nset,
+			(unsigned)fs->attribs.set[0].width);
+		on = 0;
+	}
+
 	c->hwtcl_ok = on;
+	/* The record's width is built into the frame, so a switch has to
+	 * happen at a frame boundary: doing it with geometry in the frame
+	 * rebuilds the frame and throws that geometry away. Which is reachable
+	 * now that most programs qualify - a scene binding one program the
+	 * part transforms and one it does not lands here on every bind. */
+	if (on != c->ctx.hwtcl && c->ctx.draws) {
+		sgx_dbg("settle hwtcl: %d -> %d with %u draw(s) in the frame; "
+			"sending them first\n", c->ctx.hwtcl, on,
+			c->ctx.draws);
+		sgx_flush(&c->ctx);
+		sgx_set_clear_enable(&c->ctx, 0);
+	}
 	sgx_set_hwtcl(&c->ctx, on);
 }
 
@@ -3584,11 +3657,24 @@ static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
  * expanded into one here. That is index arithmetic, not vertex processing:
  * no attribute is read, computed or transformed on the CPU. */
 /* How many of the caller's vertex attributes the part's own transform path
- * will take. One was the safe answer while a second attribute did not come
- * out right - and it is also why almost nothing uses this path at all: any
- * real draw has a position and a normal or a colour, so it falls back to
- * interpreting the vertex program on the CPU, which is where a profile puts
- * three quarters of the time. SGX_HWTCL_MAX_IN raises it to measure. */
+ * will take. The compiler puts input i at pa[4*i] and sgx_hwtcl_draw() writes
+ * it at record dword 4*i, so the record's width is the whole limit:
+ *
+ *   - with the shader epilogue applying the viewport it rides in dwords
+ *     8..13, so two attributes fit;
+ *   - with the MTE applying it those dwords are the caller's, so three fit in
+ *     the fourteen-dword record - a position, a texture coordinate and a
+ *     colour, which is what a fixed-function draw is made of.
+ *
+ * Two is what the suite was measured at (56 of 63, no faults, 2026-08-28);
+ * three is the same record with the dwords the viewport vacated used for what
+ * they were always meant to carry. A fourth attribute needs a sixteen-dword
+ * record, which nothing has run yet. SGX_HWTCL_MAX_IN pins it either way.
+ *
+ * One was the value before, and it is why almost nothing used this path: any
+ * real draw has a position and a colour or a coordinate, so it fell back to
+ * interpreting the vertex program on the CPU, which is where a profile of
+ * ioquake3 puts a sixth of the time. */
 #define SGX_HWTCL_MAX_IN	sgx_hwtcl_max_in()
 
 static unsigned sgx_hwtcl_max_in(void)
@@ -3597,10 +3683,15 @@ static unsigned sgx_hwtcl_max_in(void)
 
 	if (n < 0) {
 		const char *e = getenv("SGX_HWTCL_MAX_IN");
+		unsigned room = sgx_hwtcl_record_dwords(0) / 4u;
 
-		n = e && *e ? atoi(e) : 1;
+		n = e && *e ? atoi(e) : (sgx_mte_viewport() ? 3 : 2);
 		if (n < 1)
 			n = 1;
+		/* An attribute past the record's end would be written outside
+		 * it and read as another attribute's dwords. */
+		if ((unsigned)n > room)
+			n = (int)room;
 	}
 	return (unsigned)n;
 }
@@ -3669,24 +3760,31 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 
 	if (!c->hwtcl || !c->hwtcl_ok || !v || !v->hw || !c->velems ||
 	    !c->nvb) {
-		/* Once: the gate is settled at bind time, so every draw after
-		 * the first reports the same thing. */
+		/* Settled at bind time, so every draw after the first reports
+		 * the same thing - and each term separately, because "refused"
+		 * used to name only the one reason that no longer applies. */
 		if (c->hwtcl)
 			sgx_dbg("hwtcl: refused - hwtcl %d ok %d vs %d hw %d "
-				"velems %d nvb %u (a fragment program with any "
-				"varying cannot use the part's transform: the "
-				"record's slots 8..13 hold the viewport)\n",
+				"velems %d nvb %u%s\n",
 				c->hwtcl, c->hwtcl_ok, v != NULL,
 				(v && v->hw) ? 1 : 0, c->velems != NULL,
-				c->nvb);
+				c->nvb,
+				(v && !v->hw) ? " (the vertex program has no "
+				"hardware form: see create vs)" :
+				(!c->hwtcl_ok && !sgx_mte_viewport()) ?
+				" (a fragment program with any varying cannot "
+				"use the part's transform while the record's "
+				"slots 8..13 hold the viewport; SGX_MTE_VP)" :
+				"");
 		return 0;
 	}
 	if (info->instance_count > 1 || info->index_size > 4)
 		return 0;
 	if (!sgx_hwtcl_prim_ok(info->mode))
 		return 0;
-	/* Two, not three: the third would take the record dwords the viewport
-	 * rides in. See sgx_vs_add_epilogue(). */
+	/* The record is fourteen dwords and attribute i sits at 4*i, so what
+	 * fits depends on whether the viewport still rides in dwords 8..13.
+	 * See sgx_hwtcl_max_in() and sgx_vs_add_epilogue(). */
 	if (c->velems->n > SGX_HWTCL_MAX_IN) {
 		sgx_dbg("hwtcl: refused, %u attribute(s) and the record takes "
 			"%u\n", c->velems->n, SGX_HWTCL_MAX_IN);
@@ -3698,6 +3796,15 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	if (c->vs_const_n > (sgx_hwtcl_limm_uniforms() ?
 			     SGX_HWTCL_MAX_UNI_LIMM : SGX_HWTCL_MAX_UNI))
 		return 0;
+	/* The buffer the caller set was longer than what is carried, so the
+	 * program would read compiled-in values for the dwords past the end -
+	 * a shading defect rather than a limit. The draw module has the whole
+	 * buffer, so it renders this one correctly. */
+	if (c->vs_const_trunc) {
+		sgx_dbg("hwtcl: refused, the vertex uniforms were truncated to "
+			"%u dword(s)\n", c->vs_const_n);
+		return 0;
+	}
 	/* A frame is built for one record width, so it is all hardware or all
 	 * draw module - a draw that falls back into a frame the part shaped
 	 * writes eleven-float records where fourteen are read. A caller that
@@ -3836,6 +3943,13 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			 * of its matrix instead. */
 			if (stride_dw < SGX_HWTCL_VP_AO + 6)
 				goto attribs;
+			/* With the MTE applying the viewport the program has
+			 * no epilogue to read this, and dwords 8..13 are a
+			 * third attribute's - writing it there would be
+			 * overwritten at best and corrupt the attribute at
+			 * worst. */
+			if (sgx_mte_viewport())
+				goto attribs;
 			o[SGX_HWTCL_VP_AO + 0] = c->viewport.scale[0];
 			o[SGX_HWTCL_VP_AO + 1] = c->viewport.translate[0];
 			o[SGX_HWTCL_VP_AO + 2] = c->viewport.scale[1];
@@ -3957,6 +4071,16 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 
 	sgx_dbg("draw_vbo: %u draw(s), mode %u, %u vertex buffer(s)\n",
 		num_draws, info ? info->mode : 0, c->nvb);
+	/* A frame that fell back to the draw module gets the part's transform
+	 * back here, where the frame is empty and changing the record's width
+	 * throws no geometry away. */
+	if (c->hwtcl_rearm && !c->hwtcl && !c->ctx.draws) {
+		c->hwtcl_rearm = 0;
+		c->hwtcl = 1;
+		sgx_pipe_settle_hwtcl(c);
+		sgx_dbg("draw_vbo: a new frame, so the part's transform is "
+			"back on\n");
+	}
 	/* An sRGB view has to be converted to linear as it is sampled, and
 	 * this part has no sRGB texture format, so the conversion lives in the
 	 * fragment program - which means the program depends on which units
@@ -4073,10 +4197,14 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	 * or all draw module: a draw that falls back into a frame the part
 	 * shaped writes eleven-float records where fourteen are read, and what
 	 * comes out is neither path's picture. So the first draw that cannot
-	 * go to the part takes the whole context back to the draw module -
+	 * go to the part takes the rest of the frame back to the draw module -
 	 * after the frame it already holds has gone, because changing the
 	 * width rebuilds the frame and would throw that geometry away. */
-	if (c->hwtcl) {
+	/* Only when the frame really is in hardware shape. A program pair the
+	 * part cannot run has already put the context back to the narrow
+	 * record at bind time, so there is nothing to flush and nothing to
+	 * turn off - and flushing anyway split a frame per draw. */
+	if (c->hwtcl && c->ctx.hwtcl) {
 		unsigned nd = c->ctx.draws;
 
 		sgx_flush(&c->ctx);
@@ -4086,9 +4214,21 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		if (nd)
 			sgx_set_clear_enable(&c->ctx, 0);
 		sgx_dbg("draw_vbo: mode %u cannot go to the part, so the draw "
-			"module takes the context from here\n", info->mode);
+			"module takes this frame\n", info->mode);
 		c->hwtcl = 0;
 		sgx_set_hwtcl(&c->ctx, 0);
+		/* For this frame, not for the context: the width is what a
+		 * frame cannot change, and the next frame is a new one. A
+		 * scene that mixes draws the part can take with draws it
+		 * cannot - ioquake3's, whose lightmapped surfaces have a
+		 * fourth attribute - used to lose the transform for the life
+		 * of the process on the first of them, whichever way round
+		 * they came. It now costs one extra frame boundary, once per
+		 * frame, because once the frame is on the draw module every
+		 * later draw in it joins there. SGX_HWTCL_REARM=0 keeps the
+		 * old behaviour. */
+		c->hwtcl_rearm = c->hwtcl_want &&
+				 !sgx_pipe_env_off("SGX_HWTCL_REARM");
 	}
 	draw_vbo(c->draw, info, drawid_offset, indirect, draws, num_draws, 0);
 	draw_flush(c->draw);
@@ -4187,7 +4327,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	{
 		const char *e;
 
-		c->hwtcl = sgx_hwtcl_wanted();
+		c->hwtcl = c->hwtcl_want = sgx_hwtcl_wanted();
 		e = getenv("SGX_SPLIT_EVERY");
 		c->split_every = (e && *e) ? (unsigned)atoi(e) : 0;
 	}

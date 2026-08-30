@@ -64,6 +64,61 @@ int sgx_hwtcl_inrec_uniforms(void)
 	return e && *e && *e != '0';
 }
 
+/* What the vertex task is known to run.
+ *
+ * Not a field and not a documented limit: it is where the measurements sit on
+ * either side. Programs of a handful of instructions at sixteen temporaries
+ * render byte-identically to the CPU transform, and glxgears' fixed-function
+ * lighting program - 87 to 95 instructions, 28 temporaries - engages the path
+ * and stops the core on its first frame, with no MMU fault and no event, after
+ * which the driver refuses every submit until the machine is power-cycled.
+ * Nothing in between has been run, so the budget sits below the one that
+ * stalls and above what a fixed-function transform with a texture matrix
+ * needs. A program past it goes to the draw module, which is slow and right.
+ *
+ * SGX_HWTCL_MAX_TEMPS and SGX_HWTCL_MAX_INSNS move them, to find where the
+ * real limit is. Thirty-one is the DOUTU's temporary field and 128 the
+ * instructions a per-record program copy has room for, so neither is useful
+ * past that. */
+unsigned sgx_hwtcl_max_temps(void)
+{
+	static int n = -1;
+
+	if (n < 0) {
+		const char *e = getenv("SGX_HWTCL_MAX_TEMPS");
+
+		n = e && *e ? (int)strtol(e, NULL, 0) : 24;
+		if (n < 1)
+			n = 1;
+		if (n > 31)
+			n = 31;
+	}
+	return (unsigned)n;
+}
+
+unsigned sgx_hwtcl_max_insns(void)
+{
+	static int n = -1;
+
+	if (n < 0) {
+		const char *e = getenv("SGX_HWTCL_MAX_INSNS");
+		int cap = (int)(SGX_HWTCL_PROG_STRIDE / 8u);
+
+		/* Under the 87 that stalled and above a fixed-function
+		 * transform with a texture matrix, whose uniforms cost a
+		 * materialising instruction each. The temporary count is the
+		 * discriminator that has a measurement on both sides; this is
+		 * the second guard, for a program that is long without being
+		 * register-hungry. */
+		n = e && *e ? (int)strtol(e, NULL, 0) : 80;
+		if (n < 1)
+			n = 1;
+		if (n > cap)
+			n = cap;
+	}
+	return (unsigned)n;
+}
+
 int sgx_hwtcl_ntex(void)
 {
 	const char *e = getenv("SGX_VTX_NTEX");

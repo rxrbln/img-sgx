@@ -147,8 +147,14 @@ inside the display driver.
 
 ## Where the vertex stage runs
 
-On the part, with `SGX_HWTCL=1`, for shaders that fit the limits below; on the
-CPU otherwise. A caller's GLSL vertex shader is compiled to USSE machine code
+On the part, for shaders that fit the limits below; on the CPU otherwise.
+`SGX_HWTCL=0` turns it off. A fragment program that reads anything interpolated
+was refused as well until the MTE was given the viewport - which is every
+textured or shaded draw there is, so in practice the CPU ran the vertex stage
+for all of them: a profile of ioquake3 puts a sixth of its time in Mesa's TGSI
+interpreter and another sixteenth in the draw module's clipper.
+
+A caller's GLSL vertex shader is compiled to USSE machine code
 and executed by the hardware, and the result is byte-identical to what the draw
 module produces on the CPU - measured on a rotated textured quad at 0, 25 and
 70 degrees, 0 pixels of 16384 different in each.
@@ -234,16 +240,34 @@ group entirely.
   and changes nothing. The register field in the instruction encoding is seven
   bits, so the ISA is not what limits it - the task's allocation is, and
   nothing found so far raises it.
-- **At most two vertex attributes**, because the viewport rides in record
-  dwords 8..13.
+- **At most three vertex attributes** - a position, a coordinate and a colour.
+  The compiler puts input *i* at `pa[4*i]` and the record is fourteen dwords,
+  so three of them fill it. It was two while the viewport rode in dwords
+  8..13; the MTE applies the viewport now (`SGX_MTE_VP`, on by default), which
+  is what freed them. A fourth attribute needs a sixteen-dword record, which
+  nothing has run yet - `SGX_HWTCL_MAX_IN` is the knob either way.
+- **At most twenty-four temporaries and eighty instructions in the vertex
+  program.** Not a field: a vertex task the part cannot run does not fail, it
+  stops the core, and glxgears' fixed-function lighting program - 87 to 95
+  instructions, 28 temporaries - is the measured case. Anything past the
+  budget is refused when it is compiled, so it goes to the draw module rather
+  than to the part. `SGX_HWTCL_MAX_TEMPS`, `SGX_HWTCL_MAX_INSNS`.
 - **A frame is all hardware or all draw module.** Its vertex record width is
   built in, so a draw that falls back into a frame the part shaped writes
   eleven-float records where fourteen are read, and what comes out is neither
   path's picture. The first draw that cannot go to the part therefore takes the
-  whole context back to the draw module. That is what makes the fallbacks safe
-  rather than merely present, and it is worth stating because getting it wrong
-  is silent: `sgx-egl-blend` rendered a wrong picture with no error anywhere
-  until the rule was put in.
+  rest of that frame back to the draw module. That is what makes the fallbacks
+  safe rather than merely present, and it is worth stating because getting it
+  wrong is silent: `sgx-egl-blend` rendered a wrong picture with no error
+  anywhere until the rule was put in.
+
+  For the frame, not for the context. It used to be for the life of the
+  context, which for a scene that mixes draws the part can take with draws it
+  cannot - ioquake3's lightmapped surfaces have a fourth attribute - meant the
+  first such draw put the whole process back on the CPU. The transform comes
+  back at the next frame boundary, where the record's width can change without
+  throwing geometry away, so the cost is one extra frame boundary per frame.
+  `SGX_HWTCL_REARM=0` keeps the old behaviour.
 - **One set of uniform values per frame**, for the same reason: a frame carries
   one vertex program, so it carries one set of values. A caller that changes
   its uniforms between draws turns the hardware path off for the rest of the
