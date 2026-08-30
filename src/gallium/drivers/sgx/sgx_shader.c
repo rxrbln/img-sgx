@@ -779,6 +779,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		io_nin = io ? io->nin : 0u;
 		for (q = 0; q < io_nin && q < 16; q++)
 			if (((sh->tex_inputs >> q) & 1) &&
+			    sh->tex_units[q] <= 1 &&
 			    frag_in_outside(insns, n, q, 1))
 				break;
 		smp_and_read = q < io_nin && q < 16;
@@ -1008,11 +1009,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 * coordinate's z and w, and its glyphs came
 				 * out magenta for it. A program that samples
 				 * for itself needs no unit anyway. */
-				else if (sampled && !getenv("SGX_NO_SMP_TCSET") &&
-					 !frag_in_outside(insns, n, i, sampled))
+				/* And only when one sampler reads the set. Two
+				 * units on one coordinate need an issue each,
+				 * and taking those away stalls the render -
+				 * "composite varyings" and "a8 mask, two
+				 * varyings" went black for it. */
+				else if (sampled &&
+					 !getenv("SGX_NO_SMP_TCSET") &&
+					 (sh->tex_units[i] > 1 ||
+					  !frag_in_outside(insns, n, i,
+							   sampled)))
 					sh->attribs.set[set].sampled =
 						sh->tex_units[i];
-				if (frag_in_outside(insns, n, i, sampled))
+				if (sh->tex_units[i] <= 1 &&
+				    frag_in_outside(insns, n, i, sampled))
 					sh->attribs.set[set].values = 1;
 				sh->attribs.set[set].iterated |=
 					(uint8_t)!issue;
