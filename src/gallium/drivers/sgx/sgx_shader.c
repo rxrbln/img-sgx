@@ -250,7 +250,14 @@ static int frag_coord_comps(const struct tgsi_insn *insns, unsigned n,
 	for (i = 0; i < n; i++) {
 		const struct tgsi_src *sr = &insns[i].src[0];
 
-		if (insns[i].opcode != 52 || !insns[i].nsrc ||
+		/* A projected sample too. Matching only TEX left every one of
+		 * Mesa's fixed-function programs - which attach a projector,
+		 * so they are all TXP - without an answer, and the caller kept
+		 * the default .xy. A coordinate Mesa packed at .zw was then
+		 * fetched from the wrong two floats of the set: ioquake3's
+		 * menu banner came out smeared and its menu text not at all. */
+		if ((insns[i].opcode != 52 && insns[i].opcode != 54 &&
+		     insns[i].opcode != 72) || !insns[i].nsrc ||
 		    sr->file != TGSI_F_INPUT || sr->index != in)
 			continue;
 		*c0 = (unsigned char)(sr->swizzle & 3u);
