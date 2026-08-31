@@ -3,6 +3,7 @@
  *  psb GEM interface
  *
  * Copyright (c) 2011, Intel Corporation.
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Authors: Alan Cox
  *
@@ -40,8 +41,8 @@ int psb_gem_pin(struct psb_gem_object *pobj)
 	if (drm_WARN_ONCE(dev, ret, "dma_resv_lock() failed, ret=%d\n", ret))
 		return ret;
 
-	if (pobj->in_gart || pobj->stolen)
-		goto out; /* already mapped */
+	if (pobj->in_gart || pobj->stolen || pobj->pages)
+		goto out; /* already mapped, or still resident from before */
 
 	pages = drm_gem_get_pages(obj);
 	if (IS_ERR(pages)) {
@@ -75,9 +76,6 @@ void psb_gem_unpin(struct psb_gem_object *pobj)
 {
 	struct drm_gem_object *obj = &pobj->base;
 	struct drm_device *dev = obj->dev;
-	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-	u32 gpu_base = dev_priv->gtt.gatt_start;
-	unsigned long npages;
 	int ret;
 
 	ret = dma_resv_lock(obj->resv, NULL);
@@ -88,8 +86,38 @@ void psb_gem_unpin(struct psb_gem_object *pobj)
 
 	--pobj->in_gart;
 
-	if (pobj->in_gart || pobj->stolen)
-		goto out;
+	/* The pages stay. Releasing them here meant a page flip paid for the
+	 * whole framebuffer twice over: set_pages_array_wb() and a free on the
+	 * buffer leaving scanout, then a fresh allocation, a zeroing and
+	 * set_pages_array_wc() on the one entering it - 900 pages each way for
+	 * 1280x720, every frame, because a double buffered client alternates
+	 * two objects and each drops to zero as the other is pinned.
+	 *
+	 * Measured with perf on glmark2: change_page_attr_set_clr() and the
+	 * memset behind the reallocation were the two largest costs in the
+	 * kernel, and they are paid by every scene, which is why even a bare
+	 * clear could not go faster.
+	 *
+	 * Keeping them costs no GTT: psb_gem_create() reserves the object's
+	 * GTT range for its whole life, so the range is already spoken for
+	 * whether or not pages are inserted in it. What it does hold is the
+	 * backing pages, until the object is destroyed - which for a
+	 * framebuffer is what was wanted anyway. psb_gem_release_pages() does
+	 * the teardown from the free path instead. */
+	dma_resv_unlock(obj->resv);
+}
+
+/* Undo what psb_gem_pin() set up. The caller must not hold the reservation. */
+static void psb_gem_release_pages(struct psb_gem_object *pobj)
+{
+	struct drm_gem_object *obj = &pobj->base;
+	struct drm_device *dev = obj->dev;
+	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	u32 gpu_base = dev_priv->gtt.gatt_start;
+	unsigned long npages;
+
+	if (!pobj->pages || pobj->stolen)
+		return;
 
 	npages = obj->size / PAGE_SIZE;
 
@@ -102,9 +130,6 @@ void psb_gem_unpin(struct psb_gem_object *pobj)
 
 	drm_gem_put_pages(obj, pobj->pages, true, false);
 	pobj->pages = NULL;
-
-out:
-	dma_resv_unlock(obj->resv);
 }
 
 static vm_fault_t psb_gem_fault(struct vm_fault *vmf);
@@ -116,6 +141,9 @@ static void psb_gem_free_object(struct drm_gem_object *obj)
 	/* Undo the mmap pin if we are destroying the object */
 	if (pobj->mmapping)
 		psb_gem_unpin(pobj);
+
+	/* And release what the last unpin deliberately left resident. */
+	psb_gem_release_pages(pobj);
 
 	drm_gem_object_release(obj);
 
