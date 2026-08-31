@@ -31,6 +31,32 @@
 })
 
 
+/* Whether the MTE applies the viewport, rather than a shader epilogue reading
+ * it out of the vertex record. The vendor programs group 8 of the state block
+ * and clears bit 16 of group 12; the transform then happens in fixed function
+ * after emitvtx (gl-re/hw-tcl-enabling.md).
+ *
+ * On by default. It is proven in circuit - scaling the group 8 floats by half
+ * halves the rendered box, while the same perturbation on the software path
+ * changes nothing - and it is what frees record dwords 8..13, so a fragment
+ * program with a varying no longer has to be kept off the part's transform.
+ * SGX_MTE_VP=0 puts the viewport back in the shader epilogue, which is the
+ * arrangement every measurement before 2026-08-28 was taken on.
+ *
+ * Here rather than in sgx_pipe.c because both layers ask, and the host tests
+ * build this file without that one. */
+int sgx_mte_viewport(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("SGX_MTE_VP");
+
+		v = !(e && *e == '0');
+	}
+	return v;
+}
+
 static const struct sgx_cookie_caps sgx_caps = { 0, 0 };
 
 /* Which window each object belongs in. Not an allocator choice - the hardware
@@ -498,6 +524,9 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	sgx_scene_info(&sgx_caps, fb->width, fb->height, ctx->cookie,
 		       &ctx->scene_size, &ctx->clear_start, &ctx->clear_pages);
 	ctx->cookie_valid = 1;
+	/* Whatever depth the buffer held was stored at another target's extent
+	 * and stride; a load against this one would read another layout. */
+	ctx->depth_stored = 0;
 
 	/* How many triangles this target may bin. The kernel hands the DPM a
 	 * quarter of the mapped heap - the ratio the heap is allocated at, so
@@ -5052,6 +5081,7 @@ int sgx_flush(struct sgx_context *ctx)
 	const char *step = "building the frame";
 	unsigned nh = 0, i;
 	int fence = -1;
+	int z_load = 0;
 	int ret;
 
 	if (ctx && SGX_ENV("SGX_CHECK_TEX"))
@@ -5165,9 +5195,21 @@ int sgx_flush(struct sgx_context *ctx)
 				   !ctx->clear_on);
 	/* And the same for depth, or a pass that continues a frame starts every
 	 * tile at the background depth and occludes nothing its predecessor
-	 * drew. */
-	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
-				  !(ctx->clear_on || ctx->zclear_on));
+	 * drew - which is ioquake3's dynamic lights shining through walls,
+	 * because their pass tests GL_EQUAL against depth a split left behind.
+	 * Only over depth that is whole: a chain that never cleared has stored
+	 * nothing to load.
+	 *
+	 * Opt-in behind SGX_ZLOAD, and not yet correct on its own. The ZLSCTL
+	 * enable is decoded (xpsb_ta_raster_set_z_load) and does drive the load,
+	 * but FORCEZLOAD makes the ISP process empty regions too and the
+	 * background object's task on those tiles is wrong - the oracle's split
+	 * case still shows the far plane, and some frames MMU-fault. The enable
+	 * and the depth-valid tracking are here; the empty-region background
+	 * task is the open piece. See the depth section of GL-IMPLEMENTATION.md. */
+	z_load = ctx->depth_stored && !ctx->clear_on && !ctx->zclear_on &&
+		 SGX_ENV("SGX_ZLOAD");
+	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras, z_load);
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
@@ -5180,8 +5222,13 @@ int sgx_flush(struct sgx_context *ctx)
 	 * This is what the ten milliseconds a frame were: the cost follows the
 	 * scene, not the drawing inside it - the same fills cost 973 us of
 	 * tiler and 10198 us of render in a screen-sized scene, and 60 us and
-	 * 31 us in one sized to the damage. */
-	if (ctx->dmg_on > 0 && !ctx->clear_on) {
+	 * 31 us in one sized to the damage.
+	 *
+	 * Not when the pass loads depth back: the ZLS addresses memory from the
+	 * base registers by the pass's own extent and origin, so a rectangle
+	 * that differs from the one the store used reads another layout - the
+	 * full frame keeps depth and damage coherent instead. */
+	if (ctx->dmg_on > 0 && !ctx->clear_on && !z_load) {
 		unsigned tw = (ctx->dmg_w + 15u) / 16u;
 		unsigned th = (ctx->dmg_h + 15u) / 16u;
 
@@ -5737,6 +5784,15 @@ drop:
 		ctx->bo[SGX_CTX_BO_DEPTH].gpu_va -= dmg_off;
 	}
 	ctx->dmg_on = 0;
+	/* A clearing pass covered every region with its background object, so
+	 * every region's depth was stored and the buffer is whole. A damage
+	 * pass stored a different layout over part of it, so it is not. Any
+	 * other pass leaves the answer as it was: what it touched it
+	 * re-stored, what it left empty kept the depth already there. */
+	if (ctx->clear_on || ctx->zclear_on)
+		ctx->depth_stored = 1;
+	else if (dmg_off)
+		ctx->depth_stored = 0;
 	sgx_context_drop_frame(ctx);
 	ctx->flushes++;
 	return 0;

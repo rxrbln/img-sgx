@@ -506,11 +506,24 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
 void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
 
 /* The same question for depth: whether the pass loads the depth buffer back
- * or starts every tile at the background depth. Rewrites register 0x0480.
- * Still the identity - the load enable is not in that register; see the
- * function's comment for what its bits were measured to do. */
+ * or starts every tile at the background depth. Rewrites register 0x0480,
+ * the ISP's Z load/store control - see the function's comment for the field
+ * map and how the load half was found.
+ *
+ * The enable is two-level: a master enable per plane, and a FORCE bit that
+ * applies it to every region whether or not the tiler marked its header.
+ * Either alone does nothing, which is what hid the load from a bit sweep. */
+#define XPSB_ZLS_LOADTILED	0x00000001u	/* Z/S in memory is tiled */
+#define XPSB_ZLS_SLOADEN	0x00000002u	/* master stencil load */
+#define XPSB_ZLS_ZLOADEN	0x00000004u	/* master depth load */
+#define XPSB_ZLS_STORETILED	0x00000008u
+#define XPSB_ZLS_ZSTOREEN	0x00000010u	/* master depth store */
+#define XPSB_ZLS_FORCEZLOAD	0x00000020u	/* load every region */
+#define XPSB_ZLS_FORCEZSTORE	0x00000040u	/* store every region */
+#define XPSB_ZLS_SSTOREEN	0x00000080u	/* master stencil store */
 #define XPSB_ZLS_LOAD_AND	0xffffffffu
-#define XPSB_ZLS_LOAD_OR	0x00000000u
+#define XPSB_ZLS_LOAD_OR	(XPSB_ZLS_ZLOADEN | XPSB_ZLS_SLOADEN | \
+				 XPSB_ZLS_FORCEZLOAD)
 void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on);
 
 /* The pixel extent the ISP iterates is SGX_S_TA_PIXEL_EXTENT (0x0248), which

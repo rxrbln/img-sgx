@@ -2736,29 +2736,6 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 			       unsigned cap, unsigned ntemp, int mte);
 
-/* Whether the MTE applies the viewport, rather than a shader epilogue reading
- * it out of the vertex record. The vendor programs group 8 of the state block
- * and clears bit 16 of group 12; the transform then happens in fixed function
- * after emitvtx (gl-re/hw-tcl-enabling.md).
- *
- * On by default. It is proven in circuit - scaling the group 8 floats by half
- * halves the rendered box, while the same perturbation on the software path
- * changes nothing - and it is what frees record dwords 8..13, so a fragment
- * program with a varying no longer has to be kept off the part's transform.
- * SGX_MTE_VP=0 puts the viewport back in the shader epilogue, which is the
- * arrangement every measurement before 2026-08-28 was taken on. */
-int sgx_mte_viewport(void)
-{
-	static int v = -1;
-
-	if (v < 0) {
-		const char *e = getenv("SGX_MTE_VP");
-
-		v = !(e && *e == '0');
-	}
-	return v;
-}
-
 /* Why the shader was refused, for the caller that asked to be told. Mesa
  * turns this into a link failure, which is the answer glamor is written for:
  * it retries its composite shader without the repeat sampler and falls back

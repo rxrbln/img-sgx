@@ -87,6 +87,8 @@ struct sgx_scene_env {
 	struct sgx_kick_env k;
 	unsigned int alloc_mode;
 	int isp_reset;		/* reset the ISP before each render */
+	int zls;			/* keep the DPM's Z load/store on for an
+					 * ordinary fire, not only a recovery */
 	unsigned int oom_page_table;	/* GPU address of the private DPM table */
 	unsigned int (*regions)[2];	/* its CPU mapping, 17 records, or NULL */
 };
@@ -97,6 +99,23 @@ static inline void sgx_set_alloc_mode(struct sgx_scene_env *s, unsigned int v)
 		return;
 	s->alloc_mode = v;
 	s->k.wr(s->k.priv, SGX_S_DPM_ALLOC_MODE, v);
+}
+
+/* The DPM's Z load and store, which the vendor only ever turns on for an
+ * out-of-memory recovery. With it set the DPM marks the region headers the
+ * tiler writes with EURASIA_REGIONHEADER0_ZLOAD/ZSTOREENABLE, which is the
+ * hardware's only per-region depth load switch - the ISP's own 0x0480 carries
+ * the ZLS formats and nothing that enables a load. cookie[9] is the ZLS area's
+ * offset inside the scene. Off unless sgx_zls says otherwise. */
+static inline void sgx_zls_arm(struct sgx_scene_env *s,
+			       const unsigned int *cookie, unsigned int offset)
+{
+	const struct sgx_kick_env *e = &s->k;
+
+	if (!s->zls)
+		return;
+	e->wr(e->priv, SGX_S_TA_ZLS_BASE, offset + cookie[9]);
+	e->wr(e->priv, SGX_S_DPM_ZLS_ENABLE, 1);
 }
 
 /* Program the macro-tile geometry from a scene cookie. Shared by the clean TA
@@ -400,6 +419,7 @@ static inline int sgx_scene_switch_fire(struct sgx_scene_env *s,
 		if (sgx_scene_fire_common(s, cookie, 1, offset, flags,
 					  oom_cmds, num_oom_cmds, rca) == -22)
 			return 0;
+		sgx_zls_arm(s, cookie, offset);
 		sgx_kick_render(e);
 		return 0;
 	}
@@ -413,6 +433,7 @@ static inline int sgx_scene_switch_fire(struct sgx_scene_env *s,
 
 	if (flags & SGX_S_SCENE_FLAG_DIRTY) {
 		sgx_scene_fire_common(s, cookie, 0, offset, flags, NULL, 0, rca);
+		sgx_zls_arm(s, cookie, offset);
 		sgx_kick_ta(e);
 		return 0;
 	}
@@ -420,6 +441,7 @@ static inline int sgx_scene_switch_fire(struct sgx_scene_env *s,
 	/* Clean scene: bind the parameter buffer and start the tiler. */
 	e->wr(e->priv, SGX_S_TA_PARAM_BASE, offset + cookie[8]);
 	e->wr(e->priv, SGX_S_DPM_ZLS_ENABLE, 0);
+	sgx_zls_arm(s, cookie, offset);
 	e->wr(e->priv, SGX_S_DPM_REQUEST, 2);
 	e->wr(e->priv, SGX_S_DPM_REQUEST2, 2);
 	e->wr(e->priv, SGX_S_TA_CTRL2, 1);

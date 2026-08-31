@@ -298,9 +298,63 @@ in the submitted stream.
 **Depth/stencil registers.** `0x484 = 0x488 = 0x48c = 0x490` all take the same
 depth BO address masked `0x0ffffff0`, with `0x0cb0` carrying `addr & 0xF0000000`.
 They do **not** vary with target size. With no depth attachment all five are written
-as literal 0 and their relocations vanish. `0x480` bits [23:16] are the depth format
-(`0x0f` none, `0x45` D24S8, `0x4a` D16) and bits [15:0] are `(w-3) << 4` when depth
-is present.
+as literal 0 and their relocations vanish. `0x480` is the ISP's Z load/store
+control, decoded below.
+
+**`0x480`, the ISP's `EUR_CR_ISP_ZLSCTL`.** First mapped by reading the depth BO
+back after a render (`SGX_DEPTH_DUMP`) at 64x64, then confirmed field for field
+against the DDK's `sgx535defs.h` (`gfx_linux_ddk`, dropped 2026-08-31):
+
+| field | meaning |
+|---|---|
+| bit 0 | LOADTILED - Z/S in memory is tiled (ours is linear) |
+| bit 1 | SLOADEN - master stencil load |
+| bit 2 | ZLOADEN - master depth load |
+| bit 3 | STORETILED |
+| bit 4 | ZSTOREEN - master depth store |
+| bit 5 | FORCEZLOAD - load every region, marked or not |
+| bit 6 | FORCEZSTORE - store every region |
+| bit 7 | SSTOREEN - master stencil store |
+| `[15:8]` | ZLSEXTENT in 16-pixel tiles, one less than the width in them |
+| `[17:16]` | ZLOADFORMAT: `0` F32Z, `1` I24ZI8S, `2` I16ZI16Z, `3` F32ZI8S1V |
+| `[19:18]` | ZSTOREFORMAT, same encoding: stores `0xbe800000`/`0x00400000`/`0xc000c000`/nothing |
+| bit 20 | ZONLYRENDER; bit 21 LOADMASK; bit 22 STOREMASK |
+
+The store this driver already does is `ZSTOREEN | FORCEZSTORE` (bits 4 and 6) -
+which is why clearing *either* stopped the store. The format pair explains the
+vendor's `0x05`/`0x0a`/`0x0f` literals at `psb_dri.so:0x2ab70`: (1,1), (2,2),
+(3,3=none). `(w - 3) << 4` is the extent plus the `0xd0` low byte for widths
+divisible by sixteen, which is why it matched.
+
+**Correction (2026-08-31): there IS a depth load enable; the earlier sweep
+missed it because the enable is two-level.** A master bit (`ZLOADEN`) honours
+the per-region `ZLOAD/ZSTOREENABLE` header bits the tiler leaves clear, and a
+`FORCEZLOAD` bit overrides them for every region - so `ZLOADEN` alone loaded
+nothing and `FORCEZLOAD` alone loaded nothing, and the single-bit
+`work/zls-sweep/` walk never set the pair. `xpsb_ta_raster_set_z_load()` now ORs
+`ZLOADEN | SLOADEN | FORCEZLOAD` (0x26) into `0x480` on a continuation pass -
+what the vendor's GL does after a mid-scene render - gated by `SGX_ZLOAD`, and
+the driver tracks whether the depth buffer holds a whole picture (`depth_stored`,
+set by a clearing pass, dropped by a framebuffer change or a damage pass). The
+load- and store-base registers at `0x0484-0x0490` already carry the depth buffer
+on every pass.
+
+**Not yet correct on its own - the remaining blocker.** With 0x26 alone the
+oracle's `split` still shows the far plane. `FORCEZLOAD` makes the ISP process
+*empty* regions (BRN_23870, which SGX535 rev 1.2.1 carries per `sgxerrata.h`,
+then requires `IPFMISC.PROCESSEMPTY` - the stream already sets `0x0414=0x100`).
+On those tiles the background object's passthrough USE task at heap `+0x120`
+runs and is wrong there; some frames MMU-fault (`0x00010000`, USSE/PDS). It was
+found that poking that task's DOUTU code-base register (`heap[0x48][3:0]`,
+`EURASIA_PDS_DOUTU0_CBASE`) from 3 to 5 makes `split`/`splitblend` pass - but
+that is **accidental, not a fix**: CBASE 5 is an unassigned USE base whose
+cold-init default happens to be benign, not a real load-back program. Two real
+paths remain to try: give the load-back object the correct USE task on the
+forced-empty path, or mark only the non-empty region headers' `ZLOAD` bit and
+use `ZLOADEN` **without** `FORCEZLOAD` (the region header carries
+`EURASIA_REGIONHEADER0_ZLOADENABLE` at bit 29, and the tiler flags empty regions
+with `_EMPTY`), so empty tiles keep their stored depth untouched. Until one of
+those lands, depth load stays opt-in and off by default.
 
 **An FBO frame is one submission, not two** — there is no engine=2 present blit.
 Buffer and relocation counts (8/77 → 7/56) differ *only* because of depth-attachment
@@ -1504,7 +1558,7 @@ relocation table for a `where` that lives in the **raster** stream. The raster
 stream does write them, and with real values:
 
 ```
-0x0480 = 0x004507d0   bits[23:16] = 0x45 = D24S8, bits[15:0] = (w-3) << 4
+0x0480 = 0x004507d0   ZLS control: load fmt 1, store fmt 1, extent 7, store on
 0x0484 = 0x0488 = 0x048c = 0x0490 = 0x004da000   buffer 6, 128*128*4
 ```
 

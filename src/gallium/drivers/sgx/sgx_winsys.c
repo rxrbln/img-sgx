@@ -312,6 +312,10 @@ int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_USE_BASE, &a);
 	if (ret)
 		return ret;
+	if (getenv("SGX_DEBUG"))
+		fprintf(stderr, "sgx: use base: va 0x%llx size %u dm %u -> "
+			"reg %u offset 0x%x\n", (unsigned long long)gpu_va,
+			size, data_master, a.reg, a.offset);
 	*reg = a.reg;
 	*offset = a.offset;
 	return 0;

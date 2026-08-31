@@ -315,6 +315,13 @@ struct sgx_context {
 	int blend_on;
 	int clear_on;		/* the frame begins by clearing colour and depth */
 	int zclear_on;		/* ... or depth alone, for a depth-only clear */
+	/* Whether the depth buffer holds every tile of the picture, which is
+	 * what lets a continuation pass load it back. Only a clearing pass
+	 * establishes it: its background object covers every region, so every
+	 * region is stored. A pass that merely continues keeps it - the tiles
+	 * it touches are re-stored and the ones it leaves empty are skipped,
+	 * so what memory holds stays whole either way. */
+	int depth_stored;
 	/* A clear with no draw behind it is still a frame that has to reach
 	 * the hardware. Without this a glClear that nothing follows is simply
 	 * lost, which is most of what a display server asks for. */

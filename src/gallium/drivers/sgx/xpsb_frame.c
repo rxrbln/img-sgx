@@ -1874,25 +1874,43 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on)
  * extent - so the stream always carries the terminate bits.
  *
  * Measured against the depth buffer read back after a render, with
- * SGX_DEPTH_DUMP, at 64x64 and a window depth of 0.25:
+ * SGX_DEPTH_DUMP, at 64x64 and a window depth of 0.25, then confirmed field
+ * by field against the DDK's EUR_CR_ISP_ZLSCTL for this core:
  *
- *   [19:18]  store format, exactly the DDK's SGX535 enumeration:
- *            0 F32Z stores 0xbe800000, 1 I24ZI8S stores 0x00400000,
- *            2 I16ZI16Z stores 0xc000c000, 3 F32ZI8S1V renders nothing.
- *   [17:16]  load format, the same encoding - the vendor's 0x05/0x0a/0x0f
- *            are the pairs (1,1), (2,2) and (3,3).
- *   bit 4    Z store enable: clearing it leaves the depth buffer untouched.
- *   bit 6    likewise - the store needs both.
+ *   bit 0    LOADTILED: the Z/S buffer in memory is tiled (ours is linear).
+ *   bit 1    SLOADEN, master stencil load enable.
+ *   bit 2    ZLOADEN, master depth load enable.
+ *   bit 3    STORETILED.
+ *   bit 4    ZSTOREEN, master depth store enable.
+ *   bit 5    FORCEZLOAD: load every region, marked in its header or not.
+ *   bit 6    FORCEZSTORE: store every region likewise.
+ *   bit 7    SSTOREEN, master stencil store enable.
  *   [15:8]   extent in sixteen-pixel tiles, one less than the width in them.
- *   bits 0-3, 5, 7, 20-31: no measured effect on the store or on a load.
+ *   [17:16]  load format: 0 F32Z, 1 I24ZI8S, 2 I16ZI16Z, 3 F32ZI8S1V.
+ *   [19:18]  store format, the same encoding: 0 stores 0xbe800000,
+ *            1 stores 0x00400000, 2 stores 0xc000c000, 3 renders nothing.
+ *            The vendor's 0x05/0x0a/0x0f are the pairs (1,1), (2,2), (3,3).
+ *   bit 20   ZONLYRENDER, bit 21 LOADMASK, bit 22 STOREMASK.
  *
- * There is no depth LOAD enable in this register. Every one of its 32 bits
- * was set and cleared on a continuation pass against driver/test's depth
- * oracle and none of them made a pass reuse the depth already in the buffer,
- * so XPSB_ZLS_LOAD_AND and XPSB_ZLS_LOAD_OR are still the identity.
- * SGX_ZLS_AND, SGX_ZLS_OR and SGX_ZLS_SET rewrite the stream for the next
- * search; SGX_ZLS_ALL applies the rewrite to a clearing pass too, and
- * SGX_ZLS_BG replaces the background depth at 0x4b8 for this pass only. */
+ * The enable is two-level, which is what the single-bit sweep could not see:
+ * the master bit honours the per-region ZLOAD/ZSTOREENABLE header bits the
+ * tiler leaves clear, and the FORCE bit overrides them for every region -
+ * so ZLOADEN alone loaded nothing and FORCEZLOAD alone loaded nothing, and
+ * the working store was ZSTOREEN+FORCEZSTORE all along, not two mystery
+ * enables. A continuation pass ORs ZLOADEN|SLOADEN|FORCEZLOAD, which is what
+ * the vendor's GL does for the pass after a mid-scene render; the load and
+ * store bases at 0x0484-0x0490 already carry the depth buffer on every pass.
+ *
+ * Not yet a working default. FORCEZLOAD makes the ISP process empty regions,
+ * and on SGX535 that requires BRN_23870's IPFMISC.PROCESSEMPTY (the stream
+ * sets 0x0414=0x100). The background object's USE task then runs on those
+ * empty tiles and is wrong there, so the load does not survive - the correct
+ * path is likely ZLOADEN with only the non-empty region headers' ZLOAD bit
+ * marked (so empty tiles keep their stored depth), not FORCEZLOAD. Gated by
+ * SGX_ZLOAD in the caller until that is closed. SGX_ZLS_AND, SGX_ZLS_OR and
+ * SGX_ZLS_SET rewrite the stream for experiments; SGX_ZLS_ALL applies the
+ * rewrite to a clearing pass too, and SGX_ZLS_BG replaces the background
+ * depth at 0x4b8 for this pass only. */
 void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on)
 {
 	const char *ea = getenv("SGX_ZLS_AND"), *eo = getenv("SGX_ZLS_OR");
@@ -1903,8 +1921,12 @@ void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on)
 	if (!p || (!on && !getenv("SGX_ZLS_ALL")))
 		return;
 	for (i = 0; i + 1 < n; i += 2) {
-		if (p[i] == 0x0480)
+		if (p[i] == 0x0480) {
 			p[i + 1] = (p[i + 1] & and_m) | or_m;
+			if (getenv("SGX_DEBUG"))
+				fprintf(stderr, "sgx: z load: 0x0480 = "
+					"%08x\n", p[i + 1]);
+		}
 		/* The background object's depth, per pass: whether it writes
 		 * the tile depth here is what decides if a load could survive
 		 * it. */
