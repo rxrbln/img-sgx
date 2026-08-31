@@ -309,6 +309,16 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 #define XPSB_NUM_RAS_RELOCS 16
 #define XPSB_RAS_LIST_LEN   6
 
+/* The level-of-detail adjust the TAG adds to the computed LOD: DOUTT0[26:21],
+ * signed 3.3 fixed point biased by 31, so -3.875 to +4.0 in eighths. The name
+ * and the encoding are the DDK's EURASIA_PDS_DOUTT0_DADJUST, whose _ZERO_UINT
+ * is the 31 below; the 8-bit form the defines also carry belongs to cores with
+ * SGX_FEATURE_8BIT_DADJUST, which this one is not. */
+#define XPSB_LOD_BIAS_ZERO	31u
+#define XPSB_LOD_BIAS_MIN	(-3.875f)
+#define XPSB_LOD_BIAS_MAX	(4.0f)
+uint32_t xpsb_lod_bias_code(float bias);
+
 /* Mirrors XpsbSurface: stride is in BYTES, format is one of XPSB_FMT_*, and
  * the sampler fields are only read for a texture. */
 struct xpsb_surface_desc {
@@ -318,6 +328,14 @@ struct xpsb_surface_desc {
 	 * zero-initialised descriptor keeps the non-mipmapped encoding.
 	 * A twiddled surface has no pitch and must be power of two. */
 	uint32_t nlevels, mipfilter, twiddled;
+	/* The LOD adjust, already encoded by xpsb_lod_bias_code(). Zero is
+	 * left as the field's own zero so a zero-initialised descriptor keeps
+	 * the captured word. */
+	uint32_t lod_bias;
+	/* The highest level the TAG may sample, one less than the count. Only
+	 * read when it is below nlevels - 1; the chain's own last level is the
+	 * default, which is what a zero here means. */
+	uint32_t max_level;
 };
 
 struct xpsb_reloc {

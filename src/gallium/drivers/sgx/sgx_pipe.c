@@ -644,7 +644,11 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->max_point_size = 255.0f;
 	c->max_point_size_aa = 255.0f;
 	c->max_texture_anisotropy = 1.0f;
-	c->max_texture_lod_bias = 16.0f;
+	/* What the unit's adjust field actually reaches, not a round number:
+	 * it is six bits of signed 3.3 fixed point, so +4.0 is the largest
+	 * bias it can express (XPSB_LOD_BIAS_MAX). Reporting sixteen promised
+	 * a range three quarters of which silently clamped. */
+	c->max_texture_lod_bias = XPSB_LOD_BIAS_MAX;
 }
 
 static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
@@ -2065,6 +2069,13 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 	 * it does, which is what every driver without a border colour does. */
 	s->wrap_s = sgx_wrap_of(st->wrap_s);
 	s->wrap_t = sgx_wrap_of(st->wrap_t);
+	/* The unit has a LOD adjust and a maximum-level clamp, so both are
+	 * carried rather than dropped. There is no minimum-LOD field on this
+	 * part, so st->min_lod cannot be honoured; GL asks for a clamp the
+	 * hardware does not have and the level it would have skipped is
+	 * sampled instead. */
+	s->lod_bias = st->lod_bias;
+	s->max_lod = st->max_lod;
 	return s;
 }
 

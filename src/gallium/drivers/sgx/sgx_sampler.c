@@ -109,7 +109,15 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 	if (st->mip_filter != SGX_MIPFILTER_NONE && v->nlevels > 1) {
 		d.nlevels = v->nlevels;
 		d.mipfilter = st->mip_filter == SGX_MIPFILTER_LINEAR ? 1u : 0u;
+		/* A max-LOD below the chain's last level clamps the unit
+		 * rather than shortening the chain, so the levels above stay
+		 * addressable for a later sampler that wants them. Negative
+		 * and enormous values are the GL defaults for "no clamp". */
+		if (st->max_lod >= 0.0f &&
+		    st->max_lod < (float)(v->nlevels - 1u))
+			d.max_level = (uint32_t)st->max_lod;
 	}
+	d.lod_bias = xpsb_lod_bias_code(st->lod_bias);
 
 	/* The captured mode, not the blob's: it is the word the working stream
 	 * carries. */

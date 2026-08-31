@@ -61,6 +61,15 @@ struct sgx_sampler_state {
 	enum sgx_wrap wrap_s, wrap_t;
 	enum sgx_filter min_filter, mag_filter;
 	enum sgx_mipfilter mip_filter;
+	/* GL_TEXTURE_LOD_BIAS, in levels. The unit has a six-bit adjust for
+	 * it - see xpsb_lod_bias_code() - so the range is what
+	 * PIPE_CAP_MAX_TEXTURE_LOD_BIAS reports rather than unbounded. */
+	float lod_bias;
+	/* GL_TEXTURE_MAX_LOD as a level index. There is no minimum-LOD field
+	 * on this part (the DDK gates one behind SGX_FEATURE_TAG_MINLOD, which
+	 * is a later core), so min_lod cannot be honoured and the caller's is
+	 * not carried here at all. */
+	float max_lod;
 };
 
 /* pipe_sampler_view: the texture itself. */

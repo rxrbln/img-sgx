@@ -1188,6 +1188,18 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 		if (s->mipfilter)
 			*w0 |= 0x00000200u;
 	}
+	/* The LOD adjust, DOUTT0[26:21]. Left alone at the field's zero so the
+	 * captured word is reproduced exactly when nothing asks for a bias. */
+	if (s->lod_bias && s->lod_bias != XPSB_LOD_BIAS_ZERO)
+		*w0 = (*w0 & ~0x07e00000u) | ((s->lod_bias & 0x3fu) << 21);
+	/* And the highest level the unit may sample, which shares the field
+	 * the chain's last level went into above: a sampler asking for fewer
+	 * levels than the texture carries clamps here rather than by
+	 * describing a shorter chain, so the levels stay addressable. */
+	if (s->nlevels > 1 && s->max_level &&
+	    s->max_level < s->nlevels - 1u)
+		*w0 = (*w0 & ~0x001e0000u)
+		    | ((s->max_level & 0xfu) << 17);
 	if (s->twiddled)
 		*w1 = ((uint32_t)s->format << 24)
 		    | ((uint32_t)exact_log2(s->w) << 16)
@@ -1197,6 +1209,21 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 		    | (((s->w - 1u) << 12) & 0x00fff000u)
 		    | ((s->h - 1u) & 0x00000fffu);
 	return 0;
+}
+
+/* A GL LOD bias as the six-bit field the TAG reads. Clamped rather than
+ * refused: GL lets a caller ask for any bias and expects the implementation's
+ * own range to apply, which is what MAX_TEXTURE_LOD_BIAS reports. */
+uint32_t xpsb_lod_bias_code(float bias)
+{
+	float steps;
+
+	if (!(bias > XPSB_LOD_BIAS_MIN))	/* also catches NaN */
+		return 0u;
+	if (bias > XPSB_LOD_BIAS_MAX)
+		bias = XPSB_LOD_BIAS_MAX;
+	steps = (bias - XPSB_LOD_BIAS_MIN) * 8.0f + 0.5f;
+	return (uint32_t)steps & 0x3fu;
 }
 
 int xpsb_tex_state(uint32_t *w0, uint32_t *w1,
