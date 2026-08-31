@@ -3481,33 +3481,29 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	heap[XPSB_HEAP_PDS_CTL] =
 		(heap[XPSB_HEAP_PDS_CTL] & ~XPSB_SA_BLOCK_MASK) |
 		((((n * 4u + 0x7fu) >> 7) << 18) & XPSB_SA_BLOCK_MASK);
-	/* The two per-task fields beside it, which every shader has so far
-	 * shipped from the captured template - tmp_count 4 and a partition
-	 * split of 24 - whatever it actually asks for. A program wanting
-	 * thirty temporaries gets the same split as one wanting four, and
-	 * alacritty's glyph program is the former. gl-re/state-model.md has
-	 * the vendor computing both per program; the split's meaning is
-	 * inferred, so these are swept rather than derived. */
+	/* The two task-size fields beside it. They used to be a division of a
+	 * guessed register pool by the program's own register count, clamped
+	 * to the captured 24 - two numbers with no hardware meaning, and the
+	 * clamp meant the captured value survived for every shader that did
+	 * not blow past the guess.
+	 *
+	 * They are xpsb_pds_dms_word()'s to compute, from the DDK's own
+	 * arithmetic. The per-pixel cost it needs is the primary attribute
+	 * footprint the iterators actually deliver, which is what
+	 * xpsb_heap_set_attribs() has already put in the pixel size field -
+	 * not the program's register count, which counts only the registers
+	 * the code names and so misses everything a MOE repeat walks into.
+	 *
+	 * This is also the write that used to land on top of the one in
+	 * xpsb_heap_set_attribs(): two places set the same field and the
+	 * later, cruder one won. */
 	{
 		const char *e = getenv("SGX_PART_COUNT");
-		/* The split is how many ways the register file is divided
-		 * between tasks in flight, so a task cannot ask for more than
-		 * its share. A program wanting thirty temporaries and nine
-		 * attributes needs thirty-nine, which does not fit at the
-		 * captured twenty-four and does at eight - alacritty's glyph
-		 * program hung the core outright at the template's value and
-		 * renders stall-free once the split is cut. Never raised past
-		 * the captured value; a program that fits keeps it. */
-		unsigned want = fs ? fs->ntemps + fs->nprimattr : 0u;
-		unsigned part = want ? SGX_USE_REG_POOL / want : 24u;
+		unsigned pixel = heap[XPSB_HEAP_PDS_CTL] & XPSB_DMS_PIXELSIZE_MASK;
 
-		if (part > 24u)
-			part = 24u;
-		if (!part)
-			part = 1u;
 		heap[XPSB_HEAP_PDS_CTL] =
-			(heap[XPSB_HEAP_PDS_CTL] & ~0x3e000000u) |
-			((part << 25) & 0x3e000000u);
+			xpsb_pds_dms_word(heap[XPSB_HEAP_PDS_CTL], pixel,
+					  fs ? fs->ntemps : 0u, n * 4u);
 		if (e && *e)
 			heap[XPSB_HEAP_PDS_CTL] =
 				(heap[XPSB_HEAP_PDS_CTL] & ~0x3e000000u) |

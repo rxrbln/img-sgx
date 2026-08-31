@@ -129,8 +129,13 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
  * has no cull group". */
 #define XPSB_HEAP_STATE      0x1147
 #define XPSB_STATE_CULL_BIT  (1u << 12)
-#define XPSB_HEAP_STATE_G10  0x1153	/* record dwords in [28:24]          */
-#define XPSB_STATE_G10_DW    0x1f000000u
+/* Group 10 is the MTE's output selects. The vertex size is
+ * EURASIA_MTE_VTXSIZE, whose clear mask on this core is 0x80FFFFFF - seven
+ * bits at 24, not the five this once masked. Five truncated any record of
+ * thirty-two floats or more, which nothing has reached yet but which the
+ * field plainly allows. */
+#define XPSB_HEAP_STATE_G10  0x1153	/* record dwords in [30:24]          */
+#define XPSB_STATE_G10_DW    0x7f000000u
 #define XPSB_STATE_G10_SHIFT 24
 #define XPSB_HEAP_STATE_G12  0x1155	/* where group 12 goes, once present */
 #define XPSB_HEAP_STATE_G14  0x1155	/* group 14 without it, +1 with it */

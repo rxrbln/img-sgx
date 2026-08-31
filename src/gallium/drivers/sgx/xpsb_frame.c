@@ -908,10 +908,23 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
 #define XPSB_DMS_USETASK_MAX	4u	/* EURASIA_PDS_USETASKSIZE_MAXSIZE + 1 */
 #define XPSB_DMS_PDSTASK_MAX	32u	/* EURASIA_PDS_PDSTASKSIZE_MAX     */
 #define XPSB_DMS_USE_PDS_RATIO	8u	/* ..._USESIZETOPDSSIZE_MAX_RATIO  */
-/* 2048 unified registers less the 384 the output partitions take and a chunk
- * for the microkernel's own secondary attributes. */
-#define XPSB_DMS_ATTR_REGS	1600u
-#define XPSB_DMS_TEMP_REGS	1024u	/* the half a pixel task may use   */
+/* The attribute register budget, as sgxinit.c derives it:
+ * EURASIA_USE_NUM_UNIFIED_REGISTERS less the output partitions and the
+ * microkernel's own secondary attributes. The first two are headers; the
+ * third is the microkernel's, and one chunk is the smallest it can be, so
+ * this is the largest budget the arithmetic may assume. */
+#define XPSB_DMS_UNIFIED_REGS	2048u	/* EURASIA_USE_NUM_UNIFIED_REGISTERS */
+#define XPSB_DMS_OUT_PARTITION	64u	/* EURASIA_OUTPUT_PARTITION_SIZE   */
+#define XPSB_DMS_OUT_PARTITIONS	6u	/* EURASIA_USSE_NUM_OUTPUT_PARTITIONS */
+#define XPSB_DMS_UKERNEL_SA	XPSB_DMS_CHUNK
+#define XPSB_DMS_ATTR_REGS	(XPSB_DMS_UNIFIED_REGS - \
+				 XPSB_DMS_OUT_PARTITION * \
+				 XPSB_DMS_OUT_PARTITIONS - \
+				 XPSB_DMS_UKERNEL_SA)
+/* The share of the store one pixel task's temporaries may use:
+ * PVR_TEMPORARIES_SUBDIVISION of the unified store. */
+#define XPSB_DMS_TEMP_SUBDIV	2u	/* PVR_TEMPORARIES_SUBDIVISION     */
+#define XPSB_DMS_TEMP_REGS	(XPSB_DMS_UNIFIED_REGS / XPSB_DMS_TEMP_SUBDIV)
 
 static unsigned align_up(unsigned v, unsigned a)
 {
