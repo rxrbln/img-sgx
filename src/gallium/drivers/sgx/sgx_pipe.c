@@ -1470,11 +1470,8 @@ static enum sgx_blend_op sgx_blend_op_of(const struct pipe_blend_state *b)
 
 	if (!rt->blend_enable)
 		return SGX_BLEND_NONE;
-	if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD) {
-		sgx_unsupported("a blend equation other than ADD has no named "
-				"operator and the draw is not blended");
+	if (rt->rgb_func != PIPE_BLEND_ADD || rt->alpha_func != PIPE_BLEND_ADD)
 		return SGX_BLEND_NONE;
-	}
 
 	/* Premultiplied over: what every compositor and every Qt scene graph
 	 * asks for. */
@@ -1493,8 +1490,6 @@ static enum sgx_blend_op sgx_blend_op_of(const struct pipe_blend_state *b)
 	if (rt->rgb_src_factor == PIPE_BLENDFACTOR_ZERO &&
 	    rt->rgb_dst_factor == PIPE_BLENDFACTOR_ZERO)
 		return SGX_BLEND_CLEAR;
-	sgx_unsupported("this pair of blend factors has no named operator and "
-			"the draw is not blended");
 	return SGX_BLEND_NONE;
 }
 
@@ -1626,11 +1621,32 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 			b->rt[0].alpha_dst_factor, b->rt[0].rgb_func,
 			b->rt[0].alpha_func, s->colormask, (int)s->op,
 			s->have_insn, s->hi, s->lo);
-	if (b->rt[0].blend_enable && !s->have_insn && s->op == SGX_BLEND_NONE)
+	/* Reported here and not from sgx_blend_op_of(): that is only the
+	 * named-operator match, and the SOP2 path below builds the arbitrary
+	 * pairs it does not name - including SRC_ALPHA/INV_SRC_ALPHA, which is
+	 * most draws in most programs. Saying "not blended" there called every
+	 * one of those a defect. This is the condition that means it: neither
+	 * path produced anything. */
+	if (b->rt[0].blend_enable && !s->have_insn && s->op == SGX_BLEND_NONE) {
+		static int said;
+
+		if (!said) {
+			said = 1;
+			fprintf(stderr, "sgx: blend %u/%u alpha %u/%u equation "
+				"%u/%u has neither a named operator nor an "
+				"instruction - the draw is not blended and "
+				"what is drawn will not match what was asked "
+				"for\n", b->rt[0].rgb_src_factor,
+				b->rt[0].rgb_dst_factor,
+				b->rt[0].alpha_src_factor,
+				b->rt[0].alpha_dst_factor,
+				b->rt[0].rgb_func, b->rt[0].alpha_func);
+		}
 		sgx_dbg("blend: %u/%u with equation %u cannot be built, so the "
 			"draw is unblended\n",
 			b->rt[0].rgb_src_factor, b->rt[0].rgb_dst_factor,
 			b->rt[0].rgb_func);
+	}
 	return s;
 }
 
