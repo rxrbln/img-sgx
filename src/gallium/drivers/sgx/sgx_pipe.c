@@ -1454,19 +1454,20 @@ static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
 	 * its logo model into a 640x120 band at the top and its text over the
 	 * whole 640x480, and the logo came out stretched four times down the
 	 * screen - 480 over 120 - when the two shared a frame. */
-	/* Measured 2026-08-31: this split is half of ioquake3's submits - five
-	 * of the ten a displayed frame costs, each a tiler pass and a render
-	 * that loads back and stores every tile, worth about 32% of the frame
-	 * rate. It cannot simply be narrowed to the hardware-transform case,
-	 * which is what it looks like it is for. Restricting it to
-	 * c->ctx.hwtcl, or removing it outright, does raise 7.7 fps to 10.2 -
-	 * and the lightmaps go with it: the walls of q3dm1 come out cold blue
-	 * instead of lit brown, while 2D text that was missing appears. So the
-	 * split is holding the frame's texture state together, not its
-	 * viewport, and the same entanglement is why the main menu's text does
-	 * not render (work/q3-menu/). Fix that and this can go, for both. */
+	/* Off by default since 2026-08-31. This split cost five of the ten
+	 * submits a displayed frame took, each one a tiler pass and a render
+	 * that loads back and stores every tile. It was kept because removing
+	 * it used to take the lightmaps with it - the walls of q3dm1 came out
+	 * flat and untextured - which said the split was holding the frame's
+	 * texture state together rather than its viewport.
+	 *
+	 * Per-record texture state settled that, and the measurement has
+	 * inverted: with the split q3dm1's walls are flat olive blocks and a
+	 * frame holds ten thousand colours, without it they are stone masonry
+	 * and it holds sixty thousand, at 12.8 fps against 16.0. The split is
+	 * now the thing corrupting the frame. SGX_VP_SPLIT puts it back. */
 	if (c->ctx.draws && memcmp(&c->viewport, &vp[0], sizeof vp[0]) &&
-	    !getenv("SGX_NO_VP_SPLIT")) {
+	    getenv("SGX_VP_SPLIT")) {
 		sgx_dbg("viewport changed with %u draw(s) in the frame; it "
 			"ends here\n", c->ctx.draws);
 		sgx_perf_note("viewport");
