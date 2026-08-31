@@ -216,7 +216,21 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 #define XPSB_HEAP_PDS_CTL    0x114a
 #define XPSB_HEAP_PDS_PRI    0x114b
 #define XPSB_SA_BLOCK_MASK   0x01fc0000u
-#define XPSB_VARYING_MASK    0x0000000fu
+/* The pixel data-master control word's fields, as the DDK names them:
+ * EURASIA_PDS_PIXELSIZE [6:0], SECATTRSIZE [24:18], USETASKSIZE [17:16] and
+ * PDSTASKSIZE [29:25]. The pixel size is the primary attribute registers one
+ * pixel costs, unscaled on this core (its align shift is zero). */
+#define XPSB_VARYING_MASK    0x0000007fu
+#define XPSB_DMS_PIXELSIZE_MASK	0x0000007fu
+#define XPSB_DMS_USETASK_MASK	0x00030000u
+#define XPSB_DMS_USETASK_SHIFT	16
+#define XPSB_DMS_PDSTASK_MASK	0x3e000000u
+#define XPSB_DMS_PDSTASK_SHIFT	25
+
+/* Build that word for a shader costing pixel_regs primary attribute registers
+ * and temps temporaries, with sa_dwords of secondary attributes. */
+uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
+			   unsigned sa_dwords);
 #define XPSB_PDS_HALT        0xaf000000u
 
 /* The primary (texture-sampling) PDS program: data segment at heap+0x340, code
@@ -677,6 +691,11 @@ struct xpsb_attribs {
 		 * happen on the way in. */
 		uint8_t projected;
 	} set[XPSB_NSET_MAX];
+	/* Temporaries the fragment program needs. Only the pixel data-master
+	 * word reads this - a task holding more temporaries holds fewer
+	 * pixels - and zero means the caller does not know, which leaves the
+	 * task size bounded by the attribute space alone. */
+	unsigned ntemps;
 };
 
 /* Install an attribute configuration: the primary PDS program's issue list,

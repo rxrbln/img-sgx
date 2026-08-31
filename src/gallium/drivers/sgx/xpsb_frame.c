@@ -531,7 +531,16 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			    !getenv("SGX_NO_DUMMY_TAIL")) {
 				memset(&out[n], 0, sizeof out[n]);
 				out[n].texissue = 0;
-				out[n].texdim = 3;
+				/* No projection. This field is DOUTI[9:8],
+				 * TEXPROJ, written as texdim - 1: a real
+				 * sampled set asks for RHW so its fetch is
+				 * perspective correct, and a three-component
+				 * one asks for T. The dummy fetches a texel
+				 * nothing reads, so a projection is at best
+				 * a per-pixel divide for nothing - and it
+				 * divides by a component of the coordinate
+				 * set that a narrow varying never emits. */
+				out[n].texdim = 1;
 				out[n].useissue = XPSB_DOUTI_NONE;
 				out[n].usedim = 1;
 				out[n].dummy = 1;
@@ -869,6 +878,122 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
 	return 0;
 }
 
+
+/* The pixel data-master control word.
+ *
+ * This is CalculatePixelDMSInfo() from the DDK (eurasia/common/dmscalc), for
+ * SGX535's constants, and it exists because the three task-size fields are not
+ * independent of the shader: they are all derived from how many primary
+ * attribute registers a pixel costs. The driver used to write only the pixel
+ * size and leave PDSTASKSIZE and USETASKSIZE at whatever the captured frame
+ * had - 24 blocks and 4 - which is a budget computed for the capture's own
+ * pixel size.
+ *
+ * A PDS task may claim at most a quarter of the primary attribute space
+ * (PVR_ATTRIBUTES_DM_SUBDIVISION). The capture's 24 blocks is already above
+ * that for a two-component varying and survives; at three or four components
+ * the per-pixel size rounds up from 4 registers to 8, the same 24 blocks now
+ * asks for twice the space, and the task can never be allocated. The pixel
+ * task then never launches, the render makes no progress at all, and the
+ * kernel times it out as a locked core - which is what glmark2's build and
+ * shading scenes did on every frame.
+ *
+ * temps of zero means "not known here"; the task size is then bounded only by
+ * the attribute space, which is what the capture's own value assumes. */
+#define XPSB_DMS_CHUNK		32u	/* EURASIA_PDS_CHUNK_SIZE          */
+#define XPSB_DMS_BLOCK_PIXELS	4u	/* PVR_BLOCK_SIZE_IN_PIXELS        */
+#define XPSB_DMS_SEC_SUBDIV	3u	/* ..._SUBDIVISION_FOR_PIXELS      */
+#define XPSB_DMS_DM_SUBDIV	4u	/* PVR_ATTRIBUTES_DM_SUBDIVISION   */
+#define XPSB_DMS_MAX_VS_SEC	300u	/* PVR_MAX_VS_SECONDARIES          */
+#define XPSB_DMS_USETASK_MAX	4u	/* EURASIA_PDS_USETASKSIZE_MAXSIZE + 1 */
+#define XPSB_DMS_PDSTASK_MAX	32u	/* EURASIA_PDS_PDSTASKSIZE_MAX     */
+#define XPSB_DMS_USE_PDS_RATIO	8u	/* ..._USESIZETOPDSSIZE_MAX_RATIO  */
+/* 2048 unified registers less the 384 the output partitions take and a chunk
+ * for the microkernel's own secondary attributes. */
+#define XPSB_DMS_ATTR_REGS	1600u
+#define XPSB_DMS_TEMP_REGS	1024u	/* the half a pixel task may use   */
+
+static unsigned align_up(unsigned v, unsigned a)
+{
+	return a ? ((v + a - 1u) / a) * a : v;
+}
+
+uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
+			   unsigned sa_dwords)
+{
+	unsigned pa_px, attr_chunks, sa_chunks, pa_chunks;
+	unsigned use_task, use_chunks, pds_chunks, pds_blocks, quarter;
+
+	/* Rounded to four for the USSE's stride granularity, which is what
+	 * makes five registers cost the same as eight. */
+	pa_px = align_up(pixel_regs, 4u);
+	if (!pa_px)
+		return cur;
+
+	sa_chunks = (sa_dwords + XPSB_DMS_CHUNK - 1u) / XPSB_DMS_CHUNK;
+	sa_chunks += (XPSB_DMS_MAX_VS_SEC + XPSB_DMS_CHUNK - 1u) /
+		     XPSB_DMS_CHUNK;
+	attr_chunks = XPSB_DMS_ATTR_REGS / XPSB_DMS_CHUNK;
+	if (attr_chunks <= sa_chunks)
+		return cur;
+	pa_chunks = attr_chunks - sa_chunks;
+
+	/* How many 2x2 blocks one USE task may hold, bounded by the temporary
+	 * registers it needs and then by the attribute space of one
+	 * subdivision. */
+	use_task = XPSB_DMS_USETASK_MAX;
+	if (temps) {
+		unsigned tchunk = align_up(temps * XPSB_DMS_BLOCK_PIXELS,
+					   XPSB_DMS_CHUNK);
+
+		use_task = tchunk && XPSB_DMS_TEMP_REGS >= tchunk ?
+			   XPSB_DMS_TEMP_REGS / tchunk : 1u;
+		if (use_task > XPSB_DMS_USETASK_MAX)
+			use_task = XPSB_DMS_USETASK_MAX;
+	}
+	use_chunks = (pa_chunks + XPSB_DMS_SEC_SUBDIV - 1u) /
+		     XPSB_DMS_SEC_SUBDIV;
+	if (use_task * XPSB_DMS_BLOCK_PIXELS * pa_px >
+	    use_chunks * XPSB_DMS_CHUNK)
+		use_task = (use_chunks * XPSB_DMS_CHUNK) /
+			   (XPSB_DMS_BLOCK_PIXELS * pa_px);
+	if (!use_task)
+		use_task = 1u;
+
+	/* And how many a PDS task may hold: the maximum-sized USE tasks that
+	 * fit, plus the one smaller task at the end. */
+	use_chunks = align_up(use_task * XPSB_DMS_BLOCK_PIXELS * pa_px,
+			      XPSB_DMS_CHUNK) / XPSB_DMS_CHUNK;
+	if (!use_chunks)
+		use_chunks = 1u;
+	pds_chunks = (XPSB_DMS_SEC_SUBDIV - 1u) * (use_chunks - 1u);
+	pds_chunks = pa_chunks > pds_chunks ? pa_chunks - pds_chunks : 1u;
+	pds_blocks = (pds_chunks / use_chunks) * use_task +
+		     ((pds_chunks % use_chunks) * XPSB_DMS_CHUNK) /
+		     (XPSB_DMS_BLOCK_PIXELS * pa_px);
+
+	/* The quarter of the attribute space a PDS task may not exceed. This
+	 * is the clamp the captured word violates once a pixel costs eight
+	 * registers rather than four. */
+	quarter = (pa_chunks * XPSB_DMS_CHUNK) / XPSB_DMS_DM_SUBDIV;
+	if (pds_blocks * XPSB_DMS_BLOCK_PIXELS * pa_px > quarter)
+		pds_blocks = quarter > XPSB_DMS_BLOCK_PIXELS * pa_px ?
+			     quarter / (XPSB_DMS_BLOCK_PIXELS * pa_px) : 1u;
+	if (pds_blocks > XPSB_DMS_PDSTASK_MAX)
+		pds_blocks = XPSB_DMS_PDSTASK_MAX;
+	if (pds_blocks > XPSB_DMS_USE_PDS_RATIO * use_task)
+		pds_blocks = XPSB_DMS_USE_PDS_RATIO * use_task;
+	if (!pds_blocks)
+		pds_blocks = 1u;
+
+	cur &= ~(XPSB_DMS_PIXELSIZE_MASK | XPSB_DMS_USETASK_MASK |
+		 XPSB_DMS_PDSTASK_MASK);
+	cur |= (pixel_regs & 0x7fu);
+	cur |= ((use_task - 1u) & 3u) << XPSB_DMS_USETASK_SHIFT;
+	cur |= (pds_blocks & 0x1fu) << XPSB_DMS_PDSTASK_SHIFT;
+	return cur;
+}
+
 int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			  unsigned *pri_dwords)
 {
@@ -980,9 +1105,31 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	if (XPSB_PRI_PDS_OFF + off + nc * 4 <= XPSB_SEC_PDS_NULL)
 		h[XPSB_SEC_PDS_NULL / 4] = XPSB_PDS_HALT;
 
-	h[XPSB_HEAP_PDS_CTL] = (h[XPSB_HEAP_PDS_CTL] & ~XPSB_VARYING_MASK) |
-			       (xpsb_pds_issue_regs(n, issue) &
-				XPSB_VARYING_MASK);
+	/* SGX_DMS_CALC computes the task sizes rather than inheriting the
+	 * capture's - see xpsb_pds_dms_word(). It is off because it is not
+	 * yet right: it produces the figures the DDK's own arithmetic gives,
+	 * and the feature suite's fragment-discard case then fails, so one of
+	 * its inputs - most likely the attribute register budget, which is
+	 * the one number taken from the microkernel rather than a header -
+	 * is still wrong. */
+	if (getenv("SGX_DMS_CALC"))
+		h[XPSB_HEAP_PDS_CTL] =
+			xpsb_pds_dms_word(h[XPSB_HEAP_PDS_CTL],
+					  xpsb_pds_issue_regs(n, issue),
+					  a->ntemps, 0u);
+	else
+		h[XPSB_HEAP_PDS_CTL] =
+			(h[XPSB_HEAP_PDS_CTL] & ~XPSB_VARYING_MASK) |
+			(xpsb_pds_issue_regs(n, issue) & XPSB_VARYING_MASK);
+	if (getenv("SGX_DMS_PROBE"))
+		fprintf(stderr, "sgx: dms %08x: pixelsize %u, usetask %u, "
+			"pdstask %u, secattr %u (issue regs %u)\n",
+			h[XPSB_HEAP_PDS_CTL],
+			h[XPSB_HEAP_PDS_CTL] & 0x7fu,
+			(h[XPSB_HEAP_PDS_CTL] >> 16) & 3u,
+			(h[XPSB_HEAP_PDS_CTL] >> 25) & 0x1fu,
+			(h[XPSB_HEAP_PDS_CTL] >> 18) & 0x7fu,
+			xpsb_pds_issue_regs(n, issue));
 	h[XPSB_HEAP_PDS_PRI] = (h[XPSB_HEAP_PDS_PRI] & 0x00ffffffu) | (nd << 24);
 	if (pri_dwords)
 		*pri_dwords = nd;

@@ -106,6 +106,7 @@ static inline uint32_t xpsb_pds_douti(unsigned texissue, unsigned texdim,
 	uint32_t w = (texissue & 0xfu) | ((useissue & 0xfu) << 12) |
 		     XPSB_DOUTI_FMT_DEFAULT | flags;
 
+
 	if (texissue != XPSB_DOUTI_NONE && texdim)
 		w |= ((texdim - 1u) & 3u) << 8;
 	if (useissue != XPSB_DOUTI_NONE)

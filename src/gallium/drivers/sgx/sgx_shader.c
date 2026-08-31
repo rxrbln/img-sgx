@@ -1612,6 +1612,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->ninsns = res.ninsns;
 	sh->ntemps = res.ntemps;
 	sh->nprimattr = res.nprimattr;
+	/* For the pixel data-master word: a task holding more temporaries
+	 * holds fewer pixels. Set here rather than beside the other attribs
+	 * fields above, because the count is not known until codegen has
+	 * run - reading it earlier is reading an uninitialised result. */
+	sh->attribs.ntemps = res.ntemps;
 	sh->nsecattr = res.nsecattr;
 
 	/* Flatten the pool into the dword order the driver uploads. The

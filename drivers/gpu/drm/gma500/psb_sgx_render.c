@@ -1414,6 +1414,15 @@ MODULE_PARM_DESC(sgx_fire_timeout_ms,
 #define SGX_FIRE_SLICE_US	20000u
 #define SGX_FIRE_FROZEN_MAX	3u
 
+/* The same figure, as a parameter, so a suspected false freeze can be told
+ * from a real one without a rebuild: raise it and see whether the frame comes
+ * back. */
+static unsigned int sgx_frozen_max = SGX_FIRE_FROZEN_MAX;
+module_param_named(sgx_frozen_max, sgx_frozen_max, uint, 0644);
+MODULE_PARM_DESC(sgx_frozen_max,
+		 "consecutive frozen checks that declare the core stopped "
+		 "(default 3, one per 20 ms slice)");
+
 static unsigned int sgx_fire_extensions = 16;
 module_param_named(sgx_fire_extensions, sgx_fire_extensions, uint, 0644);
 MODULE_PARM_DESC(sgx_fire_extensions,
@@ -1839,7 +1848,8 @@ static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx)
 		while (ret && waited < cap) {
 			if (sgx_making_progress(sgx))
 				frozen = 0;
-			else if (++frozen >= SGX_FIRE_FROZEN_MAX)
+			else if (++frozen >= (sgx_frozen_max ? sgx_frozen_max :
+							       SGX_FIRE_FROZEN_MAX))
 				break;
 			ret = sgx_wait_render(sgx,
 					     SGX_F_EV_END_RENDER,
@@ -1848,7 +1858,9 @@ static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx)
 		}
 		if (sgx_timing)
 			drm_info(dev, "render %s after %u us\n",
-				 ret ? (frozen >= SGX_FIRE_FROZEN_MAX ?
+				 ret ? (frozen >= (sgx_frozen_max ?
+						   sgx_frozen_max :
+						   SGX_FIRE_FROZEN_MAX) ?
 					"stopped" : "timed out") :
 				       "finished", waited);
 	}
