@@ -1158,7 +1158,11 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	 * code 1, from psb_dri.so's translate_wrap at 0x2d280 - so it gets a
 	 * mode of its own rather than borrowing the one nobody decoded. */
 	static const uint32_t addr_code[4] = { 0, 2, 7, 1 };
-	static const uint32_t filter_code[2] = { 0, 1 };
+	/* The filter field is two bits, not one: 0 POINT, 1 LINEAR, 2 ANISO,
+	 * 3 ANISOPOINT (EURASIA_PDS_DOUTT0_MINFILTER_*). The ratio in
+	 * ANISOCTL is only acted on when the filter itself names ANISO, so
+	 * the two have to be set together. */
+	static const uint32_t filter_code[4] = { 0, 1, 2, 3 };
 	uint32_t base;
 
 	if (mode != XPSB_TEXCTL_CAPTURE && mode != XPSB_TEXCTL_XPSB) {
@@ -1167,7 +1171,7 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	}
 	if (xpsb_surface_check(s)) return -1;
 	if (s->umode > 3 || s->vmode > 3 ||
-	    s->minfilter > 1 || s->magfilter > 1) {
+	    s->minfilter > 3 || s->magfilter > 3) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -1192,6 +1196,18 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	 * captured word is reproduced exactly when nothing asks for a bias. */
 	if (s->lod_bias && s->lod_bias != XPSB_LOD_BIAS_ZERO)
 		*w0 = (*w0 & ~0x07e00000u) | ((s->lod_bias & 0x3fu) << 21);
+	/* Anisotropy is two fields, not one: the ratio at DOUTT0[16:14] and an
+	 * anisotropic mode in each filter field. The DDK writes both together
+	 * and the ratio on its own selects nothing, so this does not offer a
+	 * way to set one without the other. Filter code 2 is ANISO - linear
+	 * within the footprint - against 3, ANISOPOINT. */
+	if (s->aniso) {
+		*w0 = (*w0 & ~0x0001c000u) | ((s->aniso & 7u) << 14);
+		if (s->minfilter)
+			*w0 = (*w0 & ~0x00000c00u) | (2u << 10);
+		if (s->magfilter)
+			*w0 = (*w0 & ~0x00003000u) | (2u << 12);
+	}
 	/* And the highest level the unit may sample, which shares the field
 	 * the chain's last level went into above: a sampler asking for fewer
 	 * levels than the texture carries clamps here rather than by

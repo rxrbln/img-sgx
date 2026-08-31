@@ -319,6 +319,13 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 #define XPSB_LOD_BIAS_MAX	(4.0f)
 uint32_t xpsb_lod_bias_code(float bias);
 
+/* The texture unit's filter encodings. ANISO is not a ratio - the ratio is
+ * its own field - but the filter mode that makes the unit read that ratio. */
+#define XPSB_FILTER_POINT      0u
+#define XPSB_FILTER_LINEAR     1u
+#define XPSB_FILTER_ANISO      2u
+#define XPSB_FILTER_ANISOPOINT 3u
+
 /* Mirrors XpsbSurface: stride is in BYTES, format is one of XPSB_FMT_*, and
  * the sampler fields are only read for a texture. */
 struct xpsb_surface_desc {
@@ -332,6 +339,10 @@ struct xpsb_surface_desc {
 	 * left as the field's own zero so a zero-initialised descriptor keeps
 	 * the captured word. */
 	uint32_t lod_bias;
+	/* The anisotropic ratio, DOUTT0[16:14]: 0 none, then 2x, 4x, 8x, 16x.
+	 * The ratio alone does nothing - the min and mag filter fields have to
+	 * name an anisotropic mode as well, which this does for them. */
+	uint32_t aniso;
 	/* The highest level the TAG may sample, one less than the count. Only
 	 * read when it is below nlevels - 1; the chain's own last level is the
 	 * default, which is what a zero here means. */

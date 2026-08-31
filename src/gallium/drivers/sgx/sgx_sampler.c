@@ -43,6 +43,23 @@ static uint32_t filter_hw(enum sgx_filter f)
 	return f == SGX_FILTER_LINEAR ? 1u : 0u;
 }
 
+/* The ratios the unit has are the powers of two up to sixteen, so anything
+ * between two of them takes the lower - a caller asking for 6x gets 4x rather
+ * than being refused, which is what GL expects of a value it did not have to
+ * clamp itself. Below 2x there is no anisotropy at all. */
+uint32_t sgx_aniso_code(float max_anisotropy)
+{
+	if (!(max_anisotropy >= 2.0f))		/* also catches NaN */
+		return 0u;
+	if (max_anisotropy >= 16.0f)
+		return 4u;
+	if (max_anisotropy >= 8.0f)
+		return 3u;
+	if (max_anisotropy >= 4.0f)
+		return 2u;
+	return 1u;
+}
+
 enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v)
 {
 	unsigned bpp;
@@ -102,6 +119,16 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 	d.vmode = wrap_hw(st->wrap_t);
 	d.minfilter = filter_hw(st->min_filter);
 	d.magfilter = filter_hw(st->mag_filter);
+	/* The ratio alone does nothing: the unit only reads ANISOCTL when the
+	 * filter field itself names ANISO. Programming the ratio against a
+	 * LINEAR filter leaves the sampling isotropic and silently so, which
+	 * is what this descriptor did until it was measured on hardware. */
+	if (sgx_aniso_code(st->max_anisotropy)) {
+		if (d.minfilter == XPSB_FILTER_LINEAR)
+			d.minfilter = XPSB_FILTER_ANISO;
+		if (d.magfilter == XPSB_FILTER_LINEAR)
+			d.magfilter = XPSB_FILTER_ANISO;
+	}
 	d.twiddled = v->twiddled;
 	/* A chain is only described when the sampler asks for one: a texture
 	 * with levels but a non-mipmapping filter must still read as level 0
@@ -118,6 +145,7 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 			d.max_level = (uint32_t)st->max_lod;
 	}
 	d.lod_bias = xpsb_lod_bias_code(st->lod_bias);
+	d.aniso = sgx_aniso_code(st->max_anisotropy);
 
 	/* The captured mode, not the blob's: it is the word the working stream
 	 * carries. */

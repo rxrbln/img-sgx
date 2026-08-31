@@ -145,6 +145,8 @@ struct sgx_pipe_resource {
 /* SGX_DEBUG=1 reports what the adapter did with each call it could not
  * otherwise report on: a shader that did not compile and a draw that was
  * refused are both silent from above, and both show as an empty frame. */
+static int sgx_aniso_enabled(void);
+
 static int sgx_debug(void)
 {
 	static int on = -1;
@@ -643,7 +645,13 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->max_line_width_aa = 7.5f;
 	c->max_point_size = 255.0f;
 	c->max_point_size_aa = 255.0f;
-	c->max_texture_anisotropy = 1.0f;
+	/* The unit's ratio field reaches 16x, but only claim it where the
+	 * driver will actually program it - see sgx_aniso_enabled(). The
+	 * ratio alone does not expose the extension: Mesa gates that on the
+	 * boolean beside it, so both have to move together. */
+	c->anisotropic_filter = sgx_aniso_enabled();
+	c->max_texture_anisotropy = sgx_aniso_enabled() ?
+				    SGX_MAX_ANISOTROPY : 1.0f;
 	/* What the unit's adjust field actually reaches, not a round number:
 	 * it is six bits of signed 3.3 fixed point, so +4.0 is the largest
 	 * bias it can express (XPSB_LOD_BIAS_MAX). Reporting sixteen promised
@@ -2038,6 +2046,23 @@ static void sgx_pipe_sampler_view_destroy(struct pipe_context *pc,
 	FREE(v);
 }
 
+/* Whether to program the texture unit's anisotropic ratio. The field and the
+ * filter modes are the DDK's for this core and carry no feature gate, but no
+ * vendor code path writes a ratio - the transfer queue selects the ANISO
+ * filter mode and then forces the ratio to none - so this has never been seen
+ * to work on silicon. SGX_ANISO=1 takes it up. */
+static int sgx_aniso_enabled(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SGX_ANISO");
+
+		on = e && *e && *e != '0';
+	}
+	return on;
+}
+
 static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap)
 {
 	switch (pipe_wrap) {
@@ -2076,6 +2101,14 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 	 * sampled instead. */
 	s->lod_bias = st->lod_bias;
 	s->max_lod = st->max_lod;
+	/* Off unless the caller asks and SGX_ANISO allows it. The ratio field
+	 * and the anisotropic filter modes are in the hardware and the DDK
+	 * names them for this core, but no vendor code path ever writes a
+	 * ratio - the one place that selects the filter mode forces the ratio
+	 * to none - so nothing here has been seen working on silicon. Opt-in
+	 * until it is. */
+	if (sgx_aniso_enabled())
+		s->max_anisotropy = st->max_anisotropy;
 	return s;
 }
 

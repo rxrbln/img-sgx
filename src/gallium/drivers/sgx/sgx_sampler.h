@@ -70,7 +70,16 @@ struct sgx_sampler_state {
 	 * is a later core), so min_lod cannot be honoured and the caller's is
 	 * not carried here at all. */
 	float max_lod;
+	/* GL_TEXTURE_MAX_ANISOTROPY_EXT, as the caller asked for it. Rounded
+	 * down to a ratio the unit has by sgx_aniso_code(). */
+	float max_anisotropy;
 };
+
+/* The anisotropic ratio field's encoding: 0 none, 1 2x, 2 4x, 3 8x, 4 16x.
+ * A ratio the hardware does not have rounds down, which is what GL asks an
+ * implementation to do with a value between two it supports. */
+#define SGX_MAX_ANISOTROPY	16.0f
+uint32_t sgx_aniso_code(float max_anisotropy);
 
 /* pipe_sampler_view: the texture itself. */
 struct sgx_sampler_view {
