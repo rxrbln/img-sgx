@@ -1442,10 +1442,22 @@ static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
 	 * its logo model into a 640x120 band at the top and its text over the
 	 * whole 640x480, and the logo came out stretched four times down the
 	 * screen - 480 over 120 - when the two shared a frame. */
+	/* Measured 2026-08-31: this split is half of ioquake3's submits - five
+	 * of the ten a displayed frame costs, each a tiler pass and a render
+	 * that loads back and stores every tile, worth about 32% of the frame
+	 * rate. It cannot simply be narrowed to the hardware-transform case,
+	 * which is what it looks like it is for. Restricting it to
+	 * c->ctx.hwtcl, or removing it outright, does raise 7.7 fps to 10.2 -
+	 * and the lightmaps go with it: the walls of q3dm1 come out cold blue
+	 * instead of lit brown, while 2D text that was missing appears. So the
+	 * split is holding the frame's texture state together, not its
+	 * viewport, and the same entanglement is why the main menu's text does
+	 * not render (work/q3-menu/). Fix that and this can go, for both. */
 	if (c->ctx.draws && memcmp(&c->viewport, &vp[0], sizeof vp[0]) &&
 	    !getenv("SGX_NO_VP_SPLIT")) {
 		sgx_dbg("viewport changed with %u draw(s) in the frame; it "
 			"ends here\n", c->ctx.draws);
+		sgx_perf_note("viewport");
 		sgx_flush(&c->ctx);
 		sgx_set_clear_enable(&c->ctx, 0);
 	}
@@ -2250,6 +2262,7 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 		int ret;
 
 		sgx_context_dump_ranges(&c->ctx);
+		sgx_perf_note("readback or upload");
 		ret = sgx_flush(&c->ctx);
 		sgx_dbg("readback flush: %u draw(s), %d\n", n, ret);
 		{
@@ -2653,6 +2666,7 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 	}
 	if (fence)
 		*fence = (struct pipe_fence_handle *)&sgx_the_fence;
+	sgx_perf_swap();
 }
 
 /* A short if is cheaper flattened into a select than branched around, so the
@@ -3814,6 +3828,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		sgx_dbg("settle hwtcl: %d -> %d with %u draw(s) in the frame; "
 			"sending them first\n", c->ctx.hwtcl, on,
 			c->ctx.draws);
+		sgx_perf_note("transform path");
 		sgx_flush(&c->ctx);
 		sgx_set_clear_enable(&c->ctx, 0);
 	}
@@ -3856,7 +3871,10 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		    memcmp(ns->attribs.set, os->attribs.set,
 			   sizeof ns->attribs.set)) {
 			unsigned nd = c->ctx.draws;
-			int fret = sgx_flush(&c->ctx);
+			int fret;
+
+			sgx_perf_note("attribute layout");
+			fret = sgx_flush(&c->ctx);
 
 			sgx_dbg("bind fs: sent %u draw(s) first; the frame "
 				"cannot carry both layouts: %d\n", nd, fret);

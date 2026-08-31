@@ -4845,6 +4845,65 @@ static void ctx_check_tex_addrs(struct sgx_context *ctx)
 				ctx->pri_pds_dwords, ctx->nrange);
 }
 
+/* How many submits a displayed frame costs. Every split - a viewport change, a
+ * different attribute layout, a switch of transform path - is a whole frame:
+ * its own setup, its own tiler pass and a render that loads back and stores
+ * every tile. So the submits-per-swap ratio is the first thing to know about
+ * this driver's speed, and nothing reported it. SGX_PERF=1 prints it. */
+static unsigned sgx_perf_submits;
+static struct { const char *why; unsigned n; } sgx_perf_reason[12];
+static unsigned sgx_perf_nreason;
+
+static int sgx_perf_on(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = SGX_ENV("SGX_PERF");
+	return on;
+}
+
+/* Which split ended the frame, so the submits-per-swap figure says what to
+ * fix rather than only how bad it is. Keyed on the literal, like the split
+ * tally, so a caller passes a string constant. */
+void sgx_perf_note(const char *why)
+{
+	unsigned i;
+
+	if (!sgx_perf_on())
+		return;
+	for (i = 0; i < sgx_perf_nreason; i++)
+		if (sgx_perf_reason[i].why == why) {
+			sgx_perf_reason[i].n++;
+			return;
+		}
+	if (sgx_perf_nreason < 12) {
+		sgx_perf_reason[sgx_perf_nreason].why = why;
+		sgx_perf_reason[sgx_perf_nreason].n = 1;
+		sgx_perf_nreason++;
+	}
+}
+
+void sgx_perf_swap(void)
+{
+	static unsigned swaps;
+	unsigned i;
+
+	if (!sgx_perf_on())
+		return;
+	if (++swaps % 64u)
+		return;
+	fprintf(stderr, "sgx: perf: %u submit(s) over 64 swap(s), %.1f per "
+		"swap;", sgx_perf_submits, (double)sgx_perf_submits / 64.0);
+	for (i = 0; i < sgx_perf_nreason; i++) {
+		fprintf(stderr, " %u x %s;", sgx_perf_reason[i].n,
+			sgx_perf_reason[i].why);
+		sgx_perf_reason[i].n = 0;
+	}
+	fputc('\n', stderr);
+	sgx_perf_submits = 0;
+}
+
 int sgx_flush(struct sgx_context *ctx)
 {
 	uint32_t *cmd;
@@ -5411,6 +5470,7 @@ int sgx_flush(struct sgx_context *ctx)
 	__builtin_ia32_sfence();
 	/* The kernel's "raster" stream is the TA-raster one: it programs the
 	 * ISP and the pixel back end for the render the tiler feeds. */
+	sgx_perf_submits++;
 	ret = sgx_submit_oom(ctx->ws, cmd + XPSB_TA_TA_OFF / 4, nta,
 			     cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 			     cmd + XPSB_TA_OOM_OFF / 4, noom, bos, nh,
