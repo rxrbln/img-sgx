@@ -4001,6 +4001,25 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * rebuilds the frame and throws that geometry away. Which is reachable
 	 * now that most programs qualify - a scene binding one program the
 	 * part transforms and one it does not lands here on every bind. */
+	/* Only one direction has to end the frame. Going from the part's
+	 * transform to the draw module's does: the record the frame has
+	 * already built is fourteen dwords and the software path emits
+	 * eleven, so the geometry in it would be read at the wrong stride.
+	 * Going the other way does not - the draw module can emit any
+	 * program, including one the part would have taken - so a frame that
+	 * has started in software finishes in software and the switch waits
+	 * for the next one.
+	 *
+	 * ioquake3 binds programs the part takes and programs it does not
+	 * throughout the frame, and used to split on every change in either
+	 * direction. SGX_SPLIT_BOTH_WAYS restores that. */
+	if (on && !c->ctx.hwtcl && c->ctx.draws &&
+	    !getenv("SGX_SPLIT_BOTH_WAYS")) {
+		sgx_dbg("settle hwtcl: staying on the draw module for the "
+			"rest of the frame rather than splitting it\n");
+		on = 0;
+		c->hwtcl_ok = 0;
+	}
 	if (on != c->ctx.hwtcl && c->ctx.draws) {
 		sgx_dbg("settle hwtcl: %d -> %d with %u draw(s) in the frame; "
 			"sending them first\n", c->ctx.hwtcl, on,
