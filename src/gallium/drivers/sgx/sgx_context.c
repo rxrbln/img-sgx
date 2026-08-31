@@ -2970,6 +2970,40 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
 		fprintf(stderr, "sgx:   record %u: first %u count %u isp %08x\n",
 			k, ctx->range[k].first, ctx->range[k].count,
 			ctx->range[k].isp);
+	/* And where the geometry actually is. Every other field of a record
+	 * can be right while its vertices are somewhere the tile never sees,
+	 * and nothing printed them - so a draw that produces no pixels looked
+	 * identical to one that produces them. The first vertex of each
+	 * record, as the floats the hardware will read. */
+	if (SGX_ENV("SGX_DUMP_VTX")) {
+		const char *vb = ctx->bo[SGX_CTX_BO_VTX].map;
+		const float *v = vb ? (const float *)(vb + XPSB_VTX_OFF) :
+				 NULL;
+		unsigned stride = ctx->vtx_floats;
+
+		for (k = 0; v && stride && k < ctx->nrange && k < 8; k++) {
+			const float *p = v + (size_t)ctx->range[k].first *
+					 stride;
+			unsigned q;
+
+			const uint16_t *ix = (const uint16_t *)
+				(vb + XPSB_IDX_OFF);
+
+			fprintf(stderr, "sgx:   vtx %u (stride %u):", k,
+				stride);
+			for (q = 0; q < stride && q < 8; q++)
+				fprintf(stderr, " %.3f", p[q]);
+			/* And the indices the record actually draws through:
+			 * correct vertices reached by a wrong index list
+			 * rasterise nothing, and look identical to every
+			 * other field being right. */
+			fprintf(stderr, "  idx:");
+			for (q = 0; q < 6 && q < ctx->range[k].count; q++)
+				fprintf(stderr, " %u",
+					ix[ctx->range[k].first + q]);
+			fputc('\n', stderr);
+		}
+	}
 }
 
 /* Where the fragment program's constants sit in the heap before the secondary
