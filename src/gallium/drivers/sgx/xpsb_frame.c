@@ -503,50 +503,54 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 		for (q = 0; q < n; q++)
 			if (out[q].texissue != XPSB_DOUTI_NONE)
 				break;
-		/* Onto an issue whose set the program does not read past the
-		 * coordinate: the texel sits inside the set, so putting it on
-		 * one whose values are read costs those values. */
 		if (q == n) {
 			unsigned pick = n;
 
-			for (q = 0; q < n; q++) {
-				unsigned u = out[q].useissue;
-
-				if (u == XPSB_DOUTI_NONE ||
-				    u >= nset || !a->set[u].values) {
-					pick = q;
-					break;
-				}
-			}
-			/* SGX_DUMMY_ANY places it on the first issue whatever
-			 * its set carries. xpsb_attrib_bases() lays an issue
-			 * out as the iterated floats and then the texel, so
-			 * the texel follows the set rather than displacing it
-			 * - and a frame with no texture issue at all is the
-			 * 106 ms shape against 6.6 for the same shader. */
-			if (pick >= n && getenv("SGX_DUMMY_ANY"))
-				pick = 0;
-			/* SGX_DUMMY_TAIL gives it an issue of its own at the
-			 * end instead, which displaces no set. That issue is
-			 * a texture unit of its own, and the context always
-			 * has a buffer behind unit 1, so the descriptor and
-			 * the relocation both resolve. Only when the list has
-			 * room: a third issue can push the primary program
-			 * past XPSB_PDS_VTXDESC_OFF, and the frame then keeps
-			 * the template's iterators with nothing said. */
-			if (pick >= n && n + 1u < XPSB_PDS_MAX_ISSUE &&
-			    getenv("SGX_DUMMY_TAIL")) {
+			/* An issue of its own at the end, which displaces no
+			 * set. On by default for the single-issue shape: the
+			 * vendor driver never submits a frame without a
+			 * texture issue, and the measured cost of one is the
+			 * 18x - glmark2's untextured scenes at 2 frames a
+			 * second against 53. The result is the captured
+			 * two-issue shape exactly. The tail becomes texture
+			 * unit zero; a record that binds no texture gets the
+			 * context's own buffer patched in so its fetch lands
+			 * on mapped memory. Marked so xpsb_heap_set_attribs()
+			 * can drop it when the program does not fit, rather
+			 * than losing the frame. SGX_NO_DUMMY_TAIL turns it
+			 * off.
+			 *
+			 * Not for a frame that already carries two issues:
+			 * that needs a third, and where the part expects the
+			 * texel register between two live sets is the still
+			 * unestablished question - converting one of them
+			 * instead rendered ioquake3's whole world flat. The
+			 * convert form stays behind SGX_DUMMY_ANY as the
+			 * recorded experiment. */
+			if (n + 1u < XPSB_PDS_MAX_ISSUE &&
+			    !getenv("SGX_NO_DUMMY_TAIL")) {
 				memset(&out[n], 0, sizeof out[n]);
 				out[n].texissue = 0;
 				out[n].texdim = 3;
 				out[n].useissue = XPSB_DOUTI_NONE;
 				out[n].usedim = 1;
-				pick = n;
+				out[n].dummy = 1;
 				n++;
-			}
-			if (pick < n) {
+			} else if (getenv("SGX_DUMMY_ANY")) {
+				for (q = 0; q < n; q++) {
+					unsigned u = out[q].useissue;
+
+					if (u == XPSB_DOUTI_NONE ||
+					    u >= nset || !a->set[u].values) {
+						pick = q;
+						break;
+					}
+				}
+				if (pick >= n)
+					pick = 0;
 				out[pick].texissue = 0;
 				out[pick].texdim = 3;
+				out[pick].dummy = 1;
 			}
 		}
 	}
@@ -927,9 +931,37 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	/* The code segment must stay clear of the vertex PDS program's data
 	 * at heap+0x3a0, which is what caps the issue list. Bounded against
 	 * that offset and not against XPSB_VTXDMA_DW * 4, which is one dword
-	 * past it and let the code overwrite the descriptor's first word. */
-	if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF)
-		return -1;
+	 * past it and let the code overwrite the descriptor's first word.
+	 *
+	 * A program that does not fit sheds its dummy texture issue first: the
+	 * dummy is a speed lever, not a correctness one, and failing here
+	 * loses the whole frame. A converted issue goes back to iterating
+	 * only; a tail issue comes off the list. */
+	if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF) {
+		unsigned kept = 0;
+
+		for (i = 0; i < n; i++) {
+			if (!issue[i].dummy) {
+				issue[kept++] = issue[i];
+			} else if (issue[i].useissue != XPSB_DOUTI_NONE) {
+				issue[i].texissue = XPSB_DOUTI_NONE;
+				issue[i].dummy = 0;
+				issue[kept++] = issue[i];
+			}
+		}
+		if (kept == n || !kept)
+			return -1;
+		n = kept;
+		use[0] &= ~XPSB_DOUTU_TEXDEP;
+		for (i = 0; i < n; i++)
+			if (issue[i].texissue != XPSB_DOUTI_NONE)
+				use[0] |= XPSB_DOUTU_TEXDEP;
+		if (xpsb_pds_gen_primary_issues(n, issue, use, data, &nd,
+						code, &nc, &off))
+			return -1;
+		if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF)
+			return -1;
+	}
 
 	memset(h + XPSB_PRI_PDS_DW, 0,
 	       (XPSB_PDS_MAX_DATA + XPSB_PDS_MAX_CODE) * 4);

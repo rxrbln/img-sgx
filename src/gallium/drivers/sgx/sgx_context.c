@@ -4414,6 +4414,32 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * and every place that named the second one
 				 * by hand was a place the third had to be
 				 * added to. */
+				/* Every texture issue of the record's own
+				 * program gets a mapped address before the
+				 * bound units overwrite theirs: the copy was
+				 * taken before the frame's relocations ran, so
+				 * an issue no unit patches - the dummy a
+				 * textureless program carries so the pixel
+				 * pipeline batches - would fetch the captured
+				 * placeholder, which is unmapped, and the
+				 * render faulted on it with the cache as the
+				 * requestor. The context's own texture is
+				 * always bound and nothing reads the texel. */
+				{
+					unsigned char iof[XPSB_MAX_TEX];
+					unsigned ni = 0, nu, u;
+
+					nu = ctx->range[k].fs ?
+					     xpsb_attrib_issues(
+						&ctx->range[k].fs->attribs,
+						&ni, iof) : 0;
+					for (u = 0; u < nu && u < XPSB_MAX_TEX;
+					     u++)
+						d[SGX_PDS_TEX_ADDR +
+						  (unsigned)iof[u] * 2u] =
+							(uint32_t)
+							sgx_ctx_va[SGX_CTX_BO_TEX];
+				}
 				for (t = 0; t < SGX_MAX_TEX_UNITS; t++) {
 					unsigned ds;
 

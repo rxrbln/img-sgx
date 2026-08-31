@@ -122,6 +122,11 @@ struct xpsb_pds_issue {
 	uint8_t useissue;	/* what to iterate, or 15                */
 	uint8_t usedim;		/* components iterated                   */
 	uint8_t unpacked;	/* delivered as floats rather than packed */
+	/* A texture issue added only so the frame has one - a pixel task with
+	 * no TAG issue runs an order of magnitude slower on this part, and the
+	 * vendor driver never submits one - so it is the first thing dropped
+	 * when the program does not fit. */
+	uint8_t dummy;
 	uint32_t word;		/* control word verbatim; 0 = build one   */
 	uint32_t ctl, fmt, addr; /* texture state, when sampling         */
 };
