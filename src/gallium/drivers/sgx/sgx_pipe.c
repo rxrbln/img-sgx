@@ -693,6 +693,17 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		w = templ->width0;
 		h = 1;
 		bind = sgx_bind_of_pipe(templ->bind);
+		/* A buffer is bytes. Sampling one or rendering into one needs
+		 * a surface descriptor and this driver builds none for a
+		 * buffer, so those binds cannot be served - but they are also
+		 * not what the caller is asking for when it wants sixteen
+		 * bytes of scratch. Refusing the whole create failed the
+		 * allocation instead, which is the X server's "Failed to
+		 * allocate 16 bytes PBO due to GL_OUT_OF_MEMORY": glamor asks
+		 * for 16x1 with render target and sampler view set. Drop the
+		 * binds a buffer cannot have and give it memory. */
+		bind &= ~(unsigned)(SGX_BIND_SAMPLER_VIEW |
+				    SGX_BIND_RENDER_TARGET);
 		/* A bind this driver does not name mapped to no window, the
 		 * create failed, and the caller was handed a resource with no
 		 * buffer behind it - every map on which failed for its whole
