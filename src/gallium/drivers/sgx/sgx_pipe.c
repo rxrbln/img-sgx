@@ -463,14 +463,20 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 	 * - by sgx_fs_fits(), which says so. */
 	c->max_const_buffer0_size = sgx_sa_max() * sizeof(float);
 	c->max_const_buffers = 1;
-	/* What is served, not what the part has: the screen's table records
-	 * the hardware's eight, but the frame carries two and a program
-	 * sampling a third was accepted and then rendered without it. */
+	/* The part's eight, which is what the vendor's own compiler serves.
+	 * SGX_SAMPLERS_SERVED reports only what the frame can issue instead -
+	 * fewer, while the primary PDS data segment carries three - which is
+	 * honest but stops ioquake3's opengl2 renderer dead: lightall_fp.glsl
+	 * declares seven samplers, the link fails, and the client exits before
+	 * it draws anything. A unit the frame cannot issue reports itself and
+	 * samples black, so the shortfall is visible rather than silent. */
 	{
 		unsigned nu = (unsigned)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
 
-		if (nu > SGX_MAX_TEX_UNITS)
+		if (getenv("SGX_SAMPLERS_SERVED") && nu > SGX_MAX_TEX_UNITS)
 			nu = SGX_MAX_TEX_UNITS;
+		if (nu > SGX_MAX_SAMPLERS)
+			nu = SGX_MAX_SAMPLERS;
 		c->max_texture_samplers = nu;
 		c->max_sampler_views = nu;
 	}
