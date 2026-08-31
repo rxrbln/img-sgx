@@ -668,7 +668,20 @@ static int imm_hw_const(const struct uir_ref *r, int fragment, unsigned *num,
 		if (f != e[0])
 			same = 0;
 	}
-	*swz = UIR_SWZ_XYZW;
+	/* Replicated, so every channel reads the entry the DDK names first.
+	 * The bank holds each of these values four times over - 48..51 zero,
+	 * 52..55 one, ZERO/ZERO4..6 and FLOAT1/FLOAT1_2..4 - and reading the
+	 * run as a quad picks a different entry per channel: a literal in the
+	 * w channel took base + 3, entry 55.
+	 *
+	 * Entry 55 stops the render the same way entry 14 does. A vertex
+	 * program that writes vec4(d, d, d, 1.0) reads it for the alpha and
+	 * loses every frame, while the same program writing a two-component
+	 * varying does not - identical instruction count, identical temporary
+	 * count, and c55 the only difference in the emitted code.
+	 *
+	 * The duplicates buy nothing, so none of them are used. */
+	*swz = UIR_SWZ_XXXX;
 	if (one) {
 		*num = USSE_C_ONE;
 		return 1;
