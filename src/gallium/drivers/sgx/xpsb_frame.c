@@ -1900,17 +1900,17 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on)
  * enables. A continuation pass ORs ZLOADEN|SLOADEN|FORCEZLOAD, which is what
  * the vendor's GL does for the pass after a mid-scene render; the load and
  * store bases at 0x0484-0x0490 already carry the depth buffer on every pass.
+ * FORCEZLOAD reads the flat ZLOAD_BASE with the ISP addressing each tile the
+ * mirror of how FORCEZSTORE already writes - the per-region header path was a
+ * dead end, because the tiler leaves the region ZLS base (dword 2) zero.
  *
- * Not yet a working default. FORCEZLOAD makes the ISP process empty regions,
- * and on SGX535 that requires BRN_23870's IPFMISC.PROCESSEMPTY (the stream
- * sets 0x0414=0x100). The background object's USE task then runs on those
- * empty tiles and is wrong there, so the load does not survive - the correct
- * path is likely ZLOADEN with only the non-empty region headers' ZLOAD bit
- * marked (so empty tiles keep their stored depth), not FORCEZLOAD. Gated by
- * SGX_ZLOAD in the caller until that is closed. SGX_ZLS_AND, SGX_ZLS_OR and
- * SGX_ZLS_SET rewrite the stream for experiments; SGX_ZLS_ALL applies the
- * rewrite to a clearing pass too, and SGX_ZLS_BG replaces the background
- * depth at 0x4b8 for this pass only. */
+ * The one further thing a load pass needs is the background object's mask
+ * plane off (below): with it on, the object reset the loaded depth. With that
+ * cleared the split and splitblend depth oracle cases - the shape of
+ * ioquake3's GL_EQUAL dynamic-light pass - render correctly on hardware,
+ * against the far plane before. SGX_ZLS_AND, SGX_ZLS_OR and SGX_ZLS_SET
+ * rewrite the stream for experiments; SGX_ZLS_ALL applies the rewrite to a
+ * clearing pass too, and SGX_ZLS_BG replaces the background depth at 0x4b8. */
 void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on)
 {
 	const char *ea = getenv("SGX_ZLS_AND"), *eo = getenv("SGX_ZLS_OR");
@@ -1927,6 +1927,15 @@ void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on)
 				fprintf(stderr, "sgx: z load: 0x0480 = "
 					"%08x\n", p[i + 1]);
 		}
+		/* The background object's mask plane (EUR_CR_ISP_BGOBJ bit 8)
+		 * is for an SPM partial render, and on a load pass it resets
+		 * the tile depth the ZLS just loaded - the loaded near quad
+		 * stopped occluding the far one. Cleared here so the object
+		 * still runs its load-back (bit 9, ENABLEBGTAG, stays) without
+		 * touching depth. Measured: with it set the split oracle shows
+		 * the far plane, without it every depth case renders. */
+		else if (on && p[i] == 0x04bc)
+			p[i + 1] &= ~XPSB_BGOBJ_MASK;
 		/* The background object's depth, per pass: whether it writes
 		 * the tile depth here is what decides if a load could survive
 		 * it. */

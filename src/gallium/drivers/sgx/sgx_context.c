@@ -5200,15 +5200,12 @@ int sgx_flush(struct sgx_context *ctx)
 	 * Only over depth that is whole: a chain that never cleared has stored
 	 * nothing to load.
 	 *
-	 * Opt-in behind SGX_ZLOAD, and not yet correct on its own. The ZLSCTL
-	 * enable is decoded (xpsb_ta_raster_set_z_load) and does drive the load,
-	 * but FORCEZLOAD makes the ISP process empty regions too and the
-	 * background object's task on those tiles is wrong - the oracle's split
-	 * case still shows the far plane, and some frames MMU-fault. The enable
-	 * and the depth-valid tracking are here; the empty-region background
-	 * task is the open piece. See the depth section of GL-IMPLEMENTATION.md. */
+	 * On over depth that is whole; SGX_NO_ZLOAD turns it off for comparison.
+	 * xpsb_ta_raster_set_z_load emits the ZLSCTL load enable and clears the
+	 * background object's mask plane, which together make the load survive -
+	 * every case of driver/test/sgx_egl_depth.c renders. */
 	z_load = ctx->depth_stored && !ctx->clear_on && !ctx->zclear_on &&
-		 SGX_ENV("SGX_ZLOAD");
+		 !SGX_ENV("SGX_NO_ZLOAD");
 	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras, z_load);
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,

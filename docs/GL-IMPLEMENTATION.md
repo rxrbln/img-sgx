@@ -326,35 +326,34 @@ vendor's `0x05`/`0x0a`/`0x0f` literals at `psb_dri.so:0x2ab70`: (1,1), (2,2),
 (3,3=none). `(w - 3) << 4` is the extent plus the `0xd0` low byte for widths
 divisible by sixteen, which is why it matched.
 
-**Correction (2026-08-31): there IS a depth load enable; the earlier sweep
-missed it because the enable is two-level.** A master bit (`ZLOADEN`) honours
-the per-region `ZLOAD/ZSTOREENABLE` header bits the tiler leaves clear, and a
-`FORCEZLOAD` bit overrides them for every region - so `ZLOADEN` alone loaded
-nothing and `FORCEZLOAD` alone loaded nothing, and the single-bit
-`work/zls-sweep/` walk never set the pair. `xpsb_ta_raster_set_z_load()` now ORs
+**Solved (2026-08-31): depth now survives a frame split, and there was a depth
+load enable all along - the earlier sweep missed it because it is two-level.** A
+master bit (`ZLOADEN`) honours the per-region `ZLOAD/ZSTOREENABLE` header bits,
+and a `FORCEZLOAD` bit overrides them for every region - so `ZLOADEN` alone
+loaded nothing and `FORCEZLOAD` alone loaded nothing, and the single-bit
+`work/zls-sweep/` walk never set the pair. `xpsb_ta_raster_set_z_load()` ORs
 `ZLOADEN | SLOADEN | FORCEZLOAD` (0x26) into `0x480` on a continuation pass -
-what the vendor's GL does after a mid-scene render - gated by `SGX_ZLOAD`, and
-the driver tracks whether the depth buffer holds a whole picture (`depth_stored`,
-set by a clearing pass, dropped by a framebuffer change or a damage pass). The
-load- and store-base registers at `0x0484-0x0490` already carry the depth buffer
-on every pass.
+what the vendor's GL does after a mid-scene render. `FORCEZLOAD` reads the flat
+`ZLOAD_BASE` (0x0484) with the ISP addressing each tile the mirror of how
+`FORCEZSTORE` already writes; the per-region-header path is a dead end because
+the tiler leaves the region ZLS base (header dword 2) zero. The driver tracks
+whether the depth buffer holds a whole picture (`depth_stored`, set by a clearing
+pass, dropped by a framebuffer or damage change). On by default; `SGX_NO_ZLOAD`
+disables it.
 
-**Not yet correct on its own - the remaining blocker.** With 0x26 alone the
-oracle's `split` still shows the far plane. `FORCEZLOAD` makes the ISP process
-*empty* regions (BRN_23870, which SGX535 rev 1.2.1 carries per `sgxerrata.h`,
-then requires `IPFMISC.PROCESSEMPTY` - the stream already sets `0x0414=0x100`).
-On those tiles the background object's passthrough USE task at heap `+0x120`
-runs and is wrong there; some frames MMU-fault (`0x00010000`, USSE/PDS). It was
-found that poking that task's DOUTU code-base register (`heap[0x48][3:0]`,
-`EURASIA_PDS_DOUTU0_CBASE`) from 3 to 5 makes `split`/`splitblend` pass - but
-that is **accidental, not a fix**: CBASE 5 is an unassigned USE base whose
-cold-init default happens to be benign, not a real load-back program. Two real
-paths remain to try: give the load-back object the correct USE task on the
-forced-empty path, or mark only the non-empty region headers' `ZLOAD` bit and
-use `ZLOADEN` **without** `FORCEZLOAD` (the region header carries
-`EURASIA_REGIONHEADER0_ZLOADENABLE` at bit 29, and the tiler flags empty regions
-with `_EMPTY`), so empty tiles keep their stored depth untouched. Until one of
-those lands, depth load stays opt-in and off by default.
+**The one thing beyond the enable: the background object's mask plane must be
+off on a load pass.** `EUR_CR_ISP_BGOBJ` (0x04bc) bit 8 is the SPM mask plane,
+which this driver set (0x300) for every colour-load-back frame. With it on, the
+background object resets the depth the ZLS just loaded and the split oracle
+showed the far plane; `set_z_load` now clears it (to 0x200), leaving bit 9
+`ENABLEBGTAG` set so the object still runs its colour load-back. With that,
+every case of `driver/test/sgx_egl_depth.c` renders on hardware - `split` and
+`splitblend` (the shape of ioquake3's `GL_EQUAL` dynamic-light pass) included,
+and the `splitfar`/`splitnear` controls - with no MMU faults, and ioquake3
+gameplay is unregressed. `FORCEZLOAD` does process empty regions (BRN_23870,
+which SGX535 rev 1.2.1 carries per `sgxerrata.h`, needing `IPFMISC.PROCESSEMPTY`
+- the stream already sets `0x0414=0x100`); clearing the mask plane is what makes
+that safe. The DDK register names above are from `gfx_linux_ddk`.
 
 **An FBO frame is one submission, not two** — there is no engine=2 present blit.
 Buffer and relocation counts (8/77 → 7/56) differ *only* because of depth-attachment

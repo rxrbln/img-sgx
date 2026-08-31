@@ -524,6 +524,10 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
 #define XPSB_ZLS_LOAD_AND	0xffffffffu
 #define XPSB_ZLS_LOAD_OR	(XPSB_ZLS_ZLOADEN | XPSB_ZLS_SLOADEN | \
 				 XPSB_ZLS_FORCEZLOAD)
+/* EUR_CR_ISP_BGOBJ bit 8: the background object's SPM mask plane, which a load
+ * pass must not use or it resets the depth the ZLS loaded. Bit 9 (ENABLEBGTAG)
+ * stays so the object still runs its colour load-back. */
+#define XPSB_BGOBJ_MASK		0x00000100u
 void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on);
 
 /* The pixel extent the ISP iterates is SGX_S_TA_PIXEL_EXTENT (0x0248), which
