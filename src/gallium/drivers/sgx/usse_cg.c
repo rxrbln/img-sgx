@@ -628,7 +628,16 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 			return o;
 		}
 		o.bank = USSE_SA;
-		o.base = (uint8_t)(QUAD * r->index);
+		/* Where the layout pass actually put it, not a quad per
+		 * uniform. The two disagreed: alloc_regs() packs each uniform
+		 * into the components it is read through and reports those
+		 * bases to the driver, which fills the bank to match - while
+		 * this read sa[4 * i] regardless. A program with two uniforms
+		 * therefore got the first, because 4 * 0 is 0, and read the
+		 * second out of a register nothing had written. */
+		o.base = (uint8_t)((c->uni_base && r->index < c->nuni) ?
+				   c->uni_base[r->index] :
+				   QUAD * r->index);
 		return o;
 	case UIR_REG_OUT:
 		if (c->fragment) {
