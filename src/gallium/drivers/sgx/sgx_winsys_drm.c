@@ -38,6 +38,12 @@ static void *drm_mmap(void *dev, uint64_t offset, size_t len)
 	return p == MAP_FAILED ? NULL : p;
 }
 
+static void drm_munmap(void *dev, void *addr, size_t len)
+{
+	(void)dev;
+	munmap(addr, len);
+}
+
 struct sgx_winsys *sgx_winsys_create_drm(int fd)
 {
 	struct sgx_ioctl_ops ops;
@@ -47,6 +53,7 @@ struct sgx_winsys *sgx_winsys_create_drm(int fd)
 		return NULL;
 	ops.ioctl = drm_ioctl;
 	ops.mmap = drm_mmap;
+	ops.munmap = drm_munmap;
 	ops.dev = (void *)(intptr_t)fd;
 	ws = sgx_winsys_create(&ops);
 	if (ws)

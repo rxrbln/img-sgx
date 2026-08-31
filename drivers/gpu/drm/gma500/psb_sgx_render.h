@@ -151,6 +151,10 @@ struct sgx_device {
 
 int psb_sgx_init(struct drm_device *dev);
 void psb_sgx_fini(struct drm_device *dev);
+/* A system resume: the island lost power, so the core is brought back up and
+ * the DPM marked unloaded. Without it dpm_loaded stays true over a suspend and
+ * every frame afterwards faults. */
+void psb_sgx_resume(struct sgx_device *sgx);
 /* The render node's interface; nothing in it touches the display, so every
  * entry is DRM_RENDER_ALLOW. */
 extern const struct drm_ioctl_desc psb_sgx_ioctls[];

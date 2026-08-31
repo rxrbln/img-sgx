@@ -2932,23 +2932,15 @@ static void sgx_cold_init(struct sgx_device *sgx)
  *
  * The DPM has to be reloaded afterwards, so the per-file flag is dropped: the
  * heap this client had is no longer what the hardware holds. */
-static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
-			      const char *what)
+/* Everything the core needs to come back to a known state, with no policy of
+ * its own: the register bring-up, the DPM, and the per-file scene state the
+ * reset invalidates. Shared by a stalled frame and a system resume, which want
+ * exactly the same work for different reasons. */
+static void sgx_core_reinit(struct sgx_device *sgx)
 {
 	unsigned int i;
 	struct sgx_kick_env e;
 
-	if (!sgx_recover)
-		return;
-	/* Counted and reported, not acted on: one frame that did not finish
-	 * says nothing about the next one, and refusing every submit after it
-	 * left a client rendering nothing for the rest of its life over a
-	 * single bad frame. The core is recovered each time instead. */
-	if (++sgx->stalls > sgx_max_stalls)
-		drm_warn_once(sgx->ddev,
-			      "%u frames in a row did not finish; the core is recovered each time\n",
-			      sgx->stalls - 1);
-	drm_warn(sgx->ddev, "recovering the core after %s\n", what);
 	sgx_spank(sgx);
 	sgx_kick_env_init(&e, sgx, 0);
 	sgx_cold_init(sgx);
@@ -2979,8 +2971,39 @@ static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 				f->scenes[i].cleared = false;
 			}
 	}
-	(void)sf;
 	sgx->dpm_dirty = false;
+}
+
+/* A system resume. The graphics island lost power, so every register is back
+ * at its reset value and the heap the DPM held is gone - while dpm_loaded
+ * still says it is there, the load is skipped and every frame faults until the
+ * module is reloaded. Nothing else reaches this state, because the load is
+ * once per power-on. */
+void psb_sgx_resume(struct sgx_device *sgx)
+{
+	if (!sgx->regs)
+		return;
+	mutex_lock(&sgx->fire_lock);
+	sgx_core_reinit(sgx);
+	mutex_unlock(&sgx->fire_lock);
+}
+
+static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
+			      const char *what)
+{
+	if (!sgx_recover)
+		return;
+	/* Counted and reported, not acted on: one frame that did not finish
+	 * says nothing about the next one, and refusing every submit after it
+	 * left a client rendering nothing for the rest of its life over a
+	 * single bad frame. The core is recovered each time instead. */
+	if (++sgx->stalls > sgx_max_stalls)
+		drm_warn_once(sgx->ddev,
+			      "%u frames in a row did not finish; the core is recovered each time\n",
+			      sgx->stalls - 1);
+	drm_warn(sgx->ddev, "recovering the core after %s\n", what);
+	sgx_core_reinit(sgx);
+	(void)sf;
 }
 
 /* Put the core back to just-probed state: the PCI reset that actually clears

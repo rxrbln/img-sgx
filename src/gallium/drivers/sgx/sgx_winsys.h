@@ -31,6 +31,8 @@ struct sgx_bo {
 struct sgx_ioctl_ops {
 	int (*ioctl)(void *dev, unsigned long req, void *arg);
 	void *(*mmap)(void *dev, uint64_t offset, size_t len);
+	/* Optional: a winsys without it leaks a mapping per freed object. */
+	void (*munmap)(void *dev, void *addr, size_t len);
 	void *dev;
 };
 

@@ -34,6 +34,7 @@
 #include "psb_reg.h"
 #include "psb_intel_reg.h"
 #include "psb_irq.h"
+#include "psb_sgx_render.h"
 #include <linux/mutex.h>
 #include <linux/pm_runtime.h>
 
@@ -200,6 +201,8 @@ int gma_power_resume(struct device *_dev)
 	gma_resume_pci(pdev);
 	gma_resume_display(pdev);
 	gma_irq_install(dev);
+	/* The render core came back with the island, at its reset values. */
+	psb_sgx_resume(&to_drm_psb_private(dev)->sgx);
 	return 0;
 }
 

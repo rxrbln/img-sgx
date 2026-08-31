@@ -495,6 +495,12 @@ void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 		range_drop(ws, bo->window, bo->gpu_va);
 	}
 
+	/* The mapping outlives the handle otherwise: nothing else drops it,
+	 * so a client that allocates and frees - a display server does it per
+	 * pixmap - exhausts its address space rather than its memory. */
+	if (bo->map && ws->ops.munmap)
+		ws->ops.munmap(ws->ops.dev, bo->map, (size_t)bo->size);
+
 	memset(&c, 0, sizeof c);
 	c.handle = bo->handle;
 	(void)ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_GEM_CLOSE, &c);
