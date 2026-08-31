@@ -5238,7 +5238,19 @@ int sgx_flush(struct sgx_context *ctx)
 							 cfg.tex_issue);
 
 			if (nu) {
-				cfg.ntex = nu;
+				/* The relocation emitter produces entries for
+				 * the units the captured table carries, and
+				 * past those the descriptor array spills past
+				 * the address list. It does not need to go
+				 * further: every record patches its own
+				 * texture addresses into its own PDS copy, so
+				 * the frame's placeholders are overwritten
+				 * before anything reads them. Clamped rather
+				 * than refused - refusing failed the whole
+				 * frame the moment a program sampled a third
+				 * unit. */
+				cfg.ntex = nu > XPSB_NTEX_MAX ?
+					   XPSB_NTEX_MAX : nu;
 				cfg.pri_pds_dwords = ctx->pri_pds_dwords;
 			} else {
 				cfg.nissue = 0;
