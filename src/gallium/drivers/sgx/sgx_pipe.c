@@ -564,6 +564,11 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	 * core GL 1.5, call through a null pointer. The screen's own table
 	 * still records what the hardware can do. */
 	c->occlusion_query = false;
+	/* Nothing here reads pipe_depth_stencil_alpha_state's alpha fields, so
+	 * claiming the test drew the fragments it should have discarded.
+	 * Declining it makes the state tracker lower the test into the shader
+	 * as a discard, which this driver does implement. */
+	c->alpha_test = false;
 	/* Without this the state tracker never installs GetGraphicsResetStatus
 	 * and sgx_pipe_get_device_reset_status() is never called, so a lost
 	 * render stays invisible to the application. */
