@@ -1528,6 +1528,23 @@ done:
 	free(live);
 }
 
+/* Everything placed above the values - the uniform staging quads, the unpacked
+ * inputs, the output stand-in, the discard flag - has to fit the same budget.
+ * Growing past it unchecked produced a register number the encoding cannot
+ * hold, reported half a shader later as "past the 127 the encoding holds"
+ * rather than as the allocation failure it is. */
+static int take_regs(struct cg *c, uint32_t *peak, uint32_t n, uint32_t budget,
+		     const char *what)
+{
+	if (*peak + n > budget) {
+		fail(c, "out of temporary registers: the %s needs %u more "
+			"than the %u available", what, n, budget);
+		return 0;
+	}
+	*peak += n;
+	return 1;
+}
+
 static int alloc_regs(struct cg *c)
 {
 	/* The measuring pass is not held to the hardware's count: how much
@@ -1652,7 +1669,9 @@ static int alloc_regs(struct cg *c)
 			      max_materialised(c);
 
 		c->uni_temp = peak;
-		peak += QUAD * nm;
+		if (!take_regs(c, &peak, QUAD * nm, budget,
+			       "uniform staging quads"))
+			return -1;
 	}
 	/* A quad per packed input, unpacked into at entry. */
 	for (i = 0; i < 16; i++)
@@ -1661,7 +1680,9 @@ static int alloc_regs(struct cg *c)
 		for (i = 0; i < c->nin && i < 16; i++)
 			if (c->opts.frag_in_packed & (1u << i)) {
 				c->in_unpack[i] = peak;
-				peak += QUAD;
+				if (!take_regs(c, &peak, QUAD, budget,
+					       "unpacked input"))
+					return -1;
 			}
 	if (!place_scratch(c, &peak, budget)) {
 		fail(c, "out of temporary registers: no room for the %u "
@@ -1674,13 +1695,19 @@ static int alloc_regs(struct cg *c)
 			c->fragout = c->outreg_hole;
 		} else {
 			c->fragout = peak;
-			peak += QUAD;
+			if (!take_regs(c, &peak, QUAD, budget,
+				       "fragment output stand-in"))
+				return -1;
 		}
 	}
 	/* One register, not a quad: the discard writes its condition with a
 	 * single-component mask and the test names the same register as a
 	 * suppressed destination, so the other three were never touched. */
-	if (c->uses_kill) { c->killreg = peak; peak += 1u; }
+	if (c->uses_kill) {
+		c->killreg = peak;
+		if (!take_regs(c, &peak, 1u, budget, "discard flag"))
+			return -1;
+	}
 	if (getenv("SGX_REG_BREAKDOWN")) {
 		uint32_t v, reach = 0, live = 0, nv = 0;
 

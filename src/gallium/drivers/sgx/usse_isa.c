@@ -25,6 +25,11 @@ static const uint8_t dst_bank_from[8] = { USSE_TEMP, USSE_OUT, USSE_PA, USSE_IND
 					  USSE_INTERNAL };
 /* SMP takes its coordinate from an extended src0 bank with its own order. */
 static const uint8_t smp_s0_code[USSE_BANK_COUNT] = { 0, 2, 1, 3, 0xFF, 0xFF, 0xFF, 0xFF };
+
+static const char *const bank_pfx[USSE_BANK_COUNT] = {
+	"r", "o", "pa", "sa", "c", "#", "i", "r[il + #"
+};
+
 static const uint8_t smp_s0_from[4] = { USSE_TEMP, USSE_PA, USSE_OUT, USSE_SA };
 
 /* Which source slots each modelled opcode reads. */
@@ -194,7 +199,14 @@ static int enc_src(uint32_t *w0, uint32_t *w1, unsigned slot,
 
 	if (s->bank >= USSE_BANK_COUNT) { *err = "bad source bank"; return -1; }
 	code = src_bank_code[s->bank];
-	if (s->num > 127) { *err = "source register number exceeds 7 bits"; return -1; }
+	if (s->num > 127) {
+		static char msg[80];
+
+		snprintf(msg, sizeof msg, "source register %s%u is past the "
+			 "127 the encoding holds", bank_pfx[s->bank], s->num);
+		*err = msg;
+		return -1;
+	}
 
 	switch (slot) {
 	case 0:
@@ -258,7 +270,15 @@ static int enc_dst(uint32_t *w0, uint32_t *w1, const struct usse_operand *d,
 		*err = "bad destination bank";
 		return -1;
 	}
-	if (d->num > 127) { *err = "destination register number exceeds 7 bits"; return -1; }
+	if (d->num > 127) {
+		static char msg[80];
+
+		snprintf(msg, sizeof msg, "destination register %s%u is past "
+			 "the 127 the encoding holds", bank_pfx[d->bank],
+			 d->num);
+		*err = msg;
+		return -1;
+	}
 	code = dst_bank_code[d->bank];
 	putf(w0, 27, 21, d->num);
 	putf(w1, 1, 0, code & 3);
@@ -691,10 +711,6 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 }
 
 /* --- text, in Imagination's disassembly syntax ------------------------- */
-
-static const char *const bank_pfx[USSE_BANK_COUNT] = {
-	"r", "o", "pa", "sa", "c", "#", "i", "r[il + #"
-};
 
 static char *put(char *p, char *end, const char *fmt, ...)
 {

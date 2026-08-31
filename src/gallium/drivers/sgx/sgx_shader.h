@@ -19,8 +19,11 @@
  * fit in, and what the screen advertises as its constant buffer size. */
 #define SGX_SHADER_MAX_POOL_VEC4	UIR_MAX_POOL
 
-/* How many registers the allocator may use. */
-#define SGX_SHADER_MAX_TEMPS		128
+/* How many registers the allocator may use: the vendor's own budget, which is
+ * also the most a task's count can be told about (SGX_TEMP_FIELD_MAX). Above
+ * it a program allocated registers the count could not name and the encoding
+ * could not hold. */
+#define SGX_SHADER_MAX_TEMPS		96
 
 #include <stdint.h>
 
