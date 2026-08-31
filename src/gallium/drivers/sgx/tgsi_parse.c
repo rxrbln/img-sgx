@@ -73,12 +73,21 @@
 #define TOKEN_INSTRUCTION	2
 #define TOKEN_PROPERTY		3
 
+/* Which of the several checks behind TGSI_PARSE_BAD_TOKEN actually fired.
+ * "unhandled token type" was the answer for indirect addressing, a second
+ * destination and an unknown token alike, which are different features with
+ * different work behind them. Set on the way out; the compile lock in the
+ * driver is what makes one static safe. */
+static const char *tgsi_bad_reason = "unhandled token type";
+
+#define BAD(why) (tgsi_bad_reason = (why), TGSI_PARSE_BAD_TOKEN)
+
 const char *tgsi_parse_status_name(enum tgsi_parse_status st)
 {
 	switch (st) {
 	case TGSI_PARSE_OK:		return "ok";
 	case TGSI_PARSE_TRUNCATED:	return "token stream is truncated";
-	case TGSI_PARSE_BAD_TOKEN:	return "unhandled token type";
+	case TGSI_PARSE_BAD_TOKEN:	return tgsi_bad_reason;
 	case TGSI_PARSE_TOO_MANY:	return "too many instructions";
 	case TGSI_PARSE_TOO_MANY_IMM:	return "too many immediates";
 	case TGSI_PARSE_BAD_IMMEDIATE:	return "immediate is not four floats";
@@ -185,7 +194,7 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 			if (INS_TEXTURE(t))
 				at++;
 			if (ndst > 1 || nsrc > 4)
-				return TGSI_PARSE_BAD_TOKEN;
+				return BAD("more than one destination or four sources");
 			/* Each source may carry a dimension token of its own,
 			 * so this is the minimum, not the exact size; the
 			 * reads below are bounds-checked one at a time. */
@@ -203,7 +212,7 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 				o->dst.index = (unsigned)index_of(DST_INDEX(d));
 				o->dst.writemask = (unsigned char)DST_MASK(d);
 				if (DST_INDIRECT(d) || DST_DIM(d))
-					return TGSI_PARSE_BAD_TOKEN;
+					return BAD("indirect or dimensioned destination");
 			}
 			for (k = 0; k < nsrc; k++) {
 				uint32_t sw;
@@ -213,7 +222,7 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 					return TGSI_PARSE_TRUNCATED;
 				sw = tokens[at++];
 				if (SRC_INDIRECT(sw))
-					return TGSI_PARSE_BAD_TOKEN;
+					return BAD("indirectly addressed source");
 				/* A dimension names the constant buffer. One
 				 * buffer is bound here, so buffer 0 is the
 				 * whole of what can be decoded - and it is
@@ -228,7 +237,7 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 					dim = tokens[at++];
 					if (DIM_INDIRECT(dim) || DIM_DIM(dim) ||
 					    index_of(DIM_INDEX(dim)) != 0)
-						return TGSI_PARSE_BAD_TOKEN;
+						return BAD("a constant buffer other than 0");
 				}
 				s->file = (enum tgsi_file)SRC_FILE(sw);
 				s->index = (unsigned)index_of(SRC_INDEX(sw));
@@ -292,7 +301,7 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 			i += nrtok;
 			continue;
 		}
-		return TGSI_PARSE_BAD_TOKEN;
+		return BAD("a token type this parser does not know");
 	}
 
 	*ninsns = n;
