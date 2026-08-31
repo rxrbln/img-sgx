@@ -180,6 +180,14 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
 unsigned sgx_shader_srgb_units_get(void);
 void sgx_shader_vtx_layout(const unsigned char *sem, const unsigned char *idx,
 			   const unsigned char *slot, unsigned n);
+
+/* The same with the emitted dword each output starts at, so a coordinate set
+ * narrower than four floats does not leave the sets behind it where the
+ * iterator does not read them. */
+void sgx_shader_vtx_layout_dw(const unsigned char *sem,
+			      const unsigned char *idx,
+			      const unsigned char *slot,
+			      const unsigned char *dw, unsigned n);
 void sgx_shader_vtx_pack_colour(int on);
 
 enum sgx_shader_status

@@ -56,6 +56,7 @@ struct cg {
 	struct uir_limm_ref limm[UIR_MAX_LIMM];
 	uint32_t nlimm;
 	const unsigned char *vtx_out_slot;
+	const unsigned char *vtx_out_dw;
 	/* Which o[] slots the program writes. The MTE emits every dword up to
 	 * the highest one, so a slot skipped between two written ones is
 	 * still sent - as whatever the register held. */
@@ -884,7 +885,13 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 			if (c->vtx_out_slot && slot < 16)
 				slot = c->vtx_out_slot[slot];
 			o.bank = USSE_OUT;
-			o.base = (uint8_t)(QUAD * slot);
+			/* The packed offset when the caller supplied one,
+			 * so a set narrower than four floats does not leave
+			 * the sets behind it two dwords out from where the
+			 * iterator reads them. */
+			o.base = (uint8_t)((c->vtx_out_dw && r->index < 16) ?
+					   c->vtx_out_dw[r->index] :
+					   QUAD * slot);
 			if (slot < 32)
 				c->out_slot_written |= 1u << slot;
 		}
@@ -3494,6 +3501,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 				    (opts && opts->vtx_no_literal_pool));
 	c.vtx_out_slot = (opts && opts->vtx_out_slots) ? opts->vtx_out_slot :
 							 NULL;
+	c.vtx_out_dw = opts && opts->vtx_out_dwords ? opts->vtx_out_dw : NULL;
 	c.moe_known = 1;	/* reset state is increment 1 on every slot */
 	if (err && errn) err[0] = 0;
 

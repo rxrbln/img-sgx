@@ -499,24 +499,53 @@ void sgx_shader_vtx_pack_colour(int on)
  * guessing. Empty means no pairing has been settled and the old numbering
  * stands. */
 static unsigned char sgx_vtx_sem[16], sgx_vtx_idx[16], sgx_vtx_slot[16];
+static unsigned char sgx_vtx_dw[16];
+static int sgx_vtx_have_dw;
 static unsigned sgx_vtx_nmap;
 
 void sgx_shader_vtx_layout(const unsigned char *sem, const unsigned char *idx,
 			   const unsigned char *slot, unsigned n)
 {
+	sgx_shader_vtx_layout_dw(sem, idx, slot, NULL, n);
+}
+
+/* The same, with the emitted dword each output starts at. A slot is a quad;
+ * the iterator packs the coordinate sets by their own widths behind the eight
+ * fixed dwords, so the two part company as soon as a set is narrower than four
+ * floats, and the caller has to say where it really put them. */
+void sgx_shader_vtx_layout_dw(const unsigned char *sem,
+			      const unsigned char *idx,
+			      const unsigned char *slot,
+			      const unsigned char *dw, unsigned n)
+{
 	sgx_vtx_nmap = 0;
+	sgx_vtx_have_dw = dw != NULL;
 	if (!sem || !idx || !slot)
 		return;
 	for (; sgx_vtx_nmap < n && sgx_vtx_nmap < 16; sgx_vtx_nmap++) {
 		sgx_vtx_sem[sgx_vtx_nmap] = sem[sgx_vtx_nmap];
 		sgx_vtx_idx[sgx_vtx_nmap] = idx[sgx_vtx_nmap];
 		sgx_vtx_slot[sgx_vtx_nmap] = slot[sgx_vtx_nmap];
+		sgx_vtx_dw[sgx_vtx_nmap] = dw ? dw[sgx_vtx_nmap] :
+			(unsigned char)(4u * slot[sgx_vtx_nmap]);
 	}
 }
 
 /* The semantic index as well as the name: two varyings of one semantic -
  * generic 0 and generic 1, which is most of what Mesa emits - both matched the
  * first entry and were given the same slot. */
+/* The emitted dword for a semantic, falling back to the slot's quad. */
+static unsigned char sgx_vtx_dw_of(unsigned sem, unsigned idx,
+				   unsigned char slot)
+{
+	unsigned q;
+
+	for (q = 0; q < sgx_vtx_nmap; q++)
+		if (sgx_vtx_sem[q] == sem && sgx_vtx_idx[q] == idx)
+			return sgx_vtx_dw[q];
+	return (unsigned char)(4u * slot);
+}
+
 static int sgx_vtx_slot_of(unsigned sem, unsigned idx)
 {
 	unsigned q;
@@ -879,6 +908,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			return SGX_SHADER_TRANSLATE_FAILED;
 		}
 		opts.vtx_out_slots = 1;
+		if (sgx_vtx_have_dw) {
+			unsigned q;
+
+			for (q = 0; q < io->nout && q < 16; q++)
+				opts.vtx_out_dw[q] = sgx_vtx_dw_of(
+					io->out_semantic[q], io->out_index[q],
+					opts.vtx_out_slot[q]);
+			opts.vtx_out_dwords = 1;
+		}
 		/* What the MTE emits is decided by the highest slot used, not
 		 * by how many outputs there are: they land at o[4 * slot], and
 		 * a program writing position and one generic leaves slot 1

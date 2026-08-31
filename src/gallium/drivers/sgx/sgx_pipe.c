@@ -3859,6 +3859,7 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	const unsigned char *fsem = NULL, *fidx = NULL;
 	unsigned char sem[16], idx[16], slot[16];
+	unsigned char dw[16];
 	struct pipe_shader_state copy;
 	struct sgx_shader *sh;
 	unsigned key, n, i, q;
@@ -3893,13 +3894,27 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 				break;
 			}
 		slot[i] = (unsigned char)(at < 0 ? 2 : 2 + at);
+		/* And where that set really starts: the iterator packs them
+		 * by their own widths behind position and colour, so set k
+		 * begins at eight plus the widths before it, not at a quad
+		 * per slot. */
+		if (at >= 0) {
+			unsigned w = 8, q2;
+
+			for (q2 = 0; q2 < (unsigned)at &&
+				     q2 < XPSB_NSET_MAX; q2++)
+				w += fs->attribs.set[q2].width;
+			dw[i] = (unsigned char)w;
+		} else {
+			dw[i] = (unsigned char)(4u * slot[i]);
+		}
 	}
 
 	copy = v->src;
 	copy.ir.nir = nir_shader_clone(NULL, v->src.ir.nir);
 	if (!copy.ir.nir)
 		return NULL;
-	sgx_shader_vtx_layout(sem, idx, slot, n < 16 ? n : 16);
+	sgx_shader_vtx_layout_dw(sem, idx, slot, dw, n < 16 ? n : 16);
 	if (fs->packed_in >= 0)
 		sgx_shader_vtx_pack_colour(1);
 	sh = sgx_pipe_compile_vs(pc, &copy);
@@ -3954,7 +3969,16 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * first set, and on any set that is four floats wide; a three-float
 	 * set 0 puts everything after it two dwords out, and the second set
 	 * would be iterated from the wrong place. */
-	if (on && fs && fs->attribs.nset > 1 && fs->attribs.set[0].width != 4) {
+	/* The two stages used to disagree about a second coordinate set: the
+	 * vertex program wrote output slot k at emitted dword 4*k while the
+	 * iterator packs the sets by their own widths behind the eight fixed
+	 * dwords, so anything but a four-float set 0 put the sets after it two
+	 * dwords out. The vertex program is now told the packed offset - see
+	 * sgx_shader_vtx_layout_dw() - so they agree for any width and this
+	 * no longer has to refuse the transform. SGX_NO_PACKED_VSOUT puts the
+	 * old refusal back. */
+	if (on && fs && fs->attribs.nset > 1 && fs->attribs.set[0].width != 4 &&
+	    getenv("SGX_NO_PACKED_VSOUT")) {
 		sgx_dbg("settle hwtcl: %u coordinate set(s), the first %u "
 			"float(s) wide - the second would not line up with "
 			"the vertex program's slots\n", fs->attribs.nset,

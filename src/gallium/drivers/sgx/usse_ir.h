@@ -255,6 +255,14 @@ struct uir_codegen_opts {
 	int vtx_uniform_limm;
 	unsigned char vtx_out_slot[16];
 	int vtx_out_slots;
+	/* Where each vertex output starts, in emitted dwords. The slot map
+	 * above puts output i at 4 * slot, which is a quad per slot; the
+	 * iterator instead packs the coordinate sets by their own widths
+	 * behind the eight fixed dwords, so the two only agree while every
+	 * set is four wide. This carries the packed offset so they agree for
+	 * any width. Used when vtx_out_dwords is non-zero. */
+	unsigned char vtx_out_dw[16];
+	int vtx_out_dwords;
 };
 
 #define UIR_MAX_LIMM	128u
