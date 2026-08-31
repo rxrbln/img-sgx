@@ -381,16 +381,21 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 	emit(c, &in);
 }
 
-static struct opnd konst(unsigned num, int neg)
+static struct opnd konst_swz(unsigned num, unsigned swz, int neg)
 {
 	struct opnd o;
 
 	memset(&o, 0, sizeof o);
 	o.bank = USSE_CONST;
 	o.base = (uint8_t)num;
-	o.swz = UIR_SWZ_XYZW;
+	o.swz = (uint8_t)swz;
 	o.neg = (uint8_t)(neg != 0);
 	return o;
+}
+
+static struct opnd konst(unsigned num, int neg)
+{
+	return konst_swz(num, UIR_SWZ_XYZW, neg);
 }
 
 static struct opnd temp(unsigned base)
@@ -548,22 +553,102 @@ static void note_map(struct cg *c, enum uir_regclass cls, uint32_t idx, uint32_t
  * two literal quads came to thirty-six. */
 /* The two values the hardware holds outright, so a literal equal to one of
  * them costs no bank register at all. */
-static int imm_hw_const(const float v[4], unsigned *num)
+/* The hardware constant bank, sgxdefs.h:7653. Only the values that are exact
+ * in binary floating point are listed: the bank also holds e, 1/e, sqrt2,
+ * 1/sqrt2, the pi family at 32-38 and Taylor coefficients at 40-44, but which
+ * f32 the silicon holds for those is not established, and folding a literal
+ * onto a value that differs in the last bit would be silently wrong.
+ *
+ * 48-51 are four zeroes and 52-55 four ones, which is why those two alone can
+ * be read as a whole quad; every other entry is a single register. */
+static const struct { uint8_t num; float v; } hw_const[] = {
+	{  3, 1.0f },      {  4, 2.0f },       {  5, 4.0f },
+	{  6, 8.0f },      {  7, 16.0f },      {  8, 32.0f },
+	{  9, 64.0f },     { 10, 128.0f },     { 11, 256.0f },
+	{ 12, 512.0f },    { 13, 1024.0f },
+	{ 14, 0.5f },      { 15, 0.25f },      { 16, 0.125f },
+	{ 17, 0.0625f },   { 18, 0.03125f },   { 19, 0.015625f },
+	{ 20, 1.0f / 128.0f },   { 21, 1.0f / 256.0f },
+	{ 22, 1.0f / 512.0f },   { 23, 1.0f / 1024.0f },
+	{ 24, 1.0f / 2048.0f },  { 25, 1.0f / 4096.0f },
+	{ 26, 1.0f / 8192.0f },  { 27, 1.0f / 16384.0f },
+	{ 39, 1.0f / 65536.0f },
+};
+
+static int hw_const_scalar(float f, unsigned *num)
 {
-	int one = 1, zero = 1;
 	unsigned k;
 
+	for (k = 0; k < sizeof hw_const / sizeof hw_const[0]; k++)
+		if (hw_const[k].v == f) {
+			*num = hw_const[k].num;
+			return 1;
+		}
+	return 0;
+}
+
+/* Whether this *read* of a literal can come from the bank, which depends on
+ * the swizzle as much as on the value. The front end packs unrelated scalars
+ * into one vec4 - Mesa hands us #(0.25,0.125,0.0625,1) and reads .zzzz of it -
+ * so the question is not "is this quad a bank value" but "does this read
+ * select one component that is". A replicated swizzle selects one; anything
+ * else needs the quad in the bank, and an entry's neighbours are unrelated
+ * values. The two runs of four - 48-51 zeroes, 52-55 ones - are the exception
+ * and can be read whole.
+ *
+ * Returns the register and the swizzle to read it with; the operand's register
+ * number is base plus the swizzle's channel, see emit_vec(). */
+static int imm_hw_const(const struct uir_ref *r, int fragment, unsigned *num,
+			unsigned *swz)
+{
+	float e[4];
+	int one = 1, zero = 1, same = 1;
+	unsigned k;
+
+	/* The swizzle picks the channel, abs applies to it and the negate
+	 * comes last - so work out what each channel of this read is actually
+	 * worth and look *that* up. Folding the value and dropping the
+	 * modifiers reads -1.0 as +1.0, which is how varyuni turned black. */
 	for (k = 0; k < 4; k++) {
-		if (v[k] != 1.0f)
+		float f = r->imm[chan(r->swizzle, k)];
+
+		if (r->absolute)
+			f = f < 0.0f ? -f : f;
+		if (r->negate)
+			f = -f;
+		e[k] = f;
+		if (f != 1.0f)
 			one = 0;
-		if (v[k] != 0.0f)
+		if (f != 0.0f)
 			zero = 0;
+		if (f != e[0])
+			same = 0;
 	}
-	if (one)
+	*swz = UIR_SWZ_XYZW;
+	if (one) {
 		*num = USSE_C_ONE;
-	else if (zero)
+		return 1;
+	}
+	if (zero) {
 		*num = USSE_C_ZERO;
-	return one || zero;
+		return 1;
+	}
+	if (getenv("SGX_NO_HWCONST"))
+		return 0;
+	/* Only the fragment stage reaches the rest of the bank. Measured: the
+	 * same 0.5 that a fragment program reads correctly from entry 14
+	 * renders black when a vertex program reads it, while 48 and 52 work
+	 * on both - which is why the vertex path only ever folded those two.
+	 * Why the rest is unreachable there is not established. */
+	if (!fragment)
+		return 0;
+	/* Anything else has to be one value in every channel: an entry's
+	 * neighbours in the bank are unrelated, so only a replicated read can
+	 * come from it. */
+	if (!same || !hw_const_scalar(e[0], num))
+		return 0;
+	*swz = UIR_SWZ_XXXX;
+	return 1;
 }
 
 /* What the uniforms take in the sa bank. Wanted twice: to lay them out, and
@@ -743,10 +828,12 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		 * server's composite needed 130 registers of a 128-register
 		 * bank, and its literal zeroes and ones were 4 of them. */
 		{
-			unsigned hw;
+			unsigned hw, hwswz;
 
-			if (imm_hw_const(r->imm, &hw))
-				return konst(hw, 0);
+			/* The modifiers are already in the value chosen, so
+			 * the operand carries neither. */
+			if (imm_hw_const(r, c->fragment, &hw, &hwswz))
+				return konst_swz(hw, hwswz, 0);
 		}
 		if (!c->fragment && c->vtx_no_pool) {
 			fail(c, "a vertex program has no literal pool, so the "
@@ -1274,7 +1361,7 @@ static void scan(struct cg *c)
 			 * alloc_regs() knows what the pool costs before it
 			 * places it, and can spill what will not fit. */
 			case UIR_REG_IMM: {
-				unsigned hw, comp;
+				unsigned hw, hwswz, comp;
 
 				/* Only where resolve() will read it from the
 				 * bank: a vertex program materialises its
@@ -1283,7 +1370,7 @@ static void scan(struct cg *c)
 				if (c->vtx_imm ||
 				    (!c->fragment && c->vtx_no_pool))
 					break;
-				if (!imm_hw_const(r->imm, &hw))
+				if (!imm_hw_const(r, c->fragment, &hw, &hwswz))
 					c->pool_reads[pool_add_c(c, r->imm,
 								 &comp)]++;
 				break;
@@ -2221,7 +2308,7 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 	 * value is known here. This is what lets a vertex program use a
 	 * constant other than the hardware's own 0.0 and 1.0. */
 	for (s = 0; s < n->nsrc; s++) {
-		unsigned hw, comp;
+		unsigned hw, hwswz, comp;
 
 		if (n->src[s].cls != UIR_REG_IMM)
 			continue;
@@ -2229,7 +2316,7 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 		 * literal; a fragment one materialises only what the bank
 		 * could not hold. */
 		if (!c->vtx_imm) {
-			if (imm_hw_const(n->src[s].imm, &hw))
+			if (imm_hw_const(&n->src[s], c->fragment, &hw, &hwswz))
 				continue;
 			if (!c->pool_spill[pool_add_c(c, n->src[s].imm,
 						      &comp)])
