@@ -1475,7 +1475,16 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	 * every one of them disagreeing with the vertex. Normalising here
 	 * rather than at each of those four means none of them needs to know
 	 * which stage filled the record. */
-	if (ctx->hwtcl && a && a->nset) {
+	/* That reason is gone. The vertex program is given the iterator's own
+	 * packed offsets now - sgx_shader_vtx_layout_dw() - so it writes each
+	 * set where the set actually is, and widening them all to four makes
+	 * the frame describe something the transform did not write. Measured
+	 * on ioquake3: the same draw came out as group 14 0x3f and a sixteen
+	 * dword record under the transform against 0x3d and fifteen without
+	 * it, which is one set described a float wider than it is.
+	 *
+	 * SGX_NO_PACKED_VSOUT puts both halves back together. */
+	if (ctx->hwtcl && a && a->nset && getenv("SGX_NO_PACKED_VSOUT")) {
 		unsigned q;
 
 		if (a != &hw)
