@@ -576,6 +576,12 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	 * core GL 1.5, call through a null pointer. The screen's own table
 	 * still records what the hardware can do. */
 	c->occlusion_query = false;
+	/* The part has DSX and DSY - group 0x04, corroborated by Imagination's
+	 * own compiler emitting fdsx for dFdx - and the backend emits them
+	 * now, so the extension that lets a GLES2 shader ask for them is
+	 * advertised. Desktop GLSL has dFdx in core and reached them either
+	 * way. */
+	c->fragment_shader_derivatives = true;
 	/* Nothing here reads pipe_depth_stencil_alpha_state's alpha fields, so
 	 * claiming the test drew the fragments it should have discarded.
 	 * Declining it makes the state tracker lower the test into the shader

@@ -43,6 +43,7 @@ enum usse_op {
 	USSE_RCP, USSE_RSQ, USSE_LOG, USSE_EXP,
 	USSE_DP,	/* iteration count = term count             */
 	USSE_MIN, USSE_MAX,
+	USSE_DSX, USSE_DSY,	/* screen-space derivatives, group 0x04 */
 	USSE_MOV,
 	USSE_MOVC,	/* dst = test(s0) ? s1 : s2                 */
 	USSE_PCKU8F32,

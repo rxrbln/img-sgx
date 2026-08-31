@@ -83,6 +83,10 @@ enum uir_op {
 	UIR_BRC,		/* branch if src0 != 0                          */
 	UIR_LABEL,
 	UIR_RET,
+	/* Screen-space derivatives. The part has them - DSX and DSY, group
+	 * 0x04 - and Imagination's own compiler emits "fdsx r0, r0, r0" for
+	 * dFdx, both sources the same register, which is the form below. */
+	UIR_DDX, UIR_DDY,
 	UIR_OP_COUNT
 };
 

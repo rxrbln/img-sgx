@@ -714,6 +714,7 @@ static int elementwise(enum uir_op op)
 {
 	switch (op) {
 	case UIR_MOV: case UIR_ADD: case UIR_SUB: case UIR_MUL: case UIR_MAD:
+	case UIR_DDX: case UIR_DDY:
 	case UIR_MIN: case UIR_MAX: case UIR_FRC: case UIR_FLOOR:
 	case UIR_RCP: case UIR_RSQ: case UIR_LOG2: case UIR_EXP2:
 	case UIR_SQRT: case UIR_SLT: case UIR_SGE: case UIR_SEQ:
@@ -2274,6 +2275,16 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		s[1] = resolve(c, &n->src[0]);
 		s[2] = resolve(c, &n->src[1]);
 		emit_vec(c, n->op == UIR_MIN ? USSE_MIN : USSE_MAX, &d, mask,
+			 s, 0x6, &proto);
+		break;
+
+	/* Both sources the same register, which is what Imagination's
+	 * compiler emits for dFdx: "fdsx r0, r0, r0". */
+	case UIR_DDX:
+	case UIR_DDY:
+		d = resolve(c, &n->dst);
+		s[1] = s[2] = resolve(c, &n->src[0]);
+		emit_vec(c, n->op == UIR_DDX ? USSE_DSX : USSE_DSY, &d, mask,
 			 s, 0x6, &proto);
 		break;
 

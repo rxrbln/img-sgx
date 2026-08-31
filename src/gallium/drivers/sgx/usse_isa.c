@@ -97,7 +97,7 @@ int usse_op_has_srcmod(unsigned op)
 	switch (op) {
 	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
 	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
-	case USSE_DP: case USSE_MIN: case USSE_MAX:
+	case USSE_DSX: case USSE_DSY: case USSE_DP: case USSE_MIN: case USSE_MAX:
 		return 1;
 	default:
 		return 0;
@@ -120,7 +120,7 @@ int usse_op_has_dst(unsigned op)
 	case USSE_MOV: case USSE_MOVC:
 	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
 	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
-	case USSE_DP: case USSE_MIN: case USSE_MAX:
+	case USSE_DSX: case USSE_DSY: case USSE_DP: case USSE_MIN: case USSE_MAX:
 	case USSE_PCKU8F32: case USSE_UNPCKF32U8: case USSE_PCKF16F32:
 	case USSE_SMP: case USSE_LIMM: case USSE_TEST:
 		return 1;
@@ -135,7 +135,7 @@ static unsigned op_feat(unsigned op)
 	case USSE_MOV: case USSE_MOVC:
 	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
 	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
-	case USSE_DP: case USSE_MIN: case USSE_MAX: case USSE_PCKU8F32:
+	case USSE_DSX: case USSE_DSY: case USSE_DP: case USSE_MIN: case USSE_MAX: case USSE_PCKU8F32:
 	case USSE_UNPCKF32U8: case USSE_PCKF16F32:
 		return F_MASK | F_SYNCS | F_NOSCH | F_END | F_PRED;
 	case USSE_SMP:
@@ -187,6 +187,10 @@ static int alu_group(unsigned op, unsigned *grp, unsigned *sub)
 	case USSE_EXP:    *grp = 0x01; *sub = 3; return 0;
 	case USSE_DP:     *grp = 0x02; *sub = 0; return 0;
 	case USSE_MIN:    *grp = 0x03; *sub = 0; return 0;
+	/* Group 0x04, sub 0 and 1. Corroborated by Imagination's compiler
+	 * emitting fdsx at exactly this encoding for dFdx. */
+	case USSE_DSX:    *grp = 0x04; *sub = 0; return 0;
+	case USSE_DSY:    *grp = 0x04; *sub = 1; return 0;
 	case USSE_MAX:    *grp = 0x03; *sub = 1; return 0;
 	default: return -1;
 	}

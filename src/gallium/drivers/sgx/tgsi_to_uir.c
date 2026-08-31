@@ -20,6 +20,12 @@
 #define T_ADD	8
 #define T_DP3	9
 #define T_DP4	10
+#define T_DP2	71
+#define T_SIN	48
+#define T_COS	36
+#define T_SSG	65
+#define T_DDX	37
+#define T_DDY	38
 #define T_MIN	12
 #define T_MAX	13
 #define T_SLT	14
@@ -65,6 +71,8 @@ static const struct tgsi_uir_map direct[] = {
 	{ "ADD", T_ADD, UIR_ADD, 2 },
 	{ "DP3", T_DP3, UIR_DP3, 2 },
 	{ "DP4", T_DP4, UIR_DP4, 2 },
+	{ "DDX", T_DDX, UIR_DDX, 1 },
+	{ "DDY", T_DDY, UIR_DDY, 1 },
 	{ "MIN", T_MIN, UIR_MIN, 2 },
 	{ "MAX", T_MAX, UIR_MAX, 2 },
 	{ "SLT", T_SLT, UIR_SLT, 2 },
@@ -410,6 +418,227 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		t.src[0] = in->src[1];
 		t.src[1] = in->src[0];
 		return tgsi_insn_to_uir_ctx(s, ctx, &t);
+	}
+
+	/* SSG is sign(x): -1, 0 or +1. Two comparisons and a subtract, which
+	 * gets the zero case right where a single SGE against zero does not -
+	 * SGE(0, 0) is one, and sign(0) is zero. */
+	if (in->opcode == T_SSG) {
+		struct uir_insn *pos, *neg, *sub;
+		uint32_t p1 = uir_alloc_virt(s);
+		uint32_t n1 = uir_alloc_virt(s);
+		struct uir_ref zero, pr, nr;
+
+		if (in->nsrc != 1)
+			return TGSI_XLAT_BAD_OPERANDS;
+		zero = uir_imm1(0.0f);
+		memset(&pr, 0, sizeof pr);
+		pr.cls = UIR_REG_VIRT;
+		pr.index = p1;
+		pr.swizzle = 0xe4;
+		nr = pr;
+		nr.index = n1;
+
+		/* 1 where 0 < x */
+		pos = uir_emit(s, UIR_SLT);
+		if (!pos)
+			return TGSI_XLAT_BAD_OPERANDS;
+		pos->type = UIR_F32;
+		pos->writemask = in->dst.writemask;
+		pos->dst.cls = UIR_REG_VIRT;
+		pos->dst.index = p1;
+		pos->dst.swizzle = 0xe4;
+		pos->src[0] = zero;
+		if (map_src(s, &in->src[0], &pos->src[1]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		pos->nsrc = 2;
+
+		/* 1 where x < 0 */
+		neg = uir_emit(s, UIR_SLT);
+		if (!neg)
+			return TGSI_XLAT_BAD_OPERANDS;
+		neg->type = UIR_F32;
+		neg->writemask = in->dst.writemask;
+		neg->dst.cls = UIR_REG_VIRT;
+		neg->dst.index = n1;
+		neg->dst.swizzle = 0xe4;
+		if (map_src(s, &in->src[0], &neg->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		neg->src[1] = zero;
+		neg->nsrc = 2;
+
+		sub = uir_emit(s, UIR_ADD);
+		if (!sub)
+			return TGSI_XLAT_BAD_OPERANDS;
+		sub->type = UIR_F32;
+		if (map_dst(s, &in->dst, &sub->dst))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		sub->writemask = in->dst.writemask;
+		sub->src[0] = pr;
+		sub->src[1] = nr;
+		sub->src[1].negate = 1;
+		sub->nsrc = 2;
+		return TGSI_XLAT_OK;
+	}
+
+	/* SIN and COS have no instruction at all: the transcendental unit is
+	 * RCP, RSQ, LOG, EXP and FRC, and the seventy-five USSE opcodes have
+	 * no trig. So they are lowered the way every driver on hardware
+	 * without trig lowers them - range reduction and a polynomial.
+	 *
+	 * Reduce with FRC: x/2pi + bias, take the fraction, scale back. The
+	 * bias is 0.5 for sine and 0.75 for cosine, because cos(x) is
+	 * sin(x + pi/2) and pi/2 is a quarter turn - so the two differ by one
+	 * constant and share everything else.
+	 *
+	 * Then the usual degree-two-plus-correction fit, which is accurate to
+	 * about a thousandth over the whole circle:
+	 *   y = x * (B + C*|x|),  B = 4/pi, C = -4/pi^2
+	 *   r = P * (y*|y| - y) + y,  P = 0.225
+	 *
+	 * TGSI's SIN and COS are scalar: the source's x is used and the result
+	 * replicated across the destination mask, which is what the swizzles
+	 * below do. */
+	if (in->opcode == T_SIN || in->opcode == T_COS) {
+		static const float k_inv2pi = 0.15915494309189535f;
+		static const float k_2pi = 6.28318530717958648f;
+		static const float k_pi = 3.14159265358979324f;
+		static const float k_b = 1.27323954473516269f;
+		static const float k_c = -0.40528473456935109f;
+		static const float k_p = 0.225f;
+		struct uir_insn *i0, *i1, *i2, *i3, *i4, *i5, *i6, *i7;
+		uint32_t t = uir_alloc_virt(s);
+		uint32_t y = uir_alloc_virt(s);
+		struct uir_ref tx, yx;
+
+		if (in->nsrc != 1)
+			return TGSI_XLAT_BAD_OPERANDS;
+		memset(&tx, 0, sizeof tx);
+		tx.cls = UIR_REG_VIRT;
+		tx.index = t;
+		tx.swizzle = UIR_SWZ_XXXX;
+		yx = tx;
+		yx.index = y;
+
+#define SIN_SCALAR(ins, op)						\
+		do {							\
+			(ins) = uir_emit(s, (op));			\
+			if (!(ins))					\
+				return TGSI_XLAT_BAD_OPERANDS;		\
+			(ins)->type = UIR_F32;				\
+			(ins)->writemask = 0x1;				\
+			(ins)->dst.cls = UIR_REG_VIRT;			\
+			(ins)->dst.swizzle = 0xe4;			\
+		} while (0)
+
+		/* t = frac(x * 1/2pi + bias) */
+		SIN_SCALAR(i0, UIR_MAD);
+		i0->dst.index = t;
+		if (map_src(s, &in->src[0], &i0->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		i0->src[1] = uir_imm1(k_inv2pi);
+		i0->src[2] = uir_imm1(in->opcode == T_COS ? 0.75f : 0.5f);
+		i0->nsrc = 3;
+
+		SIN_SCALAR(i1, UIR_FRC);
+		i1->dst.index = t;
+		i1->src[0] = tx;
+		i1->nsrc = 1;
+
+		/* x' = t * 2pi - pi, in [-pi, pi) */
+		SIN_SCALAR(i2, UIR_MAD);
+		i2->dst.index = t;
+		i2->src[0] = tx;
+		i2->src[1] = uir_imm1(k_2pi);
+		i2->src[2] = uir_imm1(-k_pi);
+		i2->nsrc = 3;
+
+		/* y = x' * (C*|x'| + B) */
+		SIN_SCALAR(i3, UIR_MAD);
+		i3->dst.index = y;
+		i3->src[0] = tx;
+		i3->src[0].absolute = 1;
+		i3->src[1] = uir_imm1(k_c);
+		i3->src[2] = uir_imm1(k_b);
+		i3->nsrc = 3;
+
+		SIN_SCALAR(i4, UIR_MUL);
+		i4->dst.index = y;
+		i4->src[0] = tx;
+		i4->src[1] = yx;
+		i4->nsrc = 2;
+
+		/* r = P * (y*|y| - y) + y */
+		SIN_SCALAR(i5, UIR_MUL);
+		i5->dst.index = t;
+		i5->src[0] = yx;
+		i5->src[1] = yx;
+		i5->src[1].absolute = 1;
+		i5->nsrc = 2;
+
+		SIN_SCALAR(i6, UIR_ADD);
+		i6->dst.index = t;
+		i6->src[0] = tx;
+		i6->src[1] = yx;
+		i6->src[1].negate = 1;
+		i6->nsrc = 2;
+#undef SIN_SCALAR
+
+		i7 = uir_emit(s, UIR_MAD);
+		if (!i7)
+			return TGSI_XLAT_BAD_OPERANDS;
+		i7->type = UIR_F32;
+		if (map_dst(s, &in->dst, &i7->dst))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		i7->writemask = in->dst.writemask;
+		i7->src[0] = tx;
+		i7->src[1] = uir_imm1(k_p);
+		i7->src[2] = yx;
+		i7->nsrc = 3;
+		return TGSI_XLAT_OK;
+	}
+
+	/* DP2 has no instruction of its own either, and needs no transcendental
+	 * to stand in: a.x*b.x + a.y*b.y is a two-channel multiply and one add
+	 * of the two channels against each other, replicated the way the three
+	 * and four-component dots already are. ioquake3's opengl2 renderer
+	 * refuses to link without it. */
+	if (in->opcode == T_DP2) {
+		struct uir_insn *mul, *add;
+		uint32_t t = uir_alloc_virt(s);
+
+		if (in->nsrc != 2)
+			return TGSI_XLAT_BAD_OPERANDS;
+		mul = uir_emit(s, UIR_MUL);
+		if (!mul)
+			return TGSI_XLAT_BAD_OPERANDS;
+		mul->type = UIR_F32;
+		mul->writemask = 0x3;		/* x and y */
+		mul->dst.cls = UIR_REG_VIRT;
+		mul->dst.index = t;
+		mul->dst.swizzle = 0xe4;
+		if (map_src(s, &in->src[0], &mul->src[0]) ||
+		    map_src(s, &in->src[1], &mul->src[1]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		mul->nsrc = 2;
+
+		add = uir_emit(s, UIR_ADD);
+		if (!add)
+			return TGSI_XLAT_BAD_OPERANDS;
+		add->type = UIR_F32;
+		if (map_dst(s, &in->dst, &add->dst))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		add->writemask = in->dst.writemask;
+		memset(&add->src[0], 0, sizeof(add->src[0]));
+		add->src[0].cls = UIR_REG_VIRT;
+		add->src[0].index = t;
+		add->src[0].swizzle = 0x00;	/* .xxxx */
+		memset(&add->src[1], 0, sizeof(add->src[1]));
+		add->src[1].cls = UIR_REG_VIRT;
+		add->src[1].index = t;
+		add->src[1].swizzle = 0x55;	/* .yyyy */
+		add->nsrc = 2;
+		return TGSI_XLAT_OK;
 	}
 
 	/* POW has no instruction of its own: a^b is exp2(b * log2(a)), which
