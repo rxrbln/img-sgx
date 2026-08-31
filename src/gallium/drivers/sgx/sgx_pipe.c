@@ -450,12 +450,18 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 	c->max_temps = 32;
 	/* The fragment stage's constants are not the vertex stage's, and this
 	 * used to be given the vertex figure: eighteen dwords, which is 72
-	 * components, less than half what GL asks for and far less than the
-	 * hardware holds. A fragment program's constants are DMAed into the
-	 * secondary attribute bank as the literal pool, so the pool is the
-	 * limit - 64 vec4, which is also exactly what one DOUTD descriptor can
-	 * move, its 4-bit block and line counts giving 16 x 16 dwords. */
-	c->max_const_buffer0_size = SGX_SHADER_MAX_POOL_VEC4 * sizeof(float[4]);
+	 * components, less than half what GL asks for.
+	 *
+	 * The bank is the limit, not the compiler's literal pool. A fragment
+	 * program's constants are DMAed into the secondary attribute bank, so
+	 * a caller allowed 64 vec4 could ask for 256 registers of a bank that
+	 * holds 128 - and did: glamor's composite arrives with 46 uniform
+	 * quads and overflows in codegen rather than being told a limit.
+	 * Thirty-two vec4 is what the bank holds and is twice what GL 2.1 and
+	 * GLES2 require. Samplers and literals come out of the same bank, so
+	 * a program combining the full allowance with either is still refused
+	 * - by sgx_fs_fits(), which says so. */
+	c->max_const_buffer0_size = sgx_sa_max() * sizeof(float);
 	c->max_const_buffers = 1;
 	/* What is served, not what the part has: the screen's table records
 	 * the hardware's eight, but the frame carries two and a program

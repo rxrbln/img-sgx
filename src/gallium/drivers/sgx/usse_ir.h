@@ -270,6 +270,11 @@ struct uir_limm_ref {
  * exact dword order the driver uploads. */
 #define UIR_MAX_POOL	64
 
+/* The secondary attribute bank, in 32-bit registers: uniforms, the per-sampler
+ * state blocks and the literal pool all come out of it
+ * (EURASIA_USE_SECATTR_BANK_SIZE). */
+#define UIR_SA_BANK	128
+
 struct uir_literal {
 	float	 v[4];		/* the constant, as the compiler saw it   */
 	uint32_t bits[4];	/* v[] as raw IEEE-754 dwords, low first  */

@@ -3282,6 +3282,22 @@ int usse_codegen_ex(const struct uir_shader *s,
 		/* Everything the driver must place in the sa bank: uniforms,
 		 * the per-sampler state blocks, then the literal pool. */
 		res->nsecattr = c.pool_base + QUAD * c.npool;
+		/* Reported here and not in alloc_regs(): the layout is only
+		 * final at this point, and printing it earlier gave a
+		 * pool_base of zero for every program. pool_scalar says how
+		 * many literals are one component, which is what packing the
+		 * pool would return. */
+		if (getenv("SGX_REG_BREAKDOWN")) {
+			uint32_t i, scal = 0;
+
+			for (i = 0; i < c.npool; i++)
+				scal += c.pool_scalar[i] ? 1u : 0u;
+			fprintf(stderr, "sgx: sa: uniforms to %u, samplers %u, "
+				"pool %u (%u scalar) from %u, %u register(s) "
+				"of %u\n", QUAD * c.nuni, c.nsamp, c.npool,
+				scal, c.pool_base, res->nsecattr,
+				(unsigned)UIR_SA_BANK);
+		}
 		res->ninsns = (uint32_t)c.n;
 		memcpy(res->pool, c.pool, c.npool * sizeof c.pool[0]);
 		res->npool = c.npool;
