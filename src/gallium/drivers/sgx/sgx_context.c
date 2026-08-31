@@ -4589,6 +4589,45 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 							(uint32_t *)((char *)
 							 heap + cb), nu);
 				}
+				/* And its own literal pool, where its own
+				 * program put it. The block above is a copy of
+				 * the frame's, which ctx_upload_pools() laid
+				 * out for the frame's program - that program's
+				 * pool at that program's pool_base. A record
+				 * whose program chose a different base read
+				 * its constants from wherever the frame's
+				 * layout happens to have something, and one
+				 * frame carries programs with bases 3, 7 and
+				 * 16. Laid out by the record's own program,
+				 * which is the same rule the frame's block
+				 * follows rather than a second one.
+				 *
+				 * Skipped, not refused, when the pool would
+				 * run past the block: failing here drops the
+				 * whole frame, and a frame that renders with
+				 * one record's constants stale beats no frame
+				 * at all. Said once so it is not invisible. */
+				if (rfs->pool_dwords) {
+					unsigned pend = rfs->pool_base +
+							rfs->pool_dwords;
+
+					if (pend * 4u <= SGX_FS_CONST_COPY_STEP)
+						memcpy((uint32_t *)((char *)
+						       heap + cb) +
+						       rfs->pool_base,
+						       rfs->pool,
+						       rfs->pool_dwords *
+						       sizeof(uint32_t));
+					else if (nfit_said++ < 16u)
+						fprintf(stderr, "sgx: record "
+							"%u: its literal pool "
+							"ends at dword %u, "
+							"past the %u its block "
+							"holds - it reads the "
+							"frame's constants\n",
+							k, pend,
+							(unsigned)(SGX_FS_CONST_COPY_STEP / 4u));
+				}
 				/* The copy carries the frame's layout, so its
 				 * sampler slots sit behind the frame program's
 				 * uniforms. A record running a different
@@ -4685,7 +4724,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					ctx->fs_uni_set_dwords ?
 					ctx->fs_uni_set_dwords[ctx->range[k].fs_uni] : 0);
 			}
-			if (SGX_ENV("SGX_DUMP_STATEBLK") && k == 0) {
+			if (SGX_ENV("SGX_DUMP_STATEBLK") && k < 8) {
 				const uint32_t *o = (const uint32_t *)
 					((const char *)heap +
 					 SGX_STATE_WINDOW_OFF);
@@ -4696,10 +4735,10 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				/* The copy against what it was copied from:
 				 * the two paths differ only in which of these
 				 * the record points at. */
-				fprintf(stderr, "sgx: state orig:");
+				fprintf(stderr, "sgx: state orig k=%u:", k);
 				for (q = 0; q < 24; q++)
 					fprintf(stderr, " %08x", o[q]);
-				fprintf(stderr, "\nsgx: state copy:");
+				fprintf(stderr, "\nsgx: state copy k=%u:", k);
 				for (q = 0; q < 24; q++)
 					fprintf(stderr, " %08x", c[q]);
 				fprintf(stderr, "\n");
