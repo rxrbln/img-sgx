@@ -7,6 +7,8 @@
 #include "tgsi_parse.h"
 
 #include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
 
 /* Field extraction. Transcribed from Mesa's struct declarations, LSB first,
  * which is the order those bit-fields are laid out in by every compiler Mesa
@@ -27,6 +29,15 @@
 #define INS_TEXTURE(w)	F(w, 28, 1)
 
 /* struct tgsi_dst_register */
+static int tgsi_probe(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("SGX_TGSI_PROBE") != NULL;
+	return on;
+}
+
 #define DST_FILE(w)	F(w, 0, 4)
 #define DST_MASK(w)	F(w, 4, 4)
 #define DST_INDIRECT(w)	F(w, 8, 1)
@@ -245,6 +256,17 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 					(SRC_SWZ_X(sw) | (SRC_SWZ_Y(sw) << 2) |
 					 (SRC_SWZ_Z(sw) << 4) |
 					 (SRC_SWZ_W(sw) << 6));
+				/* SGX_TGSI_PROBE prints the token a source
+				 * decodes from. The field offsets are a
+				 * reverse engineered struct layout, so being
+				 * able to check one against its decode is
+				 * worth the two lines. */
+				if (tgsi_probe())
+					fprintf(stderr, "tgsi: src token %08x -> "
+						"file %u index %u swz %02x\n",
+						sw, (unsigned)s->file,
+						s->index,
+						(unsigned)s->swizzle);
 				s->absolute = (unsigned char)SRC_ABS(sw);
 				s->negate = (unsigned char)SRC_NEG(sw);
 				/* The decoded form carries values, not indices,
