@@ -157,8 +157,13 @@ struct drm_sgx_submit {
 	 * that estimate is what the recovery path depends on. */
 	__u32 width, height;
 
-	__s32 in_sync_fd;			/* -1 for none */
-	__s32 out_sync_fd;			/* out */
+	/* Must be -1. No path here waits on a fence before it fires, so a
+	 * submit carrying one is refused rather than run out of the order the
+	 * caller asked for. */
+	__s32 in_sync_fd;
+	/* Out, and only when SGX_SUBMIT_FENCE_OUT asked for one; -1 otherwise.
+	 */
+	__s32 out_sync_fd;
 };
 
 /*

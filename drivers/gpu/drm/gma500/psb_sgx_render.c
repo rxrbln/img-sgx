@@ -2051,6 +2051,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				       SGX_SUBMIT_FENCE_OUT |
 				       SGX_SUBMIT_DEFER_WAIT))
 		return -EINVAL;
+	/* Nothing here waits on a fence, so a caller handing one over would be
+	 * told its ordering was honoured when it was not. Refused instead. */
+	if (args->in_sync_fd >= 0)
+		return -EINVAL;
 	if (!args->width || !args->height ||
 	    args->width > 2048 || args->height > 2048)
 		return -EINVAL;
