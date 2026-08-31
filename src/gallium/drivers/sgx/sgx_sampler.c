@@ -137,6 +137,12 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 	/* A chain is only described when the sampler asks for one: a texture
 	 * with levels but a non-mipmapping filter must still read as level 0
 	 * only, which is what the saturated field means. */
+	/* A cube map is the twiddled encoding with a texture type of its own;
+	 * the six faces are behind the one address the unit is given. */
+	if (v->cube) {
+		d.twiddled = 1u;
+		d.textype = XPSB_TEXTYPE_CEM;
+	}
 	if (st->mip_filter != SGX_MIPFILTER_NONE && v->nlevels > 1) {
 		d.nlevels = v->nlevels;
 		d.mipfilter = st->mip_filter == SGX_MIPFILTER_LINEAR ? 1u : 0u;
@@ -145,8 +151,20 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 		 * addressable for a later sampler that wants them. Negative
 		 * and enormous values are the GL defaults for "no clamp". */
 		if (st->max_lod >= 0.0f &&
-		    st->max_lod < (float)(v->nlevels - 1u))
+		    st->max_lod < (float)(v->nlevels - 1u)) {
 			d.max_level = (uint32_t)st->max_lod;
+			d.max_level_set = 1u;
+		}
+	} else if (v->cube && v->nlevels > 1) {
+		/* A cube that has levels in memory but is sampled without a
+		 * mipmap filter must still be described as mipmapped, clamped
+		 * to level zero. The vendor does exactly this and avoids the
+		 * not-mipmapped code for that case; saturating the field on a
+		 * mipmapped cube is the shape it steps around. */
+		d.nlevels = 2u;
+		d.max_level = 0u;
+		d.max_level_set = 1u;
+		d.mipfilter = 0u;
 	}
 	d.lod_bias = xpsb_lod_bias_code(st->lod_bias);
 	d.aniso = sgx_aniso_code(st->max_anisotropy);

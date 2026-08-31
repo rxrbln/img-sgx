@@ -280,6 +280,15 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 #define XPSB_TEXCTL_CAPTURE 0
 #define XPSB_TEXCTL_XPSB    1
 
+/* Texture types, DOUTT1[31:29] - the DDK's EURASIA_PDS_DOUTT1_TEXTYPE_*.
+ * 2D and CEM are log2-size (twiddled) encodings; STRIDE is the linear one the
+ * non-twiddled branch builds. 3D exists on this part too but nothing here
+ * describes a volume yet. */
+#define XPSB_TEXTYPE_2D     0u
+#define XPSB_TEXTYPE_3D     1u
+#define XPSB_TEXTYPE_CEM    2u
+#define XPSB_TEXTYPE_STRIDE 3u
+
 /* Submission parameters, all from the captured frame. Sizes are dword counts,
  * not bytes - psb_submit_copy_cmdbuf() computes cmd_offset + (cmd_size << 2). */
 #define XPSB_SCENE_NB      4
@@ -343,10 +352,15 @@ struct xpsb_surface_desc {
 	 * The ratio alone does nothing - the min and mag filter fields have to
 	 * name an anisotropic mode as well, which this does for them. */
 	uint32_t aniso;
-	/* The highest level the TAG may sample, one less than the count. Only
-	 * read when it is below nlevels - 1; the chain's own last level is the
-	 * default, which is what a zero here means. */
-	uint32_t max_level;
+	/* The texture type, DOUTT1[31:29], as the DDK's
+	 * EURASIA_PDS_DOUTT1_TEXTYPE_*. Zero keeps what the twiddled and
+	 * linear branches below already encode, so an ordinary descriptor
+	 * need not set it. */
+	uint32_t textype;
+	/* The highest level the TAG may sample. Only read when max_level_set
+	 * is non-zero, because zero is a legal clamp - it is the vendor's own
+	 * MIPMAPCLAMP_MIN - and could not otherwise be told from "unset". */
+	uint32_t max_level, max_level_set;
 };
 
 struct xpsb_reloc {

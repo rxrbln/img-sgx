@@ -330,9 +330,11 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	(void)ps;
 	if (sample_count > 1 || storage_sample_count > 1)
 		return false;		/* no multisample path on this part */
+	/* A cube is a texture type of its own in the descriptor, so it is
+	 * described rather than refused; a volume still is not. */
 	if (target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_RECT &&
-	    target != PIPE_BUFFER)
-		return false;		/* no 3D or cube descriptor */
+	    target != PIPE_BUFFER && target != PIPE_TEXTURE_CUBE)
+		return false;		/* no 3D descriptor */
 	/* The depth buffer is the frame's own, four bytes a pixel and never
 	 * described by a surface descriptor, so it has no code in the format
 	 * table - it is answered for here rather than being refused as an
@@ -601,7 +603,11 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->max_texture_2d_size =
 		(unsigned)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE);
 	c->max_texture_3d_levels = 0;
-	c->max_texture_cube_levels = 0;
+	/* The unit describes a cube face by log2 of one side, four bits, so a
+	 * face may be 4096 - the same ceiling a 2D texture has. The levels
+	 * count is that log2 plus one. */
+	c->max_texture_cube_levels =
+		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
 	c->vertex_color_unclamped = true;
 	c->mixed_colorbuffer_formats = false;
 
@@ -778,7 +784,17 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		}
 		if (getenv("SGX_NO_TWIDDLE"))
 			tw = 0;
-		if (nl > 1 || tw) {
+		/* A cube is six faces in one object at the stride the texture
+		 * unit assumes, so it has an allocator of its own rather than
+		 * six resources or a taller chain. */
+		if (templ->target == PIPE_TEXTURE_CUBE) {
+			if (sgx_resource_create_cube(&r->r, s->ws, fmt, w,
+						     bind, nl) !=
+			    SGX_RESOURCE_OK) {
+				FREE(r);
+				return NULL;
+			}
+		} else if (nl > 1 || tw) {
 			if (sgx_resource_create_tex(&r->r, s->ws, fmt, w, h,
 						    bind, nl, tw) !=
 			    SGX_RESOURCE_OK) {

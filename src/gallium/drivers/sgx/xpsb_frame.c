@@ -1223,12 +1223,16 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	 * the chain's last level went into above: a sampler asking for fewer
 	 * levels than the texture carries clamps here rather than by
 	 * describing a shorter chain, so the levels stay addressable. */
-	if (s->nlevels > 1 && s->max_level &&
+	if (s->nlevels > 1 && s->max_level_set &&
 	    s->max_level < s->nlevels - 1u)
 		*w0 = (*w0 & ~0x001e0000u)
 		    | ((s->max_level & 0xfu) << 17);
 	if (s->twiddled)
-		*w1 = ((uint32_t)s->format << 24)
+		/* Texture type zero, the twiddled 2D form, unless the caller
+		 * names another - a cube is type 2 with the same log2 sizes,
+		 * its faces found by the unit from one base address. */
+		*w1 = ((s->textype & 7u) << 29)
+		    | ((uint32_t)s->format << 24)
 		    | ((uint32_t)exact_log2(s->w) << 16)
 		    | ((uint32_t)exact_log2(s->h));
 	else

@@ -104,13 +104,35 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 		w = w > 1u ? w >> 1 : 1u;
 		h = h > 1u ? h >> 1 : 1u;
 	}
+	/* A cube map is six of that chain in one object, and the hardware
+	 * finds a face by multiplying the index by a stride it is never told -
+	 * so the stride has to be the one the unit assumes. The DDK aligns it
+	 * to 2048 bytes, but only for a mipmapped cube whose top level is
+	 * above the per-format threshold; an unmipmapped one is packed. Get
+	 * this wrong and every face but the first samples from a shifted
+	 * address, which reads as five wrong faces rather than as a fault. */
+	if (r->nfaces) {
+		uint32_t thresh = bpp == 1 ? SGX_CUBE_NO_ALIGN_8BPP :
+					     SGX_CUBE_NO_ALIGN_WIDE;
+
+		if (r->nlevels > 1 && r->width > thresh)
+			off = (off + (SGX_CUBE_FACE_ALIGN - 1u)) &
+			      ~(SGX_CUBE_FACE_ALIGN - 1u);
+		r->face_stride = off;
+		off *= r->nfaces;
+	}
 	r->size = off;
 }
 
-enum sgx_resource_status
-sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
-			enum sgx_format fmt, uint32_t w, uint32_t h,
-			unsigned bind, uint32_t nlevels, int twiddled)
+/* The one allocator behind both the 2D and the cube entry points. faces is
+ * zero for an ordinary texture and six for a cube; it has to be threaded here
+ * rather than set by the caller because the descriptor is zeroed below, and a
+ * face count set before the call would be the first thing lost. */
+static enum sgx_resource_status
+create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
+		 enum sgx_format fmt, uint32_t w, uint32_t h,
+		 unsigned bind, uint32_t nlevels, int twiddled,
+		 uint32_t faces)
 {
 	int window;
 	unsigned bpp, need = 0;
@@ -120,7 +142,7 @@ sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 		nlevels = 1;
 	if (!r || !ws || !w || !h)
 		return SGX_RESOURCE_BAD_SIZE;
-	if (nlevels == 1 && !twiddled)
+	if (nlevels == 1 && !twiddled && !faces)
 		return sgx_resource_create(r, ws, fmt, w, h, bind);
 	if (twiddled && !sgx_resource_can_twiddle(w, h))
 		return SGX_RESOURCE_BAD_SIZE;
@@ -155,6 +177,7 @@ sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 	r->stride = sgx_resource_stride(fmt, w);
 	r->nlevels = nlevels;
 	r->twiddled = twiddled ? 1u : 0u;
+	r->nfaces = faces;
 	/* Laid out before anything is allocated, so the chain is allocated
 	 * once at its real extent rather than allocated flat and grown. */
 	layout_levels(r, bpp);
@@ -177,6 +200,49 @@ sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 	}
 	r->bound = 1;
 	return SGX_RESOURCE_OK;
+}
+
+enum sgx_resource_status
+sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
+			enum sgx_format fmt, uint32_t w, uint32_t h,
+			unsigned bind, uint32_t nlevels, int twiddled)
+{
+	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, twiddled, 0u);
+}
+
+/* Six faces of one chain in one object. The unit takes a single base address
+ * and finds a face by multiplying its index by a stride nothing tells it, so
+ * the layout here has to be the one it assumes: face-major, each face the
+ * whole mip chain, the faces of a mipmapped cube aligned to 2048 bytes.
+ *
+ * Twiddled, always: the cube texture type is one of the log2-size encodings,
+ * which is the twiddled layout. There is no linear cube. */
+enum sgx_resource_status
+sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
+			 enum sgx_format fmt, uint32_t size,
+			 unsigned bind, uint32_t nlevels)
+{
+	if (!r)
+		return SGX_RESOURCE_BAD_SIZE;
+	/* A face is described by log2 of one side, so a cube that is not
+	 * square or not a power of two has no encoding at all. */
+	if (!size || (size & (size - 1u)))
+		return SGX_RESOURCE_BAD_SIZE;
+	return create_tex_faces(r, ws, fmt, size, size, bind, nlevels, 1,
+				SGX_CUBE_FACES);
+}
+
+uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
+				  uint32_t face, uint32_t level)
+{
+	uint32_t at;
+
+	if (!r || level >= (r->nlevels ? r->nlevels : 1u))
+		return 0;
+	at = r->nlevels ? r->level[level].offset : 0u;
+	if (r->nfaces && face < r->nfaces)
+		at += face * r->face_stride;
+	return at;
 }
 
 enum sgx_resource_status

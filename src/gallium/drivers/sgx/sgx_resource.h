@@ -52,6 +52,18 @@ struct sgx_resource_level {
 					 * pitch at all */
 };
 
+/* A cube map's six faces, in the order GL numbers them: +X -X +Y -Y +Z -Z.
+ * The hardware takes one base address for the whole texture and finds a face
+ * by multiplying this index by the face stride, so the order is the layout. */
+#define SGX_CUBE_FACES		6u
+/* Faces of a mipmapped cube start on a 2048-byte boundary - the DDK's
+ * EURASIA_TAG_CUBEMAP_FACE_ALIGN - unless the top level is small enough not to
+ * need it. The threshold is per format: sixteen texels at one byte a texel,
+ * eight at two or four. An unmipmapped cube is packed with no alignment. */
+#define SGX_CUBE_FACE_ALIGN	2048u
+#define SGX_CUBE_NO_ALIGN_8BPP	16u
+#define SGX_CUBE_NO_ALIGN_WIDE	8u
+
 struct sgx_resource {
 	struct sgx_bo bo;
 	enum sgx_format format;		/* SGX_FMT_NONE for a plain buffer */
@@ -60,6 +72,11 @@ struct sgx_resource {
 	uint32_t size;
 	uint32_t nlevels;		/* 1 unless there is a mip chain */
 	uint32_t twiddled;
+	/* Six for a cube map, zero for everything else - not one, so that
+	 * "is this a cube" is the field itself rather than a comparison. */
+	uint32_t nfaces;
+	/* Bytes from one face's level 0 to the next. Zero unless nfaces. */
+	uint32_t face_stride;
 	struct sgx_resource_level level[SGX_MAX_LEVELS];
 	/* A twiddled level cannot be written a row at a time, so the CPU gets
 	 * a linear staging copy and the swizzle happens on unmap. */
@@ -106,6 +123,18 @@ enum sgx_resource_status
 sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 			enum sgx_format fmt, uint32_t w, uint32_t h,
 			unsigned bind, uint32_t nlevels, int twiddled);
+
+/* The same, for a cube map: six faces of the given chain in one object, laid
+ * out face-major at the stride the texture unit assumes. Square and power of
+ * two, which is what the unit's log2 size fields can describe. */
+enum sgx_resource_status
+sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
+			 enum sgx_format fmt, uint32_t size,
+			 unsigned bind, uint32_t nlevels);
+
+/* Where a face's level begins, in bytes from the object's start. */
+uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
+				  uint32_t face, uint32_t level);
 
 /* Map one level. For a twiddled resource this hands back linear staging that
  * sgx_resource_unmap_level() swizzles into place. */

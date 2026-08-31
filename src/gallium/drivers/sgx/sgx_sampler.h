@@ -109,6 +109,11 @@ struct sgx_sampler_view {
 	 * level 0 has to point gpu_va at its own base level instead. */
 	uint32_t nlevels;
 	uint32_t twiddled;
+	/* A cube map: six faces in one object, which the unit reaches from
+	 * this one address. The faces must be square and a power of two -
+	 * their size is described as log2 - and the layout is the resource
+	 * layer's sgx_resource_create_cube(). */
+	uint32_t cube;
 };
 
 enum sgx_sampler_status {
