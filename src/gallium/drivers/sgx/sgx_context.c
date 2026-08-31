@@ -1252,7 +1252,13 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	 * with no caller texture describes the context's own, which is
 	 * allocated at a fixed address for exactly this. */
 	for (i = 0; i < SGX_MAX_TEX_UNITS; i++) {
-		enum sgx_ctx_bo slot = i ? SGX_CTX_BO_TEX2 : SGX_CTX_BO_TEX;
+		/* The context keeps its own buffer for the two units the
+		 * captured frame carries. A unit past those has none and falls
+		 * through to the caller's object or to the heap below, which
+		 * is all a descriptor nothing samples needs - "i ? TEX2 : TEX"
+		 * gave every unit above the first the second one's buffer. */
+		int slot = i == 0 ? (int)SGX_CTX_BO_TEX :
+			   i == 1 ? (int)SGX_CTX_BO_TEX2 : -1;
 		const struct sgx_sampler_view *v = &ctx->views[i];
 		const struct sgx_sampler_state *st = &ctx->samplers[i];
 		struct sgx_sampler_state dst;
@@ -1262,7 +1268,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 
 		if (i >= ctx->nviews || !(ctx->view_bound & (1u << i)) ||
 		    !ctx->views[i].gpu_va) {
-			uint64_t va = ctx->bo[slot].gpu_va;
+			uint64_t va = slot >= 0 ? ctx->bo[slot].gpu_va : 0;
 			unsigned dim = SGX_CTX_TEX_DIM;
 
 			/* The context's own buffer is not there while a
@@ -1406,6 +1412,31 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		for (q = 0; q < hw.nset && q < XPSB_NSET_MAX; q++)
 			hw.set[q].width = 4;
 		a = &hw;
+	}
+	/* A program whose issue list will not fit the primary PDS region left
+	 * this block unentered and said nothing: the frame kept the captured
+	 * template's iterators, which describe a different program, and the
+	 * draw rendered black. The region is XPSB_PRI_PDS_OFF to
+	 * XPSB_PDS_VTXDESC_OFF - twenty-four dwords for the data and the code
+	 * together - and three texture issues do not fit in it, which is what
+	 * caps this driver at two texture units. Said once, with the shape
+	 * that did not fit. */
+	if (a && a->nset &&
+	    xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
+		static int said;
+
+		if (!said) {
+			unsigned q, nsamp = 0;
+
+			said = 1;
+			for (q = 0; q < a->nset && q < XPSB_NSET_MAX; q++)
+				nsamp += a->set[q].sampled;
+			fprintf(stderr, "sgx: the primary PDS program for %u "
+				"set(s) and %u sampled unit(s) does not fit "
+				"the frame's region - the frame keeps the "
+				"template's iterators and the draw will not "
+				"match what was asked for\n", a->nset, nsamp);
+		}
 	}
 	if (a && a->nset &&
 	    !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
@@ -1668,16 +1699,30 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 
 	if (!ctx || !bo)
 		return -EINVAL;
-	/* One buffer per unit the frame's relocations name. */
+	/* One buffer per unit the frame's relocations name an address for -
+	 * the captured frame reserves two.
+	 *
+	 * A unit past those needs no fixed address at all: a record carries
+	 * the texture's own base, which is what let a texture change cost a
+	 * draw record rather than a whole submit. So it is bound wherever the
+	 * texture window has room and noted, rather than refused - refusing
+	 * left the view unbound and the draw was rejected whole. */
+	if (unit >= SGX_MAX_TEX_UNITS)
+		return -ENOTSUP;
 	if (unit == 0)
 		slot = SGX_CTX_BO_TEX;
 	else if (unit == 1)
 		slot = SGX_CTX_BO_TEX2;
 	else {
-		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: notsup: texture unit %u\n",
-				unit);
-		return -ENOTSUP;
+		if (!bo->gpu_va) {
+			ret = sgx_bo_bind(ctx->ws, bo,
+					  sgx_ctx_window[SGX_CTX_BO_TEX]);
+			if (ret)
+				return ret;
+		}
+		ctx->tex_bo[unit] = bo;
+		ctx->tex_prev_va[unit] = bo->gpu_va;
+		return 0;
 	}
 	if (ctx->tex_bo[unit] == bo)
 		return 0;
@@ -3969,7 +4014,7 @@ static int ctx_record_bases_differ(const struct sgx_shader *fs,
 				   unsigned *mine, unsigned *frames)
 {
 	unsigned c0 = 0, c1 = 0, sb0[XPSB_NSET_MAX], sb1[XPSB_NSET_MAX];
-	unsigned tb0[XPSB_NSET_MAX], tb1[XPSB_NSET_MAX], q;
+	unsigned tb0[XPSB_MAX_TEX], tb1[XPSB_MAX_TEX], q;
 
 	if (!fs || !r0 || fs == r0)
 		return 0;
@@ -4971,6 +5016,7 @@ int sgx_flush(struct sgx_context *ctx)
 	uint64_t dmg_off = 0;
 	struct sgx_bo *bos[SGX_SUBMIT_MAX_BO];
 	const struct sgx_shader *frame_fs;
+	const char *step = "building the frame";
 	unsigned nh = 0, i;
 	int fence = -1;
 	int ret;
@@ -5015,11 +5061,15 @@ int sgx_flush(struct sgx_context *ctx)
 	 * runs. Uploading them at flush rather than at bind is what makes two
 	 * draws with the same shaders cost one upload. */
 	ret = ctx_upload_pools(ctx);
-	if (ret)
+	if (ret) {
+		step = "uploading the literal pools";
 		goto drop;
+	}
 	ret = ctx_emit_state(ctx);
-	if (ret)
+	if (ret) {
+		step = "emitting the state block";
 		goto drop;
+	}
 	/* One program for the whole frame build.
 	 *
 	 * The iterator and the texture issues were derived from the program
@@ -5030,8 +5080,10 @@ int sgx_flush(struct sgx_context *ctx)
 	 * serves record 0; the records behind it carry their own. */
 	frame_fs = sgx_frame_fs(ctx);
 	ret = ctx_emit_samplers(ctx, frame_fs);
-	if (ret)
+	if (ret) {
+		step = "emitting the samplers";
 		goto drop;
+	}
 	/* The vertex program emits the record, so its emit count is part of
 	 * the record's width. The DMA, the byte stride and the group-10 field
 	 * were all reprogrammed from the live width and this was not, so the
@@ -5041,16 +5093,20 @@ int sgx_flush(struct sgx_context *ctx)
 		xpsb_usse_set_vtx_dwords(ctx->bo[SGX_CTX_BO_USSE].map,
 					 ctx->vtx_floats);
 	ret = ctx_upload_fs(ctx);
-	if (ret)
+	if (ret) {
+		step = "uploading the fragment program";
 		goto drop;
+	}
 
 	/* The transform's uniforms. They sit in a hole in the heap template
 	 * the vertex PDS program DMAs into the attribute bank, so they are
 	 * written per frame like any other frame content. */
 	if (ctx->hwtcl) {
 		ret = ctx_upload_vs(ctx);
-		if (ret)
+		if (ret) {
+			step = "uploading the vertex program";
 			goto drop;
+		}
 	}
 
 	/* All four streams go into one command buffer at the offsets the
@@ -5058,6 +5114,7 @@ int sgx_flush(struct sgx_context *ctx)
 	 * It stays on the host: the submit copies the two the kernel runs. */
 	if (!ctx->cmd) {
 		ctx->cmd = calloc(1, SGX_CMD_BYTES);
+		step = "allocating the command buffer";
 		if (!ctx->cmd)
 			{ ret = -ENOMEM; goto drop; }
 	}
@@ -5118,7 +5175,7 @@ int sgx_flush(struct sgx_context *ctx)
 	}
 	noom = xpsb_gen_oom_stream(cmd + XPSB_TA_OOM_OFF / 4);
 	if (!nta || !nta_ras || !nras)
-		{ ret = -EINVAL; goto drop; }
+		{ step = "generating the TA streams"; ret = -EINVAL; goto drop; }
 
 	/* Every address in those streams is a placeholder until this runs. */
 	{
@@ -5191,7 +5248,8 @@ int sgx_flush(struct sgx_context *ctx)
 		nrel = xpsb_gen_ta_relocs(tarel, &cfg);
 		nrasrel = xpsb_gen_raster_relocs(rasrel, &cfg);
 		if (!nrel || !nrasrel)
-			{ ret = -EINVAL; goto drop; }
+			{ step = "generating the relocations";
+			  ret = -EINVAL; goto drop; }
 
 		/* The indices do not fit the fourteen dwords the heap holds,
 		 * so the one relocation that produces their address is
@@ -5222,7 +5280,8 @@ int sgx_flush(struct sgx_context *ctx)
 					patched++;
 				}
 			if (patched != 3)
-				{ ret = -EINVAL; goto drop; }
+				{ step = "patching the texture relocations";
+				  ret = -EINVAL; goto drop; }
 		}
 
 		/* The draw records moved, so every relocation that writes
@@ -5285,8 +5344,10 @@ int sgx_flush(struct sgx_context *ctx)
 			goto drop;
 		ret = ctx_apply_relocs(ctx, rasrel, nrasrel, ctx_ras_list,
 				       XPSB_RAS_LIST_LEN, dstv, dstn);
-		if (ret)
+		if (ret) {
+			step = "applying the raster relocations";
 			goto drop;
+		}
 
 		/* Two sampled units make the primary PDS program long enough
 		 * to run into the secondary null program that sits right
@@ -5565,6 +5626,19 @@ int sgx_flush(struct sgx_context *ctx)
 		 * flush used to append to them - the submit-failure path above
 		 * already drops the frame for exactly that reason. */
 drop:
+		/* Which step, not only that one did: a frame that fails to
+		 * build reaches the caller as one number at the flush, and
+		 * every step below returns the same -EINVAL. */
+		{
+			static int said;
+
+			if (!said) {
+				said = 1;
+				fprintf(stderr, "sgx: the frame was not built: "
+					"%s returned %d - nothing it drew will "
+					"appear\n", step, ret);
+			}
+		}
 		sgx_context_drop_frame(ctx);
 		return ret;
 	}

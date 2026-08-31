@@ -628,8 +628,9 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 
 /* Where each quantity lands in the primary attribute bank, in issue order:
  * the packed colour first, then each set's iterated floats and each sampled
- * unit's texel. Any of the out pointers may be NULL. set_base and tex_base
- * are each XPSB_NSET_MAX entries; bases past that are not reported. */
+ * unit's texel. Any of the out pointers may be NULL. set_base is XPSB_NSET_MAX
+ * entries and tex_base is XPSB_MAX_TEX - one per texture issue, since several
+ * units can sample one coordinate set. Bases past those are not reported. */
 void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 		       unsigned *set_base, unsigned *tex_base);
 

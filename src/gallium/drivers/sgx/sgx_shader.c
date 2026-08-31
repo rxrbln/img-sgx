@@ -979,7 +979,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 	if (stage == UIR_STAGE_FRAGMENT && io) {
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
-		unsigned tex_base[XPSB_NSET_MAX] = { 0 }, i, ntex = 0, nvary = 0;
+		unsigned tex_base[XPSB_MAX_TEX] = { 0 }, i, ntex = 0, nvary = 0;
 		unsigned pass;
 		int in_packed = frag_in_is_packed_colour(insns, n);
 		/* A varying the program computes with can come over packed as

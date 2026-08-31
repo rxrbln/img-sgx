@@ -22,11 +22,18 @@
  * xpsb_frame_set_ntex(). More can be described, which is how the tables were
  * checked, so the limit is on submitting rather than on binding. */
 #define SGX_MAX_SAMPLERS	8
-/* What the hardware path actually serves: the context carries one buffer per
- * unit and there are two of them, so a view bound above this is dropped. The
- * screen advertised eight and the driver then discarded six of them without
- * a word. */
-#define SGX_MAX_TEX_UNITS	2
+/* What the frame can actually carry. Not a hardware limit: the part has eight
+ * units and the vendor's own compiler fills a format record for each, in a
+ * loop over eight guarded by the fragment program's sampler-used mask
+ * (gl-re/textures.md section 2.2).
+ *
+ * What bounds it here is the primary PDS data segment. It holds a descriptor
+ * triple per issue - control and format at bank 0 dwords 2 + 2i and 3 + 2i,
+ * address at bank 1 dword 2 + 2i - and bank 0 is eight dwords, so the fourth
+ * issue's control word would land in bank 1. XPSB_MAX_TEX says the same 3.
+ * Going past it needs a larger data segment and a primary program generated to
+ * issue that many DOUTTs; see work/q3-opengl2/, which needs seven. */
+#define SGX_MAX_TEX_UNITS	3
 #define SGX_MAX_SUBMITTABLE_SAMPLERS	1
 
 /* pipe_sampler_state, reduced to what the hardware has a field for. */

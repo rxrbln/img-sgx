@@ -703,11 +703,14 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 			}
 		}
 		if (issue[i].texissue != XPSB_DOUTI_NONE) {
-			/* The caller's array holds one base per set, and the
-			 * issue list can carry more texture issues than that -
-			 * three samplers on one varying wrote off the end of
-			 * a stack array. */
-			if (tex_base && s < XPSB_NSET_MAX)
+			/* One entry per texture issue, not per set: several
+			 * samplers can read one coordinate set - three on one
+			 * varying is the ordinary shape of a lit surface - and
+			 * capping this at the set count silently dropped every
+			 * base past the second, so those units read a register
+			 * the iterator never filled and sampled black. The
+			 * bound is the issue list's own. */
+			if (tex_base && s < XPSB_MAX_TEX)
 				tex_base[s] = reg;
 			s++;
 			reg++;

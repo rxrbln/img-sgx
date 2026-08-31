@@ -305,8 +305,8 @@ struct sgx_context {
 	uint64_t target_prev_va;	/* where it was before it became one   */
 	/* The caller's textures, one per unit the frame relocates: each is
 	 * rebound at the address that unit's relocation names. */
-	struct sgx_bo *tex_bo[2];
-	uint64_t tex_prev_va[2];
+	struct sgx_bo *tex_bo[SGX_MAX_TEX_UNITS];
+	uint64_t tex_prev_va[SGX_MAX_TEX_UNITS];
 	uint32_t clear_color;
 	unsigned logicop, logicop_func;	/* GL_COLOR_LOGIC_OP, when enabled */
 	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
