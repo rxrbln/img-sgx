@@ -4827,6 +4827,12 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 
 	if (!heap || !use)
 		return -EINVAL;
+	if (SGX_ENV("SGX_DEBUG"))
+		fprintf(stderr, "sgx: upload vs: hwtcl %d, vs %p compiled %d, "
+			"fixed %d, nlimm %u, const %u\n", ctx->hwtcl,
+			(const void *)ctx->vs, ctx->vs ? ctx->vs->compiled : 0,
+			ctx->vs_fixed, ctx->vs ? ctx->vs->nlimm : 0,
+			ctx->vs_const_dwords);
 	/* SGX_NO_VS_UPLOAD leaves the frame's built-in transform in place, to
 	 * tell a compiled program the frame runs from one it only stores. */
 	static int novs = -1;
@@ -4840,11 +4846,20 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 	    ctx->vs != sgx_passthrough_vs()) {
 		ret = sgx_hwtcl_set_program(use, ctx->bo[SGX_CTX_BO_USSE].size,
 					    ctx->vs->code, ctx->vs->ninsns);
-		if (ret)
+		if (ret) {
+			if (SGX_ENV("SGX_DEBUG"))
+				fprintf(stderr, "sgx: upload vs: the program "
+					"(%u insn) would not fit: %d\n",
+					ctx->vs->ninsns, ret);
 			return ret;
+		}
 		ret = sgx_hwtcl_set_temps(heap, ctx->vs->ntemps);
-		if (ret)
+		if (ret) {
+			if (SGX_ENV("SGX_DEBUG"))
+				fprintf(stderr, "sgx: upload vs: %u temp(s) "
+					"refused: %d\n", ctx->vs->ntemps, ret);
 			return ret;
+		}
 		/* One copy of the program per uniform set the frame asked
 		 * for, each with those values compiled into it. The records
 		 * are pointed at their own copy in ctx_emit_draw_records(). */
@@ -4906,8 +4921,15 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 			fprintf(stderr, " %g", ctx->vs_const[q]);
 		fprintf(stderr, "\n");
 	}
+	/* A compiled vertex program with no uniforms is not an error: there is
+	 * simply nothing to upload, and the MTE applies the viewport. This
+	 * refused the whole frame instead, so every draw in it disappeared and
+	 * the caller saw one -EINVAL from the flush with nothing to say which
+	 * of a dozen steps produced it. A shader that only passes its
+	 * attributes through is exactly this shape, and it is what three
+	 * samplers on one coordinate set produce. */
 	if (!ctx->vs_const_dwords)
-		return -EINVAL;
+		return 0;
 	if (sgx_hwtcl_limm_uniforms())
 		return 0;		/* the values are in the code */
 	if (sgx_hwtcl_inrec_uniforms())
