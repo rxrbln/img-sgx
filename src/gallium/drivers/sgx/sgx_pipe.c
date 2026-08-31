@@ -177,7 +177,7 @@ static int sgx_hud_trace(void)
  * this as an argument stops happening the moment SGX_DEBUG is unset, and this
  * driver has lost a framebuffer bind and a sampler view to exactly that, each
  * time appearing as a feature that worked under debugging and not otherwise. */
-#define sgx_dbg(...) do { if (sgx_debug()) fprintf(stderr, "sgx: " __VA_ARGS__); } while (0)
+#define sgx_dbg(...) do { if (sgx_debug()) fprintf(sgx_log(), "sgx: " __VA_ARGS__); } while (0)
 
 /* Whether a switch that is on by default was turned off. */
 static int sgx_pipe_env_off(const char *name)
@@ -738,7 +738,7 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		    sgx_resource_can_twiddle(w, h) && getenv("SGX_TWIDDLE_1")) {
 			tw = 1;
 			if (getenv("SGX_DEBUG"))
-				fprintf(stderr, "sgx: twiddling %ux%u level "
+				fprintf(sgx_log(), "sgx: twiddling %ux%u level "
 					"texture, bind 0x%x\n", w, h,
 					templ->bind);
 		}
@@ -772,7 +772,7 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 	 * its cinematics - the video played as a black rectangle. */
 	r->no_alpha = !util_format_has_alpha(templ->format);
 	if (getenv("SGX_DEBUG"))
-		fprintf(stderr, "sgx: resource: pipe format %u (%s), alpha %d, "
+		fprintf(sgx_log(), "sgx: resource: pipe format %u (%s), alpha %d, "
 			"%ux%u bind 0x%x\n", templ->format,
 			util_format_short_name(templ->format),
 			!r->no_alpha, templ->width0, templ->height0,
@@ -1364,7 +1364,7 @@ static void sgx_unsupported(const char *what)
 			return;
 	if (n < sizeof said / sizeof said[0])
 		said[n++] = what;
-	fprintf(stderr, "sgx: %s - what is drawn will not match what was "
+	fprintf(sgx_log(), "sgx: %s - what is drawn will not match what was "
 		"asked for\n", what);
 }
 
@@ -1549,7 +1549,7 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 	if (!s)
 		return NULL;
 	if (getenv("SGX_DEBUG"))
-		fprintf(stderr, "sgx: create blend: logicop %u func %u, "
+		fprintf(sgx_log(), "sgx: create blend: logicop %u func %u, "
 			"blend_enable %u, mask 0x%x\n", b->logicop_enable,
 			b->logicop_func, b->rt[0].blend_enable,
 			b->rt[0].colormask);
@@ -1595,7 +1595,7 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 		} else {
 			s->op = SGX_BLEND_NONE;
 			s->have_insn = 0;
-			fprintf(stderr, "sgx: logic op %u is a bitwise "
+			fprintf(sgx_log(), "sgx: logic op %u is a bitwise "
 				"function of source and destination, which "
 				"this part has no instruction for; the draw "
 				"writes the source\n", b->logicop_func);
@@ -1639,7 +1639,7 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 		s->have_insn = 1;
 	}
 	if (getenv("SGX_DUMP_BLEND"))
-		fprintf(stderr, "sgx: blend: enable %d rgb %u/%u alpha %u/%u "
+		fprintf(sgx_log(), "sgx: blend: enable %d rgb %u/%u alpha %u/%u "
 			"eq %u/%u mask 0x%x -> op %d insn %d hi %08x lo %08x\n",
 			b->rt[0].blend_enable, b->rt[0].rgb_src_factor,
 			b->rt[0].rgb_dst_factor, b->rt[0].alpha_src_factor,
@@ -1657,7 +1657,7 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 
 		if (!said) {
 			said = 1;
-			fprintf(stderr, "sgx: blend %u/%u alpha %u/%u equation "
+			fprintf(sgx_log(), "sgx: blend %u/%u alpha %u/%u equation "
 				"%u/%u has neither a named operator nor an "
 				"instruction - the draw is not blended and "
 				"what is drawn will not match what was asked "
@@ -2092,8 +2092,22 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	 * correctly still validated as black. After the map, not before: a
 	 * map that cannot be served was making every frame pay a synchronous
 	 * submit for a read that never happened. */
-	if (usage & PIPE_MAP_READ)
+	/* On a write as much as on a read. The frame holds draws that have
+	 * been accumulated and not yet submitted, and they are meant to have
+	 * happened before whatever the caller is about to do to the surface -
+	 * so leaving them pending puts them *after* it. That is how twm's
+	 * menu lost its text: the X server filled the menu background through
+	 * the part, drew the text into the same pixmap with the CPU, and the
+	 * fill it had asked for first landed last and covered it.
+	 *
+	 * Then wait. The map above waits for whatever was already
+	 * outstanding, which is not the frame submitted on the line before
+	 * it: a deferred submit returns as soon as the render starts. Both
+	 * halves were free while the submit was synchronous. */
+	if (usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) {
 		sgx_pipe_submit_pending(c);
+		sgx_wait_idle(c->ctx.ws);
+	}
 	sgx_dbg("texmap: %ux%u bind 0x%x level %u of %u, stride %u, tw %u, "
 		"box %dx%d at %d,%d, usage 0x%x\n",
 		r->r.width, r->r.height, r->r.bind, level,
@@ -2150,7 +2164,7 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 	 * Without it an RGB texture blended by its source alpha disappears:
 	 * ioquake3's cinematics played as a black rectangle. */
 	if (getenv("SGX_DEBUG") && r && r->no_alpha)
-		fprintf(stderr, "sgx: unmap: no-alpha resource, map %p bpp %u "
+		fprintf(sgx_log(), "sgx: unmap: no-alpha resource, map %p bpp %u "
 			"usage 0x%x box %dx%d\n", r->r.map,
 			xpsb_format_bpp((uint32_t)r->r.format), t->usage,
 			t->box.width, t->box.height);
@@ -2167,7 +2181,7 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 		for (i = 3; i < n; i += 4)
 			px[i] = 0xff;
 		if (getenv("SGX_DEBUG"))
-			fprintf(stderr, "sgx: unmap: filled alpha over %u "
+			fprintf(sgx_log(), "sgx: unmap: filled alpha over %u "
 				"bytes, first texel now %08x\n",
 				(unsigned)n, ((const uint32_t *)r->r.map)[0]);
 	}
@@ -2353,6 +2367,19 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	void *dp, *sp;
 
 	(void)dstz;
+	/* This copy is done by the CPU, so the frame the caller has been
+	 * building has to have happened first. sgx_resource_map() waits for
+	 * what is already submitted, which is not the same thing: draws sit
+	 * accumulated until something flushes them, and reading the source
+	 * before that copies the surface as it was without them.
+	 *
+	 * That is how twm's menu lost its text. The X server rendered the
+	 * menu into its own pixmap - correctly, the pixmap dumps show every
+	 * glyph - and then copied it to the screen with a CopyArea, which
+	 * lands here. The glyphs were still pending, so what reached the
+	 * screen was the background fill that had been flushed earlier. */
+	sgx_pipe_submit_pending(c);
+	sgx_wait_idle(c->ctx.ws);
 	dp = sgx_pipe_map_res_level(c, dst, dst_level, &ds, &df);
 	sp = sgx_pipe_map_res_level(c, src, src_level, &ss, &sf);
 	sgx_dbg("copy: level %u->%u, %dx%d from %d,%d to %u,%u, stride %u->%u, "
@@ -2392,12 +2419,12 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 				      dstx;
 		unsigned q;
 
-		fprintf(stderr, "sgx: copy %s->%s %dx%d to %u,%u mid row:",
+		fprintf(sgx_log(), "sgx: copy %s->%s %dx%d to %u,%u mid row:",
 			util_format_short_name(sf), util_format_short_name(df),
 			box->width, box->height, dstx, dsty);
 		for (q = 0; q < (unsigned)box->width && q < 8; q++)
-			fprintf(stderr, " %08x", row[q]);
-		fprintf(stderr, "\n");
+			fprintf(sgx_log(), " %08x", row[q]);
+		fprintf(sgx_log(), "\n");
 	}
 out:
 	/* The twiddle happens on unmap, so the destination has to be released
@@ -2610,7 +2637,7 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 					nq = 12u;
 				if (nq > 32u)
 					nq = 32u;
-				fprintf(stderr,
+				fprintf(sgx_log(),
 					"sgx: flush: vs %u insn %u temp %u secattr %u limm, hwtcl %d, sa %u, vtx_floats %u\n",
 					c->ctx.vs ? c->ctx.vs->ninsns : 0,
 					c->ctx.vs ? c->ctx.vs->ntemps : 0,
@@ -2618,11 +2645,11 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 					c->ctx.vs ? c->ctx.vs->nlimm : 0,
 					c->hwtcl, c->ctx.sa_dwords,
 					c->ctx.vtx_floats);
-				fprintf(stderr, "sgx: flush: sa bank");
+				fprintf(sgx_log(), "sgx: flush: sa bank");
 				for (q = 0; q < nq; q++)
-					fprintf(stderr, " %s%08x",
+					fprintf(sgx_log(), " %s%08x",
 						q % 4 ? "" : "| ", b[q]);
-				fprintf(stderr, " (preiter %d, nuni %u, "
+				fprintf(sgx_log(), " (preiter %d, nuni %u, "
 					"pool_base %u)\n",
 					c->ctx.fs ?
 					(int)c->ctx.fs->tex_preiterated : -1,
@@ -2666,7 +2693,7 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 
 			if (!said) {
 				said = 1;
-				fprintf(stderr, "sgx: a frame was not "
+				fprintf(sgx_log(), "sgx: a frame was not "
 					"submitted (%d) - what it drew will "
 					"not appear\n", ret);
 			}
@@ -3071,9 +3098,9 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			const uint32_t *t = (const uint32_t *)conv.tokens;
 			unsigned k, ntok = (t[0] & 0xffu) + ((t[0] >> 8) & 0xffffffu);
 
-			fprintf(stderr, "sgx: nir_to_tgsi produced %u tokens:\n", ntok);
+			fprintf(sgx_log(), "sgx: nir_to_tgsi produced %u tokens:\n", ntok);
 			for (k = 0; k < ntok && k < 64; k++)
-				fprintf(stderr, "  [%2u] %08x\n", k, t[k]);
+				fprintf(sgx_log(), "  [%2u] %08x\n", k, t[k]);
 			tgsi_dump(conv.tokens, 0);
 		}
 		sh = sgx_pipe_create_shader(pc, &conv, stage);
@@ -3124,7 +3151,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				 * picture is silently missing whatever it drew.
 				 * Behind SGX_DEBUG this looked like a driver
 				 * that renders nothing for no reason. */
-				fprintf(stderr, "sgx: stage %d: %u tokens did "
+				fprintf(sgx_log(), "sgx: stage %d: %u tokens did "
 					"not parse: %s - the shader is refused "
 					"and its draws will not appear\n",
 					stage, ntok, tgsi_parse_status_name(pr));
@@ -3182,19 +3209,19 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	if (getenv("SGX_DUMP_TGSI")) {
 		unsigned k, s2;
 
-		fprintf(stderr, "sgx: stage %d, %u instruction(s):\n", stage, n);
+		fprintf(sgx_log(), "sgx: stage %d, %u instruction(s):\n", stage, n);
 		for (k = 0; k < n; k++) {
-			fprintf(stderr, "sgx:  %3u: op %3u  dst f%u[%u].%x",
+			fprintf(sgx_log(), "sgx:  %3u: op %3u  dst f%u[%u].%x",
 				k, insns[k].opcode, insns[k].dst.file,
 				insns[k].dst.index, insns[k].dst.writemask);
 			for (s2 = 0; s2 < insns[k].nsrc; s2++)
-				fprintf(stderr, "  src%u f%u[%u] swz %02x%s%s",
+				fprintf(sgx_log(), "  src%u f%u[%u] swz %02x%s%s",
 					s2, insns[k].src[s2].file,
 					insns[k].src[s2].index,
 					insns[k].src[s2].swizzle,
 					insns[k].src[s2].negate ? " neg" : "",
 					insns[k].src[s2].absolute ? " abs" : "");
-			fprintf(stderr, "\n");
+			fprintf(sgx_log(), "\n");
 		}
 	}
 	{
@@ -3269,7 +3296,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			 * not render, so it is said unconditionally rather
 			 * than only under SGX_DEBUG - the symptom is a blank
 			 * window, and the reason belongs in the log. */
-			fprintf(stderr, "sgx: stage %d: %u TGSI instructions "
+			fprintf(sgx_log(), "sgx: stage %d: %u TGSI instructions "
 				"did not compile: %s%s%s\n", stage, n,
 				sgx_shader_status_name(st),
 				cerr[0] ? " - " : "", cerr);
@@ -3413,13 +3440,13 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	sgx_shader_srgb_units(0);
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
-		fprintf(stderr, "sgx: rebuilding for sRGB units %x failed: "
+		fprintf(sgx_log(), "sgx: rebuilding for sRGB units %x failed: "
 			"%s%s%s\n", mask, sgx_shader_status_name(st),
 			cerr[0] ? " - " : "", cerr);
 		return -1;
 	}
 	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
-		fprintf(stderr, "sgx: rebuilding for sRGB units %x no longer "
+		fprintf(sgx_log(), "sgx: rebuilding for sRGB units %x no longer "
 			"fits: %s - the draw is skipped\n", mask, cerr);
 		return -1;
 	}
@@ -3865,6 +3892,23 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 
 			sgx_perf_note("attribute layout");
 			fret = sgx_flush(&c->ctx);
+			/* Pixmap frames leave through here, not through the
+			 * framebuffer switch, so this is where they can be
+			 * looked at. Same gate: SGX_DUMP_RT plus a width. */
+			{
+				const char *dp = getenv("SGX_DUMP_RT");
+				const char *dw = getenv("SGX_DUMP_RT_W");
+
+				if (dp && dw && *dw && !fret && c->ctx.fb.width &&
+				    c->ctx.fb.width <= (unsigned)atoi(dw)) {
+					static unsigned dseq;
+					char dn[256];
+
+					snprintf(dn, sizeof dn, "%s-fs%u.ppm",
+						 dp, dseq++);
+					sgx_dump_target(&c->ctx, dn);
+				}
+			}
 
 			sgx_dbg("bind fs: sent %u draw(s) first; the frame "
 				"cannot carry both layouts: %d\n", nd, fret);
@@ -4310,7 +4354,7 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			/* The viewport, in the dwords the attributes leave
 			 * free, where the epilogue reads it from. */
 			if (getenv("SGX_DEBUG") && src == 0)
-				fprintf(stderr, "sgx: hwtcl viewport: scale "
+				fprintf(sgx_log(), "sgx: hwtcl viewport: scale "
 					"%g %g %g translate %g %g %g\n",
 					c->viewport.scale[0],
 					c->viewport.scale[1],
@@ -4445,20 +4489,20 @@ attribs:
 		for (q = 0; q < 3 && q < nout; q++) {
 			const float *r = rec + (size_t)q * SGX_VTX_FLOATS_HWTCL;
 
-			fprintf(stderr, "sgx: rec %u:", q);
+			fprintf(sgx_log(), "sgx: rec %u:", q);
 			for (e = 0; e < stride_dw; e++)
-				fprintf(stderr, " %g", r[e]);
-			fprintf(stderr, "\n");
+				fprintf(sgx_log(), " %g", r[e]);
+			fprintf(sgx_log(), "\n");
 		}
 	}
 	if (sgx_hud_trace() && nout && nout <= 6u) {
 		unsigned q;
 
-		fprintf(stderr, "sgx: hud: hwtcl draw %u vtx ret %d records %u "
+		fprintf(sgx_log(), "sgx: hud: hwtcl draw %u vtx ret %d records %u "
 			"vtx_floats %u | v0", nout, ret, c->ctx.nrange,
 			c->ctx.vtx_floats);
 		for (q = 0; q < stride_dw; q++)
-			fprintf(stderr, " %g", rec[q]);
+			fprintf(sgx_log(), " %g", rec[q]);
 		fputc('\n', stderr);
 	}
 	sgx_dbg("hwtcl: the part ran the vertex program, %u element(s), %d\n",
@@ -4611,7 +4655,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		/* The draw module's path flushes and retries here; this one
 		 * has never had a continuation, so the geometry is gone. */
 		if (sgx_hud_trace())
-			fprintf(stderr, "sgx: hud: the hardware path dropped a "
+			fprintf(sgx_log(), "sgx: hud: the hardware path dropped a "
 				"draw of %u vertices: %d\n",
 				draws[0].count, ret);
 		sgx_dbg("draw_vbo: the hardware path returned %d\n", ret);

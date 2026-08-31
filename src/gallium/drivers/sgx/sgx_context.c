@@ -45,6 +45,28 @@
  *
  * Here rather than in sgx_pipe.c because both layers ask, and the host tests
  * build this file without that one. */
+/* Where diagnostics go. The X server closes the driver's stderr, so every
+ * sgx_dbg() from inside it is lost and the whole 2D path has to be debugged
+ * blind - which is why SGX_LOG names a file instead. Opened once, appended to,
+ * line buffered so a lockup still leaves the last line on disk. */
+FILE *sgx_log(void)
+{
+	static FILE *f;
+	static int tried;
+
+	if (!tried) {
+		const char *e = getenv("SGX_LOG");
+
+		tried = 1;
+		if (e && *e) {
+			f = fopen(e, "ae");
+			if (f)
+				setvbuf(f, NULL, _IOLBF, 0);
+		}
+	}
+	return f ? f : stderr;
+}
+
 int sgx_mte_viewport(void)
 {
 	static int v = -1;
@@ -217,7 +239,7 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 		 * an MMU fault, which on this part is a lock that needs the
 		 * power button. Replace it at the size now asked for. */
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: ctx_alloc: slot %d grows from "
+			fprintf(sgx_log(), "sgx: ctx_alloc: slot %d grows from "
 				"%llu to %llu byte(s)\n", (int)which,
 				(unsigned long long)ctx->bo[which].size,
 				(unsigned long long)size);
@@ -227,7 +249,7 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 	ret = sgx_bo_new(ctx->ws, &ctx->bo[which], size, 0);
 	if (ret) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: ctx_alloc: slot %d, %llu bytes: "
+			fprintf(sgx_log(), "sgx: ctx_alloc: slot %d, %llu bytes: "
 				"allocation refused %d\n", (int)which,
 				(unsigned long long)size, ret);
 		return ret;
@@ -236,7 +258,7 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 			     sgx_ctx_va[which]);
 	if (ret) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: ctx_alloc: slot %d, %llu bytes "
+			fprintf(sgx_log(), "sgx: ctx_alloc: slot %d, %llu bytes "
 				"at 0x%llx: bind refused %d\n", (int)which,
 				(unsigned long long)size,
 				(unsigned long long)sgx_ctx_va[which], ret);
@@ -382,13 +404,13 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	if (SGX_ENV("SGX_DUMP_BG")) {
 		unsigned k;
 
-		fprintf(stderr, "sgx: heap 0x0c0 (clear object):");
+		fprintf(sgx_log(), "sgx: heap 0x0c0 (clear object):");
 		for (k = 0x30; k < 0x40; k++)
-			fprintf(stderr, " %08x", heap[k]);
-		fprintf(stderr, "\nsgx: heap 0x120 (load-back object):");
+			fprintf(sgx_log(), " %08x", heap[k]);
+		fprintf(sgx_log(), "\nsgx: heap 0x120 (load-back object):");
 		for (k = 0x48; k < 0x58; k++)
-			fprintf(stderr, " %08x", heap[k]);
-		fprintf(stderr, "\nsgx: rt descriptor heap[1] %08x heap[3] %08x\n",
+			fprintf(sgx_log(), " %08x", heap[k]);
+		fprintf(sgx_log(), "\nsgx: rt descriptor heap[1] %08x heap[3] %08x\n",
 			heap[1], heap[3]);
 	}
 	xpsb_gen_usse(use, ctx->clear_color);
@@ -623,7 +645,7 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	ctx->stride = ctx->target_is_scanout ? ctx->scanout_pitch / 4
 					     : ((ctx->fb.width + 31u) & ~31u);
 	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: stride %u for %ux%u (scanout %d, "
+		fprintf(sgx_log(), "sgx: stride %u for %ux%u (scanout %d, "
 			"scanout_pitch %u)\n", ctx->stride, ctx->fb.width,
 			ctx->fb.height, ctx->target_is_scanout,
 			ctx->scanout_pitch);
@@ -806,7 +828,7 @@ void sgx_dump_target(struct sgx_context *ctx, const char *path)
 	if (!ctx->bo[SGX_CTX_BO_TARGET].map &&
 	    sgx_bo_map(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET])) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: dump: the target would not map\n");
+			fprintf(sgx_log(), "sgx: dump: the target would not map\n");
 		return;
 	}
 	w = ctx->fb.width;
@@ -875,8 +897,8 @@ static void sgx_ctx_dbg(const char *fmt, ...)
 	if (!SGX_ENV("SGX_DEBUG"))
 		return;
 	va_start(ap, fmt);
-	fprintf(stderr, "sgx: ");
-	vfprintf(stderr, fmt, ap);
+	fprintf(sgx_log(), "sgx: ");
+	vfprintf(sgx_log(), fmt, ap);
 	va_end(ap);
 }
 
@@ -1212,6 +1234,20 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 	for (i = 0; i < 3; i++) {
 		float t = ctx->vp_translate[i], sc = ctx->vp_scale[i];
 
+		/* Identity when the part is not running the transform. The
+		 * draw module applies the viewport itself and hands over
+		 * window coordinates, so leaving the caller's viewport in
+		 * group 8 applies it a second time and the geometry lands off
+		 * the target. twm's menu showed it exactly: the background
+		 * quads went to the part and appeared, every glyph went to
+		 * the draw module as points - the X server draws core-font
+		 * text that way - and vanished, as did the separator lines.
+		 * The damage shift below is already gated this way; group 8
+		 * itself was not. */
+		if (!ctx->hwtcl) {
+			t = 0.0f;
+			sc = 1.0f;
+		}
 		/* A damaged render draws the damage rectangle at the target's
 		 * origin, so the window coordinate the MTE produces has to
 		 * move with it - which on this scheme is the translate, the
@@ -1224,11 +1260,17 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 		memcpy(&heap[SGX_HEAP_STATE_G8 + i * 2u], &t, 4);
 		memcpy(&heap[SGX_HEAP_STATE_G8 + i * 2u + 1u], &sc, 4);
 	}
-	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: mte viewport: %g+%g %g+%g %g+%g\n",
-			ctx->vp_translate[0], ctx->vp_scale[0],
-			ctx->vp_translate[1], ctx->vp_scale[1],
-			ctx->vp_translate[2], ctx->vp_scale[2]);
+	/* What was written, not what was asked for: the two differ on the
+	 * draw module's path and reporting the caller's numbers hid that. */
+	if (SGX_ENV("SGX_DEBUG")) {
+		float w[6];
+
+		for (i = 0; i < 6; i++)
+			memcpy(&w[i], &heap[SGX_HEAP_STATE_G8 + i], 4);
+		fprintf(sgx_log(), "sgx: mte viewport: %g+%g %g+%g %g+%g "
+			"(hwtcl %d)\n", w[0], w[1], w[2], w[3], w[4], w[5],
+			ctx->hwtcl);
+	}
 }
 
 /* The record the part's transform writes and the frame's iterator reads.
@@ -1268,7 +1310,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		return -EINVAL;
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: emit samplers: fs %p nset %u nprimattr "
+		fprintf(sgx_log(), "sgx: emit samplers: fs %p nset %u nprimattr "
 			"%u preiter %u hwtcl %d\n", (const void *)fs,
 			fs ? fs->attribs.nset : 0, fs ? fs->nprimattr : 0,
 			fs ? fs->tex_preiterated : 0, ctx->hwtcl);
@@ -1346,7 +1388,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * says nothing about what is in the memory at it. */
 		if (SGX_ENV("SGX_DUMP_TEXELS") && i == 0 &&
 		    ctx->bo[SGX_CTX_BO_TEX].map)
-			fprintf(stderr, "sgx: ctx own TEX at 0x%llx: "
+			fprintf(sgx_log(), "sgx: ctx own TEX at 0x%llx: "
 				"%08x %08x %08x %08x\n",
 				(unsigned long long)ctx->bo[SGX_CTX_BO_TEX].gpu_va,
 				((const uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[0],
@@ -1355,7 +1397,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				((const uint32_t *)ctx->bo[SGX_CTX_BO_TEX].map)[3]);
 		if (SGX_ENV("SGX_DUMP_TEXELS") && ctx->tex_bo[i] &&
 		    ctx->tex_bo[i]->map)
-			fprintf(stderr, "sgx: unit %u texels at 0x%llx: "
+			fprintf(sgx_log(), "sgx: unit %u texels at 0x%llx: "
 				"%08x %08x %08x %08x\n", i,
 				(unsigned long long)ctx->tex_bo[i]->gpu_va,
 				((const uint32_t *)ctx->tex_bo[i]->map)[0],
@@ -1363,7 +1405,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				((const uint32_t *)ctx->tex_bo[i]->map)[2],
 				((const uint32_t *)ctx->tex_bo[i]->map)[3]);
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: unit %u descriptor %08x %08x "
+			fprintf(sgx_log(), "sgx: unit %u descriptor %08x %08x "
 				"(va 0x%08x, %s)\n", i, w0, w1,
 				(unsigned)v->gpu_va,
 				v == &dv ? "the context's own" : "a view");
@@ -1374,10 +1416,10 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 						       XPSB_PRI_PDS_OFF);
 		unsigned q;
 
-		fprintf(stderr, "sgx: frame pds:");
+		fprintf(sgx_log(), "sgx: frame pds:");
 		for (q = 0; q < 32; q++)
-			fprintf(stderr, " %s%08x", q % 4 ? "" : "| ", d[q]);
-		fprintf(stderr, "\n");
+			fprintf(sgx_log(), " %s%08x", q % 4 ? "" : "| ", d[q]);
+		fprintf(sgx_log(), "\n");
 	}
 
 	/* The words above are not what the hardware reads. The primary PDS
@@ -1460,7 +1502,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			said = 1;
 			for (q = 0; q < a->nset && q < XPSB_NSET_MAX; q++)
 				nsamp += a->set[q].sampled;
-			fprintf(stderr, "sgx: the primary PDS program for %u "
+			fprintf(sgx_log(), "sgx: the primary PDS program for %u "
 				"set(s) and %u sampled unit(s) does not fit "
 				"the frame's region - the frame keeps the "
 				"template's iterators and the draw will not "
@@ -1494,7 +1536,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			static unsigned said;
 
 			if (said++ < 16u)
-				fprintf(stderr, "sgx: attribs: the records are "
+				fprintf(sgx_log(), "sgx: attribs: the records are "
 					"%u floats, not the %u this program "
 					"asks for\n", ctx->frame_vtx_floats,
 					ctx->vtx_floats);
@@ -1502,7 +1544,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
 		}
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: attribs: %u set(s), stride %u, "
+			fprintf(sgx_log(), "sgx: attribs: %u set(s), stride %u, "
 				"regs %u, g10 %08x, g14 %08x, itr %08x\n",
 				a->nset, ctx->vtx_floats,
 				heap[XPSB_HEAP_PDS_CTL] & XPSB_VARYING_MASK,
@@ -1517,7 +1559,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * iterators and the fragment task waits on issues its program
 		 * never asks for. */
 		if (fs && fs->attribs.nset && SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: attribs: %u set(s) refused; the "
+			fprintf(sgx_log(), "sgx: attribs: %u set(s) refused; the "
 				"frame keeps the template's iterators\n",
 				fs->attribs.nset);
 		xpsb_heap_set_ntex(heap, ctx->hwtcl ?
@@ -1544,7 +1586,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		    ctx->frame_vtx_floats != ctx->vtx_floats &&
 		    !SGX_ENV("SGX_NO_FRAME_STRIDE")) {
 			if (SGX_ENV("SGX_DEBUG"))
-				fprintf(stderr, "sgx: hwtcl: the records are "
+				fprintf(sgx_log(), "sgx: hwtcl: the records are "
 					"%u floats, not the %u the transform "
 					"asks for\n", ctx->frame_vtx_floats,
 					ctx->vtx_floats);
@@ -1571,7 +1613,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				return r;
 		}
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: hwtcl: record %u dword(s), the "
+			fprintf(sgx_log(), "sgx: hwtcl: record %u dword(s), the "
 				"vertex program writes %u\n", ctx->vtx_floats,
 				ctx->vs ? ctx->vs->nvtxout * 4u : 0);
 	}
@@ -1583,7 +1625,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			const char *v = getenv("SGX_HEAP_POKE_VAL");
 
 			heap[off / 4] ^= v ? (uint32_t)strtoul(v, NULL, 0) : 1u;
-			fprintf(stderr, "sgx: poked heap[0x%x] -> %08x\n",
+			fprintf(sgx_log(), "sgx: poked heap[0x%x] -> %08x\n",
 				off, heap[off / 4]);
 		}
 	}
@@ -1601,7 +1643,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	if (!ctx || !bo)
 		return -EINVAL;
 	if (SGX_ENV("SGX_DUMP_CMD"))
-		fprintf(stderr, "sgx: target bo %p size %llu (was %p)\n",
+		fprintf(sgx_log(), "sgx: target bo %p size %llu (was %p)\n",
 			(void *)bo, (unsigned long long)bo->size,
 			(void *)ctx->target_bo);
 	if (ctx->target_bo == bo)
@@ -1651,7 +1693,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 					prev_va)) &&
 	    sgx_bo_bind(ctx->ws, prev, sgx_ctx_window[SGX_CTX_BO_TARGET]) &&
 	    SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: the previous target kept no address; "
+		fprintf(sgx_log(), "sgx: the previous target kept no address; "
 			"a draw naming it will be refused\n");
 	/* A view of the object that just stopped being the target still names
 	 * the target's fixed address, which the incoming target now holds -
@@ -1672,7 +1714,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 			    ctx->views[u].gpu_va) {
 				ctx->views[u].gpu_va = (uint32_t)prev->gpu_va;
 				if (SGX_ENV("SGX_DEBUG"))
-					fprintf(stderr, "sgx: unit %u follows "
+					fprintf(sgx_log(), "sgx: unit %u follows "
 						"the old target to 0x%llx\n", u,
 						(unsigned long long)prev->gpu_va);
 			}
@@ -1688,7 +1730,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	if (ret)
 		return ret;
 	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: bind target bo %p -> 0x%llx (tex0 bo %p "
+		fprintf(sgx_log(), "sgx: bind target bo %p -> 0x%llx (tex0 bo %p "
 			"at 0x%llx)\n", (void *)bo,
 			(unsigned long long)bo->gpu_va,
 			(void *)ctx->tex_bo[0],
@@ -1802,7 +1844,7 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 		ctx->tex_bo[unit] = NULL;
 		ctx->view_bound &= ~(1u << unit);
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: tex%u would not bind at "
+			fprintf(sgx_log(), "sgx: tex%u would not bind at "
 				"0x%llx (%d); the unit keeps its own\n", unit,
 				(unsigned long long)sgx_ctx_va[slot], ret);
 		if (ctx_alloc(ctx, slot, sgx_ctx_size[slot]))
@@ -1812,7 +1854,7 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 	ctx->tex_bo[unit] = bo;
 	ctx->bo[slot] = *bo;
 	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: bind tex%u bo %p -> 0x%llx size %llu\n",
+		fprintf(sgx_log(), "sgx: bind tex%u bo %p -> 0x%llx size %llu\n",
 			unit, (void *)bo, (unsigned long long)bo->gpu_va,
 			(unsigned long long)bo->size);
 	return 0;
@@ -2132,7 +2174,7 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 				continue;
 			}
 			if (SGX_ENV("SGX_DEBUG"))
-				fprintf(stderr,
+				fprintf(sgx_log(),
 					"sgx: smp unit %u: %s va 0x%x (nviews %u, bound 0x%x, nu %u, base %u)\n",
 					u, rva ? "record" :
 					    v == &dv ? "FALLBACK" : "caller",
@@ -2249,7 +2291,7 @@ int sgx_set_fs_constants(struct sgx_context *ctx, const uint32_t *v,
 		return -EINVAL;
 	if (n > SGX_MAX_FS_CONST_DW) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: fragment uniforms: %u dwords "
+			fprintf(sgx_log(), "sgx: fragment uniforms: %u dwords "
 				"truncated to %u\n", n, SGX_MAX_FS_CONST_DW);
 		n = SGX_MAX_FS_CONST_DW;
 	}
@@ -2552,9 +2594,9 @@ static int ctx_split(const char *why)
 		sgx_split_reason[i].n++;
 	if ((++sgx_split_total == 1u || !(sgx_split_total % 256u)) &&
 	    SGX_ENV("SGX_SPLIT_STATS")) {
-		fprintf(stderr, "sgx: %u frame split(s):", sgx_split_total);
+		fprintf(sgx_log(), "sgx: %u frame split(s):", sgx_split_total);
 		for (i = 0; i < sgx_split_nreason; i++)
-			fprintf(stderr, " %u x %s;", sgx_split_reason[i].n,
+			fprintf(sgx_log(), " %u x %s;", sgx_split_reason[i].n,
 				sgx_split_reason[i].why);
 		fputc('\n', stderr);
 	}
@@ -2723,13 +2765,13 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 					 (ctx->fs && ctx->fs->needs_dst)) ?
 					SGX_ISP_OBJ_RMW : SGX_ISP_OBJ_OPAQUE);
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: range %u isp %08x (blend %d, "
+			fprintf(sgx_log(), "sgx: range %u isp %08x (blend %d, "
 				"needs_dst %d)\n", ctx->nrange,
 				ctx->range[ctx->nrange].isp, ctx->blend_on,
 				ctx->fs ? (int)ctx->fs->needs_dst : -1);
 		ctx->range[ctx->nrange].fs = ctx->fs;
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: range %u opens with fs %p, "
+			fprintf(sgx_log(), "sgx: range %u opens with fs %p, "
 				"%u set(s)\n", ctx->nrange,
 				(const void *)ctx->fs,
 				ctx->fs ? ctx->fs->attribs.nset : 0);
@@ -2762,7 +2804,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			if (!(ctx->view_bound & (1u << u)) ||
 			    !ctx->views[u].gpu_va) {
 				if (u && SGX_ENV("SGX_DEBUG"))
-					fprintf(stderr, "sgx: unit %u not "
+					fprintf(sgx_log(), "sgx: unit %u not "
 						"bound: view_bound 0x%x, va "
 						"0x%x\n", u, ctx->view_bound,
 						(unsigned)ctx->views[u].gpu_va);
@@ -2775,7 +2817,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			 * back black - so why it could not is said rather than
 			 * left to the picture. */
 			if (ss != SGX_SAMPLER_OK) {
-				fprintf(stderr, "sgx: unit %u: no descriptor "
+				fprintf(sgx_log(), "sgx: unit %u: no descriptor "
 					"(%d); the record samples it black\n",
 					u, (int)ss);
 				continue;
@@ -2826,7 +2868,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	if (ctx->max_prims &&
 	    (ctx->nidx + vertex_count) / 3u > ctx->max_prims) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr,
+			fprintf(sgx_log(),
 				"sgx: draw refused: %u triangles is past the "
 				"%u the parameter heap is sized for\n",
 				(ctx->nidx + vertex_count) / 3u, ctx->max_prims);
@@ -2913,7 +2955,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	}
 
 	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: draw: %u vert(s), fs %p, %u set(s)\n",
+		fprintf(sgx_log(), "sgx: draw: %u vert(s), fs %p, %u set(s)\n",
 			vertex_count, (const void *)ctx->fs,
 			ctx->fs ? ctx->fs->attribs.nset : 0);
 	/* No fixed-function path exists on this hardware, so a draw without
@@ -2925,7 +2967,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * frame - which under X takes every later frame with it. */
 	if (!ctx->bo[SGX_CTX_BO_TARGET].gpu_va) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: draw refused: the render target "
+			fprintf(sgx_log(), "sgx: draw refused: the render target "
 				"has no address\n");
 		return -EFAULT;
 	}
@@ -2933,7 +2975,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * has to hold an address even when nothing is bound to it. */
 	if (!ctx->bo[SGX_CTX_BO_TEX].gpu_va) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: draw refused: texture unit 0 has "
+			fprintf(sgx_log(), "sgx: draw refused: texture unit 0 has "
 				"no address\n");
 		return -EFAULT;
 	}
@@ -2966,7 +3008,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	if (ctx->draws && ctx->frame_vtx_floats &&
 	    ctx->frame_vtx_floats != ctx->vtx_floats) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: draw: the record is %u floats "
+			fprintf(sgx_log(), "sgx: draw: the record is %u floats "
 				"and the frame is %u, so the frame ends\n",
 				ctx->vtx_floats, ctx->frame_vtx_floats);
 		return ctx_split("the record is another width");
@@ -3057,10 +3099,10 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
 		return;
 	for (k = 0; k < ctx->nrange; k++)
 		tot += ctx->range[k].count;
-	fprintf(stderr, "sgx: %u record(s), %u vertices total\n",
+	fprintf(sgx_log(), "sgx: %u record(s), %u vertices total\n",
 		ctx->nrange, tot);
 	for (k = 0; k < ctx->nrange && k < 8; k++)
-		fprintf(stderr, "sgx:   record %u: first %u count %u isp %08x\n",
+		fprintf(sgx_log(), "sgx:   record %u: first %u count %u isp %08x\n",
 			k, ctx->range[k].first, ctx->range[k].count,
 			ctx->range[k].isp);
 	/* And where the geometry actually is. Every other field of a record
@@ -3082,17 +3124,17 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
 			const uint16_t *ix = (const uint16_t *)
 				(vb + XPSB_IDX_OFF);
 
-			fprintf(stderr, "sgx:   vtx %u (stride %u):", k,
+			fprintf(sgx_log(), "sgx:   vtx %u (stride %u):", k,
 				stride);
 			for (q = 0; q < stride && q < 8; q++)
-				fprintf(stderr, " %.3f", p[q]);
+				fprintf(sgx_log(), " %.3f", p[q]);
 			/* And the indices the record actually draws through:
 			 * correct vertices reached by a wrong index list
 			 * rasterise nothing, and look identical to every
 			 * other field being right. */
-			fprintf(stderr, "  idx:");
+			fprintf(sgx_log(), "  idx:");
 			for (q = 0; q < 6 && q < ctx->range[k].count; q++)
-				fprintf(stderr, " %u",
+				fprintf(sgx_log(), " %u",
 					ix[ctx->range[k].first + q]);
 			fputc('\n', stderr);
 		}
@@ -3268,7 +3310,7 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 
 			ctx_use_word(ctx, XPSB_USSE_FRAG_OFF, &w0);
 			ctx_use_word(ctx, SGX_USSE_FRAG_LONG, &w1);
-			fprintf(stderr, "sgx: use word: frame has 0x%08x, "
+			fprintf(sgx_log(), "sgx: use word: frame has 0x%08x, "
 				"computed for 0x%x is 0x%08x, for 0x%x is "
 				"0x%08x\n", heap ? heap[XPSB_PRI_PDS_DW] : 0,
 				XPSB_USSE_FRAG_OFF, w0, SGX_USSE_FRAG_LONG, w1);
@@ -3296,7 +3338,7 @@ temps:
 		n = sgx_temp_field(t);
 		hi = sgx_temp_field_hi(t);
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: fs temps %u -> field %u, %u "
+			fprintf(sgx_log(), "sgx: fs temps %u -> field %u, %u "
 				"insn(s), preiter %u, nuniform %u, pool_base "
 				"%u, smp_base %u\n", t, n,
 				fs ? fs->ninsns : 0,
@@ -3391,7 +3433,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 			n = (n + 15u) & ~15u;
 		if (n > SGX_SEC_PDS_MAX_DW || n > SGX_MAX_FS_CONST_DW) {
 			if (SGX_ENV("SGX_DEBUG"))
-				fprintf(stderr, "sgx: sec pds: %u dwords is "
+				fprintf(sgx_log(), "sgx: sec pds: %u dwords is "
 					"past what one transfer describes\n", n);
 			return 0;
 		}
@@ -3408,7 +3450,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	heap[XPSB_SEC_PDS_OFF / 4 + 2] = SGX_PDS_DOUTD_0;
 	heap[XPSB_SEC_PDS_OFF / 4 + 3] = XPSB_PDS_HALT;
 	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: sec pds: %u dwords from sa0 (%u uniform "
+		fprintf(sgx_log(), "sgx: sec pds: %u dwords from sa0 (%u uniform "
 			"quads, pool at sa%u, %u dwords), ctl 0x%08x, "
 			"uni %g %g %g %g\n", n, fs->nuniform, fs->pool_base,
 			fs->pool_dwords, ctl,
@@ -3781,7 +3823,7 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	if (!have_insn && !logicop) {
 		if (op != SGX_BLEND_OVER) {
 			if (SGX_ENV("SGX_DEBUG"))
-				fprintf(stderr, "sgx: notsup: blend op %d "
+				fprintf(sgx_log(), "sgx: notsup: blend op %d "
 					"without an insn, %u insn(s)\n",
 					(int)op, fs ? fs->ninsns : 0);
 			return -ENOTSUP;
@@ -3806,7 +3848,7 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	pm = sgx_pixel_move_at(fs);
 	if (pm < 0) {
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: notsup: no pixel move: %u "
+			fprintf(sgx_log(), "sgx: notsup: no pixel move: %u "
 				"insn(s), last %016llx\n", fs->ninsns,
 				(unsigned long long)fs->code[fs->ninsns - 1]);
 		return -ENOTSUP;
@@ -3891,7 +3933,7 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			out[(unsigned)pm + q] =
 				sgx_insn_take_pred(ins[q], fs->code[pm], tail);
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr, "sgx: logicop %u: %u insn(s) from "
+			fprintf(sgx_log(), "sgx: logicop %u: %u insn(s) from "
 				"reg %u, first %016llx\n", logicop_func, ln,
 				reg, (unsigned long long)out[pm]);
 		*n = fs->ninsns - 1u + ln;
@@ -4013,7 +4055,7 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 				nt = ctx->range[k].fs->ntemps;
 				src = ctx->range[k].fs->code;
 				if (SGX_ENV("SGX_DEBUG"))
-					fprintf(stderr, "sgx: blend operator %d "
+					fprintf(sgx_log(), "sgx: blend operator %d "
 						"is not built; drawing "
 						"unblended\n",
 						(int)ctx->range[k].blend);
@@ -4147,7 +4189,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	 * has to carry its own copy or it samples that empty buffer - which
 	 * is a black texture, with everything else about the draw correct. */
 	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr,
+		fprintf(sgx_log(),
 			"sgx: records: nrange %u, hwtcl %d, nlimm %u, tex %d va 0x%x/0x%x, tex1 %d va 0x%x/0x%x\n",
 			ctx->nrange, ctx->hwtcl,
 			ctx->vs ? ctx->vs->nlimm : 0,
@@ -4340,7 +4382,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			 * that need different widths are kept out of one
 			 * frame by the stride check in sgx_draw(). */
 			if (SGX_ENV("SGX_DEBUG") && !ctx->range[k].fs)
-				fprintf(stderr, "sgx: record %u: no program, "
+				fprintf(sgx_log(), "sgx: record %u: no program, "
 					"so it keeps the frame's attribs\n", k);
 			if (ctx->range[k].fs &&
 			    ctx->range[k].fs->attribs.nset &&
@@ -4354,13 +4396,13 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					xpsb_heap_set_record_width(heap,
 							ctx->vtx_floats);
 					if (SGX_ENV("SGX_DEBUG"))
-						fprintf(stderr, "sgx: record "
+						fprintf(sgx_log(), "sgx: record "
 							"%u: own attribs, %u "
 							"set(s), pri %u dw\n",
 							k, ctx->range[k].fs->
 							attribs.nset, dw);
 				} else if (SGX_ENV("SGX_DEBUG"))
-					fprintf(stderr, "sgx: record %u: "
+					fprintf(sgx_log(), "sgx: record %u: "
 						"%u set(s) REFUSED\n", k,
 						ctx->range[k].fs->attribs.nset);
 			}
@@ -4481,22 +4523,22 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					 * record runs the copy, so anything
 					 * that differs beyond the patched
 					 * address is a divergence. */
-					fprintf(stderr, "sgx: pds frame :");
+					fprintf(sgx_log(), "sgx: pds frame :");
 					for (z = 0; z < 32; z++)
-						fprintf(stderr, " %s%08x",
+						fprintf(sgx_log(), " %s%08x",
 							z % 4 ? "" : "| ",
 							fr[z]);
-					fprintf(stderr, "\n");
+					fprintf(sgx_log(), "\n");
 				}
 				if (SGX_ENV("SGX_DUMP_PDS")) {
 					unsigned q;
 
-					fprintf(stderr, "sgx: pds data k=%u:", k);
+					fprintf(sgx_log(), "sgx: pds data k=%u:", k);
 					for (q = 0; q < 32; q++)
-						fprintf(stderr, " %s%08x",
+						fprintf(sgx_log(), " %s%08x",
 							q % 4 ? "" : "| ",
 							d[q]);
-					fprintf(stderr, " (want tex va %08x)\n",
+					fprintf(sgx_log(), " (want tex va %08x)\n",
 						ctx->range[k].tex[0].va);
 				}
 				/* Whatever the record ends up naming, a zero
@@ -4507,7 +4549,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (SGX_ENV("SGX_CHECK_TEX") &&
 				    !d[SGX_PDS_TEX_ADDR +
 				       ctx_tex_ds_fs(ctx->range[k].fs, 0)])
-					fprintf(stderr,
+					fprintf(sgx_log(),
 						"sgx: record %u: zero texture address (has_tex %d, tex_va %08x, nviews %u)\n",
 						k, ctx->range[k].tex[0].bound,
 						ctx->range[k].tex[0].va,
@@ -4538,7 +4580,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (SGX_ENV("SGX_DEBUG") &&
 				    ctx->range[k].fs &&
 				    ctx->range[k].fs->attribs.nset > 2)
-					fprintf(stderr, "sgx: record %u: 3-set, "
+					fprintf(sgx_log(), "sgx: record %u: 3-set, "
 						"has_tex %d has_tex1 %d t1 %u "
 						"va1 0x%x\n", k,
 						ctx->range[k].tex[0].bound,
@@ -4590,7 +4632,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 
 						if (d[SGX_PDS_TEX_ADDR + tq])
 							continue;
-						fprintf(stderr, "sgx: record "
+						fprintf(sgx_log(), "sgx: record "
 							"%u unit %u: zero "
 							"texture address "
 							"(has_tex %d/%d, ds %u, "
@@ -4608,7 +4650,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					unsigned q1 = ctx_tex_ds_fs(
 						ctx->range[k].fs, 1);
 
-					fprintf(stderr, "sgx: pds after k=%u: "
+					fprintf(sgx_log(), "sgx: pds after k=%u: "
 						"u0 ctl %08x fmt %08x addr "
 						"%08x | u1 ctl %08x fmt %08x "
 						"addr %08x (has_tex %d/%d)\n",
@@ -4742,7 +4784,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						       rfs->pool_dwords *
 						       sizeof(uint32_t));
 					else if (nfit_said++ < 16u)
-						fprintf(stderr, "sgx: record "
+						fprintf(sgx_log(), "sgx: record "
 							"%u: its literal pool "
 							"ends at dword %u, "
 							"past the %u its block "
@@ -4794,7 +4836,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					 * array it came from: that tells a
 					 * copy holding the wrong values from
 					 * one the hardware never reads. */
-					fprintf(stderr, "sgx: record %u: uni "
+					fprintf(sgx_log(), "sgx: record %u: uni "
 						"set %u, %u dword(s), first "
 						"%08x, sec pds at 0x%x size "
 						"%u, block at 0x%x holds "
@@ -4829,17 +4871,17 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						 * beside the record's copy: the
 						 * copy is what loads this
 						 * record's sa bank. */
-						fprintf(stderr, "sgx: sec frame:");
+						fprintf(sgx_log(), "sgx: sec frame:");
 						for (z = 0; z < 8; z++)
-							fprintf(stderr, " %08x", fo[z]);
-						fprintf(stderr, "\nsgx: sec copy :");
+							fprintf(sgx_log(), " %08x", fo[z]);
+						fprintf(sgx_log(), "\nsgx: sec copy :");
 						for (z = 0; z < 8; z++)
-							fprintf(stderr, " %08x", d[z]);
-						fprintf(stderr, "\n");
+							fprintf(sgx_log(), " %08x", d[z]);
+						fprintf(sgx_log(), "\n");
 					}
 				}
 			} else if (SGX_ENV("SGX_DEBUG")) {
-				fprintf(stderr, "sgx: record %u: no uniforms "
+				fprintf(sgx_log(), "sgx: record %u: no uniforms "
 					"of its own (set %u of %u, %u dword(s))"
 					"\n", k, ctx->range[k].fs_uni,
 					ctx->nfs_uni_set,
@@ -4858,13 +4900,13 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				/* The copy against what it was copied from:
 				 * the two paths differ only in which of these
 				 * the record points at. */
-				fprintf(stderr, "sgx: state orig k=%u:", k);
+				fprintf(sgx_log(), "sgx: state orig k=%u:", k);
 				for (q = 0; q < 24; q++)
-					fprintf(stderr, " %08x", o[q]);
-				fprintf(stderr, "\nsgx: state copy k=%u:", k);
+					fprintf(sgx_log(), " %08x", o[q]);
+				fprintf(sgx_log(), "\nsgx: state copy k=%u:", k);
 				for (q = 0; q < 24; q++)
-					fprintf(stderr, " %08x", c[q]);
-				fprintf(stderr, "\n");
+					fprintf(sgx_log(), " %08x", c[q]);
+				fprintf(sgx_log(), "\n");
 			}
 			r[0] = (tmpl[0] & ~0x0fffffffu) |
 			       (uint32_t)(((va + off + SGX_STATE_IN_WINDOW) >> 4) &
@@ -4874,12 +4916,12 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	/* Rate limited: the condition holds for every frame of a client that
 	 * meets it, and this is a diagnostic, not a log. */
 	if (nbase_off && nfit_said++ < 16u)
-		fprintf(stderr, "sgx: frame: %u of %u record(s) run a program "
+		fprintf(sgx_log(), "sgx: frame: %u of %u record(s) run a program "
 			"whose attribute bases differ from the frame's - reg "
 			"%u against %u\n", nbase_off, ctx->nrange, base_mine,
 			base_frame);
 	if ((nsa_short || nsplit_short) && nfit_said++ < 16u)
-		fprintf(stderr, "sgx: frame: %u of %u record(s) reach past the "
+		fprintf(sgx_log(), "sgx: frame: %u of %u record(s) reach past the "
 			"%u sa dword(s) the frame's secondary program loads, "
 			"%u past its register split - those draws render with "
 			"the bank's leftovers\n", nsa_short, ctx->nrange,
@@ -4892,15 +4934,15 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	if (SGX_ENV("SGX_DUMP_RECORDS")) {
 		unsigned r, q;
 
-		fprintf(stderr, "sgx: records: prefix %u, at %u, nrange %u, "
+		fprintf(sgx_log(), "sgx: records: prefix %u, at %u, nrange %u, "
 			"ndraw %u, cmd_off %u\n", ctx_ta_prefix(ctx), at,
 			ctx->nrange, ctx->ndraw, ctx->draw_cmd_off);
 		for (r = 0; r < ctx->ndraw; r++) {
-			fprintf(stderr, "sgx:   draw %u:", r);
+			fprintf(sgx_log(), "sgx:   draw %u:", r);
 			for (q = 0; q < XPSB_DRAW_STRIDE; q++)
-				fprintf(stderr, " %08x",
+				fprintf(sgx_log(), " %08x",
 					v[r * XPSB_DRAW_STRIDE + q]);
-			fprintf(stderr, "\n");
+			fprintf(sgx_log(), "\n");
 		}
 	}
 	return 0;
@@ -4920,7 +4962,7 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 	if (!heap || !use)
 		return -EINVAL;
 	if (SGX_ENV("SGX_DEBUG"))
-		fprintf(stderr, "sgx: upload vs: hwtcl %d, vs %p compiled %d, "
+		fprintf(sgx_log(), "sgx: upload vs: hwtcl %d, vs %p compiled %d, "
 			"fixed %d, nlimm %u, const %u\n", ctx->hwtcl,
 			(const void *)ctx->vs, ctx->vs ? ctx->vs->compiled : 0,
 			ctx->vs_fixed, ctx->vs ? ctx->vs->nlimm : 0,
@@ -4940,7 +4982,7 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 					    ctx->vs->code, ctx->vs->ninsns);
 		if (ret) {
 			if (SGX_ENV("SGX_DEBUG"))
-				fprintf(stderr, "sgx: upload vs: the program "
+				fprintf(sgx_log(), "sgx: upload vs: the program "
 					"(%u insn) would not fit: %d\n",
 					ctx->vs->ninsns, ret);
 			return ret;
@@ -4948,7 +4990,7 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 		ret = sgx_hwtcl_set_temps(heap, ctx->vs->ntemps);
 		if (ret) {
 			if (SGX_ENV("SGX_DEBUG"))
-				fprintf(stderr, "sgx: upload vs: %u temp(s) "
+				fprintf(sgx_log(), "sgx: upload vs: %u temp(s) "
 					"refused: %d\n", ctx->vs->ntemps, ret);
 			return ret;
 		}
@@ -4993,15 +5035,15 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 
 		/* The frame's own vertex PDS program: twelve data dwords then
 		 * its code. A uniform DMA has to be added to this. */
-		fprintf(stderr, "sgx: vertex pds:");
+		fprintf(sgx_log(), "sgx: vertex pds:");
 		for (q = 0; q < 20; q++)
-			fprintf(stderr, " %s%08x", q % 4 ? "" : "| ", d[q]);
-		fprintf(stderr, "\n");
+			fprintf(sgx_log(), " %s%08x", q % 4 ? "" : "| ", d[q]);
+		fprintf(sgx_log(), "\n");
 	}
 	if (SGX_ENV("SGX_DEBUG")) {
 		unsigned q;
 
-		fprintf(stderr, "sgx: vs uniforms: %u dwords, limm %u, %u "
+		fprintf(sgx_log(), "sgx: vs uniforms: %u dwords, limm %u, %u "
 			"insn(s), %u out, %u temps, prog %s:",
 			ctx->vs_const_dwords, ctx->vs ? ctx->vs->nlimm : 0,
 			ctx->vs ? ctx->vs->ninsns : 0,
@@ -5010,8 +5052,8 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 			(!ctx->vs_fixed && ctx->vs && ctx->vs->compiled &&
 			 ctx->vs != sgx_passthrough_vs()) ? "caller" : "builtin");
 		for (q = 0; q < ctx->vs_const_dwords && q < 8; q++)
-			fprintf(stderr, " %g", ctx->vs_const[q]);
-		fprintf(stderr, "\n");
+			fprintf(sgx_log(), " %g", ctx->vs_const[q]);
+		fprintf(sgx_log(), "\n");
 	}
 	/* A compiled vertex program with no uniforms is not an error: there is
 	 * simply nothing to upload, and the MTE applies the viewport. This
@@ -5050,7 +5092,7 @@ static void ctx_check_tex_addrs(struct sgx_context *ctx)
 		ntex = SGX_MAX_TEX_UNITS;
 	for (u = 0; u < ntex; u++)
 		if (!d[SGX_PDS_TEX_ADDR + ctx_tex_ds(ctx, u)])
-			fprintf(stderr, "sgx: frame pds: unit %u has a zero "
+			fprintf(sgx_log(), "sgx: frame pds: unit %u has a zero "
 				"texture address (nviews %u, bound 0x%x, "
 				"ctx tex2 va 0x%llx bound %d, tex_bo1 %p va 0x%llx, "
 				"pri_pds %u, nrange %u)\n",
@@ -5111,10 +5153,10 @@ void sgx_perf_swap(void)
 		return;
 	if (++swaps % 64u)
 		return;
-	fprintf(stderr, "sgx: perf: %u submit(s) over 64 swap(s), %.1f per "
+	fprintf(sgx_log(), "sgx: perf: %u submit(s) over 64 swap(s), %.1f per "
 		"swap;", sgx_perf_submits, (double)sgx_perf_submits / 64.0);
 	for (i = 0; i < sgx_perf_nreason; i++) {
-		fprintf(stderr, " %u x %s;", sgx_perf_reason[i].n,
+		fprintf(sgx_log(), " %u x %s;", sgx_perf_reason[i].n,
 			sgx_perf_reason[i].why);
 		sgx_perf_reason[i].n = 0;
 	}
@@ -5144,7 +5186,7 @@ int sgx_flush(struct sgx_context *ctx)
 		 * Drop it rather than hand the tiler a frame that disagrees
 		 * with itself. */
 		if (SGX_ENV("SGX_DEBUG") || SGX_ENV("SGX_HUD_TRACE"))
-			fprintf(stderr, "sgx: flush: the frame was marked "
+			fprintf(sgx_log(), "sgx: flush: the frame was marked "
 				"invalid, dropping %u draw(s), %u range(s)\n",
 				ctx->draws, ctx->nrange);
 		sgx_context_drop_frame(ctx);
@@ -5167,7 +5209,7 @@ int sgx_flush(struct sgx_context *ctx)
 	 * where it costs the least - the application's draw calls for this
 	 * frame have already run against the GPU rather than after it. */
 	if (sgx_wait_idle(ctx->ws) && getenv("SGX_DEBUG"))
-		fprintf(stderr, "sgx: flush: the frame before this one did not "
+		fprintf(sgx_log(), "sgx: flush: the frame before this one did not "
 			"finish; building this one anyway\n");
 
 	ctx_update_state(ctx);
@@ -5297,7 +5339,7 @@ int sgx_flush(struct sgx_context *ctx)
 		ctx->bo[SGX_CTX_BO_TARGET].gpu_va += dmg_off;
 		ctx->bo[SGX_CTX_BO_DEPTH].gpu_va += dmg_off;
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(stderr,
+			fprintf(sgx_log(),
 				"sgx: damage: %ux%u at %u,%u of %ux%u\n",
 				ctx->dmg_w, ctx->dmg_h, ctx->dmg_x0,
 				ctx->dmg_y0, ctx->fb.width, ctx->fb.height);
@@ -5366,13 +5408,13 @@ int sgx_flush(struct sgx_context *ctx)
 		if (SGX_ENV("SGX_DUMP_CMD")) {
 			unsigned k;
 
-			fprintf(stderr,
+			fprintf(sgx_log(),
 				"sgx: ntex %u nissue %u pri_pds %u nset %u hwtcl %d fs_use_off %u\n",
 				cfg.ntex, cfg.nissue, ctx->pri_pds_dwords,
 				frame_fs ? frame_fs->attribs.nset : 0,
 				ctx->hwtcl, ctx->fs_use_off);
 			for (k = 0; k < cfg.nissue; k++)
-				fprintf(stderr, "sgx: issue[%u] %u\n",
+				fprintf(sgx_log(), "sgx: issue[%u] %u\n",
 					k, cfg.tex_issue[k]);
 		}
 		/* Where the fragment program is, so the relocation names it by
@@ -5526,11 +5568,11 @@ int sgx_flush(struct sgx_context *ctx)
 				if (SGX_ENV("SGX_DUMP_RECORDS")) {
 					unsigned z;
 
-					fprintf(stderr, "sgx: spliced at %u:",
+					fprintf(sgx_log(), "sgx: spliced at %u:",
 						at);
 					for (z = 12; z < 24; z++)
-						fprintf(stderr, " %08x", dv[z]);
-					fprintf(stderr, "\n");
+						fprintf(sgx_log(), " %08x", dv[z]);
+					fprintf(sgx_log(), "\n");
 				}
 			}
 		}
@@ -5550,11 +5592,11 @@ int sgx_flush(struct sgx_context *ctx)
 					SGX_HWTCL_SEC_PDS_OFF / 4;
 				unsigned q;
 
-				fprintf(stderr, "sgx: input-state pds:");
+				fprintf(sgx_log(), "sgx: input-state pds:");
 				for (q = 0; q < 20; q++)
-					fprintf(stderr, " %s%08x",
+					fprintf(sgx_log(), " %s%08x",
 						q % 4 ? "" : "| ", ip[q]);
-				fprintf(stderr, "\n");
+				fprintf(sgx_log(), "\n");
 			}
 		}
 
@@ -5590,18 +5632,18 @@ int sgx_flush(struct sgx_context *ctx)
 		 * records and the per-record path shows the synthesised
 		 * ones - the two are otherwise never comparable. */
 		if (dv) {
-			fprintf(stderr, "sgx: submit records: ndraw %u, "
+			fprintf(sgx_log(), "sgx: submit records: ndraw %u, "
 				"prefix %u, raw:", ctx->ndraw,
 				ctx_ta_prefix(ctx));
 			for (q = 0; q < 8; q++)
-				fprintf(stderr, " %08x", dv[q]);
-			fprintf(stderr, "\n");
+				fprintf(sgx_log(), " %08x", dv[q]);
+			fprintf(sgx_log(), "\n");
 			for (r = 0; r < ctx->ndraw && r < 6; r++) {
-				fprintf(stderr, "sgx:   rec %u:", r);
+				fprintf(sgx_log(), "sgx:   rec %u:", r);
 				for (q = 0; q < XPSB_DRAW_STRIDE; q++)
-					fprintf(stderr, " %08x",
+					fprintf(sgx_log(), " %08x",
 						dv[r * XPSB_DRAW_STRIDE + q]);
-				fprintf(stderr, "\n");
+				fprintf(sgx_log(), "\n");
 			}
 		}
 	}
@@ -5609,17 +5651,17 @@ int sgx_flush(struct sgx_context *ctx)
 		const uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 		unsigned pre = ctx_ta_prefix(ctx), r, w;
 
-		fprintf(stderr, "sgx: tex0 va 0x%llx bound %d, target va 0x%llx\n",
+		fprintf(sgx_log(), "sgx: tex0 va 0x%llx bound %d, target va 0x%llx\n",
 			(unsigned long long)ctx->bo[SGX_CTX_BO_TEX].gpu_va,
 			ctx->bound[SGX_CTX_BO_TEX],
 			(unsigned long long)ctx->bo[SGX_CTX_BO_TARGET].gpu_va);
-		fprintf(stderr, "sgx: clear_on %d, prefix %u, ndraw %u, "
+		fprintf(sgx_log(), "sgx: clear_on %d, prefix %u, ndraw %u, "
 			"cmd_off 0x%x, ranges %u\n", ctx->clear_on, pre,
 			ctx->ndraw, ctx->draw_cmd_off, ctx->nrange);
 		for (r = 0; v && r < ctx->ndraw && r < 5; r++) {
-			fprintf(stderr, "sgx:  rec %u:", r);
+			fprintf(sgx_log(), "sgx:  rec %u:", r);
 			for (w = 0; w < XPSB_DRAW_STRIDE; w++)
-				fprintf(stderr, " %08x",
+				fprintf(sgx_log(), " %08x",
 					v[pre + r * XPSB_DRAW_STRIDE + w]);
 			fputc('\n', stderr);
 		}
@@ -5637,12 +5679,12 @@ int sgx_flush(struct sgx_context *ctx)
 		for (w = 0; w < n; w++)
 			if (a[w] != b[w]) {
 				if (diff < 12)
-					fprintf(stderr,
+					fprintf(sgx_log(),
 						"sgx: state[%03x] %08x -> %08x\n",
 						w * 4, a[w], b[w]);
 				diff++;
 			}
-		fprintf(stderr, "sgx: state window: %u of %u dwords differ\n",
+		fprintf(sgx_log(), "sgx: state window: %u of %u dwords differ\n",
 			diff, n);
 	}
 	if (!ret && SGX_ENV("SGX_DUMP_RECORDS")) {
@@ -5653,11 +5695,11 @@ int sgx_flush(struct sgx_context *ctx)
 		 * between a frame that renders and one that stalls, so this
 		 * prints it rather than reasoning about it. */
 		for (r = 0; v && r < 6; r++) {
-			fprintf(stderr, "sgx: rec %u:", r);
+			fprintf(sgx_log(), "sgx: rec %u:", r);
 			for (w = 0; w < XPSB_DRAW_STRIDE; w++)
-				fprintf(stderr, " %08x",
+				fprintf(sgx_log(), " %08x",
 					v[r * XPSB_DRAW_STRIDE + w]);
-			fprintf(stderr, "\n");
+			fprintf(sgx_log(), "\n");
 		}
 	}
 	if (ret)
@@ -5670,19 +5712,19 @@ int sgx_flush(struct sgx_context *ctx)
 		unsigned k;
 
 		for (k = 0; k + 1 < nta; k += 2)
-			fprintf(stderr, "sgx: ta   %04x %08x\n",
+			fprintf(sgx_log(), "sgx: ta   %04x %08x\n",
 				cmd[XPSB_TA_TA_OFF / 4 + k],
 				cmd[XPSB_TA_TA_OFF / 4 + k + 1]);
 		for (k = 0; k + 1 < nta_ras; k += 2)
-			fprintf(stderr, "sgx: tras %04x %08x\n",
+			fprintf(sgx_log(), "sgx: tras %04x %08x\n",
 				cmd[XPSB_TA_CMD_OFF / 4 + k],
 				cmd[XPSB_TA_CMD_OFF / 4 + k + 1]);
 		for (k = 0; k < SGX_CTX_BO_COUNT; k++)
-			fprintf(stderr, "sgx: bo %u bound %d va %08x size %llu\n",
+			fprintf(sgx_log(), "sgx: bo %u bound %d va %08x size %llu\n",
 				k, ctx->bound[k], (unsigned)ctx->bo[k].gpu_va,
 				(unsigned long long)ctx->bo[k].size);
 		for (k = 0; k < 16; k++)
-			fprintf(stderr, "sgx: cookie[%u] %u\n", k,
+			fprintf(sgx_log(), "sgx: cookie[%u] %u\n", k,
 				ctx->cookie[k]);
 	}
 	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
@@ -5754,7 +5796,7 @@ int sgx_flush(struct sgx_context *ctx)
 		/* Reported before the frame is dropped, because dropping it is
 		 * what zeroes the counts. */
 		if (SGX_ENV("SGX_DEBUG") || SGX_ENV("SGX_HUD_TRACE"))
-			fprintf(stderr, "sgx: submit failed with %d; %u draw(s)"
+			fprintf(sgx_log(), "sgx: submit failed with %d; %u draw(s)"
 				" in %u record(s) are lost and the next frame "
 				"is built from scratch\n", ret, ctx->draws,
 				ctx->nrange);
@@ -5775,7 +5817,7 @@ drop:
 
 			if (!said) {
 				said = 1;
-				fprintf(stderr, "sgx: the frame was not built: "
+				fprintf(sgx_log(), "sgx: the frame was not built: "
 					"%s returned %d - nothing it drew will "
 					"appear\n", step, ret);
 			}
@@ -5793,7 +5835,7 @@ drop:
 		for (q = 0; d && q < n; q++)
 			if (d[q])
 				nz++;
-		fprintf(stderr, "sgx: depth buffer %llu of %llu dwords set,"
+		fprintf(sgx_log(), "sgx: depth buffer %llu of %llu dwords set,"
 			" [0..3] %08x %08x %08x %08x\n",
 			(unsigned long long)nz, (unsigned long long)n,
 			d ? d[0] : 0, d ? d[1] : 0, d ? d[2] : 0,
@@ -5811,7 +5853,7 @@ drop:
 		/* After the submit, so the kernel's relocations are in - which
 		 * is what the hardware ran, not what the driver wrote. */
 		for (q = 0; h && q < sizeof w / sizeof w[0]; q++)
-			fprintf(stderr, "sgx: state %04x %08x\n", w[q],
+			fprintf(sgx_log(), "sgx: state %04x %08x\n", w[q],
 				h[w[q]]);
 		/* SGX_DUMP_STATE=<hex byte off>:<count> dumps any heap window
 		 * after the submit; the default is the vertex PDS data
@@ -5823,7 +5865,7 @@ drop:
 			if (cnt > 256u)
 				cnt = 256u;
 			for (q = 0; h && q < cnt; q++)
-				fprintf(stderr, "sgx: heap +0x%03x %08x\n",
+				fprintf(sgx_log(), "sgx: heap +0x%03x %08x\n",
 					off + q * 4u, h[off / 4u + q]);
 		}
 	}

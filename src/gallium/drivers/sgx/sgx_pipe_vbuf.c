@@ -39,7 +39,7 @@ static int sgx_vbuf_debug(void)
 	return on;
 }
 
-#define sgx_dbg(...) do { if (sgx_vbuf_debug()) fprintf(stderr, "sgx: " __VA_ARGS__); } while (0)
+#define sgx_dbg(...) do { if (sgx_vbuf_debug()) fprintf(sgx_log(), "sgx: " __VA_ARGS__); } while (0)
 
 /* getenv() walks the whole environment. The knobs below sit in per-draw and
  * per-vertex paths, so each is read once into a caller-owned cache; the test
@@ -241,13 +241,13 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	if (sgx_vbuf_debug()) {
 		unsigned q;
 
-		fprintf(stderr, "sgx: vbuf: pos %d nfound %d colour %d tex %d "
+		fprintf(sgx_log(), "sgx: vbuf: pos %d nfound %d colour %d tex %d "
 			"attribs %d have_color %d have_tex %d fs %p\n", pos,
 			nfound, colour, tex, at ? (int)at->nset : -1,
 			v->have_color, v->have_tex,
 			(const void *)sgx_ctx_fs(v->ctx));
 		for (q = 0; at && q < at->nset; q++)
-			fprintf(stderr, "sgx: vbuf: set %u width %u sampled %u"
+			fprintf(sgx_log(), "sgx: vbuf: set %u width %u sampled %u"
 				" found %d\n", q, at->set[q].width,
 				at->set[q].sampled,
 				q < (unsigned)nfound ? found[q] : -1);
@@ -300,7 +300,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 				src = pos;
 			if ((at->set[s].width & 7u) < 2u ||
 			    (at->set[s].width & 7u) > 4u)
-				fprintf(stderr, "sgx: BAD ATTRIBS: set %u "
+				fprintf(sgx_log(), "sgx: BAD ATTRIBS: set %u "
 					"width %u is not 2..4; the record and "
 					"the iterator will disagree about the "
 					"vertex\n", s, at->set[s].width);
@@ -441,7 +441,7 @@ static void sgx_vbuf_pair_coords(struct sgx_vbuf *v, uint16_t min,
 		unsigned char c0 = 0, c1 = 1;
 
 		if (sgx_vbuf_debug())
-			fprintf(stderr, "sgx: pair: set %u w %u coord %u,%u "
+			fprintf(sgx_log(), "sgx: pair: set %u w %u coord %u,%u "
 				"(rc %d) off %u of %u\n", s, w, c0, c1,
 				sgx_fs_set_coord(v->ctx, s, &c0, &c1), off,
 				v->vertex_size / 4u);
@@ -515,7 +515,7 @@ static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 
 			for (i = 0; i < 64u; i++)
 				if (g[i] != 0xa5) {
-					fprintf(stderr, "sgx: VERTEX BUFFER "
+					fprintf(sgx_log(), "sgx: VERTEX BUFFER "
 						"OVERRUN at +%u (size %zu, "
 						"stride %u)\n", i,
 						cv->verts_used,
@@ -639,7 +639,7 @@ static unsigned sgx_vbuf_scissor_tris(struct sgx_vbuf *v, const float *in,
 		if (nb)
 			v->clip_b = nb;
 		if (!na || !nb) {
-			fprintf(stderr, "sgx: the clipper cannot size itself "
+			fprintf(sgx_log(), "sgx: the clipper cannot size itself "
 				"for a %u float record; the draw is dropped\n",
 				floats);
 			return 0;
@@ -873,7 +873,7 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 	if (sgx_vbuf_debug()) {
 		const struct xpsb_attribs *dat = sgx_fs_attribs(v->ctx);
 
-		fprintf(stderr, "sgx: vbuf: emit %u vert(s), prim %u, fs %p, "
+		fprintf(sgx_log(), "sgx: vbuf: emit %u vert(s), prim %u, fs %p, "
 			"%d set(s)\n", count, (unsigned)v->prim,
 			(const void *)sgx_ctx_fs(v->ctx),
 			dat ? (int)dat->nset : -1);
@@ -888,15 +888,15 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 			const float *f = (const float *)((const char *)data +
 					 (size_t)q * v->vertex_size);
 
-			fprintf(stderr, "sgx: vert %u:", q);
+			fprintf(sgx_log(), "sgx: vert %u:", q);
 			for (e = 0; e < nf; e++)
-				fprintf(stderr, " %g", f[e]);
-			fprintf(stderr, "\n");
+				fprintf(sgx_log(), " %g", f[e]);
+			fprintf(sgx_log(), "\n");
 		}
 	}
 
 	if (sgx_vbuf_hud_trace() && sgx_vbuf_in_band(v, data, count))
-		fprintf(stderr, "sgx: hud: emit %u vtx at %.1f,%.1f prim %u "
+		fprintf(sgx_log(), "sgx: hud: emit %u vtx at %.1f,%.1f prim %u "
 			"scissor %d %g,%g..%g,%g\n", count,
 			((const float *)data)[0], ((const float *)data)[1],
 			(unsigned)v->prim, sgx_vbuf_scissoring(v),
@@ -967,15 +967,15 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		const float *f = data;
 		unsigned k;
 
-		fprintf(stderr, "sgx: verts %u x %u bytes:", count,
+		fprintf(sgx_log(), "sgx: verts %u x %u bytes:", count,
 			v->vertex_size);
 		for (k = 0; k < count && k < 3; k++) {
 			const float *p = f + k * v->vertex_size / 4;
 
-			fprintf(stderr, "  pos(%.2f %.2f %.5f %.5f)",
+			fprintf(sgx_log(), "  pos(%.2f %.2f %.5f %.5f)",
 				p[0], p[1], p[2], p[3]);
 			if (v->have_color)
-				fprintf(stderr, " col(%.3f %.3f %.3f %.3f)",
+				fprintf(sgx_log(), " col(%.3f %.3f %.3f %.3f)",
 					p[4], p[5], p[6], p[7]);
 			/* Every coordinate set as the record carries it, so a
 			 * sampler that reads one texel can be told apart from
@@ -990,11 +990,11 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 
 					if (off + w > v->vertex_size / 4u)
 						break;
-					fprintf(stderr, " set%u[%s%u](", q,
+					fprintf(sgx_log(), " set%u[%s%u](", q,
 						at->set[q].sampled ? "s" : "",
 						w);
 					for (unsigned e = 0; e < w; e++)
-						fprintf(stderr, "%s%.3f",
+						fprintf(sgx_log(), "%s%.3f",
 							e ? " " : "",
 							p[off + e]);
 					fputc(')', stderr);
@@ -1093,7 +1093,7 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			unsigned q;
 
 			if (sgx_vbuf_hud_trace())
-				fprintf(stderr, "sgx: hud: the vertex layout "
+				fprintf(sgx_log(), "sgx: hud: the vertex layout "
 					"was refused: buffers %d, elements %d, "
 					"%u element(s), record %u float(s)\n",
 					rb, re, n, v->ctx->vtx_floats);
@@ -1117,7 +1117,7 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		if (sgx_vbuf_hud_trace() && sgx_vbuf_in_band(v, data, count)) {
 			unsigned q, fl = v->vertex_size / 4u;
 
-			fprintf(stderr, "sgx: hud: draw %u vtx at %.1f,%.1f "
+			fprintf(sgx_log(), "sgx: hud: draw %u vtx at %.1f,%.1f "
 				"vsz %u nset %d colour %d hc %d ret %d "
 				"records %u vtx_floats %u | v0",
 				count, p0[0], p0[1], v->vertex_size,
@@ -1126,7 +1126,7 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 				v->have_color, ret, v->ctx->nrange,
 				v->ctx->vtx_floats);
 			for (q = 0; q < fl; q++)
-				fprintf(stderr, " %g", p0[q]);
+				fprintf(sgx_log(), " %g", p0[q]);
 			fputc('\n', stderr);
 		}
 

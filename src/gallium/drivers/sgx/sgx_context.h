@@ -18,6 +18,7 @@
 #define _SGX_CONTEXT_H_
 
 #include <stdint.h>
+#include <stdio.h>
 
 #include "sgx_state.h"
 #include "sgx_shader.h"
@@ -520,6 +521,9 @@ int sgx_fs_set_coord(const struct sgx_context *ctx, unsigned set,
 int sgx_fs_coord_split(const struct sgx_context *ctx, int *set,
 		       unsigned char *c);
 void sgx_dump_target(struct sgx_context *ctx, const char *path);
+/* Diagnostic sink: SGX_LOG names a file, else stderr. The X server closes
+ * the driver's stderr, so under X a file is the only channel. */
+FILE *sgx_log(void);
 int sgx_fs_fragcoord_set(const struct sgx_context *ctx);
 const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
 const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx);

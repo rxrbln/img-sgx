@@ -74,11 +74,11 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 			colour_used = 1;
 
 	if (getenv("SGX_DUMP_VSOUT")) {
-		fprintf(stderr, "sgx: vertex outputs:");
+		fprintf(sgx_log(), "sgx: vertex outputs:");
 		for (i = 0; i < nout && i < 16; i++)
-			fprintf(stderr, " [%u]=sem%u", i,
+			fprintf(sgx_log(), " [%u]=sem%u", i,
 				io->out_semantic[i]);
-		fprintf(stderr, "\n");
+		fprintf(sgx_log(), "\n");
 	}
 
 	for (i = 0; i < nout && i < 16; i++) {
@@ -119,7 +119,7 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 				 * Only one can: they would otherwise share the
 				 * one colour register. */
 				if (colour_used) {
-					fprintf(stderr, "sgx: vertex output %u "
+					fprintf(sgx_log(), "sgx: vertex output %u "
 						"(semantic %u) is past two "
 						"coordinate sets and the "
 						"colour slot is taken\n", i,
@@ -136,7 +136,7 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 			/* Named, so the gap is actionable: the record holds a
 			 * position, a colour and two coordinate sets, and
 			 * nothing else has anywhere to go. */
-			fprintf(stderr, "sgx: vertex output %u has semantic %u,"
+			fprintf(sgx_log(), "sgx: vertex output %u has semantic %u,"
 				" which the record has no slot for\n", i,
 				io->out_semantic[i]);
 			return 0;
@@ -1066,7 +1066,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		sh->coord_split_in = -1;
 		sh->coord_split_set = -1;
 		if (getenv("SGX_DEBUG"))
-			fprintf(stderr, "sgx: fs inputs: %u, tex_inputs 0x%x, "
+			fprintf(sgx_log(), "sgx: fs inputs: %u, tex_inputs 0x%x, "
 				"packed colour %d\n", io->nin,
 				(unsigned)sh->tex_inputs, in_packed);
 		/* One set per input, in declaration order: a sampled
@@ -1411,19 +1411,19 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		if (getenv("SGX_DEBUG")) {
 			unsigned q;
 
-			fprintf(stderr, "sgx: bases: nin %u texin 0x%x "
+			fprintf(sgx_log(), "sgx: bases: nin %u texin 0x%x "
 				"packed 0x%x colour %u", io->nin,
 				(unsigned)sh->tex_inputs,
 				opts.frag_in_packed, colour);
 			for (q = 0; q < sh->attribs.nset &&
 				    q < XPSB_NSET_MAX; q++)
-				fprintf(stderr, ", set %u at %u (w %u samp %u "
+				fprintf(sgx_log(), ", set %u at %u (w %u samp %u "
 					"iter %u) tex at %u", q, set_base[q],
 					sh->attribs.set[q].width,
 					sh->attribs.set[q].sampled,
 					sh->attribs.set[q].iterated,
 					tex_base[q]);
-			fprintf(stderr, "\n");
+			fprintf(sgx_log(), "\n");
 		}
 		ntex = nvary = 0;
 		for (i = 0; i < io->nin && i < 16; i++) {
@@ -1540,10 +1540,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			if (f) {
 				fputs(text, f);
 				fclose(f);
-				fprintf(stderr, "sgx: shader dumped to %s\n",
+				fprintf(sgx_log(), "sgx: shader dumped to %s\n",
 					path);
 			} else {
-				fprintf(stderr, "sgx: cannot write %s: %s\n",
+				fprintf(sgx_log(), "sgx: cannot write %s: %s\n",
 					path, strerror(errno));
 			}
 		}
@@ -1600,7 +1600,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			in.w1 = (uint32_t)(sh->code[k] >> 32);
 			text[0] = 0;
 			usse_disasm(&in, text, sizeof text);
-			fprintf(stderr, "sgx:   %2u  %016llx  %s\n", k,
+			fprintf(sgx_log(), "sgx:   %2u  %016llx  %s\n", k,
 				(unsigned long long)sh->code[k], text);
 		}
 	}

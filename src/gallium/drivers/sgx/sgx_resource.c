@@ -11,11 +11,12 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include "sgx_context.h"		/* sgx_log() */
 
 /* A refused allocation reaches the caller as GL_OUT_OF_MEMORY and nothing
  * else, so the size that was refused has to be reportable. */
 #define sgx_dbg(...) \
-	do { if (getenv("SGX_DEBUG")) fprintf(stderr, "sgx: " __VA_ARGS__); } \
+	do { if (getenv("SGX_DEBUG")) fprintf(sgx_log(), "sgx: " __VA_ARGS__); } \
 	while (0)
 
 const char *sgx_resource_status_name(enum sgx_resource_status st)
