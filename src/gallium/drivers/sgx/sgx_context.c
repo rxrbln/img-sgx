@@ -3265,11 +3265,15 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 			ctx->fs_const_dwords > 1 ? *(float *)&ctx->fs_const[1] : 0.0,
 			ctx->fs_const_dwords > 2 ? *(float *)&ctx->fs_const[2] : 0.0,
 			ctx->fs_const_dwords > 3 ? *(float *)&ctx->fs_const[3] : 0.0);
-	/* The bank allocation is in blocks of 128 and has to cover what the
-	 * program reads, not what the captured one did. */
+	/* The bank allocation is in blocks of 128 bytes - thirty-two registers
+	 * - and has to cover what the program reads, not what the captured one
+	 * did. n is a dword count, so it becomes bytes first: rounding the
+	 * dword count itself gave every program under 128 dwords exactly one
+	 * block, which is the thirty-two registers past which the bank was
+	 * measured to corrupt run to run. */
 	heap[XPSB_HEAP_PDS_CTL] =
 		(heap[XPSB_HEAP_PDS_CTL] & ~XPSB_SA_BLOCK_MASK) |
-		((((n + 0x7fu) >> 7) << 18) & XPSB_SA_BLOCK_MASK);
+		((((n * 4u + 0x7fu) >> 7) << 18) & XPSB_SA_BLOCK_MASK);
 	/* The two per-task fields beside it, which every shader has so far
 	 * shipped from the captured template - tmp_count 4 and a partition
 	 * split of 24 - whatever it actually asks for. A program wanting

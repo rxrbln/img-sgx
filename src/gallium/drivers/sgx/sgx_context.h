@@ -80,7 +80,7 @@ struct sgx_framebuffer {
  * power of two in that range. */
 #define SGX_USE_REG_POOL	512u
 
-#define SGX_SA_MAX			32u
+#define SGX_SA_MAX			128u
 /* Registers a sampler's state block takes in the sa bank. Must match
  * SMP_SLOT in the backend (tools/usse-cc/backend/usse_cg.c). */
 #define SGX_SMP_SLOT			3u

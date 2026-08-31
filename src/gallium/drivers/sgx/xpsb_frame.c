@@ -1489,7 +1489,8 @@ void xpsb_heap_set_sec_pds(uint32_t *h, uint32_t off, unsigned dsize,
 			   unsigned nattr)
 {
 	uint32_t at = off ? off : XPSB_SEC_PDS_NULL;
-	uint32_t blocks = (nattr + 0x7fu) >> 7;
+	/* Blocks of 128 bytes, and nattr counts registers. */
+	uint32_t blocks = (nattr * 4u + 0x7fu) >> 7;
 
 	h[XPSB_HEAP_PDS_SEC] = (((XPSB_HEAP_ADDR + at) >> 4) & 0x00ffffffu) |
 			       ((uint32_t)dsize << 24);
