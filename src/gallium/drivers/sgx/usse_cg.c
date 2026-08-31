@@ -93,6 +93,8 @@ struct cg {
 	uint8_t pool_used[UIR_MAX_POOL];	/* which components are taken */
 	uint8_t pool_spill[UIR_MAX_POOL];	/* materialised, not banked */
 	uint32_t pool_reads[UIR_MAX_POOL];	/* reads, to pick the spill */
+	uint8_t last_op;		/* what the previous slot holds     */
+	uint32_t pairfix;		/* padding inserted to split pairs  */
 	uint32_t npool, pool_base;	/* literal pool, sa bank            */
 	uint32_t nkept;			/* pool entries the bank holds      */
 	int imm_temp;		/* a literal the bank cannot hold goes to a temp */
@@ -189,6 +191,15 @@ static unsigned moe_reach(const struct cg *c, unsigned slot, unsigned span)
 	return top;
 }
 
+/* The instructions the part will not take two of in one pair. The full list
+ * also names LAPC, moves to and from the link register, PCOEFF and
+ * LOCK/RELEASE; this backend emits none of those, so a branch is all that can
+ * reach the rule here. */
+static int pair_ctrl(unsigned op)
+{
+	return op == USSE_BR || op == USSE_BA;
+}
+
 static void emit(struct cg *c, struct usse_insn *in)
 {
 	const char *e = NULL;
@@ -197,6 +208,28 @@ static void emit(struct cg *c, struct usse_insn *in)
 
 	if (c->failed)
 		return;
+	/* The USSE fetches instructions in pairs and refuses two branches in
+	 * one. An instruction landing on an odd slot pairs with the one
+	 * before it, so a NOP there splits them and the branch starts a pair
+	 * of its own. Which pairs are illegal therefore depends on parity,
+	 * and an unrelated instruction added anywhere earlier moves the
+	 * breakage somewhere else - see work/win-gma500/. */
+	if ((c->n & 1) && pair_ctrl(c->last_op) && pair_ctrl(in->op) &&
+	    !getenv("SGX_NO_PAIRFIX")) {
+		struct usse_insn pad;
+		uint32_t at0 = (uint32_t)c->n;
+
+		memset(&pad, 0, sizeof pad);
+		pad.op = USSE_NOP;
+		emit(c, &pad);
+		/* A branch records its fixup before it is emitted, so the one
+		 * just taken names the padding rather than the branch it was
+		 * meant for. */
+		for (i = 0; i < c->nfix; i++)
+			if (c->fix[i].at == at0)
+				c->fix[i].at = (uint32_t)c->n;
+		c->pairfix++;
+	}
 	/* Every instruction but a sample. .skipinv drops the instruction for
 	 * the invalid pixels of a quad, so a sample carrying it never issues
 	 * its dependent read for those lanes while the wdf that follows still
@@ -270,6 +303,7 @@ static void emit(struct cg *c, struct usse_insn *in)
 		fail(c, "output buffer holds %zu instructions, need more", c->cap);
 		return;
 	}
+	c->last_op = (uint8_t)in->op;
 	c->n++;
 }
 
@@ -1955,6 +1989,9 @@ static int alloc_regs(struct cg *c)
 			c->uses_kill ? 1u : 0u, peak, budget);
 		fprintf(stderr, "sgx: regs: %u value(s), reach %u register(s), "
 			"components actually used %u\n", nv, reach, live);
+		if (c->pairfix)
+			fprintf(stderr, "sgx: regs: %u padding instruction(s) "
+				"to split branch pairs\n", c->pairfix);
 		if (getenv("SGX_REG_VALUES"))
 			for (v = 0; v < c->nvirt; v++) {
 				if (c->vfirst[v] == NOREG)
@@ -3298,6 +3335,8 @@ static void reset_emit(struct cg *c)
 	uint32_t i;
 
 	c->n = 0;
+	c->last_op = 0;
+	c->pairfix = 0;
 	c->nfix = 0;
 	/* The pool is not cleared: scan() built it from the shader, and it is
 	 * the same for every emit pass. Rebuilding it here would drop the
