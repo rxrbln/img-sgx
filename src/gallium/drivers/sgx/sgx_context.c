@@ -1450,7 +1450,12 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * stride, so every vertex after the first comes out further
 		 * from where it belongs and the triangles rasterise as long
 		 * thin wedges: a scrolled list drawn as streaks. */
-		if (ctx->frame_vtx_floats &&
+		/* Not under hardware transform: there the record is the wider
+		 * of this stride and what the transform emits, so the stride
+		 * alone is provisional and comparing it reported a mismatch
+		 * on every glmark2 build frame that was rendering correctly.
+		 * The branch below owns the width on that path. */
+		if (!ctx->hwtcl && ctx->frame_vtx_floats &&
 		    ctx->frame_vtx_floats != ctx->vtx_floats &&
 		    !SGX_ENV("SGX_NO_FRAME_STRIDE")) {
 			/* Rate limited rather than behind SGX_DEBUG: joining
@@ -1524,6 +1529,12 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * field's name suggests, but it stops the flat-colour fans and
 		 * the mat4 cases rendering, so it is not what the field means
 		 * on this path. SGX_MTE_OUT_DW sets it to measure. */
+		/* Written here rather than left to the width-mismatch path
+		 * above, which reached it only through set_record_width() and
+		 * only when the two widths happened to differ. */
+		r = sgx_hwtcl_set_out_dwords(heap, ctx->vtx_floats);
+		if (r)
+			return r;
 		if (ctx->vs && ctx->vs->nvtxout && SGX_ENV("SGX_MTE_OUT_DW")) {
 			r = sgx_hwtcl_set_out_dwords(heap,
 						     ctx->vs->nvtxout * 4u);
