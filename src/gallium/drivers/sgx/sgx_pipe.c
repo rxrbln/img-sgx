@@ -1338,6 +1338,10 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	{
 		int ret = sgx_set_framebuffer(&c->ctx, &f);
 
+		sgx_dbg("framebuffer: target bo %u gpu_va 0x%llx\n",
+			c->ctx.bo[SGX_CTX_BO_TARGET].handle,
+			(unsigned long long)
+			c->ctx.bo[SGX_CTX_BO_TARGET].gpu_va);
 		sgx_dbg("framebuffer: %ux%u, %u colour buffer(s), depth %d: %d\n",
 			f.width, f.height, fb->nr_cbufs, f.has_zsbuf, ret);
 		if (fb->nr_cbufs && fb->cbufs[0].texture)
@@ -3816,9 +3820,31 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	/* nprimattr, not just the coordinate sets: a fragment program that
 	 * reads an interpolated colour has no coordinate set of its own and
 	 * would slip past a test on those alone. */
+	/* A program that both samples and reads primary attributes of its own
+	 * cannot take the part's transform. Freeing record dwords 8..13 was
+	 * supposed to make that work and does not: the attributes never reach
+	 * the record and the draw comes out blank. That is the X server's
+	 * composite - nset 1, nprimattr 2, one sampled set - and it is why
+	 * twm's menu had no text.
+	 *
+	 * Both halves are needed in the test. ioquake3's hwtcl geometry has
+	 * nprimattr 0 and is unaffected either way; iterset has eight primary
+	 * attributes and samples nothing, and refusing it as well only moved
+	 * it onto a software path that renders its second set as zero. A
+	 * coordinate set on its own also stays on the part - that is
+	 * ioquake3's textured geometry - and is only kept off it under the
+	 * epilogue scheme. */
+	int sampled = 0;
+
+	if (fs) {
+		unsigned q;
+
+		for (q = 0; q < fs->attribs.nset && q < XPSB_NSET_MAX; q++)
+			sampled += fs->attribs.set[q].sampled ? 1 : 0;
+	}
 	int on = c->hwtcl && v && v->hw &&
-		 (sgx_mte_viewport() ||
-		  !(fs && (fs->attribs.nset || fs->nprimattr)));
+		 !(fs && fs->nprimattr && sampled) &&
+		 (sgx_mte_viewport() || !(fs && fs->attribs.nset));
 
 	/* Where the two stages disagree about a second coordinate set. The
 	 * vertex program writes output slot k at emitted dword 4*k - position,
