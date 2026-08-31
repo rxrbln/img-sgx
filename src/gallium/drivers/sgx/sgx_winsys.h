@@ -40,6 +40,10 @@ struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops);
 void sgx_winsys_destroy(struct sgx_winsys *ws);
 /* Whether a render has been lost since this winsys was created. */
 int sgx_winsys_lost(const struct sgx_winsys *ws);
+/* How many renders have been lost. A caller that reports a reset once per loss
+ * compares this with what it last saw; the sticky flag above cannot tell a new
+ * loss from an old one. */
+unsigned sgx_winsys_lost_gen(const struct sgx_winsys *ws);
 
 /* The device the winsys was made from, for the callers that have to hand it
  * back - a pipe_screen is asked for its file descriptor. Negative if the

@@ -67,6 +67,8 @@ struct sgx_winsys {
 	 * sticky because that is what GL asks about: a context wants to know
 	 * that it lost work at some point, not whether the last wait failed. */
 	int lost;
+	/* Bumped per loss, so a caller can tell a new one from the last. */
+	unsigned lost_gen;
 	unsigned deferred;		/* submits that did not wait */
 	struct sgx_wait_site *sites;	/* where the waits landed */
 };
@@ -149,6 +151,7 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
 		/* Unconditionally: this is a frame that will not arrive, and
 		 * behind SGX_DEBUG a locked core looked like a slow one. */
 		ws->lost = 1;
+		ws->lost_gen++;
 		fprintf(stderr, "sgx: the render did not finish: %d - the "
 			"frame is lost\n", ret);
 	}
@@ -578,4 +581,9 @@ int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 int sgx_winsys_lost(const struct sgx_winsys *ws)
 {
 	return ws ? ws->lost : 0;
+}
+
+unsigned sgx_winsys_lost_gen(const struct sgx_winsys *ws)
+{
+	return ws ? ws->lost_gen : 0;
 }

@@ -1808,10 +1808,17 @@ int sgx_context_frame_uses(const struct sgx_context *ctx,
 
 	if (!ctx || !bo || !bo->gpu_va || !ctx->draws)
 		return 0;
-	for (k = 0; k < ctx->nrange; k++)
+	/* Both units. Checking only the first let a texture sampled solely by
+	 * the second be freed while a record still carried its address, so the
+	 * frame sampled memory that had gone back to the allocator. */
+	for (k = 0; k < ctx->nrange; k++) {
 		if (ctx->range[k].has_tex &&
 		    ctx->range[k].tex_va == (uint32_t)bo->gpu_va)
 			return 1;
+		if (ctx->range[k].has_tex1 &&
+		    ctx->range[k].tex1_va == (uint32_t)bo->gpu_va)
+			return 1;
+	}
 	return 0;
 }
 

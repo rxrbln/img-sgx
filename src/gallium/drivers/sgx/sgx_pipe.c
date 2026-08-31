@@ -70,10 +70,14 @@ struct sgx_pipe_screen {
 struct sgx_pipe_velems;
 
 struct sgx_pipe_context {
+	/* First: every pipe_context pointer the state tracker hands back is
+	 * cast straight to this. */
 	struct pipe_context base;
 	struct sgx_context ctx;
 	struct sgx_pipe_screen *screen;
 	struct sgx_pipe_context *next;
+	/* The loss generation this context has already reported. */
+	unsigned reset_gen;
 
 	/* The vertex stage: the caller's vertex shader runs here, and what
 	 * comes out is what the hardware's pass-through program expects. */
@@ -453,8 +457,17 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 	 * move, its 4-bit block and line counts giving 16 x 16 dwords. */
 	c->max_const_buffer0_size = SGX_SHADER_MAX_POOL_VEC4 * sizeof(float[4]);
 	c->max_const_buffers = 1;
-	c->max_texture_samplers = sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
-	c->max_sampler_views = sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
+	/* What is served, not what the part has: the screen's table records
+	 * the hardware's eight, but the frame carries two and a program
+	 * sampling a third was accepted and then rendered without it. */
+	{
+		unsigned nu = (unsigned)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
+
+		if (nu > SGX_MAX_TEX_UNITS)
+			nu = SGX_MAX_TEX_UNITS;
+		c->max_texture_samplers = nu;
+		c->max_sampler_views = nu;
+	}
 	/* The parser refuses indirect addressing and the compiler has no form
 	 * for it, so claiming it leaves the indirection in the TGSI, the
 	 * shader is refused, and every draw using it is silently skipped -
@@ -972,14 +985,24 @@ static bool sgx_pipe_fence_finish(struct pipe_screen *ps,
 
 /* GL asks this after a wait fails, and it is how an application learns its
  * context lost work rather than guessing from a frozen picture. */
+/* Once per loss, which is what GL asks for: glGetGraphicsResetStatus reports
+ * the reset and then returns NO_ERROR again. Reporting the sticky flag would
+ * answer "reset" for the life of the context after one bad frame - and this
+ * driver recovers the core, so a stalled frame is not a device that has gone
+ * away. A context that has never seen a loss starts level with the winsys. */
 static enum pipe_reset_status sgx_pipe_get_device_reset_status(
 	struct pipe_context *pc)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned gen;
 
-	if (c && c->ctx.ws && sgx_winsys_lost(c->ctx.ws))
-		return PIPE_UNKNOWN_CONTEXT_RESET;
-	return PIPE_NO_RESET;
+	if (!c || !c->ctx.ws)
+		return PIPE_NO_RESET;
+	gen = sgx_winsys_lost_gen(c->ctx.ws);
+	if (gen == c->reset_gen)
+		return PIPE_NO_RESET;
+	c->reset_gen = gen;
+	return PIPE_UNKNOWN_CONTEXT_RESET;
 }
 
 static int sgx_pipe_get_screen_fd(struct pipe_screen *ps)
@@ -2653,6 +2676,7 @@ static void sgx_nir_flatten_cf(struct nir_shader *nir)
  * compiler meet Mesa. A shader that does not compile returns NULL rather than
  * a broken object: by bind time the caller no longer knows which shader it
  * was, and by draw time neither does anything else. */
+static int sgx_fs_fits(const struct sgx_shader *sh, char *why, size_t n);
 static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    const struct pipe_shader_state *st,
 				    int stage);
@@ -3263,19 +3287,17 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	 * disappears silently. Refusing it here fails the link instead, which
 	 * is the answer callers are written for - glamor retries its composite
 	 * shader without the repeat sampler when the link fails. */
-	if (stage == UIR_STAGE_FRAGMENT && !sgx_temp_ok(sh->ntemps)) {
-		char why[160];
+	if (stage == UIR_STAGE_FRAGMENT) {
+		char why[192];
 
-		snprintf(why, sizeof why,
-			 "sgx: the program needs %u temporaries and a task can "
-			 "name %u", sh->ntemps, sgx_temp_max());
-		sgx_dbg("stage %d: %u temps, past the %u a task can name\n",
-			stage, sh->ntemps, sgx_temp_max());
-		sgx_shader_refuse(shst, why);
-		sgx_shader_fini(sh);
-		free(sh);
-		free(insns);
-		return NULL;
+		if (!sgx_fs_fits(sh, why, sizeof why)) {
+			sgx_dbg("stage %d: %s\n", stage, why);
+			sgx_shader_refuse(shst, why);
+			sgx_shader_fini(sh);
+			free(sh);
+			free(insns);
+			return NULL;
+		}
 	}
 	/* The secondary attribute bank holds thirty-two registers. Past that
 	 * the program renders differently run to run and nothing is logged:
@@ -3287,22 +3309,6 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	 * Refused here rather than left to corrupt: a failed link sends the
 	 * caller somewhere that works, where a frame that renders differently
 	 * every time cannot be worked around at all. */
-	if (stage == UIR_STAGE_FRAGMENT && sh->nsecattr > sgx_sa_max()) {
-		char why[160];
-
-		snprintf(why, sizeof why,
-			 "sgx: the program needs %u secondary attributes and "
-			 "the bank holds %u (%u uniform, samplers at %u, "
-			 "literals at %u)", sh->nsecattr, sgx_sa_max(),
-			 sh->nuniform, sh->smp_base, sh->pool_base);
-		sgx_dbg("stage %d: %u secondary attributes, past the %u the "
-			"bank holds\n", stage, sh->nsecattr, sgx_sa_max());
-		sgx_shader_refuse(shst, why);
-		sgx_shader_fini(sh);
-		free(sh);
-		free(insns);
-		return NULL;
-	}
 	/* A fragment program is kept in the form it arrived in: an sRGB view
 	 * bound later changes what the sample has to compute, and the program
 	 * is then built again from this rather than refused. */
@@ -3329,6 +3335,31 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
  * view. Nothing to do for the usual case of none, which is why the key is
  * checked before anything is touched. Returns 0 when the program in hand is
  * the right one. */
+/* What a fragment program has to fit for the hardware to be told about it.
+ * Non-zero when it does; otherwise why says which budget it passed.
+ *
+ * Applied at create, and again after an sRGB retarget: that rebuild adds
+ * instructions and registers to a program that was already accepted, so one
+ * sitting just under either budget passed create and then overflowed with
+ * nothing checking. */
+static int sgx_fs_fits(const struct sgx_shader *sh, char *why, size_t n)
+{
+	if (!sgx_temp_ok(sh->ntemps)) {
+		snprintf(why, n, "sgx: the program needs %u temporaries and "
+			 "a task can name %u", sh->ntemps, sgx_temp_max());
+		return 0;
+	}
+	if (sh->nsecattr > sgx_sa_max()) {
+		snprintf(why, n, "sgx: the program needs %u secondary "
+			 "attributes and the bank holds %u (%u uniform, "
+			 "samplers at %u, literals at %u)", sh->nsecattr,
+			 sgx_sa_max(), sh->nuniform, sh->smp_base,
+			 sh->pool_base);
+		return 0;
+	}
+	return 1;
+}
+
 int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 {
 	char cerr[256] = "";
@@ -3349,6 +3380,11 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 		fprintf(stderr, "sgx: rebuilding for sRGB units %x failed: "
 			"%s%s%s\n", mask, sgx_shader_status_name(st),
 			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
+		fprintf(stderr, "sgx: rebuilding for sRGB units %x no longer "
+			"fits: %s - the draw is skipped\n", mask, cerr);
 		return -1;
 	}
 	return 0;
@@ -4754,6 +4790,10 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.buffer_unmap = sgx_pipe_buffer_unmap;
 	c->base.flush = sgx_pipe_flush;
 	c->base.get_device_reset_status = sgx_pipe_get_device_reset_status;
+	/* Level with the winsys: a context created after another one lost a
+	 * frame has not lost anything itself, and starting at zero would have
+	 * it report that earlier loss as its own. */
+	c->reset_gen = sgx_winsys_lost_gen(c->ctx.ws);
 	sgx_dbg("context create\n");
 	c->base.destroy = sgx_pipe_context_destroy;
 	c->base.clear = sgx_pipe_clear;
