@@ -681,6 +681,19 @@ static int imm_hw_const(const struct uir_ref *r, int fragment, unsigned *num,
 	 * count, and c55 the only difference in the emitted code.
 	 *
 	 * The duplicates buy nothing, so none of them are used. */
+	/* A fragment program reads none of the bank. Entry 14 stops the render
+	 * outright and so does entry 52, the DDK's FLOAT1 - the canonical one,
+	 * which this used to keep on the grounds that it was proven. It is
+	 * not: the same shader taking its literal 1.0 from a secondary
+	 * attribute instead runs at 21 ms where the bank read loses every
+	 * frame, and that one instruction is the only difference between the
+	 * two programs.
+	 *
+	 * The vertex stage is not affected - its own programs read 48 and 52
+	 * and retire - so this is a fragment-side restriction rather than a
+	 * bad entry. SGX_HWCONST=1 puts the fold back. */
+	if (fragment && !hwconst_wanted())
+		return 0;
 	*swz = UIR_SWZ_XXXX;
 	if (one) {
 		*num = USSE_C_ONE;
