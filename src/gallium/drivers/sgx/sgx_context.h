@@ -310,7 +310,8 @@ struct sgx_context {
 	uint32_t blend_hi, blend_lo;	/* the instruction the factors built */
 	int blend_insn;			/* and whether they built one */
 	int blend_on;
-	int clear_on;		/* the frame begins by clearing */
+	int clear_on;		/* the frame begins by clearing colour and depth */
+	int zclear_on;		/* ... or depth alone, for a depth-only clear */
 	/* A clear with no draw behind it is still a frame that has to reach
 	 * the hardware. Without this a glClear that nothing follows is simply
 	 * lost, which is most of what a display server asks for. */
@@ -448,6 +449,9 @@ int sgx_clear_pending(const struct sgx_context *ctx);
  * ask for that is not decoded. Off is therefore not usable yet, and the frame
  * always clears. */
 int sgx_set_clear_enable(struct sgx_context *ctx, int on);
+/* Clear depth while the colour survives. Turning the colour clear off turns
+ * this off with it: both end when the frame's clear does. */
+int sgx_set_zclear_enable(struct sgx_context *ctx, int on);
 
 int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims);
 

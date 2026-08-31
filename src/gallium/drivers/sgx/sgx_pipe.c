@@ -551,6 +551,10 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	 * core GL 1.5, call through a null pointer. The screen's own table
 	 * still records what the hardware can do. */
 	c->occlusion_query = false;
+	/* Without this the state tracker never installs GetGraphicsResetStatus
+	 * and sgx_pipe_get_device_reset_status() is never called, so a lost
+	 * render stays invisible to the application. */
+	c->device_reset_status_query = true;
 	c->texture_swizzle = false;
 	/* Without this Mesa never calls the driver's own reduction and falls
 	 * back to rendering into each level, which a twiddled surface cannot
@@ -1343,8 +1347,16 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 		sgx_unsupported("a stencil clear is not performed");
 	sgx_dbg("clear: buffers 0x%x, colour %s\n", buffers,
 		color ? "given" : "none");
-	if (!(buffers & PIPE_CLEAR_COLOR) || !color)
+	/* Depth is its own request: the two used to share one flag, so a
+	 * glClear(GL_DEPTH_BUFFER_BIT) with no colour returned here and the
+	 * depth buffer kept the previous frame's values. */
+	if (buffers & PIPE_CLEAR_DEPTH)
+		sgx_set_zclear_enable(&c->ctx, 1);
+	if (!(buffers & PIPE_CLEAR_COLOR) || !color) {
+		if (buffers & PIPE_CLEAR_DEPTH)
+			sgx_request_clear(&c->ctx);
 		return;
+	}
 	/* Red high, blue low - the same order the fragment path packs in.
 	 *
 	 * This was the other way round for a while, on the strength of a blue
@@ -2566,6 +2578,21 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 				}
 			} else if (path) {
 				sgx_dump_target(&c->ctx, path);
+			}
+		}
+		/* A frame that did not reach the hardware is a frame the
+		 * caller will never see, and the return was read only to be
+		 * logged under SGX_DEBUG. Said once: a submit that fails
+		 * usually keeps failing, and a message per frame buries the
+		 * first one. */
+		if (ret) {
+			static int said;
+
+			if (!said) {
+				said = 1;
+				fprintf(stderr, "sgx: a frame was not "
+					"submitted (%d) - what it drew will "
+					"not appear\n", ret);
 			}
 		}
 		/* The next frame keeps what this one drew unless its caller

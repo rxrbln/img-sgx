@@ -132,6 +132,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	 * one rectangle and expects the rest of the screen to still be there,
 	 * and instead each frame wiped the one before it. */
 	ctx->clear_on = 0;
+	ctx->zclear_on = 0;
 	ctx->line_width = 1.0f;
 	ctx->vtx_floats = SGX_VTX_FLOATS;
 	/* The render target, the depth buffer and the frame's own texture have
@@ -1859,11 +1860,27 @@ int sgx_set_clear_enable(struct sgx_context *ctx, int on)
 	if (!ctx)
 		return -EINVAL;
 	on = !!on;
-	if (ctx->clear_on == on)
+	/* Turning the clear off ends the frame's clear entirely, depth
+	 * included - every caller that does it means "the next frame continues
+	 * this picture". Turning it on clears both, as it always has. */
+	if (ctx->clear_on == on && (on || !ctx->zclear_on))
 		return 0;
 	ctx->clear_on = on;
+	if (!on)
+		ctx->zclear_on = 0;
 	/* The clearing draws are part of the frame's records and relocations,
 	 * so the frame has to be built again without them. */
+	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
+}
+
+int sgx_set_zclear_enable(struct sgx_context *ctx, int on)
+{
+	if (!ctx)
+		return -EINVAL;
+	on = !!on;
+	if (ctx->zclear_on == on)
+		return 0;
+	ctx->zclear_on = on;
 	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
 }
 
@@ -4935,7 +4952,7 @@ int sgx_flush(struct sgx_context *ctx)
 	 * tile at the background depth and occludes nothing its predecessor
 	 * drew. */
 	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
-				  !ctx->clear_on);
+				  !(ctx->clear_on || ctx->zclear_on));
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
