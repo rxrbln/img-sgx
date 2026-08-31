@@ -23,16 +23,20 @@ const char *sgx_sampler_status_name(enum sgx_sampler_status st)
 	return "?";
 }
 
-/* Gallium's wrap and filter enumerations are not the hardware's, and the
- * descriptor has no encoding for the modes left out - CLAMP_TO_BORDER has no
- * border colour field, and MIRROR_CLAMP has no bit. Translating them to the
- * nearest available mode would sample the wrong texels at the edges, quietly,
- * so they are absent from the enum rather than mapped. */
+/* Gallium's wrap enumeration is not the hardware's. The index here is into
+ * xpsb_tex_state_mode()'s addr_code[], which holds the hardware codes: 0
+ * REPEAT, 2 CLAMP, 7 OGLCLAMP, 1 FLIP, 3 FLIPCLAMP.
+ *
+ * GL_CLAMP_TO_BORDER is still not here: it needs a border map in memory
+ * rather than a mode, and mapping it to a clamp would sample the wrong texels
+ * at the edges without saying so. */
 static uint32_t wrap_hw(enum sgx_wrap w)
 {
 	switch (w) {
 	case SGX_WRAP_CLAMP_TO_EDGE:	return 1;
 	case SGX_WRAP_MIRROR_REPEAT:	return 3;
+	case SGX_WRAP_CLAMP:		return 2;
+	case SGX_WRAP_MIRROR_CLAMP:	return 4;
 	case SGX_WRAP_REPEAT:
 	default:			return 0;
 	}

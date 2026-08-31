@@ -37,10 +37,28 @@
 #define SGX_MAX_SUBMITTABLE_SAMPLERS	1
 
 /* pipe_sampler_state, reduced to what the hardware has a field for. */
+/* The unit's address modes, named as the DDK names them
+ * (EURASIA_PDS_DOUTT0_ADDRMODE_*). Its own numbering is 0 REPEAT, 1 FLIP,
+ * 2 CLAMP, 3 FLIPCLAMP, 4-6 the border-map forms, 7 OGLCLAMP; this enum is
+ * the driver's own and xpsb_tex_state_mode() maps it.
+ *
+ * The two border modes are absent deliberately: a border colour on this part
+ * is not a register but a border map laid out in front of the texture in
+ * memory, in the texture's own format, at the offsets the DDK's
+ * EURASIA_TAG_BORDERMAP_* table gives. Nothing in the vendor stack ever
+ * builds one, so GL_CLAMP_TO_BORDER stays unimplemented rather than being
+ * mapped to something that silently is not it. */
 enum sgx_wrap {
 	SGX_WRAP_REPEAT = 0,
 	SGX_WRAP_CLAMP_TO_EDGE,
-	SGX_WRAP_MIRROR_REPEAT
+	SGX_WRAP_MIRROR_REPEAT,
+	/* Legacy GL_CLAMP: clamps to the edge of the border, which without a
+	 * border map is a half-texel differently placed than clamp-to-edge.
+	 * The hardware has it outright - it is the mode Xpsb.so's own
+	 * clampGL symbol selects. */
+	SGX_WRAP_CLAMP,
+	/* GL_MIRROR_CLAMP_TO_EDGE. */
+	SGX_WRAP_MIRROR_CLAMP
 };
 
 enum sgx_filter {

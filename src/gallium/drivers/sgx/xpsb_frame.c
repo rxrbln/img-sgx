@@ -1157,7 +1157,18 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	 * never determined. Mirrored repeat is not in that enum at all - it is
 	 * code 1, from psb_dri.so's translate_wrap at 0x2d280 - so it gets a
 	 * mode of its own rather than borrowing the one nobody decoded. */
-	static const uint32_t addr_code[4] = { 0, 2, 7, 1 };
+	/* The hardware's address-mode codes, indexed by the caller's mode.
+	 * Named by the DDK as EURASIA_PDS_DOUTT0_ADDRMODE_*: 0 REPEAT,
+	 * 1 FLIP (mirrored repeat), 2 CLAMP (clamp to edge), 3 FLIPCLAMP,
+	 * 7 OGLCLAMP - legacy GL_CLAMP, which is what Xpsb.so's clampGL
+	 * selects and what this table's third entry has always been. That
+	 * entry stays for the callers that use it, but the Gallium driver no
+	 * longer selects it: code 7 renders nothing on this part, and no
+	 * vendor code chooses it either. See sgx_wrap_of().
+	 * Codes 4 to 6 are the border-map forms and are not offered: they
+	 * need a border map laid out in memory ahead of the texture, which
+	 * nothing in the vendor stack builds. */
+	static const uint32_t addr_code[5] = { 0, 2, 7, 1, 3 };
 	/* The filter field is two bits, not one: 0 POINT, 1 LINEAR, 2 ANISO,
 	 * 3 ANISOPOINT (EURASIA_PDS_DOUTT0_MINFILTER_*). The ratio in
 	 * ANISOCTL is only acted on when the filter itself names ANISO, so
@@ -1170,7 +1181,7 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 		return -1;
 	}
 	if (xpsb_surface_check(s)) return -1;
-	if (s->umode > 3 || s->vmode > 3 ||
+	if (s->umode > 4 || s->vmode > 4 ||
 	    s->minfilter > 3 || s->magfilter > 3) {
 		errno = EINVAL;
 		return -1;

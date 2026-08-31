@@ -652,6 +652,17 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->anisotropic_filter = sgx_aniso_enabled();
 	c->max_texture_anisotropy = sgx_aniso_enabled() ?
 				    SGX_MAX_ANISOTROPY : 1.0f;
+	/* The two clamp modes Mesa will not reach without being told. Left
+	 * unset it refuses GL_MIRROR_CLAMP_TO_EDGE before a sampler state is
+	 * ever built, so the translation below would be unreachable. */
+	c->texture_mirror_clamp = true;
+	c->texture_mirror_clamp_to_edge = true;
+	/* Not a claim that the unit has GL_CLAMP's own mode - it has one and
+	 * it does not work, see sgx_wrap_of(). Left unset, Mesa emulates
+	 * GL_CLAMP by rewriting the fragment shader, and that variant renders
+	 * nothing here; claiming the cap keeps the draw on the ordinary clamp,
+	 * which is correct wherever no border colour is involved. */
+	c->gl_clamp = true;
 	/* What the unit's adjust field actually reaches, not a round number:
 	 * it is six bits of signed 3.3 fixed point, so +4.0 is the largest
 	 * bias it can express (XPSB_LOD_BIAS_MAX). Reporting sixteen promised
@@ -2063,11 +2074,30 @@ static int sgx_aniso_enabled(void)
 	return on;
 }
 
+/* GL_MIRROR_CLAMP_TO_EDGE is a real mode here rather than an approximation -
+ * it is the unit's FLIPCLAMP - so it no longer collapses onto clamp-to-edge.
+ *
+ * GL_CLAMP does not get the mode that bears its name. The address-mode field
+ * has an OGLCLAMP encoding, code 7, and mapping GL_CLAMP to it renders
+ * nothing at all: the draw is submitted and accepted and the target comes
+ * back without even the clear. No vendor code selects it either - the DDK
+ * defines the constant and never uses it - so code 7 is treated here as an
+ * encoding this part does not implement, and GL_CLAMP takes the ordinary
+ * clamp instead. That is what GL_CLAMP degrades to without a border colour,
+ * and it is what every driver lacking border support does.
+ *
+ * The two CLAMP_TO_BORDER forms still approximate, because a border colour on
+ * this part is a border map in memory rather than a mode; that is the one wrap
+ * this driver still approximates, and it is the one GL_CLAMP_TO_BORDER cap
+ * stays false for. */
 static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap)
 {
 	switch (pipe_wrap) {
 	case PIPE_TEX_WRAP_REPEAT:		return SGX_WRAP_REPEAT;
 	case PIPE_TEX_WRAP_MIRROR_REPEAT:	return SGX_WRAP_MIRROR_REPEAT;
+	case PIPE_TEX_WRAP_MIRROR_CLAMP:
+	case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
+						return SGX_WRAP_MIRROR_CLAMP;
 	default:				return SGX_WRAP_CLAMP_TO_EDGE;
 	}
 }
