@@ -219,18 +219,21 @@ struct sgx_context {
 		 * go into it. */
 		/* One triple per texture unit: the frame's PDS data holds a
 		 * pair of descriptor words and an address for each, and a
-		 * record that samples two textures has to carry both. Only
-		 * unit zero was carried, so the second unit kept whatever the
-		 * frame named - the context's own empty buffer. */
-		uint32_t tex_w0, tex_w1, tex_va;
-		uint32_t tex1_w0, tex1_w1, tex1_va;
-		int has_tex1;
-		/* And the object that address belongs to, so the submit can
-		 * name it: the kernel only keeps the buffers a submit lists
-		 * mapped, and a texture the frame samples but does not list
-		 * faults the render at its own address. */
-		struct sgx_bo *tex_obj;
-		int has_tex;
+		 * record that samples several textures has to carry all of
+		 * them. Once an array rather than a unit-0 triple and a
+		 * unit-1 triple written out by hand - two units was never a
+		 * hardware limit, and every place that spelled the second one
+		 * out separately was a place the third had to be added to.
+		 *
+		 * The object that address belongs to goes with it, so the
+		 * submit can name it: the kernel only keeps the buffers a
+		 * submit lists mapped, and a texture the frame samples but
+		 * does not list faults the render at its own address. */
+		struct {
+			uint32_t w0, w1, va;
+			struct sgx_bo *obj;
+			int bound;
+		} tex[SGX_MAX_TEX_UNITS];
 		/* The program this group runs, and whether it is the blend
 		 * operator's rather than the caller's. */
 		const struct sgx_shader *fs;

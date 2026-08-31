@@ -1812,11 +1812,11 @@ int sgx_context_frame_uses(const struct sgx_context *ctx,
 	 * the second be freed while a record still carried its address, so the
 	 * frame sampled memory that had gone back to the allocator. */
 	for (k = 0; k < ctx->nrange; k++) {
-		if (ctx->range[k].has_tex &&
-		    ctx->range[k].tex_va == (uint32_t)bo->gpu_va)
+		if (ctx->range[k].tex[0].bound &&
+		    ctx->range[k].tex[0].va == (uint32_t)bo->gpu_va)
 			return 1;
-		if (ctx->range[k].has_tex1 &&
-		    ctx->range[k].tex1_va == (uint32_t)bo->gpu_va)
+		if (ctx->range[k].tex[1].bound &&
+		    ctx->range[k].tex[1].va == (uint32_t)bo->gpu_va)
 			return 1;
 	}
 	return 0;
@@ -2036,12 +2036,12 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 		{
 			uint32_t rva = 0;
 
-			if (r && u == 0 && r->has_tex && r->tex_va) {
-				w0 = r->tex_w0; w1 = r->tex_w1;
-				rva = r->tex_va;
-			} else if (r && u == 1 && r->has_tex1 && r->tex1_va) {
-				w0 = r->tex1_w0; w1 = r->tex1_w1;
-				rva = r->tex1_va;
+			if (r && u == 0 && r->tex[0].bound && r->tex[0].va) {
+				w0 = r->tex[0].w0; w1 = r->tex[0].w1;
+				rva = r->tex[0].va;
+			} else if (r && u == 1 && r->tex[1].bound && r->tex[1].va) {
+				w0 = r->tex[1].w0; w1 = r->tex[1].w1;
+				rva = r->tex[1].va;
 			} else if (sgx_sampler_words(v, st, &w0, &w1) !=
 				   SGX_SAMPLER_OK) {
 				continue;
@@ -2481,7 +2481,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	char *b = ctx->bo[SGX_CTX_BO_VTX].map;
 	float *out;
 	uint16_t *idx;
-	unsigned k, e, base;
+	unsigned k, e, base, u;
 
 	if (!ctx->nve || !ctx->nvb)
 		return 0;		/* keep the built-in triangle */
@@ -2631,78 +2631,60 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].blended = ctx->blend_on;
 		ctx->range[ctx->nrange].logicop = ctx->logicop;
 		ctx->range[ctx->nrange].logicop_func = ctx->logicop_func;
-		ctx->range[ctx->nrange].has_tex = 0;
-		/* Cleared like has_tex: only ever set, it kept whatever the
-		 * slot held, and a stale one sent an untextured frame down
-		 * the per-record path with a bogus second descriptor. */
-		ctx->range[ctx->nrange].has_tex1 = 0;
-		ctx->range[ctx->nrange].tex1_va = 0;
-		ctx->range[ctx->nrange].tex1_w0 = 0;
-		ctx->range[ctx->nrange].tex1_w1 = 0;
-		/* A bound view with no address is not a texture. The words
+		/* Every unit, described the same way. Cleared first: these
+		 * are only ever set, so a stale one sent an untextured frame
+		 * down the per-record path with a bogus descriptor.
+		 *
+		 * A bound view with no address is not a texture. The words
 		 * describe the format and the size and say nothing about the
 		 * base, so a view whose buffer never bound was issued as a
 		 * descriptor pointing at zero - and the render faulted there
 		 * with the texture cache as the requestor, which stopped the
 		 * core and refused every submit after it. */
-		if ((ctx->view_bound & 1u) && ctx->views[0].gpu_va) {
+		for (u = 0; u < SGX_MAX_TEX_UNITS; u++) {
+			struct sgx_bo *tbo = ctx->tex_bo[u];
 			uint32_t w0 = 0, w1 = 0;
+			enum sgx_sampler_status ss;
 
-			if (sgx_sampler_words(&ctx->views[0], &ctx->samplers[0],
-					      &w0, &w1) == SGX_SAMPLER_OK) {
-				ctx->range[ctx->nrange].tex_w0 = w0;
-				ctx->range[ctx->nrange].tex_w1 = w1;
-				ctx->range[ctx->nrange].tex_va =
-					ctx->views[0].gpu_va;
-				ctx->range[ctx->nrange].tex_obj =
-					ctx->tex_bo[0];
-				ctx->range[ctx->nrange].has_tex = 1;
-				/* Its own cue to end the frame, which was
-				 * dropped here: past the submit's texture
-				 * budget the record still named an address
-				 * whose object never entered the list, and
-				 * the core faulted on it. The range is not
-				 * committed yet, so the caller's flush and
-				 * retry rebuilds it. */
-				if (sgx_frame_add_tex(ctx, ctx->tex_bo[0]) ==
-				    -ENOSPC) {
-					sgx_ctx_dbg("upload: texture budget "
-						    "spent on unit 0\n");
-					return ctx_split("texture budget spent on unit 0");
-				}
+			memset(&ctx->range[ctx->nrange].tex[u], 0,
+			       sizeof ctx->range[ctx->nrange].tex[u]);
+			if (!(ctx->view_bound & (1u << u)) ||
+			    !ctx->views[u].gpu_va) {
+				if (u && SGX_ENV("SGX_DEBUG"))
+					fprintf(stderr, "sgx: unit %u not "
+						"bound: view_bound 0x%x, va "
+						"0x%x\n", u, ctx->view_bound,
+						(unsigned)ctx->views[u].gpu_va);
+				continue;
 			}
-		}
-		if (SGX_ENV("SGX_DEBUG") &&
-		    !((ctx->view_bound & 2u) && ctx->views[1].gpu_va))
-			fprintf(stderr, "sgx: unit 1 not bound: view_bound "
-				"0x%x, va 0x%x\n", ctx->view_bound,
-				(unsigned)ctx->views[1].gpu_va);
-		if ((ctx->view_bound & 2u) && ctx->views[1].gpu_va) {
-			uint32_t w0 = 0, w1 = 0;
-			enum sgx_sampler_status ss =
-				sgx_sampler_words(&ctx->views[1],
-						  &ctx->samplers[1], &w0, &w1);
-
+			ss = sgx_sampler_words(&ctx->views[u],
+					       &ctx->samplers[u], &w0, &w1);
 			/* A unit the program samples but the record cannot
 			 * describe reads an all-zero descriptor, which comes
-			 * back black - so why it could not is said rather
-			 * than left to the picture. */
-			if (ss != SGX_SAMPLER_OK)
-				fprintf(stderr, "sgx: unit 1: no descriptor "
+			 * back black - so why it could not is said rather than
+			 * left to the picture. */
+			if (ss != SGX_SAMPLER_OK) {
+				fprintf(stderr, "sgx: unit %u: no descriptor "
 					"(%d); the record samples it black\n",
-					(int)ss);
-			if (ss == SGX_SAMPLER_OK) {
-				ctx->range[ctx->nrange].tex1_w0 = w0;
-				ctx->range[ctx->nrange].tex1_w1 = w1;
-				ctx->range[ctx->nrange].tex1_va =
-					ctx->views[1].gpu_va;
-				ctx->range[ctx->nrange].has_tex1 = 1;
-				if (sgx_frame_add_tex(ctx, ctx->tex_bo[1]) ==
-				    -ENOSPC) {
-					sgx_ctx_dbg("upload: texture budget "
-						    "spent on unit 1\n");
-					return ctx_split("texture budget spent on unit 1");
-				}
+					u, (int)ss);
+				continue;
+			}
+			ctx->range[ctx->nrange].tex[u].w0 = w0;
+			ctx->range[ctx->nrange].tex[u].w1 = w1;
+			ctx->range[ctx->nrange].tex[u].va =
+				ctx->views[u].gpu_va;
+			ctx->range[ctx->nrange].tex[u].obj = tbo;
+			ctx->range[ctx->nrange].tex[u].bound = 1;
+			/* Its own cue to end the frame, which was dropped
+			 * here: past the submit's texture budget the record
+			 * still named an address whose object never entered
+			 * the list, and the core faulted on it. The range is
+			 * not committed yet, so the caller's flush and retry
+			 * rebuilds it. */
+			if (sgx_frame_add_tex(ctx, tbo) == -ENOSPC) {
+				sgx_ctx_dbg("upload: texture budget spent on "
+					    "unit %u\n", u);
+				return ctx_split("texture budget spent");
 			}
 		}
 		ctx->nrange++;
@@ -4058,21 +4040,21 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			"sgx: records: nrange %u, hwtcl %d, nlimm %u, tex %d va 0x%x/0x%x, tex1 %d va 0x%x/0x%x\n",
 			ctx->nrange, ctx->hwtcl,
 			ctx->vs ? ctx->vs->nlimm : 0,
-			ctx->nrange ? ctx->range[0].has_tex : 0,
-			ctx->nrange ? ctx->range[0].tex_va : 0,
+			ctx->nrange ? ctx->range[0].tex[0].bound : 0,
+			ctx->nrange ? ctx->range[0].tex[0].va : 0,
 			(uint32_t)ctx->bo[SGX_CTX_BO_TEX].gpu_va,
-			ctx->nrange ? ctx->range[0].has_tex1 : 0,
-			ctx->nrange ? ctx->range[0].tex1_va : 0,
+			ctx->nrange ? ctx->range[0].tex[1].bound : 0,
+			ctx->nrange ? ctx->range[0].tex[1].va : 0,
 			(uint32_t)ctx->bo[SGX_CTX_BO_TEX2].gpu_va);
 	/* SGX_FORCE_PER_RECORD takes the per-record path even when the frame
 	 * could serve the one record itself, which separates that path from
 	 * the addressing change that normally selects it. */
 	if (!SGX_ENV("SGX_FORCE_PER_RECORD") &&
 	    ctx->nrange < 2 && !(ctx->hwtcl && ctx->vs && ctx->vs->nlimm) &&
-	    !(ctx->nrange && ctx->range[0].has_tex &&
-	      ctx->range[0].tex_va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX].gpu_va) &&
-	    !(ctx->nrange && ctx->range[0].has_tex1 &&
-	      ctx->range[0].tex1_va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX2].gpu_va))
+	    !(ctx->nrange && ctx->range[0].tex[0].bound &&
+	      ctx->range[0].tex[0].va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX].gpu_va) &&
+	    !(ctx->nrange && ctx->range[0].tex[1].bound &&
+	      ctx->range[0].tex[1].va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX2].gpu_va))
 		return 0;		/* the frame already holds the one */
 	if ((ctx_ta_prefix(ctx) + (at + ctx->nrange + 1) * XPSB_DRAW_STRIDE) * 4 >
 	    XPSB_VTX_OFF)
@@ -4303,22 +4285,53 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					       k * SGX_PDS_COPY_STEP;
 				uint32_t *d = (uint32_t *)((char *)heap + pds);
 				uint32_t *w;
+				unsigned t;
 
 				if (pds + SGX_PDS_COPY_BYTES >
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
 				memcpy(d, (char *)heap + SGX_PDS_DATA_OFF,
 				       SGX_PDS_COPY_BYTES);
-				if (ctx->range[k].has_tex) {
-					unsigned t0 = ctx_tex_ds_fs(
-						ctx->range[k].fs, 0);
+				/* Every unit the record samples, rather than
+				 * unit 0 and then unit 1 spelled out again:
+				 * the PDS data carries a descriptor triple per
+				 * issue, and which dwords a unit's triple
+				 * lands on comes from the record's own
+				 * program. Two units was never a hardware
+				 * limit - the part has eight and the vendor
+				 * compiler fills a format record for each -
+				 * and every place that named the second one
+				 * by hand was a place the third had to be
+				 * added to. */
+				for (t = 0; t < SGX_MAX_TEX_UNITS; t++) {
+					unsigned ds;
 
-					d[SGX_PDS_TEX_CTL + t0] =
-						ctx->range[k].tex_w0;
-					d[SGX_PDS_TEX_FMT + t0] =
-						ctx->range[k].tex_w1;
-					d[SGX_PDS_TEX_ADDR + t0] =
-						ctx->range[k].tex_va;
+					if (!ctx->range[k].tex[t].bound)
+						continue;
+					ds = ctx_tex_ds_fs(ctx->range[k].fs,
+							   t);
+					d[SGX_PDS_TEX_CTL + ds] =
+						ctx->range[k].tex[t].w0;
+					d[SGX_PDS_TEX_FMT + ds] =
+						ctx->range[k].tex[t].w1;
+					d[SGX_PDS_TEX_ADDR + ds] =
+						ctx->range[k].tex[t].va;
+					/* SGX_TEX1_ADDR points the second unit
+					 * at an address of the caller's
+					 * choosing. A fetch that never runs
+					 * cannot fault, so an unmapped address
+					 * there tells a second DOUTT that
+					 * executes and loses its texel from one
+					 * that never executes at all. */
+					if (t == 1) {
+						const char *e =
+						  getenv("SGX_TEX1_ADDR");
+
+						if (e && *e)
+							d[SGX_PDS_TEX_ADDR + ds] =
+							  (uint32_t)strtoul(e,
+								NULL, 0);
+					}
 				}
 				if (SGX_ENV("SGX_DUMP_PDS")) {
 					const uint32_t *fr = (const uint32_t *)
@@ -4347,7 +4360,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 							q % 4 ? "" : "| ",
 							d[q]);
 					fprintf(stderr, " (want tex va %08x)\n",
-						ctx->range[k].tex_va);
+						ctx->range[k].tex[0].va);
 				}
 				/* Whatever the record ends up naming, a zero
 				 * here is the address the texture cache reads
@@ -4359,8 +4372,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				       ctx_tex_ds_fs(ctx->range[k].fs, 0)])
 					fprintf(stderr,
 						"sgx: record %u: zero texture address (has_tex %d, tex_va %08x, nviews %u)\n",
-						k, ctx->range[k].has_tex,
-						ctx->range[k].tex_va,
+						k, ctx->range[k].tex[0].bound,
+						ctx->range[k].tex[0].va,
 						ctx->nviews);
 				/* The second unit's slots sit two dwords past
 				 * the first's, which is measured rather than
@@ -4391,38 +4404,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					fprintf(stderr, "sgx: record %u: 3-set, "
 						"has_tex %d has_tex1 %d t1 %u "
 						"va1 0x%x\n", k,
-						ctx->range[k].has_tex,
-						ctx->range[k].has_tex1,
+						ctx->range[k].tex[0].bound,
+						ctx->range[k].tex[1].bound,
 						ctx_tex_ds_fs(ctx->range[k].fs,
 							      1),
-						ctx->range[k].tex1_va);
-				if (ctx->range[k].has_tex1) {
-					unsigned t1 = ctx_tex_ds_fs(
-						ctx->range[k].fs, 1);
-
-					d[SGX_PDS_TEX_CTL + t1] =
-						ctx->range[k].tex1_w0;
-					d[SGX_PDS_TEX_FMT + t1] =
-						ctx->range[k].tex1_w1;
-					d[SGX_PDS_TEX_ADDR + t1] =
-						ctx->range[k].tex1_va;
-					/* SGX_TEX1_ADDR points the second
-					 * unit at an address of the caller's
-					 * choosing. A fetch that never runs
-					 * cannot fault, so an unmapped address
-					 * here tells a second DOUTT that
-					 * executes and loses its texel from
-					 * one that never executes at all. */
-					{
-						const char *e =
-						  getenv("SGX_TEX1_ADDR");
-
-						if (e && *e)
-							d[SGX_PDS_TEX_ADDR + t1] =
-							  (uint32_t)strtoul(e,
-								NULL, 0);
-					}
-				}
+						ctx->range[k].tex[1].va);
 				{
 					uint32_t uo = usse_next;
 					uint32_t uw = 0, ub = 0;
@@ -4472,8 +4458,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 							"texture address "
 							"(has_tex %d/%d, ds %u, "
 							"preiter %d)\n", k, uq,
-							ctx->range[k].has_tex,
-							ctx->range[k].has_tex1,
+							ctx->range[k].tex[0].bound,
+							ctx->range[k].tex[1].bound,
 							tq, ctx->range[k].fs ?
 							(int)ctx->range[k].fs->tex_preiterated
 							: -1);
@@ -4495,8 +4481,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						d[SGX_PDS_TEX_CTL + q1],
 						d[SGX_PDS_TEX_FMT + q1],
 						d[SGX_PDS_TEX_ADDR + q1],
-						ctx->range[k].has_tex,
-						ctx->range[k].has_tex1);
+						ctx->range[k].tex[0].bound,
+						ctx->range[k].tex[1].bound);
 				}
 				w = (uint32_t *)((char *)heap + off +
 						 SGX_STATE_PDS_PRI);
