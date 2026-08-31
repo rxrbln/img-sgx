@@ -65,8 +65,9 @@ struct cg {
 	uint8_t *vwidth;
 	uint8_t *vused;		/* components any def writes or any read selects */
 	uint8_t *uni_reach;	/* components of each uniform that are read */
+	uint8_t *uni_umask;	/* which components those reads actually select */
 	uint8_t *uni_base;	/* sa register each uniform starts at */
-	uint32_t uni_cap;	/* entries each of the two holds */
+	uint32_t uni_cap;	/* entries each of the three holds */
 	uint32_t uni_regs;	/* registers the uniforms take together */
 	int relax_budget;	/* measuring pass: do not enforce max_temps */
 	uint32_t *scratch_at;	/* scratch base per instruction */
@@ -90,7 +91,11 @@ struct cg {
 	struct uir_literal pool[UIR_MAX_POOL];
 	uint8_t pool_scalar[UIR_MAX_POOL];	/* quad holds shared scalars */
 	uint8_t pool_used[UIR_MAX_POOL];	/* which components are taken */
+	uint8_t pool_spill[UIR_MAX_POOL];	/* materialised, not banked */
+	uint32_t pool_reads[UIR_MAX_POOL];	/* reads, to pick the spill */
 	uint32_t npool, pool_base;	/* literal pool, sa bank            */
+	uint32_t nkept;			/* pool entries the bank holds      */
+	int imm_temp;		/* a literal the bank cannot hold goes to a temp */
 	uint32_t scratch;		/* base of the scratch registers   */
 	uint32_t scratch_regs;		/* how many are allocated          */
 	uint32_t scratch_used;		/* most any one instruction took   */
@@ -232,8 +237,29 @@ static void emit(struct cg *c, struct usse_insn *in)
 		}
 	}
 	if (usse_encode(in, &w, &e) != 0) {
-		fail(c, "instruction %zu: %s (%s)", c->n, e ? e : "encode failed",
-		     usse_op_name(in->op));
+		/* The sa layout goes in the message: X takes the driver's
+		 * stderr away, so the shader info log is the only channel. */
+		{
+			char pm[128];
+			unsigned k, o = 0, live = 0;
+
+			for (k = 0; k < c->nuni; k++) {
+				unsigned b, m = c->uni_umask[k];
+
+				for (b = 0; b < 4; b++)
+					live += (m >> b) & 1u;
+			}
+			for (k = 0; k < c->npool && o + 4 < sizeof pm; k++)
+				o += (unsigned)snprintf(pm + o, sizeof pm - o,
+							"%x,", c->pool_used[k]);
+			pm[o ? o - 1 : 0] = 0;
+			fail(c, "instruction %zu: %s (%s) [sa: %u uniform(s) "
+				"reaching %u, live %u; %u sampler; pool from "
+				"%u, %u entries used %s]", c->n,
+			     e ? e : "encode failed", usse_op_name(in->op),
+			     c->nuni, c->uni_regs, live, c->nsamp,
+			     c->pool_base, c->npool, pm);
+		}
 		return;
 	}
 	if (c->listing && c->n < c->lcap)
@@ -520,6 +546,42 @@ static void note_map(struct cg *c, enum uir_regclass cls, uint32_t idx, uint32_t
  * swizzle that picks its own. The bank holds thirty-two registers and a quad
  * apiece is what put alacritty's fragment program past it: seven uniforms and
  * two literal quads came to thirty-six. */
+/* The two values the hardware holds outright, so a literal equal to one of
+ * them costs no bank register at all. */
+static int imm_hw_const(const float v[4], unsigned *num)
+{
+	int one = 1, zero = 1;
+	unsigned k;
+
+	for (k = 0; k < 4; k++) {
+		if (v[k] != 1.0f)
+			one = 0;
+		if (v[k] != 0.0f)
+			zero = 0;
+	}
+	if (one)
+		*num = USSE_C_ONE;
+	else if (zero)
+		*num = USSE_C_ZERO;
+	return one || zero;
+}
+
+/* What the uniforms take in the sa bank. Wanted twice: to lay them out, and
+ * before that to tell whether the literal pool will still fit behind them. */
+static unsigned uni_span(const struct cg *c)
+{
+	unsigned i, b = 0, nopack = getenv("SGX_NO_UNI_PACK") != NULL;
+
+	if (!c->fragment && c->vtx_uniform_pa_base)
+		return 0;
+	for (i = 0; i < c->nuni; i++)
+		b += (!nopack && c->uni_reach[i]) ? c->uni_reach[i] :
+						    (unsigned)QUAD;
+	return b;
+}
+
+/* Returns the entry index, not the register: a spilled entry has no register.
+ * Callers that want one read pool[index].sa_base. */
 static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 {
 	struct uir_literal *e;
@@ -529,7 +591,7 @@ static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 	*comp = 4;
 	for (i = 0; i < c->npool; i++)
 		if (!memcmp(c->pool[i].v, v, 4 * sizeof(float)))
-			return c->pool[i].sa_base;
+			return i;
 	if (scalar)
 		for (i = 0; i < c->npool; i++) {
 			if (!c->pool_scalar[i])
@@ -538,7 +600,7 @@ static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 				if (c->pool_used[i] & (1u << k)) {
 					if (c->pool[i].v[k] == v[0]) {
 						*comp = k;
-						return c->pool[i].sa_base;
+						return i;
 					}
 				} else {
 					c->pool[i].v[k] = v[0];
@@ -547,7 +609,7 @@ static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 					       sizeof c->pool[i].bits[k]);
 					c->pool_used[i] |= 1u << k;
 					*comp = k;
-					return c->pool[i].sa_base;
+					return i;
 				}
 		}
 	if (c->npool == UIR_MAX_POOL) {
@@ -558,13 +620,13 @@ static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 	memcpy(e->v, v, 4 * sizeof(float));
 	for (k = 0; k < 4; k++)
 		memcpy(&e->bits[k], &e->v[k], sizeof e->bits[k]);
-	e->sa_base = c->pool_base + QUAD * c->npool;
+	e->sa_base = c->pool_base + QUAD * c->nkept++;
 	e->sa_count = QUAD;
 	c->pool_scalar[c->npool] = (uint8_t)scalar;
 	c->pool_used[c->npool] = scalar ? 1u : 0xfu;
 	if (scalar)
 		*comp = 0;
-	return c->pool[c->npool++].sa_base;
+	return c->npool++;
 }
 
 
@@ -665,7 +727,7 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 		/* Materialised in front of the instruction that reads it,
 		 * which resolve() finds by where the operand sits in that
 		 * instruction's source array. */
-		if (c->vtx_imm && c->cur_src &&
+		if ((c->vtx_imm || c->imm_temp) && c->cur_src &&
 		    r >= c->cur_src && r < c->cur_src + UIR_MAX_SRC) {
 			size_t k = (size_t)(r - c->cur_src);
 
@@ -675,20 +737,18 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 				return o;
 			}
 		}
-		if (!c->fragment && c->vtx_no_pool) {
-			int all_one = 1, all_zero = 1;
-			unsigned k;
+		/* The two values the hardware holds outright cost no bank
+		 * register, so fold them in every program rather than only in
+		 * a vertex one that has no pool to fall back on: the X
+		 * server's composite needed 130 registers of a 128-register
+		 * bank, and its literal zeroes and ones were 4 of them. */
+		{
+			unsigned hw;
 
-			for (k = 0; k < 4; k++) {
-				if (r->imm[k] != 1.0f)
-					all_one = 0;
-				if (r->imm[k] != 0.0f)
-					all_zero = 0;
-			}
-			if (all_one)
-				return konst(USSE_C_ONE, 0);
-			if (all_zero)
-				return konst(USSE_C_ZERO, 0);
+			if (imm_hw_const(r->imm, &hw))
+				return konst(hw, 0);
+		}
+		if (!c->fragment && c->vtx_no_pool) {
 			fail(c, "a vertex program has no literal pool, so the "
 			     "constant %g cannot be reached", (double)r->imm[0]);
 			o.bank = USSE_TEMP;
@@ -698,7 +758,8 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 			unsigned comp;
 
 			o.bank = USSE_SA;
-			o.base = (uint8_t)pool_add_c(c, r->imm, &comp);
+			o.base = (uint8_t)c->pool[pool_add_c(c, r->imm,
+							     &comp)].sa_base;
 			/* A scalar sharing a quad is read from its own
 			 * component; every channel of it held the same value
 			 * before, so replacing the swizzle changes nothing
@@ -745,6 +806,18 @@ static unsigned swz_reach(const struct uir_ref *r, unsigned mask)
 	for (i = 0; i < 4; i++)
 		if ((mask >> i) & 1 && chan(r->swizzle, i) + 1 > m)
 			m = chan(r->swizzle, i) + 1;
+	return m;
+}
+
+/* Which source components the reads select, as against how far they reach: a
+ * uniform read only at .w reaches four registers but uses one. */
+static unsigned swz_mask(const struct uir_ref *r, unsigned mask)
+{
+	unsigned i, m = 0;
+
+	for (i = 0; i < 4; i++)
+		if ((mask >> i) & 1)
+			m |= 1u << chan(r->swizzle, i);
 	return m;
 }
 
@@ -1089,6 +1162,13 @@ static int uni_room(struct cg *c, unsigned index)
 	}
 	memset(p + c->uni_cap, 0, cap - c->uni_cap);
 	c->uni_reach = p;
+	p = realloc(c->uni_umask, cap);
+	if (!p) {
+		fail(c, "out of memory");
+		return 0;
+	}
+	memset(p + c->uni_cap, 0, cap - c->uni_cap);
+	c->uni_umask = p;
 	p = realloc(c->uni_base, cap);
 	if (!p) {
 		fail(c, "out of memory");
@@ -1183,11 +1263,31 @@ static void scan(struct cg *c)
 					return;
 				if (w > c->uni_reach[r->index])
 					c->uni_reach[r->index] = (uint8_t)w;
+				c->uni_umask[r->index] |=
+					(uint8_t)swz_mask(r, rm ? rm : 0xfu);
 				break;
 			}
 			case UIR_REG_SAMPLER:
 				if (r->index + 1 > c->nsamp) c->nsamp = r->index + 1;
 				break;
+			/* Built here rather than lazily in resolve() so
+			 * alloc_regs() knows what the pool costs before it
+			 * places it, and can spill what will not fit. */
+			case UIR_REG_IMM: {
+				unsigned hw, comp;
+
+				/* Only where resolve() will read it from the
+				 * bank: a vertex program materialises its
+				 * literals instead, and giving it a pool here
+				 * made the frame refuse the upload. */
+				if (c->vtx_imm ||
+				    (!c->fragment && c->vtx_no_pool))
+					break;
+				if (!imm_hw_const(r->imm, &hw))
+					c->pool_reads[pool_add_c(c, r->imm,
+								 &comp)]++;
+				break;
+			}
 			default:
 				break;
 			}
@@ -1248,7 +1348,7 @@ static unsigned max_materialised(const struct cg *c)
 {
 	unsigned i, best = 0;
 
-	if (!c->vtx_imm || !c->s)
+	if ((!c->vtx_imm && !c->imm_temp) || !c->s)
 		return 0;
 	for (i = 0; i < c->s->ninsns; i++) {
 		const struct uir_insn *n = &c->s->insns[i];
@@ -1567,6 +1667,31 @@ static int alloc_regs(struct cg *c)
 	uint32_t *freeat;
 	uint32_t i, k, ix, next = 0, peak = 0;
 
+	/* The sa bank holds 128 registers and a large program can want more:
+	 * shed the least-read literals into the instruction stream until what
+	 * is left fits. Decided here, ahead of the staging quads a
+	 * materialised literal needs. */
+	{
+		unsigned base = uni_span(c) + SMP_SLOT * c->nsamp;
+		uint32_t kept = c->npool;
+
+		memset(c->pool_spill, 0, sizeof c->pool_spill);
+		while (kept && base + QUAD * kept > UIR_SA_BANK) {
+			uint32_t worst = c->npool;
+
+			for (i = 0; i < c->npool; i++)
+				if (!c->pool_spill[i] &&
+				    (worst == c->npool ||
+				     c->pool_reads[i] < c->pool_reads[worst]))
+					worst = i;
+			if (worst == c->npool)
+				break;
+			c->pool_spill[worst] = 1;
+			kept--;
+		}
+		c->imm_temp = kept != c->npool;
+	}
+
 	/* Texture coordinates follow the inputs; with explicit bases the
 	 * inputs are not four registers apart, so it is the end of the last
 	 * one that they follow. */
@@ -1674,7 +1799,7 @@ static int alloc_regs(struct cg *c)
 	 * most three of them, so this is what a program of any uniform count
 	 * costs. Holding them all at once needed four temporaries each, and
 	 * the task's temporary count is five bits. */
-	if (c->vtx_imm) {
+	if (c->vtx_imm || c->imm_temp) {
 		unsigned nm = getenv("SGX_IMM_WORST") ? UIR_MAX_SRC :
 			      max_materialised(c);
 
@@ -1828,7 +1953,19 @@ static int alloc_regs(struct cg *c)
 	}
 	if (c->lay)
 		c->lay->pool_base = c->pool_base;
-	c->nsa = c->pool_base;
+	/* Densely over the entries the bank keeps: a spilled one is written
+	 * in front of the instruction that reads it and needs no register. */
+	{
+		uint32_t b = c->pool_base;
+
+		for (i = 0; i < c->npool; i++)
+			if (!c->pool_spill[i]) {
+				c->pool[i].sa_base = b;
+				b += QUAD;
+			}
+		c->nkept = (b - c->pool_base) / QUAD;
+		c->nsa = b;
+	}
 	return 0;
 }
 
@@ -2032,7 +2169,7 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 	struct usse_insn in;
 	unsigned s, k;
 
-	if (!c->vtx_imm)
+	if (!c->vtx_imm && !c->imm_temp)
 		return;
 	for (s = 0; s < UIR_MAX_UNIFORM; s++)
 		c->uni_live[s] = NOREG;
@@ -2041,7 +2178,10 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 	c->uni_used = 0;
 	c->cur_src = n->src;
 
-	for (s = 0; c->vtx_limm && s < n->nsrc; s++) {
+	/* Uniforms move to temps only where they have no bank to live in,
+	 * which is the vertex path: a fragment program reads them from the sa
+	 * bank and materialises its spilled literals alone. */
+	for (s = 0; c->vtx_limm && c->vtx_imm && s < n->nsrc; s++) {
 		unsigned u = n->src[s].index;
 
 		if (n->src[s].cls != UIR_REG_UNIFORM)
@@ -2081,8 +2221,20 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 	 * value is known here. This is what lets a vertex program use a
 	 * constant other than the hardware's own 0.0 and 1.0. */
 	for (s = 0; s < n->nsrc; s++) {
+		unsigned hw, comp;
+
 		if (n->src[s].cls != UIR_REG_IMM)
 			continue;
+		/* A vertex program has no pool and materialises every
+		 * literal; a fragment one materialises only what the bank
+		 * could not hold. */
+		if (!c->vtx_imm) {
+			if (imm_hw_const(n->src[s].imm, &hw))
+				continue;
+			if (!c->pool_spill[pool_add_c(c, n->src[s].imm,
+						      &comp)])
+				continue;
+		}
 		/* imm_live is indexed by the source number, so that is what
 		 * bounds it - testing the count of materialised operands let
 		 * a fifth source write past the array and over cur_src. */
@@ -3060,9 +3212,9 @@ static void reset_emit(struct cg *c)
 
 	c->n = 0;
 	c->nfix = 0;
-	c->npool = 0;
-	memset(c->pool_scalar, 0, sizeof c->pool_scalar);
-	memset(c->pool_used, 0, sizeof c->pool_used);
+	/* The pool is not cleared: scan() built it from the shader, and it is
+	 * the same for every emit pass. Rebuilding it here would drop the
+	 * spill marks alloc_regs() made against these very indices. */
 	c->nlimm = 0;
 	c->ntemps = 0;
 	c->npa = 0;
@@ -3301,7 +3453,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		res->nprimattr = c.npa;
 		/* Everything the driver must place in the sa bank: uniforms,
 		 * the per-sampler state blocks, then the literal pool. */
-		res->nsecattr = c.pool_base + QUAD * c.npool;
+		res->nsecattr = c.nsa;
 		/* Reported here and not in alloc_regs(): the layout is only
 		 * final at this point, and printing it earlier gave a
 		 * pool_base of zero for every program. pool_scalar says how
@@ -3314,13 +3466,29 @@ int usse_codegen_ex(const struct uir_shader *s,
 				scal += c.pool_scalar[i] ? 1u : 0u;
 			fprintf(stderr, "sgx: sa: uniforms to %u, samplers %u, "
 				"pool %u (%u scalar) from %u, %u register(s) "
-				"of %u\n", QUAD * c.nuni, c.nsamp, c.npool,
+				"of %u\n", c.uni_regs, c.nsamp, c.npool,
 				scal, c.pool_base, res->nsecattr,
 				(unsigned)UIR_SA_BANK);
+			for (i = 0; i < c.npool; i++) {
+				unsigned m = c.pool_used[i], b, rch = 0;
+
+				for (b = 0; b < 4; b++)
+					if (m & (1u << b))
+						rch = b + 1;
+				fprintf(stderr, "sgx: sa:   pool %u used %x "
+					"reach %u at %u\n", i, m, rch,
+					c.pool[i].sa_base);
+			}
 		}
 		res->ninsns = (uint32_t)c.n;
-		memcpy(res->pool, c.pool, c.npool * sizeof c.pool[0]);
-		res->npool = c.npool;
+		{
+			uint32_t j, kept = 0;
+
+			for (j = 0; j < c.npool; j++)
+				if (!c.pool_spill[j])
+					res->pool[kept++] = c.pool[j];
+			res->npool = kept;
+		}
 		res->pool_base = c.pool_base;
 		res->smp_base = c.smp_base;
 		res->nuniform = c.nuni;
@@ -3352,6 +3520,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 	rc = c.failed ? -1 : (int)c.n;
 
 	free(c.uni_reach);
+	free(c.uni_umask);
 	free(c.uni_base);
 	free(c.vbase);
 	free(c.vfirst);
