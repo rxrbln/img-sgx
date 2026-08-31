@@ -3949,7 +3949,16 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * it onto a software path that renders its second set as zero. A
 	 * coordinate set on its own also stays on the part - that is
 	 * ioquake3's textured geometry - and is only kept off it under the
-	 * epilogue scheme. */
+	 * epilogue scheme.
+	 *
+	 * Retested 2026-09-01 after the vertex program was given the
+	 * iterator's packed offsets, in case that was what this rule was
+	 * really working around. It is not. Lifting it puts every one of
+	 * ioquake3's draws on the part - 12725 against 566 - and costs about
+	 * fifteen per cent less CPU, and the frame comes out wrong: geometry
+	 * blown up across the middle of the screen, which is this failure.
+	 * The frame rate does not move either way, because the scene is bound
+	 * by the render and not by the transform. */
 	int sampled = 0;
 
 	if (fs) {
