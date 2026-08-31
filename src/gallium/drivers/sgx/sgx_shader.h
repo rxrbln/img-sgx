@@ -167,6 +167,10 @@ sgx_shader_from_tgsi(struct sgx_shader *sh, int stage,
  * it: the record the fragment stage iterates has fixed slots, and which
  * output goes in which is a question about semantics, not about numbering. */
 void sgx_shader_prefer_preiterated(int on);
+/* Held across a set-compile-clear sequence: the sRGB mask and the iterator
+ * preference above are compile-wide, and Mesa compiles from several threads. */
+void sgx_shader_compile_lock(void);
+void sgx_shader_compile_unlock(void);
 
 /* Which sampler units carry an sRGB view. Set before compiling a fragment
  * program; the conversion GL requires on an sRGB sample is emitted into it,

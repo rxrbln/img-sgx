@@ -3184,6 +3184,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		 * draws the X server's text as solid boxes. */
 		int iter_first = getenv("SGX_NO_ITER_FIRST") == NULL;
 
+		sgx_shader_compile_lock();
 		sgx_shader_prefer_preiterated(iter_first ? 1 : -1);
 		st = sgx_shader_from_tgsi_io(sh, stage, insns, n, NULL, 0,
 					     &io, cerr, sizeof cerr);
@@ -3221,6 +3222,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			if (!sh) {
 				free(insns);
 				sgx_shader_prefer_preiterated(-1);
+				sgx_shader_compile_unlock();
 				return NULL;
 			}
 			sgx_shader_prefer_preiterated(0);
@@ -3228,6 +3230,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 						     0, &io, cerr, sizeof cerr);
 		}
 		sgx_shader_prefer_preiterated(-1);
+		sgx_shader_compile_unlock();
 
 		if (st != SGX_SHADER_OK) {
 			char why[320];
@@ -3374,6 +3377,7 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 		return 0;
 	if (!sh->src_insns || !sh->src_io)
 		return -1;
+	sgx_shader_compile_lock();
 	sgx_shader_srgb_units(mask);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
@@ -3381,6 +3385,7 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_srgb_units(0);
+	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(stderr, "sgx: rebuilding for sRGB units %x failed: "
 			"%s%s%s\n", mask, sgx_shader_status_name(st),

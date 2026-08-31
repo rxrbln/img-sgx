@@ -4,6 +4,8 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include "util/simple_mtx.h"
+
 #include "sgx_shader.h"
 #include "sgx_context.h"
 #include "xpsb_frame.h"
@@ -443,6 +445,24 @@ static unsigned tgsi_src_inputs(const struct tgsi_src *src,
  * conversion belongs in the program, right after the sample. The mask is
  * state, not part of the shader, so it is set here in the same way the
  * pre-iterated preference is rather than threaded through every caller. */
+/* The sRGB mask and the iterator preference are set, used by the compile that
+ * follows, and cleared - which is only sound while one compile runs at a time.
+ * Mesa compiles shaders from more than one thread, so the whole set-compile-
+ * clear sequence is held under this. It is the driver's only compile-wide
+ * state; taking one lock around the sequence is what keeps it honest without
+ * threading a parameter through every entry point. */
+static simple_mtx_t sgx_compile_mtx = SIMPLE_MTX_INITIALIZER;
+
+void sgx_shader_compile_lock(void)
+{
+	simple_mtx_lock(&sgx_compile_mtx);
+}
+
+void sgx_shader_compile_unlock(void)
+{
+	simple_mtx_unlock(&sgx_compile_mtx);
+}
+
 static unsigned sgx_srgb_mask;
 
 void sgx_shader_srgb_units(unsigned mask)
