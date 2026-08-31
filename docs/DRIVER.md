@@ -924,12 +924,19 @@ register. The sets are packed by width.
 Ordered by how much each one blocks. Each says what is established, what is
 still hypothesis, and what would settle it.
 
-## 1. The iterated set's base register, and the three symptoms it pays for
+## 1. The iterated set's base register, and the two symptoms it pays for
 
-The whole scene is sometimes tinted blue, the status bar flickers, and
-textures are not perspective corrected. These are one defect: the fragment
-program's base for its iterated set does not match where the frame's iterator
-put it.
+The whole scene is sometimes tinted blue and the status bar flickers. These
+are one defect: the fragment program's base for its iterated set does not
+match where the frame's iterator put it.
+
+**[done 2026-08-31]** Perspective correction was on this list and turned out
+not to belong to it: the record's fourth position float is the RHW plane
+(`WPRESENT`, G10 bit 12 - already declared in every captured frame), and
+writing the draw module's 1/w there corrects every iterated quantity in
+hardware, no fourth set float needed. Verified by
+`driver/test/sgx_egl_persp.c` and on ioquake3, whose walls stopped swimming.
+See the correction note in GL-IMPLEMENTATION.md's record-layout section.
 
 Established:
 
@@ -945,9 +952,6 @@ Established:
   base: both the program's expectation and the frame's iterator are computed by
   `xpsb_attrib_bases()`, so a model that is off by one for a three-wide set
   makes the two agree and both wrong.
-
-Perspective correction is unavailable *because* of this: the fourth float
-cannot be afforded while the base is wrong.
 
 Next: `driver/test/sgx_egl_glyph.c` reports what a shader actually received
 rather than what we predicted. Pin the true base for a three- and a four-wide

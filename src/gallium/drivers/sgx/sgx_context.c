@@ -2607,6 +2607,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 
 	for (k = 0; k < count; k++) {
 		float *o = out + (size_t)k * ctx->vtx_floats;
+		float oow;
 
 		/* what the caller does not supply, the record still needs */
 		o[0] = o[1] = o[2] = 0.0f; o[3] = 1.0f;
@@ -2640,6 +2641,31 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			if (is_pos && ctx->dmg_on > 0 && !ctx->hwtcl) {
 				o[0] -= (float)ctx->dmg_x0;
 				o[1] -= (float)ctx->dmg_y0;
+			}
+			/* The record's fourth position float is the RHW plane:
+			 * the part builds every iteration plane from it -
+			 * texture coordinates through the TAG's projection,
+			 * colours through the use-issue's perspective bit -
+			 * and G10's bit 12 (the DDK's WPRESENT) has declared
+			 * it present in every captured frame. The draw module
+			 * leaves exactly this value, 1/w, in the position it
+			 * emits, which is also what the vendor's own vertex
+			 * emit writes there (Mesa vf_generic.c,
+			 * insert_4f_viewport_4: out[3] = in[3]). With 1.0
+			 * there instead every plane is affine, which was
+			 * ioquake3's textures swimming across each oblique
+			 * wall. The coordinate sets stay raw - premultiplying
+			 * them by 1/w and dividing by the set's own third
+			 * float also renders (a measured positive) but broke
+			 * the sky, whose 1/w is small enough that the scaled
+			 * coordinates lose their precision; the plane form is
+			 * the vendor's and keeps every float in range.
+			 * SGX_NO_PERSP restores the affine 1.0. */
+			if (is_pos && v->rhw && at + 16 <= s->size &&
+			    !SGX_ENV("SGX_NO_PERSP")) {
+				memcpy(&oow, p + 12, 4);
+				if (oow > 0.0f && oow <= 1e30f)
+					o[3] = oow;
 			}
 		}
 		/* The hardware path uploads pre-transform attributes, so the

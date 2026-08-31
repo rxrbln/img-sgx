@@ -75,14 +75,24 @@ struct xpsb_pds_tex {
  *
  * A varying is texissue 15 with useissue set to its coordinate set; a sampled
  * unit is the reverse; the vendor also merges the two into one word. */
+/* The field names are the DDK's (EURASIA_PDS_DOUTI_*), matched against the
+ * dropped gfx_linux_ddk hwdefs. Two long-standing misreadings corrected by
+ * them: bits [9:8] are not a coordinate width but TEXPROJ, the TAG's
+ * projection - 0 none, 1 divide by the RHW plane, 2 divide by the
+ * coordinate's own last component, 3 by its third - so the "texdim 3, always"
+ * this driver emits is TEXPROJ 2, the divide the perspective correction rides
+ * on; and bit 24 is not a use-enable but USEPERSPECTIVE, correcting the USE
+ * issue against the RHW plane the record's fourth position float carries.
+ * "texdim 2 stalls the render" was TEXPROJ_RHW waiting on a plane the frame
+ * then never declared. */
 #define XPSB_DOUTI_NONE		15u
 #define XPSB_DOUTI_COLOUR0	10u	/* the packed diffuse colour       */
 #define XPSB_DOUTI_COLOUR1	11u
 #define XPSB_DOUTI_TEXLAST	(1u << 11)
-#define XPSB_DOUTI_USEEN	(1u << 24)
+#define XPSB_DOUTI_USEEN	(1u << 24)	/* USEPERSPECTIVE            */
 #define XPSB_DOUTI_USELAST	(1u << 25)
 #define XPSB_DOUTI_UNPACKED	(1u << 20)	/* format is not packed 8888 */
-#define XPSB_DOUTI_FMT_DEFAULT	(3u << 26)	/* the vendor's default      */
+#define XPSB_DOUTI_FMT_DEFAULT	(3u << 26)	/* FLATSHADE_GOURAUD         */
 
 /* DOUTU word 0's dependency bits: the task waits for the issues it is told to
  * expect, so they have to match the DOUTI/DOUTT list exactly. */

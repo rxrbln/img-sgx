@@ -960,6 +960,9 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 	struct sgx_vertex_buffer vb;
 	unsigned n = 0;
 
+	/* every field of every element, rhw included: they are set per use */
+	memset(ve, 0, sizeof ve);
+
 	if (sgx_vbuf_debug() && count) {
 		const float *f = data;
 		unsigned k;
@@ -1006,18 +1009,19 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 	vb.stride = v->vertex_size;
 	vb.size = (uint64_t)v->vertex_size * count;
 
-	/* Three components, not four. The draw module has already done the
-	 * perspective divide, so what it leaves in the fourth is 1/w - and the
-	 * hardware record wants 1.0 there, which is what sgxtri's own gears
-	 * write (tools/baremetal/gears.c:96,161) after dividing on the CPU the
-	 * same way. Copying 1/w in made the part divide a second time: at w
-	 * near 1 nothing showed, but under a perspective projection it
-	 * collapsed every triangle to a sliver, which is why the gears came
-	 * out as scattered pixels tracing their own silhouette.
-	 * ctx_upload_vertices() defaults the slot to 1.0f, so leaving it out
-	 * is what puts the right value there. */
+	/* Three components copied, and the fourth handled by the rhw flag: the
+	 * draw module leaves 1/w there, which is exactly the RHW plane the
+	 * record's fourth float is - the value every iteration is perspective
+	 * corrected against. The upload copies it through when it is sane and
+	 * leaves the affine 1.0 otherwise. The old note here recorded 1/w as
+	 * collapsing triangles to slivers; that measurement did not
+	 * reproduce - with the same frame state the quad stays where it is
+	 * and only the iteration changes, which is the DDK's account of the
+	 * field (WPRESENT in the output selects). sgxtri's gears write 1.0
+	 * because they are affine by construction. */
 	ve[n].src_offset = 0;  ve[n].vb_index = 0; ve[n].ncomp = 3;
-	ve[n].stride = v->vertex_size; ve[n].slot = 0; n++;
+	ve[n].stride = v->vertex_size; ve[n].slot = 0;
+	ve[n].rhw = 1; n++;
 	if (v->have_color) {
 		/* Blue first. The frame's iterator packs the record's colour
 		 * floats into one 8888 dword and the first of them becomes the

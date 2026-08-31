@@ -125,6 +125,12 @@ struct sgx_vertex_element {
 	unsigned ncomp;		/* float components, 1 to 4 */
 	unsigned stride;	/* bytes between vertices */
 	unsigned slot;		/* first hardware float: 0 pos, 4 colour, 8 uv */
+	/* The source's fourth float is 1/w, the draw module's post-viewport
+	 * leftover. It goes into the record's fourth position float verbatim:
+	 * that float is the RHW plane every iteration is corrected by, which
+	 * is the vendor's own convention (Mesa vf_generic's viewport emit
+	 * writes it the same way). 1.0 there iterates everything affine. */
+	unsigned char rhw;
 };
 
 struct sgx_vertex_buffer {

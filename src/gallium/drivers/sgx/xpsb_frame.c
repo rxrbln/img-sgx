@@ -433,10 +433,14 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			out[n].texissue = a->set[i].sampled ?
 					  (getenv("SGX_TEXISSUE_ZERO") ? 0u :
 					   (uint8_t)i) : XPSB_DOUTI_NONE;
-			/* Three, always. Asking for two - so that a set four
-			 * wide could keep a value in its third float rather
-			 * than a divisor - stalls the render: the unit wants a
-			 * three-component coordinate and waits for it. */
+			/* Not a width: [9:8] of the word is the DDK's TEXPROJ,
+			 * and 3 - encoded as 2 - divides the coordinate by
+			 * its own last component, which with the record's
+			 * (u, v, q) layout is q. That divide against planes
+			 * corrected by the position's RHW float is the
+			 * perspective correction. "Two" is TEXPROJ_RHW, which
+			 * stalled because it waits on the RHW plane and the
+			 * frame at the time carried none. */
 			out[n].texdim = 3;
 			out[n].useissue = XPSB_DOUTI_NONE;
 			out[n].usedim = 1;

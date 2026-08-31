@@ -204,6 +204,33 @@ contains only **1185 non-zero bytes**. Known fields:
   +0x10 r,g,b,a   float 0..1
   +0x20 u, v, q   texture coordinates
   ```
+
+  **Correction (2026-08-31, against the DDK and Mesa's own emit): float 3 is
+  the RHW plane, and it is what perspective correction rides on.** The vendor
+  fills it from Mesa's NdcPtr via `insert_4f_viewport_4` - i.e. with **1/w** -
+  and declares it present through bit 12 (the DDK's `WPRESENT`) of the MTE
+  output-selects word, which is this project's "group 10" (`heap[0x1153]`,
+  whose `[30:24]` is the DDK's `VTXSIZE` - the record dwords field). The part
+  builds every iteration plane against it: texture coordinates through the
+  iterator word's `TEXPROJ` divide, colours through `USEPERSPECTIVE`. The
+  captures all carry 1.0 because they are ortho; writing the draw module's 1/w
+  there on real perspective content renders correctly on hardware
+  (`driver/test/sgx_egl_persp.c`, and ioquake3's walls stop swimming), with the
+  position untouched - the old "sliver trap" note blamed this float and did
+  not reproduce. The sets stay **raw** `(u, v, q)`: the DDK's `TEXDIM_UVT`
+  layout, q in the T slot, nothing premultiplied (premultiplying by 1/w also
+  renders but loses the sky's small coordinates - a recorded negative).
+
+  Two iterator-word fields were misread until the DDK named them: bits
+  `[9:8]` are **`TEXPROJ`** (0 none, 1 divide by the RHW plane, 2 by the
+  coordinate's last component, 3 by its third), not a coordinate width - the
+  "texdim 3" every frame emits is `TEXPROJ 2`, dividing by q; "texdim 2
+  stalls" was `TEXPROJ_RHW` waiting for a plane no frame declared. Bit 24 is
+  **`USEPERSPECTIVE`**, not a use-enable. And the state-block presence word
+  (`heap[0x1147]`) is the DDK's `TACTLPRES`: bit 8 = the viewport group, bit
+  12 = the MTE control word (the "cull group"), bit 14 = the coordinate-size
+  word ("group 14", whose per-set value 5 is `UV|T` - the three-float
+  projected coordinate).
 - **Texture surface**, `OFFSET` reloc at parameter dword `0xda`.
 - Clipping happens **in the driver, not the hardware**: a quad crossing the
   viewport is clipped and its texture coordinates rewritten, emitting extra
