@@ -11,6 +11,19 @@
 #include "sgx_hwtcl.h"
 #include "xpsb_frame.h"
 
+/* getenv() is a linear scan of the environment, and these predicates are asked
+ * once or more per draw. Measured with perf on glmark2's build scene, getenv
+ * and the strncmp inside it were 16% of the client's CPU, all of it from this
+ * file. What they answer cannot change during a run, so each site remembers
+ * it - the same treatment SGX_ENV() gives sgx_context.c, which this file
+ * cannot include. */
+#define HWTCL_ENV(name) __extension__({					\
+	static const char *v_;						\
+	static int got_;						\
+	if (!got_) { v_ = getenv(name); got_ = 1; }			\
+	v_;								\
+})
+
 /* Heap dwords the vertex PDS program occupies. The captured program is
  * mul/movsa/doutu/halt; the DOUTD goes in front of the DOUTU, which pushes
  * both it and the HALT down one slot. */
@@ -59,7 +72,7 @@ static const uint32_t hwtcl_vp[] = {
  * the transfer. */
 int sgx_hwtcl_inrec_uniforms(void)
 {
-	const char *e = getenv("SGX_VTX_INREC");
+	const char *e = HWTCL_ENV("SGX_VTX_INREC");
 
 	return e && *e && *e != '0';
 }
@@ -85,7 +98,7 @@ unsigned sgx_hwtcl_max_temps(void)
 	static int n = -1;
 
 	if (n < 0) {
-		const char *e = getenv("SGX_HWTCL_MAX_TEMPS");
+		const char *e = HWTCL_ENV("SGX_HWTCL_MAX_TEMPS");
 
 		n = e && *e ? (int)strtol(e, NULL, 0) : 24;
 		if (n < 1)
@@ -101,7 +114,7 @@ unsigned sgx_hwtcl_max_insns(void)
 	static int n = -1;
 
 	if (n < 0) {
-		const char *e = getenv("SGX_HWTCL_MAX_INSNS");
+		const char *e = HWTCL_ENV("SGX_HWTCL_MAX_INSNS");
 		int cap = (int)(SGX_HWTCL_PROG_STRIDE / 8u);
 
 		/* Under the 87 that stalled and above a fixed-function
@@ -121,7 +134,7 @@ unsigned sgx_hwtcl_max_insns(void)
 
 int sgx_hwtcl_ntex(void)
 {
-	const char *e = getenv("SGX_VTX_NTEX");
+	const char *e = HWTCL_ENV("SGX_VTX_NTEX");
 	unsigned v = e && *e ? (unsigned)strtoul(e, NULL, 0) : 2u;
 
 	return (v >= 1u && v <= XPSB_NTEX_MAX) ? (int)v : 2;
@@ -177,7 +190,7 @@ int sgx_hwtcl_set_out_dwords(uint32_t *heap, unsigned dwords)
  * SGX_HWTCL=0 turns it off outright. */
 int sgx_hwtcl_wanted(void)
 {
-	const char *e = getenv("SGX_HWTCL");
+	const char *e = HWTCL_ENV("SGX_HWTCL");
 
 	return !(e && *e == '0');
 }
@@ -188,7 +201,7 @@ int sgx_hwtcl_wanted(void)
  * client window black. */
 int sgx_hwtcl_limm_uniforms(void)
 {
-	const char *e = getenv("SGX_VTX_LIMM");
+	const char *e = HWTCL_ENV("SGX_VTX_LIMM");
 
 	return !(e && *e == '0');
 }
@@ -227,7 +240,7 @@ int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
 
 	if (!use || (nlimm && !limm))
 		return -EINVAL;
-	if (getenv("SGX_DEBUG")) {
+	if (HWTCL_ENV("SGX_DEBUG")) {
 		unsigned q, miss = 0, hi = 0;
 
 		for (q = 0; q < nlimm; q++) {
@@ -256,7 +269,7 @@ int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
 
 int sgx_hwtcl_sa_uniforms(void)
 {
-	const char *e = getenv("SGX_VTX_SA");
+	const char *e = HWTCL_ENV("SGX_VTX_SA");
 
 	return e && *e && *e != '0';
 }
@@ -264,7 +277,7 @@ int sgx_hwtcl_sa_uniforms(void)
 /* Whether the parameter stream carries the input-state record at all. */
 int sgx_hwtcl_ta_record(void)
 {
-	return sgx_hwtcl_sa_uniforms() || getenv("SGX_TA_HALT") != NULL;
+	return sgx_hwtcl_sa_uniforms() || HWTCL_ENV("SGX_TA_HALT") != NULL;
 }
 
 uint32_t sgx_hwtcl_dma_ctl(unsigned d, unsigned ao)
@@ -377,7 +390,7 @@ int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va, const float *v,
 	 * mat4 reads pa14..29 either way, and eighteen dwords is two lines and
 	 * still ends inside the bank at pa31. */
 	{
-		const char *e = getenv("SGX_VTX_UNI_PAD");
+		const char *e = HWTCL_ENV("SGX_VTX_UNI_PAD");
 		unsigned pad = e && *e ? (unsigned)strtoul(e, NULL, 0) : 0;
 
 		if (pad && ndwords + pad <= SGX_HWTCL_MAX_UNI) {
@@ -403,7 +416,7 @@ int sgx_hwtcl_set_uniforms(uint32_t *heap, uint64_t heap_va, const float *v,
 
 int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 {
-	const char *g = getenv("SGX_VTX_TEMP_GRANT");
+	const char *g = HWTCL_ENV("SGX_VTX_TEMP_GRANT");
 
 	if (!heap)
 		return -EINVAL;
@@ -424,7 +437,7 @@ int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 	 * at zero because it was captured from the software path. A grant
 	 * sized to exactly what the program uses leaves the vertex task no
 	 * headroom for the emitvtx staging. */
-	if (getenv("SGX_VTX_DOUTU_VENDOR")) {
+	if (HWTCL_ENV("SGX_VTX_DOUTU_VENDOR")) {
 		heap[SGX_HWTCL_VTX_TEMPS_DW] =
 			(heap[SGX_HWTCL_VTX_TEMPS_DW] & ~0xf8000000u) |
 			0xe0000000u;
@@ -433,7 +446,7 @@ int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 			 * its [3:0] as the temporary count, which would make
 			 * the vendor's 12 a grant - and a program needing
 			 * thirteen would fail on exactly that. */
-			const char *e = getenv("SGX_VTX_DOUTU2");
+			const char *e = HWTCL_ENV("SGX_VTX_DOUTU2");
 
 			heap[VPDS_DOUTU2_DW] = e && *e ?
 					       (uint32_t)strtoul(e, NULL, 0) :
@@ -468,7 +481,7 @@ int sgx_hwtcl_input_const_state(uint32_t *heap, uint64_t heap_va,
 	 * compiled to read them. If the picture comes out right, the program
 	 * runs and its DMA lands in pa - which would mean this route cannot
 	 * reach the secondary bank at all. */
-	ctl = sgx_hwtcl_dma_ctl(n, getenv("SGX_TA_PA_UNI") ?
+	ctl = sgx_hwtcl_dma_ctl(n, HWTCL_ENV("SGX_TA_PA_UNI") ?
 				   SGX_HWTCL_MAT_AO : 0u);
 	if (!ctl)
 		return -EINVAL;
@@ -480,12 +493,12 @@ int sgx_hwtcl_input_const_state(uint32_t *heap, uint64_t heap_va,
 	/* SGX_TA_NOREC keeps the two-dword reservation and the relocation
 	 * shift but writes no record into it, which separates a stream the
 	 * parser cannot walk from a record it cannot read. */
-	if (getenv("SGX_TA_NOREC")) {
+	if (HWTCL_ENV("SGX_TA_NOREC")) {
 		rec[0] = 0;
 		rec[1] = 0;
 		return 0;
 	}
-	if (getenv("SGX_TA_HALT")) {
+	if (HWTCL_ENV("SGX_TA_HALT")) {
 		memset(prog, 0, (SGX_HWTCL_SEC_PDS_DATA + 4) * 4);
 		prog[SGX_HWTCL_SEC_PDS_DATA] = XPSB_PDS_HALT;
 		rec[0] = 0x40000000u |

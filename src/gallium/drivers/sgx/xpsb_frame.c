@@ -962,6 +962,16 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF)
 			return -1;
 	}
+	if (getenv("SGX_ISSUE_PROBE")) {
+		unsigned q, ntex = 0, ndum = 0;
+
+		for (q = 0; q < n; q++) {
+			if (issue[q].texissue != XPSB_DOUTI_NONE) ntex++;
+			if (issue[q].dummy) ndum++;
+		}
+		fprintf(stderr, "sgx: issues %u, texture %u, dummy %u\n",
+			n, ntex, ndum);
+	}
 
 	memset(h + XPSB_PRI_PDS_DW, 0,
 	       (XPSB_PDS_MAX_DATA + XPSB_PDS_MAX_CODE) * 4);
