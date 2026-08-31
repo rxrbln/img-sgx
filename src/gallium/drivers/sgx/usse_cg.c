@@ -609,6 +609,16 @@ static const struct { uint8_t num; float v; } hw_const[] = {
 	{ 39, 1.0f / 65536.0f },
 };
 
+/* Whether the bank is used past zero and one. Off: see fold_hw_const(). */
+static int hwconst_wanted(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("SGX_HWCONST") != NULL;
+	return on;
+}
+
 static int hw_const_scalar(float f, unsigned *num)
 {
 	unsigned k;
@@ -667,13 +677,31 @@ static int imm_hw_const(const struct uir_ref *r, int fragment, unsigned *num,
 		*num = USSE_C_ZERO;
 		return 1;
 	}
-	if (getenv("SGX_NO_HWCONST"))
+	/* Zero and one are folded above and are proven on both stages. The
+	 * rest of the bank is not: a fragment program reading entry 14, the
+	 * DDK's FLOAT1OVER2, never retires. The core makes no progress at
+	 * all, every clock gate stays open, and the kernel times the render
+	 * out as a locked core.
+	 *
+	 * That one instruction is the whole of it. Diffing the emitted code
+	 * for a shader that stalls against the same shader with this fold
+	 * off leaves a single line - `mov r2, c14` against `mov r2, sa0` -
+	 * and the frame time goes from 177 ms to 30. It is what held every
+	 * glmark2 scene with a varying wider than two components down, build
+	 * and shading among them, because those are the ones that need a
+	 * literal the narrow shaders happened to take from a uniform.
+	 *
+	 * An earlier note here recorded the opposite, that a fragment program
+	 * reads 0.5 from entry 14 correctly. Whatever that measured, it does
+	 * not hold for the shapes glmark2 draws.
+	 *
+	 * So the bank is used for the two values that are proven and the rest
+	 * comes from the secondary attributes, which costs a register and
+	 * works. SGX_HWCONST=1 puts the wider fold back for whoever wants to
+	 * establish which entries are safe; it is not a per-entry blocklist
+	 * because nothing has established that 14 is the only bad one. */
+	if (!hwconst_wanted())
 		return 0;
-	/* Only the fragment stage reaches the rest of the bank. Measured: the
-	 * same 0.5 that a fragment program reads correctly from entry 14
-	 * renders black when a vertex program reads it, while 48 and 52 work
-	 * on both - which is why the vertex path only ever folded those two.
-	 * Why the rest is unreachable there is not established. */
 	if (!fragment)
 		return 0;
 	/* Anything else has to be one value in every channel: an entry's
