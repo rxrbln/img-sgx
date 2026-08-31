@@ -1678,6 +1678,20 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 		if (ctx->tex_bo[u] == bo)
 			alias = 1;
 	ctx->target_prev_va = bo->gpu_va;
+	/* The outgoing target is about to be unbound and rebound elsewhere,
+	 * and a deferred submit means the render into it may still be
+	 * running: moving its mapping out from under the core loses whatever
+	 * had not been written yet. That is a window's content when a display
+	 * server moves a window and copies the old pixels out of what was the
+	 * target a moment ago - without this the copy came back black.
+	 *
+	 * Unconditional, and it costs: ioquake3 goes from about 13 fps to 10.
+	 * Narrowing it to targets a texture unit already names does not work,
+	 * because the view that will sample it is not bound until after the
+	 * switch. The cheap form is a per-buffer busy flag rather than a
+	 * whole-core wait; there is none yet. Correctness first.
+	 */
+	sgx_wait_idle(ctx->ws);
 	if (bo->gpu_va)
 		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
