@@ -1886,6 +1886,35 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 			(void *)ctx->target_bo);
 	if (ctx->target_bo == bo)
 		return 0;
+	/* If the incoming target already has an address in the target window,
+	 * take it as it stands rather than moving it to the fixed one. The
+	 * frame's relocations read the address out of the object below, so the
+	 * fixed address is a convention rather than a requirement - and moving
+	 * a screen-sized pixmap costs a page table entry and a clflush for
+	 * every one of its pages (mmu.c, psb_mmu_clflush per entry), which a
+	 * display server pays several times a frame as it ping-pongs between
+	 * a window and the screen.
+	 *
+	 * Off by default, and not ready to be on: leaving every pixmap bound
+	 * consumes the target window, and once it is full the binding thrashes.
+	 * Measured over four menu posts on one server, in ms: 342, 3916, 3378,
+	 * 3396 with it, against 824, 1876, 1853, 1860 without. Two and a half
+	 * times quicker on a fresh server and twice as slow once it has been
+	 * used, which is the wrong trade until the window is recycled - the
+	 * first post alone would have sold it. SGX_TARGET_IN_PLACE asks for
+	 * it. */
+	if (SGX_ENVS("SGX_TARGET_IN_PLACE") && bo->gpu_va &&
+	    bo->window == sgx_ctx_window[SGX_CTX_BO_TARGET]) {
+		if (ctx->bound[SGX_CTX_BO_TARGET]) {
+			sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET]);
+			ctx->bound[SGX_CTX_BO_TARGET] = 0;
+		}
+		ctx->target_prev_va = bo->gpu_va;
+		ctx->target_bo = bo;
+		ctx->target_is_scanout = 0;
+		ctx->bo[SGX_CTX_BO_TARGET] = *bo;
+		return 0;
+	}
 	/* Whatever holds the target address gives it up first: the context's
 	 * own allocation, or the object bound last time. The one bound last
 	 * time goes back where it was, because a resource that was a render
