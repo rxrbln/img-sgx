@@ -398,8 +398,8 @@ static unsigned pri_pds_dwords(unsigned ntex)
 /* The issue list an attribute configuration produces. The colour rides on the
  * first issue and every set that is sampled or iterated gets one, in set
  * order - which is also the order they claim primary attribute registers in. */
-static unsigned attrib_issues(const struct xpsb_attribs *a,
-			      struct xpsb_pds_issue *out)
+static unsigned attrib_issues_unmerged(const struct xpsb_attribs *a,
+				       struct xpsb_pds_issue *out)
 {
 	unsigned i, n = 0, j, carried = 0;
 	/* The frame carries XPSB_NSET_MAX sets and a->set[] holds that
@@ -669,6 +669,49 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	out[0].useissue = XPSB_DOUTI_COLOUR0;
 	out[0].usedim = 4;
 	out[0].unpacked = 0;
+	return n;
+}
+
+/* The vendor's combine, from PDSGeneratePixelShaderProgram() in
+ * eurasia/codegen/pds/pds.c: an iterator that carries a texture and follows one
+ * that carries none does not get an issue of its own. Its tag fields -
+ * EURASIA_DOUTI_TAG_MASK is TEXISSUE, TEXCENTROID, TEXWRAP, TEXPROJ and
+ * TEXLASTISSUE - are folded into the previous issue's word, which keeps its own
+ * iterated value. One issue then both iterates and samples, which is exactly
+ * the captured pair 0fc0a200, 0c00fa01.
+ *
+ * Only lossless where the issue being folded away iterates nothing of its own,
+ * since the merge carries no USE field. That is the shape of the dummy texture
+ * issue and of a second unit reading a set another issue already iterates.
+ *
+ * Off by default, behind SGX_ISSUE_MERGE, for one reason only: with it on the
+ * feature suite goes from 25 of 26 to 24, losing the fragment-discard case -
+ * and that case **passes on its own** with the merge on. So the merge does not
+ * break it; it changes what the tests before it leave behind, which is the
+ * carry-over defect recorded in IOQUAKE3-PROFILE.md. Until that is fixed there
+ * is no way to tell a real regression here from a contaminated one, and a
+ * change that reads as 24 of 26 should not be the default. */
+static unsigned attrib_issues(const struct xpsb_attribs *a,
+			      struct xpsb_pds_issue *out)
+{
+	unsigned n = attrib_issues_unmerged(a, out), i;
+
+	if (!XPSB_ENVS("SGX_ISSUE_MERGE"))
+		return n;
+	for (i = 1; i < n; i++) {
+		if (out[i].useissue != XPSB_DOUTI_NONE ||
+		    out[i].texissue == XPSB_DOUTI_NONE ||
+		    out[i - 1].texissue != XPSB_DOUTI_NONE)
+			continue;
+		out[i - 1].texissue = out[i].texissue;
+		out[i - 1].texdim = out[i].texdim;
+		/* The marker rides along so xpsb_heap_set_attribs() can still
+		 * shed it when the program does not fit. */
+		out[i - 1].dummy = out[i].dummy;
+		memmove(out + i, out + i + 1, (n - i - 1) * sizeof *out);
+		n--;
+		i--;
+	}
 	return n;
 }
 

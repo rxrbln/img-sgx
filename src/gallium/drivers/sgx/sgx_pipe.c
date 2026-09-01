@@ -4192,17 +4192,19 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 	sgx_pipe_settle_hwtcl(c);
 }
 
-static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
+/* Bind whichever vertex program the transform path now calls for. Split out of
+ * sgx_pipe_bind_vs() because the choice depends on c->hwtcl, which the re-arm
+ * in sgx_pipe_draw_vbo() can change *after* the bind has already happened: a
+ * frame that fell back to the draw module leaves the pass-through bound, and
+ * the next shader was bound while the flag was still down, so re-arming the
+ * flag alone left the part running a program with no instructions and the draw
+ * came out empty. That is the "uniform mat4" case - it passes on its own and
+ * fails after any test that falls back. */
+static void sgx_pipe_apply_vs(struct sgx_pipe_context *c)
 {
-	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
-	struct sgx_pipe_vs *v = state;
+	struct pipe_context *pc = &c->base;
+	struct sgx_pipe_vs *v = c->vs;
 
-	c->vs = state;
-	draw_bind_vertex_shader(c->draw, v ? v->draw_vs : NULL);
-	/* The frame is built for one record width, so whether the part runs
-	 * the transform is settled here, before any draw. A shader with no
-	 * hardware program puts the frame back to the narrow record. */
-	sgx_pipe_settle_hwtcl(c);
 	/* Under hardware transform the part runs the caller's own program;
 	 * otherwise it runs the frame's pass-through, because what reaches it
 	 * has already been through the draw module. The context refuses a draw
@@ -4222,6 +4224,20 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 		sgx_bind_vs(&c->ctx, sgx_passthrough_vs());
 	sgx_dbg("bind vs: %s\n", (c->hwtcl && v && v->hw) ? "on the part" :
 		"the draw module's");
+}
+
+static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_vs *v = state;
+
+	c->vs = state;
+	draw_bind_vertex_shader(c->draw, v ? v->draw_vs : NULL);
+	/* The frame is built for one record width, so whether the part runs
+	 * the transform is settled here, before any draw. A shader with no
+	 * hardware program puts the frame back to the narrow record. */
+	sgx_pipe_settle_hwtcl(c);
+	sgx_pipe_apply_vs(c);
 }
 
 static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
@@ -4826,6 +4842,9 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		c->hwtcl_rearm = 0;
 		c->hwtcl = 1;
 		sgx_pipe_settle_hwtcl(c);
+		/* And bind for it: the shader in hand was bound while the
+		 * flag was down, so it is the pass-through. */
+		sgx_pipe_apply_vs(c);
 		sgx_dbg("draw_vbo: a new frame, so the part's transform is "
 			"back on\n");
 	}
