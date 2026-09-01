@@ -28,6 +28,10 @@
 #define INS_LABEL(w)	F(w, 27, 1)
 #define INS_TEXTURE(w)	F(w, 28, 1)
 
+/* struct tgsi_instruction_texture */
+#define TEX_TARGET(w)	F(w, 0, 8)
+#define TEX_NOFFSETS(w)	F(w, 8, 4)
+
 /* struct tgsi_dst_register */
 static int tgsi_probe(void)
 {
@@ -199,7 +203,6 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 			unsigned nrtok = INS_NRTOK(t);
 			unsigned ndst = INS_NDST(t), nsrc = INS_NSRC(t);
 			unsigned k, at = i + 1;
-			unsigned char tex_target = 0;
 			struct tgsi_insn *o;
 
 			/* An instruction's NrTokens counts the tokens that
@@ -214,6 +217,8 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 				return TGSI_PARSE_TRUNCATED;
 			if (n >= cap)
 				return TGSI_PARSE_TOO_MANY;
+			unsigned char target = 0;
+
 			/* A label or texture token sits between the
 			 * instruction and its registers. Skipping it would
 			 * decode the label as a destination register. The
@@ -221,8 +226,17 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 			 * sample reads three coordinate components. */
 			if (INS_LABEL(t))
 				at++;
+			/* The texture token names the target, which decides
+			 * whether the sample is one this part takes and how
+			 * many coordinate components it reads. An offset
+			 * list (textureOffset) follows it, one token each,
+			 * and has no hardware form here. */
 			if (INS_TEXTURE(t)) {
-				tex_target = (unsigned char)(tokens[at] & 0xffu);
+				if (at >= i + 1 + nrtok)
+					return TGSI_PARSE_TRUNCATED;
+				target = (unsigned char)TEX_TARGET(tokens[at]);
+				if (TEX_NOFFSETS(tokens[at]))
+					return BAD("a texture offset");
 				at++;
 			}
 			if (ndst > 1 || nsrc > 4)
@@ -237,7 +251,7 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 			memset(o, 0, sizeof(*o));
 			o->opcode = INS_OPCODE(t);
 			o->saturate = (unsigned char)INS_SAT(t);
-			o->tex_target = tex_target;
+			o->tex_target = target;
 			if (ndst) {
 				uint32_t d = tokens[at++];
 

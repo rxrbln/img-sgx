@@ -92,6 +92,9 @@ enum uir_op {
 	 * the ISP's backface bit the way the vendor's compiler reads it
 	 * (usc2/icvt_f32.c UF_MISC_FACETYPE), so it needs no varying. */
 	UIR_FACE,
+	/* As TEX, src2.x = a LOD bias the unit adds to the level it computed
+	 * (the SMP's LODM_BIAS mode; TEXLOD is LODM_REPLACE). */
+	UIR_TEXBIAS,
 	UIR_OP_COUNT
 };
 
@@ -278,6 +281,28 @@ struct uir_codegen_opts {
 	 * any width. Used when vtx_out_dwords is non-zero. */
 	unsigned char vtx_out_dw[16];
 	int vtx_out_dwords;
+	/* What each sampler unit's fetch delivers, so the backend can turn it
+	 * into four floats. The unit returns one register per plane in the
+	 * surface's own form: four bytes for the 8-bit formats (and 4444,
+	 * 1555, 565, ETC1, which the TAG expands), one float for F32, one or
+	 * two halves for F16 and F1616, and likewise the 16-bit normalised
+	 * forms. A format wider than a register is stored as several planes
+	 * ("chunks", the DDK's word) each described by a state block of its
+	 * own, sampled separately - sgx535pixfmts.h has RGBA32F as four F32
+	 * chunks and RGBA16F as two F1616. Both arrays hold ntex_units
+	 * entries and are the caller's; unit u past the end, or a NULL
+	 * array, is U8888 in one chunk. */
+#define UIR_TEXCLASS_U8888	0
+#define UIR_TEXCLASS_F32	1
+#define UIR_TEXCLASS_F16	2
+#define UIR_TEXCLASS_F1616	3
+#define UIR_TEXCLASS_U16	4
+#define UIR_TEXCLASS_S16	5
+#define UIR_TEXCLASS_U1616	6
+#define UIR_TEXCLASS_S1616	7
+	const unsigned char *tex_class;
+	const unsigned char *tex_chunks;
+	unsigned ntex_units;
 };
 
 #define UIR_MAX_LIMM	128u
@@ -332,6 +357,11 @@ struct uir_codegen_result {
 	 * the shader samples with and the sample read zeros from the block
 	 * the code actually names. */
 	uint32_t smp_base;	/* sa register of sampler 0's block       */
+	/* One state block per chunk, unit-major: sampler u's chunk k reads
+	 * block smp_slot[u] + k, at smp_base + 3 * that. nsamp entries,
+	 * released by uir_codegen_result_fini(); nsmp_slots is the total. */
+	unsigned char *smp_slot;
+	uint32_t nsamp, nsmp_slots;
 	uint32_t pool_dwords;	/* dwords to upload, 4 * npool            */
 	/* Uniforms the program reads, in quads. A fragment program's uniform
 	 * i is sa[4 * i], below the sampler blocks and the pool, so the driver

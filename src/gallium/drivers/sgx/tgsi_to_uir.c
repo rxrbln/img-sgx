@@ -91,7 +91,8 @@ static const struct tgsi_uir_map direct[] = {
 	 * that is the same position with two sources. */
 	{ "TEX", T_TEX, UIR_TEX, 2 },
 	{ "TXP", T_TXP, UIR_TEXPROJ, 2 },
-	{ "TXL", T_TXL, UIR_TEXLOD, 3 },
+	/* TXL and TXB take the level or bias in the coordinate's w and are
+	 * mapped below, where that becomes UIR's third source. */
 };
 
 static const unsigned direct_n = sizeof direct / sizeof direct[0];
@@ -107,7 +108,7 @@ int tgsi_opcode_supported(unsigned opcode)
 {
 	unsigned i;
 
-	if (opcode == T_END)
+	if (opcode == T_END || opcode == T_TXL || opcode == T_TXB)
 		return 1;
 	for (i = 0; i < direct_n; i++)
 		if (direct[i].tgsi == opcode)
@@ -125,6 +126,7 @@ const char *tgsi_xlat_status_name(enum tgsi_xlat_status st)
 	case TGSI_XLAT_CF_UNBALANCED:		return "unbalanced control flow";
 	case TGSI_XLAT_CF_NO_LOOP:		return "break or continue outside a loop";
 	case TGSI_XLAT_CF_NEEDS_CONTEXT:	return "control flow needs a context";
+	case TGSI_XLAT_UNSUPPORTED_TARGET:	return "unsupported texture target";
 	}
 	return "?";
 }
@@ -423,6 +425,29 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 	case T_IF: case T_ELSE: case T_ENDIF:
 	case T_BGNLOOP: case T_ENDLOOP: case T_BRK: case T_CONT:
 		return xlat_cf(s, ctx, in);
+	/* The part samples 2D surfaces, volumes and cubes: a 1D one is a
+	 * row of a 2D texture (lowered by the driver), a rectangle a 2D one
+	 * with unnormalised coordinates the driver scales, and a volume or
+	 * cube a three-coordinate sample. A shadow target's comparison is not in
+	 * the unit - the DDK's CMPMODE is a fourth descriptor word this
+	 * core does not have - so the driver lowers it into the program
+	 * before the tokens get here (nir_lower_tex_shadow), and one that
+	 * still arrives would sample the depth as a colour. Volumes,
+	 * arrays and multisampled targets have no descriptor at all. */
+	case T_TEX: case T_TXP: case T_TXL: case T_TXB:
+		switch (in->tex_target) {
+		/* BUFFER is Mesa's zero, which is also what a decoded
+		 * instruction built without a texture token carries; no
+		 * buffer texture can reach here, since the screen does not
+		 * offer them, so it reads as "unspecified". A volume and a
+		 * cube read a third coordinate (tex_dim below). */
+		case TGSI_TEX_BUFFER: case TGSI_TEX_1D: case TGSI_TEX_2D:
+		case TGSI_TEX_3D: case TGSI_TEX_RECT: case TGSI_TEX_CUBE:
+			break;
+		default:
+			return TGSI_XLAT_UNSUPPORTED_TARGET;
+		}
+		break;
 	default:
 		break;
 	}
@@ -448,6 +473,33 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		if (out->op == UIR_TEX || out->op == UIR_TEXPROJ ||
 		    out->op == UIR_TEXLOD)
 			out->tex_dim = (uint8_t)tgsi_tex_coord_dim(in->tex_target);
+		return TGSI_XLAT_OK;
+	}
+
+	/* TXL samples at the level in the coordinate's w, TXB at the level
+	 * the unit computes plus that w. UIR carries the value as a third
+	 * source of its own, so it is the coordinate again, read through w. */
+	if (in->opcode == T_TXL || in->opcode == T_TXB) {
+		unsigned w;
+
+		if (in->nsrc != 2)
+			return TGSI_XLAT_BAD_OPERANDS;
+		out = uir_emit(s, in->opcode == T_TXL ? UIR_TEXLOD : UIR_TEXBIAS);
+		if (!out)
+			return TGSI_XLAT_BAD_OPERANDS;
+		out->type = UIR_F32;
+		out->saturate = in->saturate;
+		out->writemask = in->dst.writemask ? in->dst.writemask : 0xf;
+		if (map_dst(s, &in->dst, &out->dst) ||
+		    map_src(s, &in->src[0], &out->src[0]) ||
+		    map_src(s, &in->src[1], &out->src[1]) ||
+		    map_src(s, &in->src[0], &out->src[2]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		w = (in->src[0].swizzle >> 6) & 3u;
+		out->src[2].swizzle = (unsigned char)(w | (w << 2) | (w << 4) |
+						      (w << 6));
+		out->nsrc = 3;
+		out->tex_dim = (uint8_t)tgsi_tex_coord_dim(in->tex_target);
 		return TGSI_XLAT_OK;
 	}
 

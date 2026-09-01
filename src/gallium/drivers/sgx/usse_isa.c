@@ -50,7 +50,8 @@ static const uint8_t op_srcs[] = {
 	0x3,				/* SMP: src0 + src1     */
 	0x0, 0x0, 0x0, 0x0, 0x0, 0x0,	/* LIMM SMLSI EMIT NOP BA BR */
 	0x6, 0x0,			/* TEST WDF             */
-	0x6				/* PCKF16F32            */
+	0x6,				/* PCKF16F32            */
+	0x6, 0x6, 0x6			/* UNPCKF32F16 U16 S16  */
 };
 
 _Static_assert(sizeof op_srcs / sizeof op_srcs[0] == USSE_OP_COUNT,
@@ -62,7 +63,8 @@ static const char *const op_names[] = {
 	"fdp", "fmin", "fmax",
 	"fdsx", "fdsy",
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
-	"ba", "br", "fadd", "wdf", "pckf16f32"
+	"ba", "br", "fadd", "wdf", "pckf16f32",
+	"unpckf32f16", "unpckf32u16", "unpckf32s16"
 };
 _Static_assert(sizeof op_names / sizeof op_names[0] == USSE_OP_COUNT,
 	       "op_names[] must have one entry per opcode");
@@ -70,7 +72,19 @@ _Static_assert(sizeof op_names / sizeof op_names[0] == USSE_OP_COUNT,
 static int is_pck(unsigned op)
 {
 	return op == USSE_PCKU8F32 || op == USSE_UNPCKF32U8 ||
-	       op == USSE_PCKF16F32;
+	       op == USSE_PCKF16F32 || op == USSE_UNPCKF32F16 ||
+	       op == USSE_UNPCKF32U16 || op == USSE_UNPCKF32S16;
+}
+
+/* The PCK source-format field for the unpacks whose destination is f32. */
+static unsigned unpck_src_fmt(unsigned op)
+{
+	switch (op) {
+	case USSE_UNPCKF32F16: return 5;
+	case USSE_UNPCKF32U16: return 3;
+	case USSE_UNPCKF32S16: return 4;
+	default:	       return 0;	/* u8 */
+	}
 }
 
 const char *usse_op_name(unsigned op)
@@ -126,6 +140,7 @@ int usse_op_has_dst(unsigned op)
 	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
 	case USSE_DSX: case USSE_DSY: case USSE_DP: case USSE_MIN: case USSE_MAX:
 	case USSE_PCKU8F32: case USSE_UNPCKF32U8: case USSE_PCKF16F32:
+	case USSE_UNPCKF32F16: case USSE_UNPCKF32U16: case USSE_UNPCKF32S16:
 	case USSE_SMP: case USSE_LIMM: case USSE_TEST:
 		return 1;
 	default:
@@ -141,6 +156,7 @@ static unsigned op_feat(unsigned op)
 	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
 	case USSE_DSX: case USSE_DSY: case USSE_DP: case USSE_MIN: case USSE_MAX: case USSE_PCKU8F32:
 	case USSE_UNPCKF32U8: case USSE_PCKF16F32:
+	case USSE_UNPCKF32F16: case USSE_UNPCKF32U16: case USSE_UNPCKF32S16:
 		return F_MASK | F_SYNCS | F_NOSCH | F_END | F_PRED;
 	case USSE_SMP:
 		return F_MASK | F_SYNCS | F_PRED;
@@ -411,10 +427,14 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 	case USSE_UNPCKF32U8:
 	case USSE_PCKU8F32:
 	case USSE_PCKF16F32:
+	case USSE_UNPCKF32F16:
+	case USSE_UNPCKF32U16:
+	case USSE_UNPCKF32S16:
 		/* The byte mask has to cover the destination format: an f32
 		 * whole, an f16 as one or both halves. useasm refuses anything
 		 * else (EncodePackInstruction, "Invalid bytemask specified"). */
-		if (in->op == USSE_UNPCKF32U8 && in->bytemask != 0xF) {
+		if (in->op != USSE_PCKU8F32 && in->op != USSE_PCKF16F32 &&
+		    in->bytemask != 0xF) {
 			*err = "an f32 unpack destination takes bytemask1111 only";
 			return -1;
 		}
@@ -429,7 +449,9 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		 * u8 is 0, f16 is 5 and f32 is 6. */
 		putf(&w1, 8, 6, in->op == USSE_PCKU8F32 ? 0 :
 				in->op == USSE_PCKF16F32 ? 5 : 6);
-		putf(&w1, 11, 9, in->op == USSE_UNPCKF32U8 ? 0 : 6);
+		putf(&w1, 11, 9, in->op == USSE_PCKU8F32 ||
+				 in->op == USSE_PCKF16F32 ? 6 :
+				 unpck_src_fmt(in->op));
 		putf(&w1, 5, 2, in->bytemask);
 		putf(&w0, 18, 18, in->scale);
 		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err))
@@ -482,6 +504,11 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 			return -1;
 		}
 		putf(&w1, 11, 10, in->smp_dim - 1);
+		if (in->smp_lodm > USSE_SMP_LODM_REPLACE) {
+			*err = "only the bias and replace LOD modes are modelled";
+			return -1;
+		}
+		putf(&w1, 9, 8, in->smp_lodm);
 		putf(&w1, 1, 0, in->smp_drc & 3);
 		/* The coordinate's format. The unit reads an f16 pair out of
 		 * one register when this is set, and two f32 registers when
@@ -509,6 +536,24 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		putf(&w0, 13, 7, in->src[1].num);
 		putf(&w0, 31, 30, src_bank_code[in->src[1].bank] & 3);
 		putf(&w1, 17, 17, src_bank_code[in->src[1].bank] >> 2);
+		/* The LOD operand sits in the ordinary source-2 slot, as
+		 * useasm's EncodeSMPInstruction places it (EncodeSrc2 with
+		 * the extended bank set). Verified: "smp2dbias r0, pa0, sa4,
+		 * r5" is 0xE0001504C0000205 and "smp2dreplace r4, pa2, sa7,
+		 * sa9" is 0xE0001604F0808389 from useasm -target=sgx535. */
+		if (in->smp_lodm) {
+			unsigned code;
+
+			/* Number and bank only: the modifier bits the other
+			 * forms keep at w1[4:3] are the coordinate type here. */
+			if (chk_num(in->src[2].bank, in->src[2].num,
+				    "sample LOD", err))
+				return -1;
+			code = src_bank_code[in->src[2].bank];
+			putf(&w0, 6, 0, in->src[2].num);
+			putf(&w0, 29, 28, code & 3);
+			putf(&w1, 16, 16, code >> 2);
+		}
 		if (enc_rep(&w1, in, err))
 			return -1;
 		putf(&w1, 20, 20, in->syncstart);
@@ -681,6 +726,12 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 			o->op = USSE_UNPCKF32U8;
 		else if (df == 5 && sf == 6)
 			o->op = USSE_PCKF16F32;
+		else if (df == 6 && sf == 5)
+			o->op = USSE_UNPCKF32F16;
+		else if (df == 6 && sf == 3)
+			o->op = USSE_UNPCKF32U16;
+		else if (df == 6 && sf == 4)
+			o->op = USSE_UNPCKF32S16;
 		else
 			return -1;
 		break;
@@ -704,7 +755,7 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		o->dst.num = (uint8_t)getf(w0, 27, 21);
 		return 0;
 	case 0x1C:
-		if (getf(w1, 9, 8) != 0 || getf(w1, 11, 10) == 3)
+		if (getf(w1, 9, 8) == 3 || getf(w1, 11, 10) == 3)
 			return -1;
 		o->op = USSE_SMP;
 		break;
@@ -772,10 +823,18 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		if (getf(w1, 21, 21)) o->repeat = getf(w1, 15, 12) + 1;
 		else o->mask = getf(w1, 15, 12);
 		o->smp_f16 = getf(w1, 3, 3);
+		o->smp_lodm = (uint8_t)getf(w1, 9, 8);
+		if (o->smp_lodm) {
+			dec_src(w0, w1, 2, &o->src[2]);
+			o->src[2].neg = o->src[2].abs = 0;
+		}
 		return 0;
 	case USSE_PCKU8F32:
 	case USSE_UNPCKF32U8:
 	case USSE_PCKF16F32:
+	case USSE_UNPCKF32F16:
+	case USSE_UNPCKF32U16:
+	case USSE_UNPCKF32S16:
 		o->dst.num = getf(w0, 27, 21);
 		o->dst.bank = dst_bank_from[getf(w1, 1, 0) | (getf(w1, 19, 19) << 2)];
 		o->bytemask = getf(w1, 5, 2);
@@ -924,7 +983,9 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	p = put(p, end, "%s", (feat & F_PRED) ? pred_pfx[in->pred & 7] : "");
 
 	if (in->op == USSE_SMP)
-		p = put(p, end, "smp%ud", in->smp_dim);
+		p = put(p, end, "smp%ud%s", in->smp_dim,
+			in->smp_lodm == USSE_SMP_LODM_BIAS ? "bias" :
+			in->smp_lodm == USSE_SMP_LODM_REPLACE ? "replace" : "");
 	else if (in->op == USSE_TEST && (in->test_alu >> 4) == 3)
 		/* The bitwise unit's ops, as the vendor names the test by. */
 		p = put(p, end, "%s", (in->test_alu & 0xF) < 8 ?
@@ -987,8 +1048,14 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	if (in->op == USSE_SMP) {
 		p = put(p, end, ", ");
 		p = put_src(p, end, &in->src[0], 0);
+		if (in->smp_f16)
+			p = put(p, end, ".flt16");
 		p = put(p, end, ", ");
 		p = put_src(p, end, &in->src[1], 0);
+		if (in->smp_lodm) {
+			p = put(p, end, ", ");
+			p = put_src(p, end, &in->src[2], 0);
+		}
 		put(p, end, ", drc%u", in->smp_drc);
 		return;
 	}

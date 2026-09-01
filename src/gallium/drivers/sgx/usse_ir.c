@@ -33,7 +33,8 @@ static const char *const op_name[UIR_OP_COUNT] = {
 	"nop", "mov", "add", "sub", "mul", "mad", "min", "max", "frc", "floor",
 	"rcp", "rsq", "log2", "exp2", "sqrt", "dp3", "dp4", "cross", "nrm",
 	"slt", "sge", "seq", "sne", "cmp", "tex", "texproj", "texlod", "kill",
-	"emit", "br", "brc", "label", "ret", "ddx", "ddy", "face"
+	"emit", "br", "brc", "label", "ret", "ddx", "ddy", "face",
+	"texbias"
 };
 
 static const unsigned char op_nsrc[UIR_OP_COUNT] = {
@@ -42,7 +43,8 @@ static const unsigned char op_nsrc[UIR_OP_COUNT] = {
 	2, 2, 2, 2, 3, 2, 2, 3, 1,
 	0, 0, 1, 0, 0,
 	1, 1,				/* ddx, ddy */
-	0				/* face */
+	0,				/* face */
+	3				/* texbias */
 };
 
 static const char *const type_name[] = { "f32", "i32", "i16", "i8", "i10" };
@@ -64,7 +66,8 @@ static int op_has_dst(enum uir_op op)
 
 static int op_is_tex(enum uir_op op)
 {
-	return op == UIR_TEX || op == UIR_TEXPROJ || op == UIR_TEXLOD;
+	return op == UIR_TEX || op == UIR_TEXPROJ || op == UIR_TEXLOD ||
+	       op == UIR_TEXBIAS;
 }
 
 static const char *op_str(enum uir_op op)

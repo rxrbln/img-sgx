@@ -137,22 +137,6 @@ static void fail(struct cg *c, const char *fmt, ...)
 	}
 }
 
-static void unlowered(struct cg *c, const char *what)
-{
-	if (!c->allow_unlowered) {
-		fail(c, "no lowering for %s", what);
-		return;
-	}
-	if (c->lay) {
-		c->lay->nunlowered++;
-		if (!strstr(c->lay->unlowered, what)) {
-			size_t l = strlen(c->lay->unlowered);
-			snprintf(c->lay->unlowered + l, sizeof c->lay->unlowered - l,
-				 "%s%s", l ? ", " : "", what);
-		}
-	}
-}
-
 /* Register counts are what the driver builds its PDS data segment from, so
  * they track what the code actually references, not what was reserved. */
 static void note_use(struct cg *c, const struct usse_operand *o)
@@ -168,6 +152,8 @@ static void note_use(struct cg *c, const struct usse_operand *o)
 }
 
 static unsigned chan(unsigned swz, unsigned k);
+static uint32_t smp_slot_of(const struct cg *c, unsigned unit);
+static uint32_t smp_slots_total(const struct cg *c);
 
 /* How far above its base register an operand reaches over `span` iterations.
  *
@@ -1928,7 +1914,7 @@ static int alloc_regs(struct cg *c)
 	 * is left fits. Decided here, ahead of the staging quads a
 	 * materialised literal needs. */
 	{
-		unsigned base = uni_span(c) + SMP_SLOT * c->nsamp;
+		unsigned base = uni_span(c) + SMP_SLOT * smp_slots_total(c);
 		uint32_t kept = c->npool;
 
 		memset(c->pool_spill, 0, sizeof c->pool_spill);
@@ -2207,8 +2193,9 @@ static int alloc_regs(struct cg *c)
 		 * same stride - see ctx_write_sampler_slots(). */
 		c->smp_base = usa;
 		for (i = 0; i < c->nsamp; i++)
-			note_map(c, UIR_REG_SAMPLER, i, usa + SMP_SLOT * i);
-		c->pool_base = usa + SMP_SLOT * c->nsamp;
+			note_map(c, UIR_REG_SAMPLER, i,
+				 usa + SMP_SLOT * smp_slot_of(c, i));
+		c->pool_base = usa + SMP_SLOT * smp_slots_total(c);
 	}
 	if (c->lay)
 		c->lay->pool_base = c->pool_base;
@@ -2578,23 +2565,198 @@ static int branch_fixup(struct cg *c, uint32_t target, uint8_t pred)
  * is seven bits, and the value was truncated to it before the encoder could
  * complain - a program with enough uniforms wrapped back into range and read
  * three unrelated floats as {ctl, fmt, addr}, which faults or never returns. */
-/* Where the sample reads its {ctl, fmt, addr} block. This has to be the layout
- * alloc_regs() laid down - smp_base, then SMP_SLOT registers apiece - and not a
- * formula of its own. A quad per uniform and a quad per sampler happened to
- * agree with it for as long as both were true; once uniforms were packed to
- * the widths they are read through, the sample went on reading where the
- * literal pool now starts and alacritty's glyphs sampled constants. */
-static int smp_desc_reg(struct cg *c, uint32_t index, uint8_t *out)
+/* What the frame delivers for a sampler unit, from the options: the class
+ * of the register the fetch returns and how many planes the surface is
+ * stored in. Past the caller's array both are the packed 8888 default. */
+static unsigned tex_class_of(const struct cg *c, unsigned unit)
 {
-	uint32_t r = c->smp_base + SMP_SLOT * index;
+	if (c->opts.tex_class && unit < c->opts.ntex_units)
+		return c->opts.tex_class[unit];
+	return UIR_TEXCLASS_U8888;
+}
+
+static unsigned tex_chunks_of(const struct cg *c, unsigned unit)
+{
+	if (c->opts.tex_chunks && unit < c->opts.ntex_units &&
+	    c->opts.tex_chunks[unit] > 1)
+		return c->opts.tex_chunks[unit];
+	return 1;
+}
+
+/* Sampler u's first state block, unit-major over the chunks before it. */
+static uint32_t smp_slot_of(const struct cg *c, unsigned unit)
+{
+	uint32_t s = 0;
+	unsigned u;
+
+	for (u = 0; u < unit; u++)
+		s += tex_chunks_of(c, u);
+	return s;
+}
+
+static uint32_t smp_slots_total(const struct cg *c)
+{
+	return smp_slot_of(c, c->nsamp);
+}
+
+/* Where the sample reads its {ctl, fmt, addr} block. This has to be the layout
+ * alloc_regs() laid down - smp_base, then SMP_SLOT registers a block, a block
+ * per chunk - and not a formula of its own. A quad per uniform and a quad per
+ * sampler happened to agree with it for as long as both were true; once
+ * uniforms were packed to the widths they are read through, the sample went on
+ * reading where the literal pool now starts and alacritty's glyphs sampled
+ * constants. */
+static int smp_desc_reg(struct cg *c, uint32_t index, uint32_t chunk,
+			uint8_t *out)
+{
+	uint32_t r = c->smp_base + SMP_SLOT * (smp_slot_of(c, index) + chunk);
 
 	if (r > 127u) {
-		fail(c, "sampler %u needs sa%u, past the %u the encoding "
-			"reaches", index, r, 127u);
+		fail(c, "sampler %u chunk %u needs sa%u, past the %u the "
+			"encoding reaches", index, chunk, r, 127u);
 		return -1;
 	}
 	*out = (uint8_t)r;
 	return 0;
+}
+
+/* The packed 8888 dword's first byte is blue, the order the pixel back end
+ * reads: byte k of the texel for channel r, g, b, a. */
+static const uint8_t u8888_byte[4] = { 2, 1, 0, 3 };
+
+/* One unpack, emitted straight: byte or half `comp` of src into dst as a
+ * float, scaled to [0, 1] when the source is normalised. */
+static void emit_unpack(struct cg *c, unsigned op, uint8_t dst, uint8_t sbank,
+			uint8_t src, unsigned comp, int scale)
+{
+	struct usse_insn p;
+
+	memset(&p, 0, sizeof p);
+	p.op = (uint8_t)op;
+	p.mask = 1;
+	p.scale = (uint8_t)scale;
+	p.bytemask = 0xF;	/* an f32 is written whole */
+	p.dst.bank = USSE_TEMP;
+	p.dst.num = dst;
+	p.src[1].bank = sbank;
+	p.src[1].num = src;
+	p.src[1].comp = (uint8_t)comp;
+	p.src[2] = p.src[1];
+	emit(c, &p);
+}
+
+static void emit_wdf(struct cg *c, unsigned drc)
+{
+	struct usse_insn p;
+
+	if (getenv("SGX_NO_WDF"))
+		return;
+	memset(&p, 0, sizeof p);
+	p.op = USSE_WDF;
+	p.smp_drc = (uint8_t)drc;
+	emit(c, &p);
+	/* A probe: how many waits it takes. If one wait retires one
+	 * outstanding read rather than all of them, more of them should help
+	 * in proportion. */
+	{
+		const char *e = getenv("SGX_WDF_COUNT");
+		unsigned k, extra = e && *e ? (unsigned)atoi(e) : 0;
+
+		for (k = 1; k < extra; k++) {
+			memset(&p, 0, sizeof p);
+			p.op = USSE_WDF;
+			emit(c, &p);
+		}
+	}
+}
+
+/* How many channels a class delivers per chunk. */
+static unsigned tex_class_chans(unsigned cls)
+{
+	switch (cls) {
+	case UIR_TEXCLASS_F1616: case UIR_TEXCLASS_U1616:
+	case UIR_TEXCLASS_S1616:
+		return 2;
+	case UIR_TEXCLASS_U8888:
+		return 4;
+	default:
+		return 1;
+	}
+}
+
+/* Where the chunks' registers go. A float chunk is already the channel it
+ * stands for, so it lands in the destination directly - chunk k is channel
+ * k. Anything else is unpacked afterwards, so the raw registers go to
+ * scratch; a packed 8888 texel keeps the old in-place unpack, which writes
+ * the quad back to front so the source survives. */
+static struct opnd smp_raw_dest(struct cg *c, struct opnd d, unsigned cls,
+				unsigned nchunk)
+{
+	if (cls == UIR_TEXCLASS_F32 || cls == UIR_TEXCLASS_U8888 ||
+	    d.bank != USSE_TEMP)
+		return d;
+	return scratch_qw(c, 1, nchunk);
+}
+
+/* Four floats out of what the unit delivered. The channels the format
+ * does not carry read as GL says a texture without them samples: zero,
+ * and one for alpha. */
+static void smp_unpack_class(struct cg *c, struct opnd d, struct opnd raw,
+			     unsigned cls, unsigned nchunk)
+{
+	static const uint16_t reset[4] = {
+		MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+	};
+	unsigned chans = tex_class_chans(cls) * nchunk, k, op, scale = 1;
+
+	if (chans > QUAD)
+		chans = QUAD;
+	set_moe(c, reset);
+	switch (cls) {
+	case UIR_TEXCLASS_U8888:
+		/* Back to front: the texel sits in the first register of the
+		 * quad it unpacks into, so writing that one first would
+		 * destroy the source the other three still read. */
+		for (k = QUAD; k-- > 0; )
+			emit_unpack(c, USSE_UNPCKF32U8, (uint8_t)(d.base + k),
+				    raw.bank, raw.base, u8888_byte[k], 1);
+		return;
+	case UIR_TEXCLASS_F32:
+		break;
+	case UIR_TEXCLASS_F16: case UIR_TEXCLASS_F1616:
+		op = USSE_UNPCKF32F16; scale = 0;
+		goto halves;
+	case UIR_TEXCLASS_U16: case UIR_TEXCLASS_U1616:
+		op = USSE_UNPCKF32U16;
+		goto halves;
+	case UIR_TEXCLASS_S16: case UIR_TEXCLASS_S1616:
+		op = USSE_UNPCKF32S16;
+halves:
+		/* Channel j is half j % per of chunk j / per, low half first. */
+		for (k = 0; k < chans; k++) {
+			unsigned per = tex_class_chans(cls);
+
+			emit_unpack(c, op, (uint8_t)(d.base + k), raw.bank,
+				    (uint8_t)(raw.base + k / per), k % per,
+				    (int)scale);
+		}
+		break;
+	default:
+		fail(c, "texel class %u has no unpack", cls);
+		return;
+	}
+	for (k = chans; k < QUAD; k++) {
+		struct usse_insn p;
+
+		memset(&p, 0, sizeof p);
+		p.op = USSE_MOV;
+		p.mask = 1;
+		p.dst.bank = USSE_TEMP;
+		p.dst.num = (uint8_t)(d.base + k);
+		p.src[1].bank = USSE_CONST;
+		p.src[1].num = k == 3 ? USSE_C_ONE : USSE_C_ZERO;
+		emit(c, &p);
+	}
 }
 
 static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx);
@@ -2908,14 +3070,27 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		break;
 
 	case UIR_TEX:
-	case UIR_TEXPROJ: {
+	case UIR_TEXPROJ:
+	case UIR_TEXLOD:
+	case UIR_TEXBIAS: {
 		struct opnd coord = resolve(c, &n->src[0]);
+		struct opnd lod;
+		unsigned unit, cls, nchunk, k;
+		uint8_t lodm = n->op == UIR_TEXLOD ? USSE_SMP_LODM_REPLACE :
+			       n->op == UIR_TEXBIAS ? USSE_SMP_LODM_BIAS :
+			       USSE_SMP_LODM_NONE;
+		/* Where each chunk's register lands before it is unpacked. */
+		struct opnd raw;
 
 		if (n->src[1].cls != UIR_REG_SAMPLER) {
 			fail(c, "instruction %zu: tex needs a sampler operand", idx);
 			return;
 		}
+		unit = n->src[1].index;
+		cls = tex_class_of(c, unit);
+		nchunk = tex_chunks_of(c, unit);
 		d = resolve(c, &n->dst);
+		memset(&lod, 0, sizeof lod);
 
 		/* Delivered rather than sampled: the texel of unit u is
 		 * already in pa[1 + u], one register, in the render target's
@@ -2924,12 +3099,6 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			struct opnd src[3];
 			struct usse_insn p2;
 
-			/* A projected sample needs the coordinate, and the
-			 * iterated path cannot hand one over: the set that
-			 * would carry it encodes as three floats projected
-			 * while the record packs four, so the two disagree
-			 * about the vertex and the hardware faults. Sampled
-			 * for itself until the record packs (s, t, q). */
 			/* A projected one is delivered too. The record
 			 * carries the coordinate already divided, so what
 			 * the unit iterates is the projected coordinate and
@@ -2944,6 +3113,15 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				fail(c, "instruction %zu: the coordinate is "
 					"the iterated one, so a computed "
 					"coordinate cannot be sampled", idx);
+				return;
+			}
+			/* The iterator hands over one packed dword; a float
+			 * or 16-bit texel, or one in several planes, is only
+			 * reachable by sampling for it. */
+			if (cls != UIR_TEXCLASS_U8888 || nchunk > 1) {
+				fail(c, "instruction %zu: the iterator delivers "
+					"a packed 8888 texel, so unit %u's "
+					"format samples for itself", idx, unit);
 				return;
 			}
 			memset(src, 0, sizeof src);
@@ -2975,32 +3153,48 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			 * register - and the dword's first byte is blue, the
 			 * order the pixel back end reads. */
 			{
-				static const uint8_t byte[4] = { 2, 1, 0, 3 };
 				static const uint16_t reset[4] = {
 					MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
 				};
-				unsigned k;
 
 				/* Emitted straight, so the MOE has to be put
 				 * back first or a swizzle left by the last
 				 * vector instruction redirects the source. */
 				set_moe(c, reset);
-				for (k = 0; k < QUAD; k++) {
-					memset(&p2, 0, sizeof p2);
-					p2.op = USSE_UNPCKF32U8;
-					p2.mask = 1;
-					p2.scale = 1;
-					p2.bytemask = 0xF;
-					p2.dst.bank = USSE_TEMP;
-					p2.dst.num = (uint8_t)(d.base + k);
-					p2.src[1].bank = USSE_PA;
-					p2.src[1].num = src[1].base;
-					p2.src[1].comp = byte[k];
-					p2.src[2] = p2.src[1];
-					emit(c, &p2);
-				}
+				for (k = 0; k < QUAD; k++)
+					emit_unpack(c, USSE_UNPCKF32U8,
+						    (uint8_t)(d.base + k),
+						    USSE_PA, src[1].base,
+						    u8888_byte[k], 1);
 			}
 			break;
+		}
+		if (d.bank != USSE_TEMP && d.bank != USSE_PA) {
+			fail(c, "instruction %zu: sample destination must be a "
+				"temporary", idx);
+			return;
+		}
+		/* The unit's result is in the surface's own form, and only
+		 * the packed 8888 one is what the pixel back end reads. */
+		if (c->frag_out_packed && cls != UIR_TEXCLASS_U8888) {
+			fail(c, "instruction %zu: unit %u's texel is not a "
+				"packed 8888 dword, so the program cannot end "
+				"in a move of it", idx, unit);
+			return;
+		}
+		/* The LOD operand: one float, read from the x the swizzle
+		 * names. The sample form has no modifiers and the constant
+		 * banks are not reachable from its third slot, so those are
+		 * copied to scratch. */
+		if (lodm) {
+			struct opnd l = resolve(c, &n->src[2]);
+
+			l.base = (uint8_t)(l.base + chan(l.swz, 0));
+			l.swz = UIR_SWZ_XYZW;
+			if (l.neg || l.abs || l.bank == USSE_CONST ||
+			    l.bank == USSE_IMMB)
+				l = flatten_w(c, l, 0, 1, 1);
+			lod = l;
 		}
 		/* The coordinate comes from the iterator.
 		 *
@@ -3038,9 +3232,8 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			proto.smp_dim = n->tex_dim == 3 ? 3 : 2;
 			proto.smp_drc = 0;
 			proto.smp_f16 = 0;
+			proto.smp_lodm = lodm;
 			proto.mask = 1;
-			proto.dst.bank = d.bank;
-			proto.dst.num = d.base;
 			proto.src[0].bank = USSE_PA;
 			/* A vector is consecutive registers, one component
 			 * each - mov.repeat4 r0, pa0 fills r0..r3 - so the
@@ -3051,15 +3244,16 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			proto.src[0].num = (uint8_t)(coord.base +
 						     (coord.swz & 3u));
 			proto.src[1].bank = USSE_SA;
-			if (smp_desc_reg(c, n->src[1].index,
-					 &proto.src[1].num))
-				return;
-			emit(c, &proto);
-			if (!getenv("SGX_NO_WDF")) {
-				memset(&proto, 0, sizeof proto);
-				proto.op = USSE_WDF;
-				proto.smp_drc = 0;
+			proto.src[2].bank = lod.bank;
+			proto.src[2].num = lod.base;
+			raw = smp_raw_dest(c, d, cls, nchunk);
+			for (k = 0; k < nchunk; k++) {
+				proto.dst.bank = raw.bank;
+				proto.dst.num = (uint8_t)(raw.base + k);
+				if (smp_desc_reg(c, unit, k, &proto.src[1].num))
+					return;
 				emit(c, &proto);
+				emit_wdf(c, 0);
 			}
 			goto smp_unpack;
 		}
@@ -3113,11 +3307,6 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		/* The sample form reads consecutive registers and carries no
 		 * source modifiers, so anything else is copied to scratch. */
 		coord = flatten_w(c, coord, 3, 3, 2);	/* x and y only */
-		if (d.bank != USSE_TEMP && d.bank != USSE_PA) {
-			fail(c, "instruction %zu: sample destination must be a "
-				"temporary", idx);
-			return;
-		}
 		if (coord.bank == USSE_CONST || coord.bank == USSE_IMMB) {
 			fail(c, "instruction %zu: sample coordinate bank not "
 				"addressable", idx);
@@ -3125,8 +3314,9 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		}
 		{
 			uint16_t want[4] = { MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1 };
-			/* one register holds the f16 coordinate pair */
-			struct opnd cf = scratch_qw(c, 2, 1);
+			/* one register holds the f16 coordinate pair, and one
+			 * the f16 LOD when there is one */
+			struct opnd cf = scratch_qw(c, 2, lodm ? 2 : 1);
 
 			set_moe(c, want);
 			/* The unit reads the coordinate as an f16 pair out of
@@ -3147,18 +3337,34 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			proto.src[2].bank = coord.bank;
 			proto.src[2].num = (uint8_t)(coord.base + 1);
 			emit(c, &proto);
+			/* The LOD shares the coordinate's type (usc2 asm.c
+			 * GetTextureSampleSourceFormat reads it from either),
+			 * so it is packed to the low half of the next one. */
+			if (lodm) {
+				memset(&proto, 0, sizeof proto);
+				proto.op = USSE_PCKF16F32;
+				proto.mask = 1;
+				proto.bytemask = 0x3;
+				proto.dst.bank = USSE_TEMP;
+				proto.dst.num = (uint8_t)(cf.base + 1);
+				proto.src[1].bank = lod.bank;
+				proto.src[1].num = lod.base;
+				proto.src[2] = proto.src[1];
+				emit(c, &proto);
+			}
 
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_SMP;
 			proto.smp_dim = 2;
 			proto.smp_drc = getenv("SGX_DRC_PER_SAMPLER") ?
-					(n->src[1].index & 1u) : 0u;
+					(unit & 1u) : 0u;
 			proto.smp_f16 = 1;
+			proto.smp_lodm = lodm;
 			proto.mask = 1;
-			proto.dst.bank = d.bank;
-			proto.dst.num = d.base;
 			proto.src[0].bank = USSE_TEMP;
 			proto.src[0].num = (uint8_t)cf.base;
+			proto.src[2].bank = USSE_TEMP;
+			proto.src[2].num = (uint8_t)(cf.base + 1);
 			/* A probe. work/smp-reverse section 4 measured a
 			 * coordinate in a temporary being ignored, but the
 			 * case it measured was the f16 form - r0.flt16 - and
@@ -3167,84 +3373,41 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			if (getenv("SGX_SMP_F32_TEMP")) {
 				proto.smp_f16 = 0;
 				proto.src[0].num = coord.base;
+				proto.src[2].bank = lod.bank;
+				proto.src[2].num = lod.base;
 			}
 			proto.src[1].bank = USSE_SA;
-			if (smp_desc_reg(c, n->src[1].index,
-					 &proto.src[1].num))
-				return;
-			/* No .syncs. SyncStart on a sample forces a deschedule
-			 * the task never resumes from: the read never
-			 * completes, the wait on it never returns, and the
-			 * render stalls with no fault to explain it. The
-			 * vendor's own output carries neither .syncs nor
-			 * .skipinv on a sample. */
-			emit(c, &proto);
-
-			/* The sample is a dependent read: without waiting on
-			 * it the program reads the texel register before the
-			 * texture unit has written it. The vendor emits one
-			 * of these after every sample. */
-			if (!getenv("SGX_NO_WDF")) {
-				memset(&proto, 0, sizeof proto);
-				proto.op = USSE_WDF;
-				proto.smp_drc = getenv("SGX_DRC_PER_SAMPLER") ?
-						(n->src[1].index & 1u) : 0u;
+			raw = smp_raw_dest(c, d, cls, nchunk);
+			for (k = 0; k < nchunk; k++) {
+				proto.dst.bank = raw.bank;
+				proto.dst.num = (uint8_t)(raw.base + k);
+				if (smp_desc_reg(c, unit, k, &proto.src[1].num))
+					return;
+				/* No .syncs. SyncStart on a sample forces a
+				 * deschedule the task never resumes from: the
+				 * read never completes, the wait on it never
+				 * returns, and the render stalls with no fault
+				 * to explain it. The vendor's own output
+				 * carries neither .syncs nor .skipinv on a
+				 * sample. */
 				emit(c, &proto);
-				/* A probe: how many waits it takes. If one wait
-				 * retires one outstanding read rather than
-				 * all of them, more of them should help in
-				 * proportion. */
-				{
-					const char *e = getenv("SGX_WDF_COUNT");
-					unsigned k, extra = e && *e ?
-						(unsigned)atoi(e) : 0;
-
-					for (k = 1; k < extra; k++) {
-						memset(&proto, 0, sizeof proto);
-						proto.op = USSE_WDF;
-						proto.smp_drc = 0;
-						emit(c, &proto);
-					}
-				}
-			}
-
-smp_unpack:
-			/* What lands is one register holding the texel in the
-			 * surface's own packed form, not four floats. A
-			 * program that computes with it needs the four bytes
-			 * as floats, the same unpack the pre-iterated path
-			 * does. */
-			if (!c->frag_out_packed && d.bank == USSE_TEMP) {
-				static const uint8_t byte[4] = { 2, 1, 0, 3 };
-				unsigned k;
-				uint8_t src = d.base;
-
-				/* Back to front: the texel sits in the first
-				 * register of the quad it unpacks into, so
-				 * writing that one first would destroy the
-				 * source the other three still read. */
-				for (k = QUAD; k-- > 0; ) {
-					memset(&proto, 0, sizeof proto);
-					proto.op = USSE_UNPCKF32U8;
-					proto.mask = 1;
-					proto.scale = 1;
-					proto.bytemask = 0xF;	/* an f32 is written whole */
-					proto.dst.bank = USSE_TEMP;
-					proto.dst.num = (uint8_t)(d.base + k);
-					proto.src[1].bank = USSE_TEMP;
-					proto.src[1].num = src;
-					proto.src[1].comp = byte[k];
-					proto.src[2] = proto.src[1];
-					emit(c, &proto);
-				}
+				/* The sample is a dependent read: without
+				 * waiting on it the program reads the texel
+				 * register before the texture unit has written
+				 * it. The vendor emits one of these after
+				 * every sample. */
+				emit_wdf(c, proto.smp_drc);
 			}
 		}
+
+smp_unpack:
+		/* What lands is one register per chunk holding the texel in
+		 * the surface's own form, not four floats. A program that
+		 * computes with it needs the channels as floats. */
+		if (!c->frag_out_packed && d.bank == USSE_TEMP)
+			smp_unpack_class(c, d, raw, cls, nchunk);
 		break;
 	}
-
-	case UIR_TEXLOD:
-		unlowered(c, "UIR_TEXLOD (SMPREPLACE LOD operand not decoded)");
-		break;
 
 	case UIR_KILL: {
 		struct opnd cv, lo;
@@ -3591,8 +3754,10 @@ void uir_codegen_result_fini(struct uir_codegen_result *res)
 		return;
 	free(res->uni_base);
 	free(res->uni_width);
+	free(res->smp_slot);
 	res->uni_base = NULL;
 	res->uni_width = NULL;
+	res->smp_slot = NULL;
 }
 
 int usse_codegen_ex(const struct uir_shader *s,
@@ -3835,6 +4000,13 @@ int usse_codegen_ex(const struct uir_shader *s,
 		}
 		res->pool_base = c.pool_base;
 		res->smp_base = c.smp_base;
+		res->nsamp = c.nsamp;
+		res->nsmp_slots = smp_slots_total(&c);
+		res->smp_slot = c.nsamp ? calloc(c.nsamp, 1) : NULL;
+		if (c.nsamp && !res->smp_slot)
+			fail(&c, "out of memory");
+		for (i = 0; i < c.nsamp && res->smp_slot; i++)
+			res->smp_slot[i] = (unsigned char)smp_slot_of(&c, i);
 		res->nuniform = c.nuni;
 		res->uni_base = c.nuni ? calloc(c.nuni, 1) : NULL;
 		res->uni_width = c.nuni ? calloc(c.nuni, 1) : NULL;

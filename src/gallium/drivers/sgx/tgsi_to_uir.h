@@ -57,18 +57,36 @@ struct tgsi_dst {
 	unsigned char writemask;	/* bit0 = x .. bit3 = w */
 };
 
-/* The texture token's target, Mesa's enum tgsi_texture_type: the ones a
- * sample's coordinate width depends on. */
-#define TGSI_TEX_3D		3
-#define TGSI_TEX_CUBE		4
-#define TGSI_TEX_SHADOWCUBE	13
-#define TGSI_TEX_CUBE_ARRAY	16
+/* TGSI_TEXTURE_*, in Mesa's numbering (p_shader_tokens.h). */
+enum tgsi_tex_target {
+	TGSI_TEX_BUFFER = 0,
+	TGSI_TEX_1D,
+	TGSI_TEX_2D,
+	TGSI_TEX_3D,
+	TGSI_TEX_CUBE,
+	TGSI_TEX_RECT,
+	TGSI_TEX_SHADOW1D,
+	TGSI_TEX_SHADOW2D,
+	TGSI_TEX_SHADOWRECT,
+	TGSI_TEX_1D_ARRAY,
+	TGSI_TEX_2D_ARRAY,
+	TGSI_TEX_SHADOW1D_ARRAY,
+	TGSI_TEX_SHADOW2D_ARRAY,
+	TGSI_TEX_SHADOWCUBE,
+	TGSI_TEX_2D_MSAA,
+	TGSI_TEX_2D_ARRAY_MSAA,
+	TGSI_TEX_CUBE_ARRAY,
+	TGSI_TEX_SHADOWCUBE_ARRAY
+};
 
 struct tgsi_insn {
 	unsigned opcode;		/* TGSI_OPCODE_*, Mesa's numbering */
 	unsigned char saturate;
-	/* TGSI_TEXTURE_* from the texture token of a TEX/TXP/TXL; zero
-	 * (BUFFER) on anything else. */
+	/* What a sampling instruction samples, enum tgsi_tex_target, from
+	 * the texture token of a TEX/TXP/TXL/TXB; zero (BUFFER) on anything
+	 * else. A volume or cube sample reads three coordinate components;
+	 * the translator refuses what the part has no descriptor for and
+	 * what the driver has to lower first - a shadow target's comparison. */
 	unsigned char tex_target;
 	struct tgsi_dst dst;
 	struct tgsi_src src[4];
@@ -92,7 +110,8 @@ enum tgsi_xlat_status {
 	TGSI_XLAT_BAD_OPERANDS,
 	TGSI_XLAT_CF_UNBALANCED,	/* ELSE or ENDIF with no IF, or too deep */
 	TGSI_XLAT_CF_NO_LOOP,		/* BRK or CONT outside any loop */
-	TGSI_XLAT_CF_NEEDS_CONTEXT	/* control flow without a ctx */
+	TGSI_XLAT_CF_NEEDS_CONTEXT,	/* control flow without a ctx */
+	TGSI_XLAT_UNSUPPORTED_TARGET	/* a texture target not sampled here */
 };
 
 /* Control flow is not per-instruction: IF needs to know where its ELSE and

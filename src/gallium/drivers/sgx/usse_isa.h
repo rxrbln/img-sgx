@@ -64,6 +64,13 @@ enum usse_op {
 	USSE_TEST,	/* set a predicate from an ALU result       */
 	USSE_WDF,	/* wait for a dependent read to land        */
 	USSE_PCKF16F32,	/* two floats to an f16 pair in one register */
+	/* One half, u16 or s16 of a register to a float; the source's comp
+	 * selects the half. The same group as the byte unpack with the
+	 * source-format field set to F16 (5), U16 (3) or S16 (4) - the
+	 * DDK's EURASIA_USE1_PCK_FMT_* (sgxdefs.h:5455-5462). */
+	USSE_UNPCKF32F16,
+	USSE_UNPCKF32U16,
+	USSE_UNPCKF32S16,
 	USSE_OP_COUNT
 };
 
@@ -124,6 +131,13 @@ struct usse_insn {
 	uint8_t smp_dim;	/* 1,2,3 */
 	uint8_t smp_drc;
 	uint8_t smp_f16;	/* coordinate is an f16 pair, w1[3]      */
+	/* The LOD mode, w1[9:8]: EURASIA_USE1_SMP_LODM_* (sgxdefs.h:6339).
+	 * BIAS and REPLACE take the value from src[2], in the coordinate's
+	 * format. GRADIENTS is not modelled. */
+#define USSE_SMP_LODM_NONE	0
+#define USSE_SMP_LODM_BIAS	1
+#define USSE_SMP_LODM_REPLACE	2
+	uint8_t smp_lodm;
 	uint8_t bytemask;	/* PCK destination byte mask             */
 	uint8_t scale;		/* PCK: scale f32 [0,1] to the byte range */
 	uint8_t emit_target;
