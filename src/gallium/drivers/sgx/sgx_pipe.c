@@ -4154,7 +4154,24 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		 * the fix - 6 of 8 frames correct against 0 of 32 for four
 		 * other configurations - and two fresh runs with the same
 		 * rule made default were 0 of 24. Off. */
-		if (SGX_ENVS("SGX_FS_SPLIT_ALL") ||
+		/* Any change of program, not only a change of attribute
+		 * layout. The reasoning above is the whole argument for it:
+		 * the frame carries one fragment literal pool and one
+		 * iterator configuration, both built from a single program,
+		 * so a second program in the same frame runs against the
+		 * first one's. Comparing layouts caught only the cases where
+		 * that difference was visible in the attribute sets.
+		 *
+		 * glmark2's ideas scene is what settled it. Its page, its text
+		 * and its background gradient all rendered black, and every
+		 * one of them came back when the frame was split on each
+		 * program change - while comparing tex_inputs and
+		 * set_varying[] as well as the sets, which is everything
+		 * sgx_vs_variant() keys on, changed nothing. So the programs
+		 * that collide need not differ in their layout at all.
+		 *
+		 * SGX_NO_FS_SPLIT keeps the old layout-only comparison. */
+		if (!SGX_ENVS("SGX_NO_FS_SPLIT") ||
 		    ns->attribs.nset != os->attribs.nset ||
 		    ns->packed_in != os->packed_in ||
 		    memcmp(ns->attribs.set, os->attribs.set,

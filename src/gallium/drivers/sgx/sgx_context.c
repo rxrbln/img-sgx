@@ -574,13 +574,28 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 		return -EINVAL;
 
 
+	/* Only when the target really changes. Depth stored at another
+	 * target's extent and stride would be read back at the wrong layout,
+	 * so it has to be dropped then - but Gallium re-sets the same
+	 * framebuffer routinely, and dropping it every time meant a pass that
+	 * continues a picture never loaded depth back. The feature suite's
+	 * depth test saw it as soon as frames began splitting on a program
+	 * change: the second pass started every tile at the background depth
+	 * and the far quad drew over the near one. */
+	{
+		int same = ctx->cookie_valid &&
+			   ctx->fb.width == fb->width &&
+			   ctx->fb.height == fb->height &&
+			   ctx->fb.cbuf_format == fb->cbuf_format &&
+			   ctx->fb.has_zsbuf == fb->has_zsbuf;
+
+		if (!same)
+			ctx->depth_stored = 0;
+	}
 	ctx->fb = *fb;
 	sgx_scene_info(&sgx_caps, fb->width, fb->height, ctx->cookie,
 		       &ctx->scene_size, &ctx->clear_start, &ctx->clear_pages);
 	ctx->cookie_valid = 1;
-	/* Whatever depth the buffer held was stored at another target's extent
-	 * and stride; a load against this one would read another layout. */
-	ctx->depth_stored = 0;
 
 	/* How many triangles this target may bin. The kernel hands the DPM a
 	 * quarter of the mapped heap - the ratio the heap is allocated at, so
@@ -5405,6 +5420,8 @@ int sgx_flush(struct sgx_context *ctx)
 	z_load = ctx->depth_stored && !ctx->clear_on && !ctx->zclear_on &&
 		 !SGX_ENV("SGX_NO_ZLOAD");
 	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras, z_load);
+	sgx_ctx_dbg("zload %d (stored %d, clear %d, zclear %d)\n", z_load,
+		    ctx->depth_stored, ctx->clear_on, ctx->zclear_on);
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
