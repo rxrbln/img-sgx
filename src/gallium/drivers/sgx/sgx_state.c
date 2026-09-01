@@ -3,6 +3,8 @@
  * Copyright (C) 2026 René Rebe <rene@exactco.de>
  */
 #include "sgx_state.h"
+#include <errno.h>
+#include <string.h>
 
 /* GL-IMPLEMENTATION.md section 3, and the DDK's EURASIA_ISPA_* (sgxdefs.h):
  *   [24:22] depth compare function, GL order NEVER=0 .. ALWAYS=7
@@ -250,287 +252,630 @@ uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 
 /* Blending, from the factors rather than from a table of named operators.
  *
- * The instruction is a SOP2, and its fields are the ones gl-re/state-model.md
- * reads straight off the captures:
+ * The equation lives in the fragment program: the vendor appends one of
+ * three integer sum-of-products instructions to it, and which one depends on
+ * what the factors need (GL-IMPLEMENTATION.md "Blending", opengles2/use.c
+ * CreateFBBlendUSECode). Every field below is the DDK's:
  *
- *   hi  [8:6]   CSEL1, the select multiplying the source
- *       [24]    CMOD1, invert it - giving 1 - x
- *       [5:3]   CSEL2, the select multiplying the destination
- *       [15]    CMOD2, invert that
- *       [21:20] ASEL1 and [10:9] ASEL2 - the *alpha* selects, not the
- *               equations; carried through from the capture
- *   lo  [19:18] the colour equation, [17:16] the alpha equation
- *               0 ADD, 1 SUB, 2 MIN, 3 MAX
- *       0x40000000 instead of 0x10000000 swaps the operand order, which is
- *       what makes REVERSE_SUBTRACT
+ *   SOP2  (op 0x10, sgxdefs.h:5648-5745)  two operands, separate colour and
+ *         alpha selects: hi [8:6] CSEL1, [24] CMOD1, [5:3] CSEL2, [15] CMOD2,
+ *         [21:20] ASEL1, [11] AMOD1, [10:9] ASEL2, [2] AMOD2; lo [19:18] COP,
+ *         [17:16] AOP (0 ADD 1 SUB 2 MIN 3 MAX), [14] ADSTMOD - negate the
+ *         alpha result, which is how SUB and REVERSE_SUBTRACT mix.
+ *         CSEL: 0 zero 1 src1 2 src2 3 src1.a 4 src2.a 5 min(src1.a,1-src2.a).
+ *         ASEL: 0 zero 1 src1.a 2 src2.a.
+ *   SOPWM (op 0x12, :5751-5822) one select pair for all four channels and a
+ *         write mask hi [14:11] (R 8, G 4, B 2, A 1); hi [21:20] COP, [10:9]
+ *         AOP, [8:6] SEL1, [5:3] SEL2, [24]/[15] the complements.
+ *         SEL: 0 zero 1 asat 2 src1 3 src1.a 6 src2 7 src2.a.
+ *   SOP3  (op 0x11, :5828-5909) a third operand, src0 in lo [20:14] with its
+ *         bank in hi [2]: CSEL adds 4 src0 and 5 src0.a; alpha is hi [13:12]
+ *         ASEL1 (0 zero 1 src0.a 2 src1.a 3 src2.a) with [14] AMOD1, and the
+ *         alpha destination factor is CSEL2's alpha lane. COP has ADD and SUB
+ *         only; hi [11] (DESTMOD) selects the ARSOP co-issue, which BRN
+ *         25060 breaks on this core with a complemented CSEL2, so it stays
+ *         clear. The captured single-instruction constant-colour path is
+ *         "mov rC, sa1 ; sop3 o0, rC, rN, o0" (work/blendfb/).
  *
- * The select enum is SOP2's own - 0 zero, 1 src, 2 dst, 3 src.a, 4 dst.a,
- * 5 asat - and differs from SOPWM/SOP3's, where saturate is 1 and the colour
- * selects sit elsewhere. Writing this against the SOPWM table encoded
- * GL_SRC_COLOR as the destination and GL_DST_COLOR as zero; ONE and
- * ONE_MINUS_SRC_ALPHA are the two codes the two enums agree on, which is
- * exactly why the byte-for-byte check against the captured instruction passed
- * with the table wrong.
+ * REVERSE_SUBTRACT is SUB with the operand banks swapped (lo [31:30] and
+ * [29:28]) and every select re-expressed against the swapped registers - the
+ * vendor's EncodeTwoSourceBlend() and its aui32SOP2FlipSel. GL_ONE is "zero,
+ * complemented" in every form.
  *
- * GL_ONE really is encoded as "zero, inverted", confirmed in both factor
- * positions across the captures.
+ * The register names are patched here, not by the caller: the source colour
+ * is `src` (a temporary), the destination is o0 - readable as a source under
+ * the read-modify-write object type - and the constant, when a factor needs
+ * it, is loaded into a temporary with LIMM first (sgxdefs.h:7437-7447), the
+ * way the vendor stages it from the secondary attribute bank.
  */
-#define SGX_BLEND_HI_CAPTURED	0x81848a1du
+#define SGX_USE1_SKIPINV	(1u << 23)
+#define SGX_USE1_END		(1u << 18)
+#define SGX_USE1_OP(op)		((uint32_t)(op) << 27)
+#define SGX_USE0_DST(r)		(((uint32_t)(r) & 0x7fu) << 21)
+#define SGX_USE0_SRC0(r)	(((uint32_t)(r) & 0x7fu) << 14)
+#define SGX_USE0_SRC1(r)	(((uint32_t)(r) & 0x7fu) << 7)
+#define SGX_USE0_SRC2(r)	((uint32_t)(r) & 0x7fu)
+#define SGX_USE0_S1BANK(b)	((uint32_t)(b) << 30)
+#define SGX_USE0_S2BANK(b)	((uint32_t)(b) << 28)
+#define SGX_BANK_TEMP		0u
+#define SGX_BANK_OUTPUT		1u
+
+/* The captured SOP2 - over, premultiplied - and the swap it keys on. */
 #define SGX_BLEND_LO_NORMAL	0x10000000u
 #define SGX_BLEND_LO_REVSUB	0x40000000u
 
-#define SGX_BLEND_CSEL1		(7u << 6)
-#define SGX_BLEND_CMOD1		(1u << 24)
-#define SGX_BLEND_CSEL2		(7u << 3)
-#define SGX_BLEND_CMOD2		(1u << 15)
-#define SGX_BLEND_HI_FIELDS	(SGX_BLEND_CSEL1 | SGX_BLEND_CMOD1 | \
-				 SGX_BLEND_CSEL2 | SGX_BLEND_CMOD2)
-#define SGX_BLEND_ASEL1		(3u << 20)
-#define SGX_BLEND_AMOD1		(1u << 11)
-#define SGX_BLEND_ASEL2		(3u << 9)
-#define SGX_BLEND_AMOD2		(1u << 2)
-#define SGX_BLEND_A_FIELDS	(SGX_BLEND_ASEL1 | SGX_BLEND_AMOD1 | \
-				 SGX_BLEND_ASEL2 | SGX_BLEND_AMOD2)
-#define SGX_BLEND_COP		(3u << 18)
-#define SGX_BLEND_AOP		(3u << 16)
+/* A blend factor, taken apart: what it reads, which channel, complemented. */
+enum sgx_bf_kind { SGX_BK_ZERO, SGX_BK_SRC, SGX_BK_DST, SGX_BK_CONST,
+		   SGX_BK_ASAT };
 
-/* PIPE_BLENDFACTOR_*, in Mesa's numbering, onto SOP2's select/invert pair. */
-static int sgx_blend_factor(unsigned f, unsigned *sel, unsigned *inv)
+struct sgx_bf {
+	unsigned char kind, alpha, inv;
+};
+
+/* PIPE_BLENDFACTOR_*: bit 4 is the complement, [3:0] the operand; ONE is
+ * zero complemented. SRC1_* (dual source) has no register here. */
+static int bf_decode(unsigned f, struct sgx_bf *b)
 {
-	switch (f) {
-	case 0x1:  *sel = 0; *inv = 1; return 0;	/* ONE */
-	case 0x2:  *sel = 1; *inv = 0; return 0;	/* SRC_COLOR */
-	case 0x3:  *sel = 3; *inv = 0; return 0;	/* SRC_ALPHA */
-	case 0x4:  *sel = 4; *inv = 0; return 0;	/* DST_ALPHA */
-	case 0x5:  *sel = 2; *inv = 0; return 0;	/* DST_COLOR */
-	case 0x6:  *sel = 5; *inv = 0; return 0;	/* SRC_ALPHA_SATURATE */
-	case 0x11: *sel = 0; *inv = 0; return 0;	/* ZERO */
-	case 0x12: *sel = 1; *inv = 1; return 0;	/* INV_SRC_COLOR */
-	case 0x13: *sel = 3; *inv = 1; return 0;	/* INV_SRC_ALPHA */
-	case 0x14: *sel = 4; *inv = 1; return 0;	/* INV_DST_ALPHA */
-	case 0x15: *sel = 2; *inv = 1; return 0;	/* INV_DST_COLOR */
-	default:   return -1;	/* the constant-colour factors take another path */
+	b->inv = (f & 0x10u) != 0;
+	b->alpha = 0;
+	switch (f & 0xfu) {
+	case 0x1: b->kind = SGX_BK_ZERO; b->inv = !b->inv; return 0;
+	case 0x2: b->kind = SGX_BK_SRC; return 0;
+	case 0x3: b->kind = SGX_BK_SRC; b->alpha = 1; return 0;
+	case 0x4: b->kind = SGX_BK_DST; b->alpha = 1; return 0;
+	case 0x5: b->kind = SGX_BK_DST; return 0;
+	case 0x6: b->kind = SGX_BK_ASAT; return b->inv ? -1 : 0;
+	case 0x7: b->kind = SGX_BK_CONST; return 0;
+	case 0x8: b->kind = SGX_BK_CONST; b->alpha = 1; return 0;
+	default:  return -1;
 	}
 }
 
-/* The same, onto SOP2's two-bit *alpha* select. Its enum is a shorter one -
- * 0 zero, 1 src.a, 2 dst.a - so a colour factor and its alpha counterpart both
- * land on the alpha of the same operand, which is what the vendor's table
- * does. */
-static int sgx_blend_afactor(unsigned f, unsigned *sel, unsigned *inv)
+static const struct sgx_bf bf_one = { SGX_BK_ZERO, 0, 1 };
+
+/* What the factor contributes to the alpha channel: a colour select's alpha
+ * lane is that operand's alpha, and saturate's is one (GL, and the vendor's
+ * ASEL table). */
+static struct sgx_bf bf_lane(struct sgx_bf b)
 {
-	switch (f) {
-	case 0x1:  *sel = 0; *inv = 1; return 0;	/* ONE */
-	case 0x6:  *sel = 0; *inv = 1; return 0;	/* SRC_ALPHA_SATURATE */
-	case 0x2:					/* SRC_COLOR */
-	case 0x3:  *sel = 1; *inv = 0; return 0;	/* SRC_ALPHA */
-	case 0x4:					/* DST_ALPHA */
-	case 0x5:  *sel = 2; *inv = 0; return 0;	/* DST_COLOR */
-	case 0x11: *sel = 0; *inv = 0; return 0;	/* ZERO */
-	case 0x12:					/* INV_SRC_COLOR */
-	case 0x13: *sel = 1; *inv = 1; return 0;	/* INV_SRC_ALPHA */
-	case 0x14:					/* INV_DST_ALPHA */
-	case 0x15: *sel = 2; *inv = 1; return 0;	/* INV_DST_COLOR */
-	default:   return -1;
+	if (b.kind == SGX_BK_ASAT)
+		return bf_one;
+	if (b.kind != SGX_BK_ZERO)
+		b.alpha = 1;
+	return b;
+}
+
+static int bf_same(struct sgx_bf a, struct sgx_bf b)
+{
+	return a.kind == b.kind && a.alpha == b.alpha && a.inv == b.inv;
+}
+
+static int bf_is_one(struct sgx_bf b)
+{
+	return b.kind == SGX_BK_ZERO && b.inv;
+}
+
+/* A select code for a factor whose referent sits in operand `slot` (0, 1 or
+ * 2). SOP2's enum differs from the one SOPWM and SOP3 share. */
+static int sel_sop2(struct sgx_bf b, unsigned slot, unsigned *sel)
+{
+	switch (b.kind) {
+	case SGX_BK_ZERO: *sel = 0; return 0;
+	case SGX_BK_ASAT: *sel = 5; return slot == 1 ? 0 : -1;
+	case SGX_BK_SRC:
+	case SGX_BK_DST:  *sel = (b.alpha ? 2u : 0u) + slot;
+			  return slot == 1 || slot == 2 ? 0 : -1;
+	default:	  return -1;
 	}
 }
 
-/* Under the bank swap operand 1 is the destination, so a select names the other
- * operand (SRC1<->SRC2); code 5, min(op1.a, 1 - op2.a), has no mirrored form. */
-static int sgx_blend_factor_swapped(unsigned f, unsigned *sel, unsigned *inv)
+static int asel_sop2(struct sgx_bf b, unsigned slot, unsigned *sel)
 {
-	static const unsigned char mirror[5] = { 0, 2, 1, 4, 3 };
-
-	if (sgx_blend_factor(f, sel, inv) || *sel > 4u)
+	b = bf_lane(b);
+	if (b.kind == SGX_BK_ZERO) {
+		*sel = 0;
+		return 0;
+	}
+	if ((b.kind != SGX_BK_SRC && b.kind != SGX_BK_DST) ||
+	    (slot != 1 && slot != 2))
 		return -1;
-	*sel = mirror[*sel];
+	*sel = slot;
 	return 0;
 }
 
-static int sgx_blend_afactor_swapped(unsigned f, unsigned *sel, unsigned *inv)
+static int sel_sop3(struct sgx_bf b, unsigned slot, unsigned *sel)
 {
-	static const unsigned char mirror[3] = { 0, 2, 1 };
+	static const unsigned char base[3] = { 4, 2, 6 };
 
-	if (sgx_blend_afactor(f, sel, inv))
+	switch (b.kind) {
+	case SGX_BK_ZERO: *sel = 0; return 0;
+	case SGX_BK_ASAT: *sel = 1; return slot == 1 ? 0 : -1;
+	default:
+		if (slot > 2)
+			return -1;
+		*sel = base[slot] + (b.alpha ? 1u : 0u);
+		return 0;
+	}
+}
+
+static int asel_sop3(struct sgx_bf b, unsigned slot, unsigned *sel)
+{
+	b = bf_lane(b);
+	if (b.kind == SGX_BK_ZERO) {
+		*sel = 0;
+		return 0;
+	}
+	if (slot > 2)
 		return -1;
-	*sel = mirror[*sel];
+	*sel = slot + 1u;
 	return 0;
 }
 
-/* PIPE_BLEND_*, onto the two-bit equation field. REVERSE_SUBTRACT is SUB with
- * the operands swapped, which the low word does. */
-static int sgx_blend_op_code(unsigned func, unsigned *op, int *swap)
+/* One sum-of-products instruction, before encoding. Selects are in the
+ * form's own enum; sel/mod 1 multiply operand 1, sel/mod 2 operand 2. */
+struct sgx_sop {
+	unsigned dbank, dst;
+	unsigned s1bank, s1, s2bank, s2, s0;	/* s0 is always a temporary */
+	unsigned csel1, cmod1, csel2, cmod2;
+	unsigned asel1, amod1, asel2, amod2;
+	unsigned cop, aop, aneg;
+	unsigned mask;				/* SOPWM: R 8 G 4 B 2 A 1 */
+};
+
+static uint32_t sop_lo(const struct sgx_sop *s)
 {
-	*swap = 0;
+	return SGX_USE0_S1BANK(s->s1bank) | SGX_USE0_S2BANK(s->s2bank) |
+	       SGX_USE0_DST(s->dst) | SGX_USE0_SRC1(s->s1) |
+	       SGX_USE0_SRC2(s->s2);
+}
+
+static uint64_t enc_sop2(const struct sgx_sop *s)
+{
+	uint32_t hi = SGX_USE1_OP(0x10) | SGX_USE1_SKIPINV | (s->dbank & 3u) |
+		      ((s->csel1 & 7u) << 6) | (s->cmod1 ? 1u << 24 : 0u) |
+		      ((s->csel2 & 7u) << 3) | (s->cmod2 ? 1u << 15 : 0u) |
+		      ((s->asel1 & 3u) << 20) | (s->amod1 ? 1u << 11 : 0u) |
+		      ((s->asel2 & 3u) << 9) | (s->amod2 ? 1u << 2 : 0u);
+	uint32_t lo = sop_lo(s) | ((s->cop & 3u) << 18) |
+		      ((s->aop & 3u) << 16) | (s->aneg ? 1u << 14 : 0u);
+
+	return ((uint64_t)hi << 32) | lo;
+}
+
+static uint64_t enc_sopwm(const struct sgx_sop *s)
+{
+	uint32_t hi = SGX_USE1_OP(0x12) | SGX_USE1_SKIPINV | (s->dbank & 3u) |
+		      ((s->cop & 3u) << 20) | ((s->aop & 3u) << 9) |
+		      ((s->mask & 0xfu) << 11) |
+		      ((s->csel1 & 7u) << 6) | (s->cmod1 ? 1u << 24 : 0u) |
+		      ((s->csel2 & 7u) << 3) | (s->cmod2 ? 1u << 15 : 0u);
+
+	return ((uint64_t)hi << 32) | sop_lo(s);
+}
+
+static uint64_t enc_sop3(const struct sgx_sop *s)
+{
+	uint32_t hi = SGX_USE1_OP(0x11) | SGX_USE1_SKIPINV | (s->dbank & 3u) |
+		      ((s->cop & 3u) << 20) | ((s->aop & 3u) << 9) |
+		      ((s->csel1 & 7u) << 6) | (s->cmod1 ? 1u << 24 : 0u) |
+		      ((s->csel2 & 7u) << 3) | (s->cmod2 ? 1u << 15 : 0u) |
+		      ((s->asel1 & 3u) << 12) | (s->amod1 ? 1u << 14 : 0u);
+
+	return ((uint64_t)hi << 32) | (sop_lo(s) | SGX_USE0_SRC0(s->s0));
+}
+
+/* limm rN, #imm: op 0x1f, OTHER (2) at [21:20], LIMM (4) at [26:24]; the
+ * immediate is lo [20:0], hi [8:4] and hi [17:12]. */
+static uint64_t enc_limm(unsigned reg, uint32_t imm)
+{
+	uint32_t hi = SGX_USE1_OP(0x1f) | (4u << 24) | (2u << 20) |
+		      SGX_USE1_SKIPINV | (((imm >> 21) & 0x1fu) << 4) |
+		      (((imm >> 26) & 0x3fu) << 12);
+
+	return ((uint64_t)hi << 32) | SGX_USE0_DST(reg) | (imm & 0x1fffffu);
+}
+
+/* PIPE_BLEND_*: the two-bit op and whether the operands are reversed. */
+static int blend_op(unsigned func, unsigned *op, unsigned *rev)
+{
+	*rev = 0;
 	switch (func) {
-	case 0: *op = 0; return 0;			/* ADD */
-	case 1: *op = 1; return 0;			/* SUBTRACT */
-	case 2: *op = 1; *swap = 1; return 0;		/* REVERSE_SUBTRACT */
-	case 3: *op = 2; return 0;			/* MIN */
-	case 4: *op = 3; return 0;			/* MAX */
+	case 0: *op = 0; return 0;		/* ADD */
+	case 1: *op = 1; return 0;		/* SUBTRACT */
+	case 2: *op = 1; *rev = 1; return 0;	/* REVERSE_SUBTRACT */
+	case 3: *op = 2; return 0;		/* MIN */
+	case 4: *op = 3; return 0;		/* MAX */
 	default: return -1;
 	}
 }
 
-/* A source factor that scales by what is already in the framebuffer, so the
- * object cannot be removed before the one under it has been shaded. */
-static int bf_reads_dst(unsigned f)
+/* Where a factor's referent is, given which operand holds the source. */
+static unsigned bf_slot(struct sgx_bf b, unsigned src_slot)
 {
-	return f == SGX_BF_DST_ALPHA || f == SGX_BF_DST_COLOR ||
-	       f == SGX_BF_SRC_ALPHA_SAT || f == SGX_BF_INV_DST_ALPHA ||
-	       f == SGX_BF_INV_DST_COLOR;
+	switch (b.kind) {
+	case SGX_BK_SRC:
+	case SGX_BK_ASAT: return src_slot;
+	case SGX_BK_DST:  return 3u - src_slot;
+	default:	  return 0;		/* the constant, SOP3's src0 */
+	}
 }
 
-int sgx_blend_translucent(unsigned rgb_src, unsigned rgb_dst,
-			  unsigned alpha_src, unsigned alpha_dst)
+/* Mesa's mask (R 1, G 2, B 4, A 8) onto the SOPWM nibble, which runs the
+ * other way (EURASIA_USE1_SOP2WM_WRITEMASK_R is 8, _A is 1). */
+static unsigned wm_nibble(unsigned mask)
 {
-	if (rgb_dst != SGX_BF_ZERO || alpha_dst != SGX_BF_ZERO)
-		return 1;
-	return bf_reads_dst(rgb_src) || bf_reads_dst(alpha_src);
+	return ((mask & 1u) ? 8u : 0u) | ((mask & 2u) ? 4u : 0u) |
+	       ((mask & 4u) ? 2u : 0u) | ((mask & 8u) ? 1u : 0u);
+}
+
+/* The list being built. */
+struct sgx_bl {
+	uint64_t *out;
+	unsigned n, cap;
+	int err;
+};
+
+static void bl_put(struct sgx_bl *l, uint64_t insn)
+{
+	if (l->n >= l->cap) {
+		l->err = -ENOSPC;
+		return;
+	}
+	l->out[l->n++] = insn;
+}
+
+/* The equation itself: op1 * f1 op op2 * f2 into dst, as one SOP2, or as
+ * two SOPWMs (RGB, then A) when `split` asks for each channel group to carry
+ * its own equation and swap. A constant factor cannot reach here. */
+static int bl_equation(struct sgx_bl *l, struct sgx_bf fs, struct sgx_bf fd,
+		       struct sgx_bf as, struct sgx_bf ad,
+		       unsigned cop, unsigned crev, unsigned aop, unsigned arev,
+		       unsigned op1bank, unsigned op1, unsigned op2bank,
+		       unsigned op2, unsigned dbank, unsigned dst, int split)
+{
+	struct sgx_sop s;
+	unsigned swap, src_slot;
+
+	memset(&s, 0, sizeof s);
+	s.dbank = dbank;
+	s.dst = dst;
+	if (!split) {
+		/* The vendor's rule: the swap follows the colour equation, and
+		 * the alpha subtraction is negated when its direction differs
+		 * from what the swap gave it. */
+		swap = crev;
+		s.aneg = aop == 1u && arev != swap;
+		src_slot = swap ? 2u : 1u;
+		s.s1bank = swap ? op2bank : op1bank;
+		s.s1 = swap ? op2 : op1;
+		s.s2bank = swap ? op1bank : op2bank;
+		s.s2 = swap ? op1 : op2;
+		s.cop = cop;
+		s.aop = aop;
+		if (sel_sop2(swap ? fd : fs, bf_slot(swap ? fd : fs, src_slot),
+			     &s.csel1) ||
+		    sel_sop2(swap ? fs : fd, bf_slot(swap ? fs : fd, src_slot),
+			     &s.csel2) ||
+		    asel_sop2(swap ? ad : as, bf_slot(swap ? ad : as, src_slot),
+			      &s.asel1) ||
+		    asel_sop2(swap ? as : ad, bf_slot(swap ? as : ad, src_slot),
+			      &s.asel2))
+			return -ENOTSUP;
+		s.cmod1 = (swap ? fd : fs).inv;
+		s.cmod2 = (swap ? fs : fd).inv;
+		s.amod1 = bf_lane(swap ? ad : as).inv;
+		s.amod2 = bf_lane(swap ? as : ad).inv;
+		bl_put(l, enc_sop2(&s));
+		return l->err;
+	}
+	/* RGB, with its own swap. */
+	swap = crev;
+	src_slot = swap ? 2u : 1u;
+	s.s1bank = swap ? op2bank : op1bank;
+	s.s1 = swap ? op2 : op1;
+	s.s2bank = swap ? op1bank : op2bank;
+	s.s2 = swap ? op1 : op2;
+	s.cop = s.aop = cop;
+	s.mask = 0xeu;
+	if (sel_sop3(swap ? fd : fs, bf_slot(swap ? fd : fs, src_slot),
+		     &s.csel1) ||
+	    sel_sop3(swap ? fs : fd, bf_slot(swap ? fs : fd, src_slot),
+		     &s.csel2))
+		return -ENOTSUP;
+	s.cmod1 = (swap ? fd : fs).inv;
+	s.cmod2 = (swap ? fs : fd).inv;
+	bl_put(l, enc_sopwm(&s));
+	/* A, likewise, from the alpha lanes. */
+	swap = arev;
+	src_slot = swap ? 2u : 1u;
+	s.s1bank = swap ? op2bank : op1bank;
+	s.s1 = swap ? op2 : op1;
+	s.s2bank = swap ? op1bank : op2bank;
+	s.s2 = swap ? op1 : op2;
+	s.cop = s.aop = aop;
+	s.mask = 0x1u;
+	as = bf_lane(as);
+	ad = bf_lane(ad);
+	if (sel_sop3(swap ? ad : as, bf_slot(swap ? ad : as, src_slot),
+		     &s.csel1) ||
+	    sel_sop3(swap ? as : ad, bf_slot(swap ? as : ad, src_slot),
+		     &s.csel2))
+		return -ENOTSUP;
+	s.cmod1 = (swap ? ad : as).inv;
+	s.cmod2 = (swap ? as : ad).inv;
+	bl_put(l, enc_sopwm(&s));
+	return l->err;
+}
+
+/* Scale one operand by its factors into `dst`: the vendor's
+ * EncodeThreeSourceBlend(), which is how a constant reaches a form with two
+ * operand selects. The scaled operand sits in `slot`; the other operand of
+ * the SOPWM is whatever the factor refers to. One instruction when the alpha
+ * factor is the colour factor's own alpha lane, else RGB and A separately. */
+static int bl_scale(struct sgx_bl *l, struct sgx_bf f, struct sgx_bf fa,
+		    unsigned slot, unsigned opbank, unsigned op,
+		    unsigned src, unsigned rc, unsigned dst)
+{
+	struct sgx_sop s;
+	unsigned k, passes = 1;
+	struct sgx_bf fac[2];
+	unsigned masks[2];
+
+	fac[0] = f;
+	masks[0] = 0xfu;
+	if (f.kind == SGX_BK_ASAT || !bf_same(bf_lane(f), bf_lane(fa))) {
+		passes = 2;
+		masks[0] = 0xeu;
+		fac[1] = bf_lane(fa);
+		masks[1] = 0x1u;
+	}
+	for (k = 0; k < passes; k++) {
+		unsigned obank, oreg, oslot = 3u - slot, sel;
+
+		/* Scaling in place, an alpha of one has nothing to do. */
+		if (k && dst == op && opbank == SGX_BANK_TEMP &&
+		    bf_is_one(fac[k]))
+			break;
+
+		/* The other register: the constant, the source, or the
+		 * destination in o0. Saturate wants the source in operand 1
+		 * and the destination in operand 2, whichever is scaled. */
+		switch (fac[k].kind) {
+		case SGX_BK_CONST: obank = SGX_BANK_TEMP; oreg = rc; break;
+		case SGX_BK_DST: obank = SGX_BANK_OUTPUT; oreg = 0; break;
+		case SGX_BK_ASAT:
+			obank = slot == 1u ? SGX_BANK_OUTPUT : SGX_BANK_TEMP;
+			oreg = slot == 1u ? 0 : src;
+			break;
+		default: obank = SGX_BANK_TEMP; oreg = src; break;
+		}
+		memset(&s, 0, sizeof s);
+		s.dbank = SGX_BANK_TEMP;
+		s.dst = dst;
+		s.mask = masks[k];
+		if (slot == 1u) {
+			s.s1bank = opbank; s.s1 = op;
+			s.s2bank = obank; s.s2 = oreg;
+		} else {
+			s.s1bank = obank; s.s1 = oreg;
+			s.s2bank = opbank; s.s2 = op;
+		}
+		/* A factor names the slot its referent sits in; saturate is
+		 * min(src1.a, 1 - src2.a) in either arrangement. */
+		if (fac[k].kind == SGX_BK_ASAT)
+			sel = 1;
+		else if (fac[k].kind == SGX_BK_ZERO)
+			sel = 0;
+		else if (sel_sop3(fac[k], fac[k].kind == SGX_BK_SRC ? 1u :
+					  fac[k].kind == SGX_BK_DST ? 2u : oslot,
+				  &sel))
+			return -ENOTSUP;
+		if (slot == 1u) {
+			s.csel1 = sel; s.cmod1 = fac[k].inv;
+		} else {
+			s.csel2 = sel; s.cmod2 = fac[k].inv;
+		}
+		bl_put(l, enc_sopwm(&s));
+	}
+	return l->err;
+}
+
+/* The single-instruction constant form: src0 holds the constant, and the
+ * alpha destination factor is whatever CSEL2's alpha lane gives. */
+static int bl_sop3(struct sgx_bl *l, struct sgx_bf fs, struct sgx_bf fd,
+		   struct sgx_bf as, struct sgx_bf ad, unsigned cop,
+		   unsigned crev, unsigned aop, unsigned arev,
+		   unsigned src, unsigned rc, unsigned dbank, unsigned dst)
+{
+	struct sgx_sop s;
+	unsigned swap = crev, src_slot = swap ? 2u : 1u;
+	struct sgx_bf f1 = swap ? fd : fs, f2 = swap ? fs : fd;
+	struct sgx_bf a1 = swap ? ad : as, a2 = swap ? as : ad;
+
+	if (cop >= 2u || aop >= 2u || (aop == 1u && arev != swap))
+		return -ENOTSUP;
+	/* The implicit alpha factor 2 is f2's lane; saturate's lane in this
+	 * form is not established. */
+	if (f2.kind == SGX_BK_ASAT || !bf_same(bf_lane(f2), bf_lane(a2)))
+		return -ENOTSUP;
+	memset(&s, 0, sizeof s);
+	s.dbank = dbank;
+	s.dst = dst;
+	s.s0 = rc;
+	s.s1bank = swap ? SGX_BANK_OUTPUT : SGX_BANK_TEMP;
+	s.s1 = swap ? 0 : src;
+	s.s2bank = swap ? SGX_BANK_TEMP : SGX_BANK_OUTPUT;
+	s.s2 = swap ? src : 0;
+	s.cop = cop;
+	s.aop = aop;
+	if (sel_sop3(f1, bf_slot(f1, src_slot), &s.csel1) ||
+	    sel_sop3(f2, bf_slot(f2, src_slot), &s.csel2) ||
+	    asel_sop3(a1, bf_slot(a1, src_slot), &s.asel1))
+		return -ENOTSUP;
+	s.cmod1 = f1.inv;
+	s.cmod2 = f2.inv;
+	s.amod1 = bf_lane(a1).inv;
+	bl_put(l, enc_sop3(&s));
+	return l->err;
+}
+
+int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
+		    unsigned src, unsigned tmp, unsigned ntmp, unsigned flags,
+		    uint64_t *out, unsigned cap, unsigned *n, unsigned *used)
+{
+	struct sgx_bf fs, fd, as, ad;
+	struct sgx_bl l = { out, 0, cap, 0 };
+	unsigned cop, crev, aop, arev, next = tmp;
+	unsigned rc = 0, rd = 0, rt = 0, has_const;
+	unsigned op2bank = SGX_BANK_OUTPUT, op2 = 0;
+	unsigned dbank = SGX_BANK_OUTPUT, dst = 0;
+	int split = (flags & SGX_BLEND_F_SPLIT) != 0;
+	int r;
+
+	if (!d || !out || !n || !used || src > 0x7fu)
+		return -EINVAL;
+	*n = 0;
+	*used = 0;
+	/* A write mask without blending is the copy alone. */
+	if (!d->enable) {
+		struct sgx_sop s;
+
+		if (d->mask == 0xfu)
+			return -EINVAL;
+		memset(&s, 0, sizeof s);
+		s.dbank = SGX_BANK_OUTPUT;
+		s.s1bank = s.s2bank = SGX_BANK_TEMP;
+		s.s1 = s.s2 = src;
+		s.mask = wm_nibble(d->mask);
+		s.cmod1 = 1;			/* one, zero: the source */
+		bl_put(&l, enc_sopwm(&s) | ((uint64_t)SGX_USE1_END << 32));
+		*n = l.n;
+		return l.err;
+	}
+	if (bf_decode(d->rgb_src, &fs) || bf_decode(d->rgb_dst, &fd) ||
+	    bf_decode(d->alpha_src, &as) || bf_decode(d->alpha_dst, &ad) ||
+	    blend_op(d->rgb_func, &cop, &crev) ||
+	    blend_op(d->alpha_func, &aop, &arev))
+		return -ENOTSUP;
+	/* MIN and MAX take no factors: the vendor writes ONE/ONE, and GL
+	 * says the factors are ignored. Per side, since each has its own. */
+	if (cop >= 2u)
+		fs = fd = bf_one;
+	if (aop >= 2u)
+		as = ad = bf_one;
+	has_const = fs.kind == SGX_BK_CONST || fd.kind == SGX_BK_CONST ||
+		    as.kind == SGX_BK_CONST || ad.kind == SGX_BK_CONST;
+	if (has_const) {
+		if (next - tmp >= ntmp)
+			return -ENOSPC;
+		rc = next++;
+		bl_put(&l, enc_limm(rc, constant));
+	}
+	if (d->mask != 0xfu) {
+		if (next - tmp >= ntmp)
+			return -ENOSPC;
+		rt = next++;
+		dbank = SGX_BANK_TEMP;
+		dst = rt;
+	}
+	if (!has_const) {
+		r = bl_equation(&l, fs, fd, as, ad, cop, crev, aop, arev,
+				SGX_BANK_TEMP, src, SGX_BANK_OUTPUT, 0,
+				dbank, dst, split);
+	} else if (!split &&
+		   !bl_sop3(&l, fs, fd, as, ad, cop, crev, aop, arev, src,
+			    rc, dbank, dst)) {
+		r = 0;
+	} else {
+		/* Scale both operands by their factors first - the
+		 * destination before the source, which it may read - and
+		 * combine them with ONE/ONE. */
+		if (!bf_is_one(fd) || !bf_is_one(ad)) {
+			if (next - tmp >= ntmp)
+				return -ENOSPC;
+			rd = next++;
+			r = bl_scale(&l, fd, ad, 2u, SGX_BANK_OUTPUT, 0, src,
+				     rc, rd);
+			if (r)
+				return r;
+			op2bank = SGX_BANK_TEMP;
+			op2 = rd;
+		}
+		if (!bf_is_one(fs) || !bf_is_one(as)) {
+			r = bl_scale(&l, fs, as, 1u, SGX_BANK_TEMP, src, src,
+				     rc, src);
+			if (r)
+				return r;
+		}
+		r = bl_equation(&l, bf_one, bf_one, bf_one, bf_one, cop, crev,
+				aop, arev, SGX_BANK_TEMP, src, op2bank, op2,
+				dbank, dst, split);
+	}
+	if (r)
+		return r;
+	if (d->mask != 0xfu) {
+		/* The vendor's CreateColorMaskUSECode(): the masked channels
+		 * are copied into o0 by a write-masked instruction. */
+		struct sgx_sop s;
+
+		memset(&s, 0, sizeof s);
+		s.dbank = SGX_BANK_OUTPUT;
+		s.s1bank = s.s2bank = SGX_BANK_TEMP;
+		s.s1 = s.s2 = rt;
+		s.mask = wm_nibble(d->mask);
+		s.cmod1 = 1;
+		bl_put(&l, enc_sopwm(&s));
+	}
+	if (l.err)
+		return l.err;
+	out[l.n - 1u] |= (uint64_t)SGX_USE1_END << 32;
+	*n = l.n;
+	*used = next - tmp;
+	return 0;
 }
 
 int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
 		   unsigned alpha_dst, unsigned rgb_func, unsigned alpha_func,
 		   uint32_t *hi, uint32_t *lo)
 {
-	unsigned s1, i1, s2, i2, cop, aop, a1, ai1, a2, ai2;
-	int swap, swap_a;
+	struct sgx_blend_desc d;
+	uint64_t insn[SGX_BLEND_MAX_INSNS];
+	unsigned n = 0, used = 0;
 
 	if (!hi || !lo)
 		return -1;
-	if (sgx_blend_op_code(rgb_func, &cop, &swap) ||
-	    sgx_blend_op_code(alpha_func, &aop, &swap_a))
+	memset(&d, 0, sizeof d);
+	d.rgb_src = (unsigned char)rgb_src;
+	d.rgb_dst = (unsigned char)rgb_dst;
+	d.alpha_src = (unsigned char)alpha_src;
+	d.alpha_dst = (unsigned char)alpha_dst;
+	d.rgb_func = (unsigned char)rgb_func;
+	d.alpha_func = (unsigned char)alpha_func;
+	d.mask = 0xf;
+	d.enable = 1;
+	if (sgx_blend_build(&d, 0, 0, 1, 1, 0, insn, SGX_BLEND_MAX_INSNS,
+			    &n, &used) || n != 1u ||
+	    ((insn[0] >> 59) & 0x1fu) != 0x10u)
 		return -1;
-	/* One low word carries the swap, so the two equations cannot disagree
-	 * about it. Mixed SUB and REVERSE_SUBTRACT needs lo[14], which
-	 * reverses the alpha subtraction alone and this does not build. */
-	if (swap != swap_a)
-		return -1;
-	/* One equation of the pair cannot be MIN or MAX while the other is
-	 * ADD: the forcing below applies to both factor pairs at once, so
-	 * glBlendEquationSeparate(ADD, MAX) silently replaced the colour
-	 * factors the caller chose. Refused rather than blended wrongly. */
-	if ((cop >= 2) != (aop >= 2))
-		return -1;
-	/* MIN and MAX force the factors to ONE/ONE whatever glBlendFunc said,
-	 * which the captures show the hardware doing regardless. */
-	/* Under the swap operand 1 is the destination, so its factor is the
-	 * destination's and the selects are mirrored; see the swapped forms. */
-	if (cop >= 2 || aop >= 2) {
-		s1 = 0; i1 = 1;
-		s2 = 0; i2 = 1;
-	} else if (swap ? (sgx_blend_factor_swapped(rgb_dst, &s1, &i1) ||
-			   sgx_blend_factor_swapped(rgb_src, &s2, &i2))
-			: (sgx_blend_factor(rgb_src, &s1, &i1) ||
-			   sgx_blend_factor(rgb_dst, &s2, &i2))) {
-		return -1;
-	}
-
-	/* The alpha factors, which used to be whatever the captured word had.
-	 * glBlendFuncSeparate could not reach them at all, and even a plain
-	 * glBlendFunc got the capture's pair rather than its own. */
-	if (cop >= 2 || aop >= 2) {
-		a1 = 0; ai1 = 1;
-		a2 = 0; ai2 = 1;
-	} else if (swap ? (sgx_blend_afactor_swapped(alpha_dst, &a1, &ai1) ||
-			   sgx_blend_afactor_swapped(alpha_src, &a2, &ai2))
-			: (sgx_blend_afactor(alpha_src, &a1, &ai1) ||
-			   sgx_blend_afactor(alpha_dst, &a2, &ai2))) {
-		return -1;
-	}
-	*lo = (swap ? SGX_BLEND_LO_REVSUB : SGX_BLEND_LO_NORMAL) |
-	      ((cop & 3u) << 18) | ((aop & 3u) << 16);
-	*hi = (SGX_BLEND_HI_CAPTURED & ~SGX_BLEND_HI_FIELDS &
-	       ~SGX_BLEND_A_FIELDS) |
-	      ((s1 & 7u) << 6) | (i1 ? SGX_BLEND_CMOD1 : 0u) |
-	      ((s2 & 7u) << 3) | (i2 ? SGX_BLEND_CMOD2 : 0u) |
-	      ((a1 & 3u) << 20) | (ai1 ? SGX_BLEND_AMOD1 : 0u) |
-	      ((a2 & 3u) << 9) | (ai2 ? SGX_BLEND_AMOD2 : 0u);
+	*hi = (uint32_t)(insn[0] >> 32);
+	*lo = (uint32_t)insn[0];
 	return 0;
 }
 
-/* Blending with a per-channel write mask - a SOPWM rather than a SOP2.
- *
- * SOP2 has no write mask, so glColorMask of anything but all four channels
- * needs this form. It is a different opcode with its own field layout and its
- * own select enum, which is the trap: writing it against SOP2's positions
- * produces a word that assembles and means something else.
- *
- *   w1[31:27] 0x12, the group      w1[24]    CMOD1
- *   w1[23]    skipinv              w1[21:20] colour equation
- *   w1[18]    end                  w1[15]    CMOD2
- *   w1[14:11] the write mask, R G B A from 14 down to 11
- *   w1[10:9]  alpha equation       w1[8:6]   SEL1
- *   w1[5:3]   SEL2
- *
- * and the selects are 0 zero, 1 asat, 2 s1, 3 s1a, 6 s2, 7 s2a - not SOP2's
- * order. The equations move into the high word too, where SOP2 keeps them in
- * the low one.
- *
- * Checked three ways: the base word matches the vendor's own constant, and
- * every word this builds round-trips through the tree's assembler and
- * disassembler to the instruction intended.
- */
-#define SGX_WM_BASE		0x90840001u
-#define SGX_WM_CMOD1		(1u << 24)
-#define SGX_WM_CMOD2		(1u << 15)
-#define SGX_WM_COP		(3u << 20)
-#define SGX_WM_AOP		(3u << 9)
-#define SGX_WM_SEL1		(7u << 6)
-#define SGX_WM_SEL2		(7u << 3)
-#define SGX_WM_MASK		(0xfu << 11)
-
-/* SOP2's select code onto SOPWM's, which orders them differently. */
-static int sgx_wm_sel(unsigned sop2_sel, unsigned *out)
+uint32_t sgx_blend_const_pack(const float *rgba)
 {
-	static const unsigned char map[6] = { 0, 2, 6, 3, 7, 1 };
+	static const unsigned char shift[4] = { 16, 8, 0, 24 };
+	uint32_t w = 0;
+	unsigned i;
 
-	if (sop2_sel >= sizeof map / sizeof map[0])
-		return -1;
-	*out = map[sop2_sel];
-	return 0;
-}
+	for (i = 0; i < 4; i++) {
+		float c = rgba[i];
+		unsigned b = c <= 0.0f ? 0u : c >= 1.0f ? 255u :
+			     (unsigned)(c * 255.0f + 0.5f);
 
-int sgx_blend_wm_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
-		      unsigned alpha_func, unsigned mask,
-		      uint32_t *hi, uint32_t *lo)
-{
-	unsigned s1, i1, s2, i2, cop, aop, w1, w2, nib;
-	int swap, swap_a;
-
-	if (!hi || !lo)
-		return -1;
-	if (sgx_blend_op_code(rgb_func, &cop, &swap) ||
-	    sgx_blend_op_code(alpha_func, &aop, &swap_a))
-		return -1;
-	/* The operand-order swap lives in the low word, which this form does
-	 * not otherwise use; refuse rather than emit something that ignores
-	 * the caller. */
-	if (swap || swap_a)
-		return -1;
-	if (cop >= 2 || aop >= 2) {
-		s1 = 0; i1 = 1;
-		s2 = 0; i2 = 1;
-	} else if (sgx_blend_factor(rgb_src, &s1, &i1) ||
-		   sgx_blend_factor(rgb_dst, &s2, &i2)) {
-		return -1;
+		w |= b << shift[i];
 	}
-	if (sgx_wm_sel(s1, &w1) || sgx_wm_sel(s2, &w2))
-		return -1;
-
-	/* Mesa's mask is R=1 G=2 B=4 A=8; the hardware's nibble runs the other
-	 * way, R at the top. */
-	nib = ((mask & 0x1u) ? 8u : 0u) | ((mask & 0x2u) ? 4u : 0u) |
-	      ((mask & 0x4u) ? 2u : 0u) | ((mask & 0x8u) ? 1u : 0u);
-
-	*lo = SGX_BLEND_LO_NORMAL;
-	*hi = (SGX_WM_BASE & ~(SGX_WM_CMOD1 | SGX_WM_CMOD2 | SGX_WM_COP |
-			       SGX_WM_AOP | SGX_WM_SEL1 | SGX_WM_SEL2 |
-			       SGX_WM_MASK)) |
-	      (nib << 11) | ((w1 & 7u) << 6) | (i1 ? SGX_WM_CMOD1 : 0u) |
-	      ((w2 & 7u) << 3) | (i2 ? SGX_WM_CMOD2 : 0u) |
-	      ((cop & 3u) << 20) | ((aop & 3u) << 9);
-	return 0;
+	return w;
 }
 
 /* GL logic ops, as the part does them: a bitwise instruction at the end of the

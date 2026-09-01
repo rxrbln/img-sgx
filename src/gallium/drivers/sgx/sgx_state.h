@@ -109,12 +109,21 @@ enum sgx_blend_op {
 	SGX_BLEND_SATURATE = 13
 };
 
+/* What a blend asks for, in Gallium's numbering. The instructions are built
+ * from it by sgx_blend_build() once the registers are known, so it is what a
+ * bound state and a frame's record both carry. */
+struct sgx_blend_desc {
+	unsigned char rgb_src, rgb_dst, alpha_src, alpha_dst;	/* PIPE_BLENDFACTOR_* */
+	unsigned char rgb_func, alpha_func;			/* PIPE_BLEND_* */
+	unsigned char mask;		/* PIPE_MASK_*, 0xf when nothing is masked */
+	unsigned char enable;		/* blending; else a masked copy alone */
+};
+
 struct sgx_blend_state {
 	enum sgx_blend_op op;
-	/* The blend instruction this state compiles to, when it can be built
-	 * from the factors rather than matched against a named operator. The
-	 * source register is patched in when the program is assembled. */
-	uint32_t hi, lo;
+	/* The blend this state compiles to, when it can be built from the
+	 * factors rather than matched against a named operator. */
+	struct sgx_blend_desc desc;
 	int have_insn;
 	unsigned colormask;	/* PIPE_MASK_*, 0xf when nothing is masked */
 	/* GL_COLOR_LOGIC_OP: the op replaces the blend equation, and only the
@@ -147,12 +156,26 @@ struct sgx_blend_state {
 int sgx_blend_translucent(unsigned rgb_src, unsigned rgb_dst,
 			  unsigned alpha_src, unsigned alpha_dst);
 
-/* Build the SOP2 blend instruction for one render target's blend state.
- *
- * The equation lives in the fragment program on this part, so blending is a
- * final instruction rather than a register - see GL-IMPLEMENTATION.md,
- * "Blending - decoded; the equation lives in the shader". Returns 0 and fills
- * hi/lo when the state is expressible, non-zero when it is not. */
+/* Build the instructions that carry out a blend, into out[] (room for
+ * SGX_BLEND_MAX_INSNS). The equation lives in the fragment program on this
+ * part, so blending is a final instruction rather than a register - see
+ * GL-IMPLEMENTATION.md, "Blending - decoded; the equation lives in the
+ * shader". `src` is the temporary holding the packed source colour, the
+ * destination is o0; temporaries from `tmp` up (`ntmp` of them) are for the
+ * constant, a pre-scaled destination and the masked result, and *used says
+ * how many were taken. The last instruction carries .end. Returns 0, or
+ * -ENOTSUP for what no form expresses and -ENOSPC when out of room. */
+#define SGX_BLEND_MAX_INSNS	8u
+/* Carry a mixed equation as two write-masked instructions (RGB, then A)
+ * rather than one SOP2 with per-side selects - the alternative form, for
+ * the hardware to decide between. */
+#define SGX_BLEND_F_SPLIT	1u
+int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
+		    unsigned src, unsigned tmp, unsigned ntmp, unsigned flags,
+		    uint64_t *out, unsigned cap, unsigned *n, unsigned *used);
+
+/* The single SOP2 for a full-mask blend without a constant, its source
+ * register left as zero: what the host checks and the logic-op path use. */
 int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
 		   unsigned alpha_dst, unsigned rgb_func, unsigned alpha_func,
 		   uint32_t *hi, uint32_t *lo);
@@ -161,12 +184,9 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
  * REVERSE_SUBTRACT swap; the colour register is then SRC2 [6:0], o0 operand 1. */
 #define SGX_BLEND_LO_SWAPPED(lo)	(((lo) & 0xc0000000u) == 0x40000000u)
 
-/* The same, as a SOPWM carrying a per-channel write mask. SOP2 has no mask, so
- * anything short of all four channels has to be this form instead. `mask` is
- * Mesa's PIPE_MASK_* set. */
-int sgx_blend_wm_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
-		      unsigned alpha_func, unsigned mask,
-		      uint32_t *hi, uint32_t *lo);
+/* The blend constant as the part reads it: packed A[31:24] R[23:16] G[15:8]
+ * B[7:0], each round(c * 255) - opengles2/misc.c ColorConvertToHWFormat(). */
+uint32_t sgx_blend_const_pack(const float *rgba);
 
 /* PIPE_LOGICOP_COPY, in Mesa's numbering: the identity, and the one logic op
  * that needs neither the destination nor an instruction of its own. */

@@ -154,6 +154,10 @@ struct sgx_pipe_context {
 	 * tell that the uniforms it will render with are not the ones the
 	 * open record was built for. */
 	unsigned fs_const_serial, frame_fs_const_serial;
+	/* glBlendColor, packed, and the same for it: the constant is in the
+	 * blend's instructions, so a record carries one. */
+	uint32_t blend_const;
+	unsigned blend_const_serial, frame_blend_const_serial;
 	struct pipe_resource *cur_tex, *frame_tex;
 
 	/* A copy between two surfaces is a draw on this part, not a memcpy -
@@ -1800,6 +1804,18 @@ static enum sgx_blend_op sgx_logicop_op(unsigned func, int *ok)
 	}
 }
 
+/* Whether the descriptor builds, with placeholder registers: the words are
+ * made again with the real ones when the program is assembled. */
+static int sgx_blend_probe(const struct sgx_blend_state *s)
+{
+	uint64_t insn[SGX_BLEND_MAX_INSNS];
+	unsigned n = 0, used = 0;
+
+	return sgx_blend_build(&s->desc, 0, 0, 1, SGX_BLEND_MAX_INSNS,
+			       SGX_ENVS("SGX_BLEND_SPLIT") ? SGX_BLEND_F_SPLIT : 0,
+			       insn, SGX_BLEND_MAX_INSNS, &n, &used);
+}
+
 static void *sgx_pipe_create_blend(struct pipe_context *pc,
 				   const struct pipe_blend_state *b)
 {
@@ -1847,9 +1863,12 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 			break;
 		}
 		s->logicop_ok = ok;
-		if (ok && !sgx_blend_insn(src_f, dst_f, src_f, dst_f,
-					  PIPE_BLEND_ADD, PIPE_BLEND_ADD,
-					  &s->hi, &s->lo)) {
+		s->desc.rgb_src = s->desc.alpha_src = (unsigned char)src_f;
+		s->desc.rgb_dst = s->desc.alpha_dst = (unsigned char)dst_f;
+		s->desc.rgb_func = s->desc.alpha_func = PIPE_BLEND_ADD;
+		s->desc.mask = 0xf;
+		s->desc.enable = 1;
+		if (ok && !sgx_blend_probe(s)) {
 			s->have_insn = 1;
 			s->op = sgx_logicop_op(b->logicop_func, &ok);
 		} else {
@@ -1862,49 +1881,38 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 		}
 		return s;
 	}
-	/* Built from the factors rather than matched against a named operator.
-	 * The named ones stay as the fallback for anything the encoder cannot
-	 * express - the constant-colour factors, which take a different
-	 * instruction form. */
-	/* No channel at all is no pixel: the ISP word gets TAGWRITEDIS and
+	/* Built from the factors rather than matched against a named operator;
+	 * the named ones stay as the fallback for a state the builder refuses.
+	 *
+	 * No channel at all is no pixel: the ISP word gets TAGWRITEDIS and
 	 * the program never runs, the vendor's rule for a colour mask of
 	 * zero (validate.c:3624-3631). The stencil-only clear is one. */
 	if (!s->colormask)
 		return s;
-	/* A partial write mask needs the SOPWM form, which carries one; SOP2
-	 * has no mask. Either way the draw has to go through the blend path,
-	 * because the channels that are masked off keep what the destination
-	 * already held - and only a read-modify-write draw is handed that.
-	 * ISP word B carries the same mask as its pass key (UPASSCTL), which
-	 * is what keeps a masked object in a pass of its own; the vendor
-	 * masks in the program too (use.c:784, CreateColorMaskUSECode). */
-	if (s->colormask != 0xfu) {
-		unsigned src = b->rt[0].blend_enable ?
-			       b->rt[0].rgb_src_factor : 0x1u;   /* ONE */
-		unsigned dst = b->rt[0].blend_enable ?
-			       b->rt[0].rgb_dst_factor : 0x11u;  /* ZERO */
-
-		if (!sgx_blend_wm_insn(src, dst,
-				       b->rt[0].blend_enable ? b->rt[0].rgb_func : 0u,
-				       b->rt[0].blend_enable ? b->rt[0].alpha_func : 0u,
-				       s->colormask, &s->hi, &s->lo))
+	/* A partial write mask goes through the blend path too, as a masked
+	 * copy behind the blend (or alone): the channels masked off keep what
+	 * the destination held, and only a read-modify-write draw is handed
+	 * that. ISP word B carries the same mask as its pass key (UPASSCTL),
+	 * which keeps a masked object in a pass of its own; the vendor masks
+	 * in the program too (use.c:784, CreateColorMaskUSECode). */
+	s->desc.rgb_src = (unsigned char)b->rt[0].rgb_src_factor;
+	s->desc.rgb_dst = (unsigned char)b->rt[0].rgb_dst_factor;
+	s->desc.alpha_src = (unsigned char)b->rt[0].alpha_src_factor;
+	s->desc.alpha_dst = (unsigned char)b->rt[0].alpha_dst_factor;
+	s->desc.rgb_func = (unsigned char)b->rt[0].rgb_func;
+	s->desc.alpha_func = (unsigned char)b->rt[0].alpha_func;
+	s->desc.mask = (unsigned char)s->colormask;
+	s->desc.enable = b->rt[0].blend_enable ? 1 : 0;
+	if (s->desc.enable || s->colormask != 0xfu) {
+		if (!sgx_blend_probe(s))
 			s->have_insn = 1;
-		else {
+		else if (s->colormask != 0xfu && !s->desc.enable) {
 			sgx_unsupported("a colour write mask this blend cannot "
 					"carry is dropped and every channel is "
 					"written");
-			sgx_dbg("colour mask 0x%x with %u/%u cannot be built\n",
-				s->colormask, b->rt[0].rgb_src_factor,
-				b->rt[0].rgb_dst_factor);
+			sgx_dbg("colour mask 0x%x cannot be built\n",
+				s->colormask);
 		}
-	} else if (b->rt[0].blend_enable &&
-		   !sgx_blend_insn(b->rt[0].rgb_src_factor,
-				   b->rt[0].rgb_dst_factor,
-				   b->rt[0].alpha_src_factor,
-				   b->rt[0].alpha_dst_factor,
-				   b->rt[0].rgb_func, b->rt[0].alpha_func,
-				   &s->hi, &s->lo)) {
-		s->have_insn = 1;
 	}
 	/* Whether the ISP sorts it as translucent, which a write mask or a
 	 * logic op does not make it. */
@@ -1915,12 +1923,12 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 					       b->rt[0].alpha_dst_factor);
 	if (SGX_ENVS("SGX_DUMP_BLEND"))
 		fprintf(sgx_log(), "sgx: blend: enable %d rgb %u/%u alpha %u/%u "
-			"eq %u/%u mask 0x%x -> op %d insn %d hi %08x lo %08x\n",
+			"eq %u/%u mask 0x%x -> op %d insn %d\n",
 			b->rt[0].blend_enable, b->rt[0].rgb_src_factor,
 			b->rt[0].rgb_dst_factor, b->rt[0].alpha_src_factor,
 			b->rt[0].alpha_dst_factor, b->rt[0].rgb_func,
 			b->rt[0].alpha_func, s->colormask, (int)s->op,
-			s->have_insn, s->hi, s->lo);
+			s->have_insn);
 	/* Reported here and not from sgx_blend_op_of(): that is only the
 	 * named-operator match, and the SOP2 path below builds the arbitrary
 	 * pairs it does not name - including SRC_ALPHA/INV_SRC_ALPHA, which is
@@ -1961,7 +1969,15 @@ static void sgx_pipe_bind_blend(struct pipe_context *pc, void *state)
 static void sgx_pipe_set_blend_color(struct pipe_context *pc,
 				     const struct pipe_blend_color *bc)
 {
-	(void)pc; (void)bc;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	uint32_t packed = sgx_blend_const_pack(bc->color);
+
+	/* The constant is loaded by the blend's own instructions, so a draw
+	 * with a new one cannot share the record before it. */
+	if (packed != c->blend_const)
+		c->blend_const_serial++;
+	c->blend_const = packed;
+	sgx_set_blend_color(&c->ctx, packed);
 }
 
 static void sgx_pipe_set_stencil_ref(struct pipe_context *pc,
@@ -5996,13 +6012,15 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	     c->cur_tex != c->frame_tex ||
 	     c->fs_const_serial != c->frame_fs_const_serial ||
 	     c->cur_dsa != c->frame_dsa || c->cur_rast != c->frame_rast ||
-	     memcmp(&c->stencil_ref, &c->frame_sref, sizeof c->frame_sref))) {
+	     memcmp(&c->stencil_ref, &c->frame_sref, sizeof c->frame_sref) ||
+	     c->blend_const_serial != c->frame_blend_const_serial)) {
 		sgx_dbg("draw: the state changed, so this draw gets its own "
 			"record\n");
 		sgx_next_draw_record(&c->ctx);
 	}
 	c->frame_fs = c->cur_fs;
 	c->frame_fs_const_serial = c->fs_const_serial;
+	c->frame_blend_const_serial = c->blend_const_serial;
 	c->frame_blend = c->cur_blend;
 	c->frame_tex = c->cur_tex;
 	c->frame_dsa = c->cur_dsa;

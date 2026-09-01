@@ -732,8 +732,10 @@ void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
 	/* The instruction the factors compiled to, when they could be. It is
 	 * what the program's final instruction becomes; the named operator is
 	 * only the fallback for what the encoder cannot express. */
-	ctx->blend_hi = b && b->have_insn ? b->hi : 0u;
-	ctx->blend_lo = b && b->have_insn ? b->lo : 0u;
+	if (b && b->have_insn)
+		ctx->blend_desc = b->desc;
+	else
+		memset(&ctx->blend_desc, 0, sizeof ctx->blend_desc);
 	ctx->blend_insn = b ? b->have_insn : 0;
 	/* SRC is the identity - source straight through - so it is no blend at
 	 * all whichever way it was expressed. */
@@ -761,6 +763,12 @@ void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
 	ctx->colormask = b ? b->colormask & 0xfu : 0xfu;
 	ctx->isp_dirty = 1;
 	ctx_update_state(ctx);
+}
+
+void sgx_set_blend_color(struct sgx_context *ctx, uint32_t packed)
+{
+	if (ctx)
+		ctx->blend_const = packed;
 }
 
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa)
@@ -3223,8 +3231,8 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				ctx->fs ? ctx->fs->attribs.nset : 0);
 		ctx->range[ctx->nrange].blend = ctx->blend_on ? ctx->blend_op :
 							       SGX_BLEND_NONE;
-		ctx->range[ctx->nrange].blend_hi = ctx->blend_hi;
-		ctx->range[ctx->nrange].blend_lo = ctx->blend_lo;
+		ctx->range[ctx->nrange].blend_desc = ctx->blend_desc;
+		ctx->range[ctx->nrange].blend_const = ctx->blend_const;
 		ctx->range[ctx->nrange].blend_insn =
 			ctx->blend_on ? ctx->blend_insn : 0;
 		ctx->range[ctx->nrange].blended = ctx->blend_on;
@@ -3618,9 +3626,9 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
  * replaces it the same way for its Gouraud path, so a compiled one that fits
  * the slot runs in its place. */
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
-			     uint32_t hi, uint32_t lo, int have_insn,
-			     uint64_t *out, unsigned cap, unsigned *n,
-			     unsigned *ntemps, unsigned logicop,
+			     const struct sgx_blend_desc *d, uint32_t constant,
+			     int have_insn, uint64_t *out, unsigned cap,
+			     unsigned *n, unsigned *ntemps, unsigned logicop,
 			     unsigned logicop_func);
 
 /* Write a fragment program into the USSE buffer, in the inline slot when it
@@ -3698,20 +3706,19 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 			 * program now, and SGX_SHADER_MAX_CODE entries of
 			 * eight bytes is far past what a frame is worth
 			 * putting on the stack. */
-			/* One past the program: a blend whose source came
-			 * from an attribute keeps the move and adds the
-			 * blend behind it. */
-			uint64_t *code = malloc((size_t)(fs->ninsns + 2u) *
-						sizeof *code);
+			/* Past the program: a blend whose source came from
+			 * an attribute keeps the move and adds its list
+			 * behind it. */
+			unsigned cap = fs->ninsns + 1u + SGX_BLEND_MAX_INSNS;
+			uint64_t *code = malloc((size_t)cap * sizeof *code);
 			unsigned n = 0, nt = 0, i;
 			int r;
 
 			if (!code)
 				return -ENOMEM;
-			r = ctx_blend_program(fs, op, ctx->blend_hi,
-					      ctx->blend_lo, ctx->blend_insn,
-					      code, fs->ninsns + 2u, &n,
-					      &nt, ctx->logicop,
+			r = ctx_blend_program(fs, op, &ctx->blend_desc,
+					      ctx->blend_const, ctx->blend_insn,
+					      code, cap, &n, &nt, ctx->logicop,
 					      ctx->logicop_func);
 			/* An operator this cannot build draws unblended -
 			 * visibly wrong, but the geometry is there. Failing
@@ -4248,26 +4255,17 @@ static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *ou
  * 0x10000080 and 0x10000800, and the compiled program's final "mov.end o0, rN"
  * carries N in the same place.
  */
-#define SGX_SOP2_OVER_HI	0x81848a1du
-#define SGX_SOP2_OVER_LO	0x10000000u
 #define SGX_SRC_REG(w0)		(((w0) >> 7) & 0xffu)
 #define SGX_SRC_FIELD(r)	(((uint32_t)(r) & 0xffu) << 7)
 
-/* The colour register goes with the temporary bank: SRC1 [13:7], or SRC2 [6:0]
- * once the banks are swapped for REVERSE_SUBTRACT (else it read o[reg], r0). */
-static uint32_t sgx_blend_lo_src(uint32_t lo, unsigned reg)
-{
-	return lo | (SGX_BLEND_LO_SWAPPED(lo) ? (reg & 0x7fu) :
-					       SGX_SRC_FIELD(reg));
-}
-
-/* Replace the program's closing move with the blend instruction.
+/* Replace the program's closing move with the blend instructions.
  *
- * hi/lo come from the factors when sgx_blend_insn() could build them, and from
- * the one captured premultiplied-over instruction otherwise - which is the
- * only named operator this was ever able to produce. The register the caller's
- * program wrote its result into is read out of the move and patched into the
- * blend, so the two fit together with one word changed. */
+ * sgx_blend_build() makes them from the factors, given the register the
+ * caller's program wrote its result into - read out of the move - and the
+ * temporaries past the program's own for what a form has to stage: the
+ * constant, a pre-scaled destination, a masked result. The captured
+ * premultiplied-over operator is the fallback for a state the factors could
+ * not be read from. */
 /* Is this the closing "mov o0, rN" - the one instruction a blend may replace?
  * Opcode group 0 with the output bank as destination and a temporary as the
  * source; the pack instructions that write o0 directly are group 0x10. */
@@ -4317,13 +4315,16 @@ static uint64_t sgx_insn_take_pred(uint64_t insn, uint64_t from, unsigned tail)
 }
 
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
-			     uint32_t hi, uint32_t lo, int have_insn,
-			     uint64_t *out, unsigned cap, unsigned *n,
-			     unsigned *ntemps, unsigned logicop,
+			     const struct sgx_blend_desc *d, uint32_t constant,
+			     int have_insn, uint64_t *out, unsigned cap,
+			     unsigned *n, unsigned *ntemps, unsigned logicop,
 			     unsigned logicop_func)
 {
-	unsigned i, reg, tail;
-	int pm;
+	struct sgx_blend_desc over;
+	uint64_t ins[SGX_BLEND_MAX_INSNS];
+	unsigned i, reg, tail, tmp, ln = 0, used = 0, q;
+	unsigned flags = SGX_ENV("SGX_BLEND_SPLIT") ? SGX_BLEND_F_SPLIT : 0u;
+	int pm, r;
 
 	if (!have_insn && !logicop) {
 		if (op != SGX_BLEND_OVER) {
@@ -4333,8 +4334,13 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 					(int)op, fs ? fs->ninsns : 0);
 			return -ENOTSUP;
 		}
-		hi = SGX_SOP2_OVER_HI;
-		lo = SGX_SOP2_OVER_LO;
+		/* The one named operator: over, premultiplied. */
+		memset(&over, 0, sizeof over);
+		over.rgb_src = over.alpha_src = 0x1;		/* ONE */
+		over.rgb_dst = over.alpha_dst = 0x13;		/* INV_SRC_ALPHA */
+		over.mask = 0xf;
+		over.enable = 1;
+		d = &over;
 	}
 	if (!fs || !fs->compiled || !fs->ninsns || fs->ninsns > cap)
 		return -EINVAL;
@@ -4359,11 +4365,10 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		return -ENOTSUP;
 	}
 	tail = fs->ninsns - 1u - (unsigned)pm;
-	if (fs->ninsns > cap)
-		return -EINVAL;
 	for (i = 0; i < fs->ninsns; i++)
 		out[i] = fs->code[i];
 	reg = SGX_SRC_REG((uint32_t)(out[pm] & 0xffffffffu));
+	tmp = fs->ntemps;
 
 	/* The blend reads its source from a register, and the field it is
 	 * given carries a number without a bank - so it is only the right
@@ -4382,14 +4387,10 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		unsigned bank = ((w0 >> 30) & 3u) | (((w1 >> 17) & 1u) << 2);
 
 		if (bank != 0u) {		/* not the temporary bank */
-			uint64_t ins[2];
-			unsigned ln = 1, q;
-
-			if (fs->ninsns + 1u + (logicop ? 1u : 0u) > cap)
-				return -ENOSPC;
 			if (fs->ntemps + 1u > SGX_TEMP_FIELD_MAX)
 				return -ENOSPC;
 			reg = fs->ntemps;
+			tmp = reg + 1u;
 			/* the same move, into that temporary: destination
 			 * bank becomes 0 and its register number `reg` */
 			w1 &= ~0x00080003u;
@@ -4400,8 +4401,13 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 						     &ln))
 					return -ENOTSUP;
 			} else {
-				ins[0] = ((uint64_t)hi << 32) |
-					 sgx_blend_lo_src(lo, reg);
+				r = sgx_blend_build(d, constant, reg, tmp,
+						    SGX_TEMP_FIELD_MAX - tmp,
+						    flags, ins,
+						    SGX_BLEND_MAX_INSNS, &ln,
+						    &used);
+				if (r)
+					return r;
 			}
 			if (fs->ninsns + ln > cap)
 				return -ENOSPC;
@@ -4415,16 +4421,13 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 					sgx_insn_take_pred(ins[q], out[pm],
 							   tail);
 			*n = fs->ninsns + ln;
-			/* The register just written is the highest the code
-			 * touches, so the program needs one past it. */
-			*ntemps = reg + 1u;
+			/* The registers just written are the highest the
+			 * code touches, so the program needs one past them. */
+			*ntemps = tmp + used;
 			return 0;
 		}
 	}
 	if (logicop) {
-		uint64_t ins[2];
-		unsigned ln = 0, q;
-
 		/* The move that wrote the pixel is replaced: the logic op
 		 * writes o0 itself, out of the register that move read. */
 		if (fs->ninsns + 1u > cap ||
@@ -4445,6 +4448,12 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		*ntemps = fs->ntemps;
 		return 0;
 	}
+	r = sgx_blend_build(d, constant, reg, tmp, SGX_TEMP_FIELD_MAX - tmp,
+			    flags, ins, SGX_BLEND_MAX_INSNS, &ln, &used);
+	if (r)
+		return r;
+	if (fs->ninsns - 1u + ln > cap)
+		return -ENOSPC;
 	/* A program that can discard ends on a *predicated* move, and the blend
 	 * cannot take that predicate: hi[24] is its own CMOD1, so this group
 	 * keeps no predicate where every other one does.
@@ -4463,13 +4472,17 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	 * destination factor of ONE, 1 - src or 1 - src.a is one, and the
 	 * pixel keeps what it found. So the source is zeroed under the inverse
 	 * predicate, and a blend whose destination factor is anything else is
-	 * refused rather than drawn wrongly. */
+	 * refused rather than drawn wrongly. Only a single SOP2 is analysed
+	 * that way; a list (a constant, a mask) is refused. */
 	if (tail && ((uint32_t)(fs->code[pm] >> 32) >> 24 & 7u)) {
 		static const unsigned char inv[5] = { 0, 5, 6, 0, 0 };
 		unsigned pred = (uint32_t)(fs->code[pm] >> 32) >> 24 & 7u;
+		uint32_t hi = (uint32_t)(ins[0] >> 32), lo = (uint32_t)ins[0];
 		unsigned csel2 = (hi >> 3) & 7u, asel2 = (hi >> 9) & 3u;
 		uint32_t w0, w1;
 
+		if (ln != 1u || ((hi >> 27) & 0x1fu) != 0x10u)
+			return -ENOTSUP;
 		if (pred > 2u || !inv[pred])
 			return -ENOTSUP;	/* no inverse for p2 and p3 */
 		/* The zeroed source is operand 1 below; under the swap it
@@ -4499,20 +4512,22 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 
 		/* and the blend, in the move's place, writing o0 */
 		out[(unsigned)pm + 1u] =
-			sgx_insn_take_pred(((uint64_t)hi << 32) |
-					   sgx_blend_lo_src(lo, reg),
-					   fs->code[pm], 1u);
+			sgx_insn_take_pred(ins[0], fs->code[pm], 1u);
 		*n = fs->ninsns + 1u;
 		*ntemps = fs->ntemps;
 		return 0;
 	}
-	out[pm] = sgx_insn_take_pred(((uint64_t)hi << 32) |
-				     sgx_blend_lo_src(lo, reg),
-				     fs->code[pm], tail);
-	*n = fs->ninsns;
-	/* The blend replaced the move and reads the register it already read,
-	 * so the program needs no more than it did. */
-	*ntemps = fs->ntemps;
+	/* The list in the move's place; the last of it ends the program
+	 * unless the terminator behind the move does. */
+	memmove(&out[(unsigned)pm + ln], &out[(unsigned)pm + 1u],
+		(size_t)tail * sizeof *out);
+	for (q = 0; q < ln; q++)
+		out[(unsigned)pm + q] =
+			sgx_insn_take_pred(ins[q], fs->code[pm], tail);
+	*n = fs->ninsns - 1u + ln;
+	/* The blend reads the register the move already read, plus whatever
+	 * the list staged past the program's own temporaries. */
+	*ntemps = tmp + used;
 	return 0;
 }
 
@@ -4541,15 +4556,17 @@ static int ctx_put_program(struct sgx_context *ctx, unsigned k, uint32_t off,
 		if (ctx->range[k].blended) {
 			if (!n)
 				return -EINVAL;
-			code = malloc((size_t)(n + 2u) * sizeof *code);
+			code = malloc((size_t)(n + 1u + SGX_BLEND_MAX_INSNS) *
+				      sizeof *code);
 			if (!code)
 				return -ENOMEM;
 			rc = ctx_blend_program(ctx->range[k].fs,
 					       ctx->range[k].blend,
-					       ctx->range[k].blend_hi,
-					       ctx->range[k].blend_lo,
+					       &ctx->range[k].blend_desc,
+					       ctx->range[k].blend_const,
 					       ctx->range[k].blend_insn,
-					       code, n + 2u, &n, &nt,
+					       code, n + 1u + SGX_BLEND_MAX_INSNS,
+					       &n, &nt,
 					       ctx->range[k].logicop,
 					       ctx->range[k].logicop_func);
 			if (rc) {

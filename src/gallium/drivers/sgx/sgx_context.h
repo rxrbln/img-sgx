@@ -252,7 +252,8 @@ struct sgx_context {
 		 * operator's rather than the caller's. */
 		const struct sgx_shader *fs;
 		enum sgx_blend_op blend;
-		uint32_t blend_hi, blend_lo;
+		struct sgx_blend_desc blend_desc;
+		uint32_t blend_const;
 		int blend_insn;
 		/* Whether this record blends at all. The named operator below
 		 * is only the fallback for what the encoder cannot build, so
@@ -336,8 +337,9 @@ struct sgx_context {
 	uint32_t clear_color;
 	unsigned logicop, logicop_func;	/* GL_COLOR_LOGIC_OP, when enabled */
 	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
-	uint32_t blend_hi, blend_lo;	/* the instruction the factors built */
-	int blend_insn;			/* and whether they built one */
+	struct sgx_blend_desc blend_desc;	/* what the factors asked for */
+	int blend_insn;			/* and whether it can be built */
+	uint32_t blend_const;		/* glBlendColor, packed ARGB8888 */
 	int blend_on;
 	int blend_translucent;
 	int clear_on;		/* the frame begins by clearing colour and depth */
@@ -415,6 +417,9 @@ void sgx_bind_rasterizer(struct sgx_context *ctx,
  * a compositor drawing a texture over what is there, and is why anything else
  * is refused at translation rather than blended wrongly. */
 void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b);
+/* pipe_context::set_blend_color, packed by sgx_blend_const_pack(). The
+ * constant-colour factors load it into the program with the blend. */
+void sgx_set_blend_color(struct sgx_context *ctx, uint32_t packed);
 
 /* pipe_context::bind_vs_state and ::bind_fs_state. A shader that did not
  * compile is refused here rather than at draw time, because by draw time the
