@@ -3165,14 +3165,28 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * that has one. A later draw wanting a different one gives it up and
 	 * the frame goes back to the whole surface, because the geometry
 	 * already written was moved into the first. */
-	/* Off by default: building the frame for the damage rectangle is worth
-	 * twenty times on small fills, but a rectangle whose origin is not
-	 * 0,0 currently draws its content at pos minus that origin - the
-	 * geometry is moved into the rectangle and the surface address the
-	 * hardware ends up with is not, so an xterm at +200+300 lands near
-	 * the top-left corner. SGX_DAMAGE=1 turns it on. */
+	/* On, now that it draws in the right place. It was off because a
+	 * rectangle whose origin was not 0,0 drew its content at pos minus
+	 * that origin - an xterm at +200+300 landed near the top-left corner
+	 * - and that was the same defect as the ignored clip: the geometry is
+	 * moved into the rectangle by sgx_vbuf_emit(), which is the draw
+	 * module's path, and the part's own transform skipped the move
+	 * whenever the MTE held the viewport. A damaged frame needs a scissor
+	 * and a scissor now keeps the transform off, so the move always
+	 * happens.
+	 *
+	 * Checked against a server with no acceleration: eighteen of the
+	 * nineteen requests in x_prims match exactly with this on, and the
+	 * nineteenth - a bitmap clip - is closer with it than without. Window
+	 * Maker's desktop and its window buttons are right, and the corner
+	 * that held the black bar has 305 black pixels against the
+	 * unaccelerated server's 307.
+	 *
+	 * Worth having: the twm menu goes from 831 ms to 525, ioquake3 from
+	 * 9.6 fps to 12.8, and the feature suite, glmark2-drm build, texture
+	 * and shading do not move. SGX_NO_DAMAGE puts it back. */
 	if (ctx->scissor_on && ctx->scissor_enable && !ctx->clear_on &&
-	    SGX_ENV("SGX_DAMAGE")) {
+	    !SGX_ENV("SGX_NO_DAMAGE")) {
 		unsigned x0 = (unsigned)(ctx->scissor_x0 < 0.0f ? 0.0f :
 					 ctx->scissor_x0) / 16u * 16u;
 		unsigned y0 = (unsigned)(ctx->scissor_y0 < 0.0f ? 0.0f :

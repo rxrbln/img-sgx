@@ -164,6 +164,12 @@ struct sgx_pipe_context {
 	int in_blit;			/* no recursion back into the blitter */
 };
 
+/* Which transfer path a workload takes. Counted rather than traced: the
+ * interesting number is how many times per operation, and a line per call
+ * buries it. SGX_XFER_STATS prints them at every flush. */
+static unsigned sgx_xfer_texmap, sgx_xfer_bufmap, sgx_xfer_texsub;
+static unsigned sgx_xfer_bufsub, sgx_xfer_copy, sgx_xfer_flushres;
+
 /* A resource is a Gallium object in front of one of ours. The layout - and in
  * particular the stride, which the hardware derives from the width rather than
  * being told - is entirely the layer below's business. */
@@ -2408,6 +2414,7 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 				  unsigned usage, const struct pipe_box *box,
 				  struct pipe_transfer **out)
 {
+	sgx_xfer_texmap++;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
 	struct pipe_transfer *t;
@@ -2527,6 +2534,7 @@ static void sgx_pipe_buffer_subdata(struct pipe_context *pc,
 				    unsigned offset, unsigned size,
 				    const void *data)
 {
+	sgx_xfer_bufsub++;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
 	void *p = NULL;
@@ -2545,6 +2553,7 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 				     const void *data, unsigned stride,
 				     uintptr_t layer_stride)
 {
+	sgx_xfer_texsub++;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
 	unsigned bpp = sgx_format_bytes(r ? r->r.format : SGX_FMT_NONE);
@@ -2636,6 +2645,7 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 static void sgx_pipe_flush_resource(struct pipe_context *pc,
 				    struct pipe_resource *r)
 {
+	sgx_xfer_flushres++;
 	(void)r;
 	sgx_pipe_submit_pending((struct sgx_pipe_context *)pc);
 }
@@ -2717,6 +2727,7 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 					  unsigned src_level,
 					  const struct pipe_box *box)
 {
+	sgx_xfer_copy++;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	unsigned ds = 0, ss = 0;
 	enum pipe_format df = PIPE_FORMAT_NONE, sf = PIPE_FORMAT_NONE;
@@ -3104,6 +3115,17 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 	}
 	if (fence)
 		*fence = (struct pipe_fence_handle *)&sgx_the_fence;
+	if (SGX_ENVS("SGX_XFER_STATS")) {
+		static unsigned n;
+
+		if (!(++n % 32u))
+			fprintf(sgx_log(), "sgx: xfer over %u flush(es): "
+				"texmap %u bufmap %u texsub %u bufsub %u "
+				"copy %u flushres %u\n", n, sgx_xfer_texmap,
+				sgx_xfer_bufmap, sgx_xfer_texsub,
+				sgx_xfer_bufsub, sgx_xfer_copy,
+				sgx_xfer_flushres);
+	}
 	sgx_perf_swap();
 }
 
@@ -5400,6 +5422,7 @@ static void *sgx_pipe_buffer_map(struct pipe_context *pc,
 				 unsigned usage, const struct pipe_box *box,
 				 struct pipe_transfer **out)
 {
+	sgx_xfer_bufmap++;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	/* The resource is the wrapper, not the driver object inside it. This
 	 * used to cast pipe_resource straight to sgx_resource, which reads the
