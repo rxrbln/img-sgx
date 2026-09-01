@@ -121,7 +121,29 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 		r->face_stride = off;
 		off *= r->nfaces;
 	}
+	/* Diagnostic slack, in rows of the top level's stride. The hardware
+	 * walks a linear chain at a stride this layout does not use, so a
+	 * minified sample can compute an address past the object - see
+	 * IOQUAKE3-PROFILE.md. Measuring how much slack stops the fault is
+	 * what says how far past it reaches. */
+	off += sgx_resource_slack_rows() * r->level[0].stride;
 	r->size = off;
+}
+
+/* Rows of top-level stride to over-allocate a sampled texture by. Zero unless
+ * SGX_TEX_SLACK_ROWS asks, so it costs nothing by default. */
+unsigned sgx_resource_slack_rows(void)
+{
+	static int rows = -1;
+
+	if (rows < 0) {
+		const char *e = getenv("SGX_TEX_SLACK_ROWS");
+
+		rows = e && *e ? (int)strtoul(e, NULL, 0) : 0;
+		if (rows < 0)
+			rows = 0;
+	}
+	return (unsigned)rows;
 }
 
 /* The one allocator behind both the 2D and the cube entry points. faces is
@@ -384,6 +406,8 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 		 * overrun lands outside the object. */
 		if (bind & SGX_BIND_RENDER_TARGET)
 			r->size = r->stride * (h + 32);
+		else if (bind & SGX_BIND_SAMPLER_VIEW)
+			r->size += sgx_resource_slack_rows() * r->stride;
 	}
 
 	ret = sgx_bo_new(ws, &r->bo, r->size,

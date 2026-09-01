@@ -145,6 +145,10 @@ enum sgx_resource_status
 sgx_resource_unmap_level(struct sgx_resource *r);
 
 /* Whether a size can be twiddled at all: both dimensions a power of two. */
+/* Diagnostic over-allocation for sampled textures, in rows of the top
+ * level's stride; SGX_TEX_SLACK_ROWS, zero by default. */
+unsigned sgx_resource_slack_rows(void);
+
 int sgx_resource_can_twiddle(uint32_t w, uint32_t h);
 
 void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws);
