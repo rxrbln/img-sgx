@@ -329,6 +329,7 @@ static void heap_size_fields(uint32_t *h, int w, int hgt, unsigned sp,
 	static const uint16_t tri_idx[6]  = { 0, 1, 3, 1, 2, 3 };
 	float fw = (float)w, fh = (float)hgt;
 	float hw2 = fw * 0.5f, hh2 = fh * 0.5f, nh2 = -hh2;
+	uint32_t *vp;
 
 	h[0x000] = (sp - 1u) << 15;
 	h[0x003] = ((unsigned)(hgt - 1) << 12) | (sp - 1u);
@@ -351,10 +352,12 @@ static void heap_size_fields(uint32_t *h, int w, int hgt, unsigned sp,
 		     ((unsigned)(XPSB_PRESENT_X + w) - 1u);
 	h[0x10033] = XPSB_SURF_FMT(fmt) |
 		     ((unsigned)(w - 1) << 12) | (unsigned)(hgt - 1);
-	memcpy(&h[0x114c], &hw2, 4);
-	memcpy(&h[0x114d], &hw2, 4);
-	memcpy(&h[0x114e], &hh2, 4);
-	memcpy(&h[0x114f], &nh2, 4);
+	/* Group 8 of the state block: x centre and scale, y centre and scale. */
+	vp = h + xpsb_heap_state_off(h, XPSB_STATE_VIEWPORT);
+	memcpy(&vp[0], &hw2, 4);
+	memcpy(&vp[1], &hw2, 4);
+	memcpy(&vp[2], &hh2, 4);
+	memcpy(&vp[3], &nh2, 4);
 }
 
 /* The heap's default texture state: the sampler the texreplace object uses to
@@ -426,12 +429,15 @@ static void heap_misc_fields(uint32_t *h)
 	h[0x015] = XPSB_EXT_Y_REST | XPSB_EXT_Y(0x1fu);
 
 	const float half = 0.5f;
+	uint32_t *vp = h + xpsb_heap_state_off(h, XPSB_STATE_VIEWPORT);
 
 	h[0x10000] = (XPSB_PRESENT_STRIDE - 1u) << 15;
-	h[0x01148] = ISP_FUNC_ALWAYS | ISP_DEPTH_WRITE_OFF;
+	h[xpsb_heap_state_off(h, XPSB_STATE_ISP_A)] =
+		ISP_FUNC_ALWAYS | ISP_DEPTH_WRITE_OFF;
 	h[XPSB_VTXSTRIDE_DW] = 11u * 4u;
-	memcpy(&h[0x01150], &half, 4);
-	memcpy(&h[0x01151], &half, 4);
+	/* z centre and scale, the last pair of group 8 */
+	memcpy(&vp[4], &half, 4);
+	memcpy(&vp[5], &half, 4);
 }
 
 /* Where each program sits. The heap carries several copies of most of them,

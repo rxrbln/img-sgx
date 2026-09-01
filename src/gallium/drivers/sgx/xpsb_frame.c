@@ -253,7 +253,7 @@ const struct xpsb_reloc xpsb_raster_relocs[XPSB_NUM_RAS_RELOCS] = {
  *
  * Decoded and computed by xpsb_gen_heap(): the two render-target surface
  * descriptors (0x000/0x003/0x04b), the tile-count shadow (0x05a), twelve size
- * floats, the present rectangle and the viewport quad (0x114c..0x114f).
+ * floats, the present rectangle and the viewport quad (state group 8).
  *
  * The remaining entries are constants whose bit-level meaning is not fully
  * decoded. They are named by region rather than understood field by field -
@@ -303,11 +303,12 @@ static void heap_dest_fields(uint32_t *h, int w, int hgt, unsigned sp,
 		const char *vs = XPSB_ENVS("XPSB_VP_SCALE");
 		float k = vs && *vs ? (float)atof(vs) : 1.0f;
 		float a = hw2 * k, b = hh2 * k, c = nh2 * k;
+		uint32_t *vp = h + xpsb_heap_state_off(h, XPSB_STATE_VIEWPORT);
 
-		memcpy(&h[0x114c], &a, 4);
-		memcpy(&h[0x114d], &a, 4);
-		memcpy(&h[0x114e], &b, 4);
-		memcpy(&h[0x114f], &c, 4);
+		memcpy(&vp[0], &a, 4);
+		memcpy(&vp[1], &a, 4);
+		memcpy(&vp[2], &b, 4);
+		memcpy(&vp[3], &c, 4);
 	}
 }
 
@@ -326,8 +327,11 @@ void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test)
 	/* The per-draw ISP word 0x1148 was captured as 0x01d00000: compare func
 	 * [24:22] = ALWAYS with depth write-disable [20] set. A depth buffer is
 	 * attached, so enabling the test is a compare function (3 = LEQUAL). */
-	if (depth_test)
-		h[0x1148] = (h[0x1148] & ~(7u << 22) & ~(1u << 20)) | (3u << 22);
+	if (depth_test) {
+		uint32_t *a = h + xpsb_heap_state_off(h, XPSB_STATE_ISP_A);
+
+		*a = (*a & ~(7u << 22) & ~(1u << 20)) | (3u << 22);
+	}
 }
 
 /* The enable is the whole of blending in the heap: captures with ONE/ONE,
@@ -335,10 +339,163 @@ void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test)
  * and the equation are compiled into the pixel program. */
 void xpsb_heap_set_blend(uint32_t *h, int on)
 {
+	uint32_t *a = h + xpsb_heap_state_off(h, XPSB_STATE_ISP_A);
+
 	if (on)
-		h[XPSB_HEAP_ISP] |= XPSB_ISP_BLEND;
+		*a |= XPSB_ISP_BLEND;
 	else
-		h[XPSB_HEAP_ISP] &= ~XPSB_ISP_BLEND;
+		*a &= ~XPSB_ISP_BLEND;
+}
+
+/* The state block's layout. A group's dword is one for the mask plus the
+ * sizes of every present group below it, so putting a group in or taking one
+ * out moves everything above it and the descriptor's count - which is what
+ * xpsb_heap_set_cull() used to do for group 12 alone, done for the block. */
+static const unsigned char state_group_size[XPSB_STATE_NGROUPS] = {
+	1, 1, 1, 1, 1, 1,	/* ISP A B C, back-face A B C */
+	3, 2, 6, 1, 1, 1, 1,	/* PDS, region clip, viewport, wrap, outsel, wclamp, MTE control */
+	0, 1, 1,		/* terminate, texsize, texfloat */
+};
+
+unsigned xpsb_state_size(unsigned group)
+{
+	return group < XPSB_STATE_NGROUPS ? state_group_size[group] : 0u;
+}
+
+unsigned xpsb_state_dwords(uint32_t mask)
+{
+	unsigned g, n = 1;
+
+	for (g = 0; g < XPSB_STATE_NGROUPS; g++)
+		if (mask & (1u << g))
+			n += state_group_size[g];
+	return n;
+}
+
+/* Home while the block fits between the mask and the descriptor, else the
+ * run past it; the descriptor's count is the one fact that survives a move. */
+static unsigned state_base_for(unsigned n)
+{
+	return n <= XPSB_STATE_HOME_ROOM ? XPSB_HEAP_STATE : XPSB_HEAP_STATE_ALT;
+}
+
+unsigned xpsb_heap_state_base(const uint32_t *h)
+{
+	return state_base_for((h[XPSB_HEAP_STATE_DESC + 1] & 0xffu) + 1u);
+}
+
+int xpsb_heap_state_off(const uint32_t *h, unsigned group)
+{
+	unsigned base = xpsb_heap_state_base(h);
+	uint32_t mask = h[base];
+	unsigned g, off = 1;
+
+	if (group >= XPSB_STATE_NGROUPS || !(mask & (1u << group)))
+		return -1;
+	for (g = 0; g < group; g++)
+		if (mask & (1u << g))
+			off += state_group_size[g];
+	return (int)(base + off);
+}
+
+unsigned xpsb_heap_pds_dw(const uint32_t *h, unsigned w)
+{
+	int off = xpsb_heap_state_off(h, XPSB_STATE_PDS);
+
+	/* The group is in every block this driver builds; a heap without it
+	 * has no PDS binding to name and the captured dword is as good as any. */
+	return (off < 0 ? XPSB_HEAP_STATE + 2u : (unsigned)off) + w;
+}
+
+int xpsb_heap_state_set(uint32_t *h, unsigned group, int on,
+			const uint32_t *words)
+{
+	uint32_t blk[XPSB_STATE_MAX_DWORDS];
+	unsigned base, nbase, n, nn, size, at, g, i;
+	uint32_t mask, nmask;
+
+	if (group >= XPSB_STATE_NGROUPS || (on && !words))
+		return -EINVAL;
+	size = state_group_size[group];
+	base = xpsb_heap_state_base(h);
+	mask = h[base];
+	n = xpsb_state_dwords(mask);
+	if (mask & (1u << group)) {
+		if (on) {
+			memcpy(h + xpsb_heap_state_off(h, group), words, size * 4);
+			return 0;
+		}
+		nmask = mask & ~(1u << group);
+	} else {
+		if (!on)
+			return 0;
+		nmask = mask | (1u << group);
+	}
+	nn = xpsb_state_dwords(nmask);
+	nbase = state_base_for(nn);
+	if (nn > (nbase == XPSB_HEAP_STATE ? XPSB_STATE_HOME_ROOM :
+					      XPSB_STATE_ALT_ROOM))
+		return -ENOSPC;
+	/* Rebuilt group by group rather than shifted: the two blocks may not
+	 * even overlap. */
+	blk[0] = nmask;
+	at = 1;
+	for (g = 0; g < XPSB_STATE_NGROUPS; g++) {
+		if (!(nmask & (1u << g)))
+			continue;
+		if (g == group)
+			memcpy(blk + at, words, size * 4);
+		else
+			memcpy(blk + at, h + xpsb_heap_state_off(h, g),
+			       state_group_size[g] * 4);
+		at += state_group_size[g];
+	}
+	for (i = 0; i < n; i++)
+		h[base + i] = 0;
+	memcpy(h + nbase, blk, nn * 4);
+	h[XPSB_HEAP_STATE_DESC + 1] = XPSB_DMA_CTL(nn);
+	/* The descriptor's address follows the block. Its low byte is the
+	 * block's offset in the 0x100-byte window, wherever the window is: the
+	 * frame's at heap+0x4500, a record's copy at a multiple of 0x100. */
+	h[XPSB_HEAP_STATE_DESC] = (h[XPSB_HEAP_STATE_DESC] & ~0xffu) |
+				  ((nbase * 4u) & 0xffu);
+	return 0;
+}
+
+int xpsb_heap_set_isp(uint32_t *h, const uint32_t *ff, const uint32_t *bf)
+{
+	int two = (ff[0] & XPSB_ISP_2SIDED) != 0;
+	int ret;
+
+	if (two && !bf)
+		return -EINVAL;
+	/* Groups come out before any goes in, so the block never needs more
+	 * room than the result does. */
+	ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_B,
+				  (ff[0] & XPSB_ISP_BPRES) != 0, ff + 1);
+	if (!ret && !(ff[0] & XPSB_ISP_BPRES) && ff[0] & XPSB_ISP_CPRES)
+		ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_C, 1, ff + 2);
+	if (!ret && !(ff[0] & XPSB_ISP_CPRES))
+		ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_C, 0, NULL);
+	if (!ret && !two) {
+		ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_BF_A, 0, NULL);
+		if (!ret)
+			ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_BF_B, 0, NULL);
+		if (!ret)
+			ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_BF_C, 0, NULL);
+	}
+	if (!ret && (ff[0] & XPSB_ISP_BPRES) && ff[0] & XPSB_ISP_CPRES)
+		ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_C, 1, ff + 2);
+	if (!ret && two) {
+		ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_BF_A, 1, bf);
+		if (!ret)
+			ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_BF_B, 1, bf + 1);
+		if (!ret)
+			ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_BF_C, 1, bf + 2);
+	}
+	if (!ret)
+		ret = xpsb_heap_state_set(h, XPSB_STATE_ISP_A, 1, ff);
+	return ret;
 }
 
 /* Group 12 is not in the captured block, so switching culling on is a layout
@@ -348,23 +505,7 @@ void xpsb_heap_set_blend(uint32_t *h, int on)
  * test_heap's dword-for-dword diff against the capture green. */
 void xpsb_heap_set_cull(uint32_t *h, uint32_t word, int on)
 {
-	uint32_t tcset;
-	unsigned n;
-
-	tcset = h[XPSB_HEAP_STATE_G14 +
-		  ((h[XPSB_HEAP_STATE] & XPSB_STATE_CULL_BIT) ? 1u : 0u)];
-	if (on) {
-		h[XPSB_HEAP_STATE] |= XPSB_STATE_CULL_BIT;
-		h[XPSB_HEAP_STATE_G12] = word;
-		h[XPSB_HEAP_STATE_G14 + 1] = tcset;
-		n = XPSB_STATE_DWORDS + 1;
-	} else {
-		h[XPSB_HEAP_STATE] &= ~XPSB_STATE_CULL_BIT;
-		h[XPSB_HEAP_STATE_G14] = tcset;
-		h[XPSB_HEAP_STATE_G14 + 1] = 0;
-		n = XPSB_STATE_DWORDS;
-	}
-	h[XPSB_HEAP_STATE_DESC + 1] = XPSB_DMA_CTL(n);
+	xpsb_heap_state_set(h, XPSB_STATE_CULL, on, &word);
 }
 
 /* DOUTI iterator control words, one per sampled unit, from the two captures
@@ -788,6 +929,7 @@ static void heap_set_pri_pds(uint32_t *h, unsigned ntex)
 {
 	struct xpsb_pds_tex tex[XPSB_NTEX_MAX];
 	uint32_t data[XPSB_PDS_MAX_DATA], code[XPSB_PDS_MAX_CODE], use[3];
+	uint32_t *ctl, *pri;
 	unsigned nd, nc, off, u;
 
 	use[0] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 0)];
@@ -813,9 +955,10 @@ static void heap_set_pri_pds(uint32_t *h, unsigned ntex)
 	if (XPSB_PRI_PDS_OFF + off + nc * 4 <= XPSB_SEC_PDS_NULL)
 		h[XPSB_SEC_PDS_NULL / 4] = XPSB_PDS_HALT;
 
-	h[XPSB_HEAP_PDS_CTL] = (h[XPSB_HEAP_PDS_CTL] & ~XPSB_VARYING_MASK) |
-			       ((1u + ntex) & XPSB_VARYING_MASK);
-	h[XPSB_HEAP_PDS_PRI] = (h[XPSB_HEAP_PDS_PRI] & 0x00ffffffu) | (nd << 24);
+	ctl = h + xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL);
+	pri = h + xpsb_heap_pds_dw(h, XPSB_PDS_W_PRI);
+	*ctl = (*ctl & ~XPSB_VARYING_MASK) | ((1u + ntex) & XPSB_VARYING_MASK);
+	*pri = (*pri & 0x00ffffffu) | (nd << 24);
 }
 
 /* The vertex-fetch DMA descriptor's control word counts dwords, and the stride
@@ -909,6 +1052,7 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
 {
 	uint32_t ctl = xpsb_dma_ctl(nfloat, 0);
+	uint32_t *g10;
 
 	if (!h || !ctl) {
 		errno = EINVAL;
@@ -916,9 +1060,9 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
 	}
 	h[XPSB_VTXDMA_DW] = ctl;
 	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
-	h[XPSB_HEAP_STATE_G10] = (h[XPSB_HEAP_STATE_G10] & ~XPSB_STATE_G10_DW) |
-				 ((nfloat << XPSB_STATE_G10_SHIFT) &
-				  XPSB_STATE_G10_DW);
+	g10 = h + xpsb_heap_state_off(h, XPSB_STATE_OUTSEL);
+	*g10 = (*g10 & ~XPSB_STATE_G10_DW) |
+	       ((nfloat << XPSB_STATE_G10_SHIFT) & XPSB_STATE_G10_DW);
 	return 0;
 }
 
@@ -1099,7 +1243,8 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 {
 	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
 	uint32_t data[XPSB_PDS_MAX_DATA], code[XPSB_PDS_MAX_CODE], use[3];
-	unsigned nd, nc, off, n, i, t = 0, nfloat, cull;
+	uint32_t *ctl, *pri;
+	unsigned nd, nc, off, n, i, t = 0, nfloat;
 
 	if (!h || !a || a->nset > XPSB_NSET_MAX)
 		return -1;
@@ -1201,33 +1346,28 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	 * its inputs - most likely the attribute register budget, which is
 	 * the one number taken from the microkernel rather than a header -
 	 * is still wrong. */
+	ctl = h + xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL);
 	if (XPSB_ENVS("SGX_DMS_CALC"))
-		h[XPSB_HEAP_PDS_CTL] =
-			xpsb_pds_dms_word(h[XPSB_HEAP_PDS_CTL],
-					  xpsb_pds_issue_regs(n, issue),
-					  a->ntemps, 0u);
+		*ctl = xpsb_pds_dms_word(*ctl, xpsb_pds_issue_regs(n, issue),
+					 a->ntemps, 0u);
 	else
-		h[XPSB_HEAP_PDS_CTL] =
-			(h[XPSB_HEAP_PDS_CTL] & ~XPSB_VARYING_MASK) |
-			(xpsb_pds_issue_regs(n, issue) & XPSB_VARYING_MASK);
+		*ctl = (*ctl & ~XPSB_VARYING_MASK) |
+		       (xpsb_pds_issue_regs(n, issue) & XPSB_VARYING_MASK);
 	if (XPSB_ENVS("SGX_DMS_PROBE"))
 		fprintf(stderr, "sgx: dms %08x: pixelsize %u, usetask %u, "
 			"pdstask %u, secattr %u (issue regs %u)\n",
-			h[XPSB_HEAP_PDS_CTL],
-			h[XPSB_HEAP_PDS_CTL] & 0x7fu,
-			(h[XPSB_HEAP_PDS_CTL] >> 16) & 3u,
-			(h[XPSB_HEAP_PDS_CTL] >> 25) & 0x1fu,
-			(h[XPSB_HEAP_PDS_CTL] >> 18) & 0x7fu,
+			*ctl, *ctl & 0x7fu, (*ctl >> 16) & 3u,
+			(*ctl >> 25) & 0x1fu, (*ctl >> 18) & 0x7fu,
 			xpsb_pds_issue_regs(n, issue));
-	h[XPSB_HEAP_PDS_PRI] = (h[XPSB_HEAP_PDS_PRI] & 0x00ffffffu) | (nd << 24);
+	pri = h + xpsb_heap_pds_dw(h, XPSB_PDS_W_PRI);
+	*pri = (*pri & 0x00ffffffu) | (nd << 24);
 	if (pri_dwords)
 		*pri_dwords = nd;
 
 	nfloat = xpsb_attrib_stride(a);
 	if (xpsb_heap_set_record_width(h, nfloat))
 		return -1;
-	cull = (h[XPSB_HEAP_STATE] & XPSB_STATE_CULL_BIT) ? 1u : 0u;
-	h[XPSB_HEAP_STATE_G14 + cull] = attrib_tcset_word(a);
+	h[xpsb_heap_state_off(h, XPSB_STATE_TEXSIZE)] = attrib_tcset_word(a);
 	return 0;
 }
 
@@ -1836,10 +1976,12 @@ void xpsb_heap_set_sec_pds(uint32_t *h, uint32_t off, unsigned dsize,
 	/* Blocks of 128 bytes, and nattr counts registers. */
 	uint32_t blocks = (nattr * 4u + 0x7fu) >> 7;
 
-	h[XPSB_HEAP_PDS_SEC] = (((XPSB_HEAP_ADDR + at) >> 4) & 0x00ffffffu) |
-			       ((uint32_t)dsize << 24);
-	h[XPSB_HEAP_PDS_CTL] = (h[XPSB_HEAP_PDS_CTL] & ~XPSB_SA_BLOCK_MASK) |
-			       ((blocks << 18) & XPSB_SA_BLOCK_MASK);
+	uint32_t *ctl = h + xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL);
+
+	h[xpsb_heap_pds_dw(h, XPSB_PDS_W_SEC)] =
+		(((XPSB_HEAP_ADDR + at) >> 4) & 0x00ffffffu) |
+		((uint32_t)dsize << 24);
+	*ctl = (*ctl & ~XPSB_SA_BLOCK_MASK) | ((blocks << 18) & XPSB_SA_BLOCK_MASK);
 }
 
 void xpsb_usse_default_frag(uint32_t *slot)
@@ -1902,6 +2044,9 @@ int xpsb_usse_composite(uint32_t *slot, int op,
  * back from the colour buffer, which is what a frame drawing over an existing
  * picture needs. */
 #define RC_BG    10
+/* The state block's descriptor names the block by address, and the block
+ * moves once it outgrows its home - see xpsb_heap_state_base(). */
+#define RC_STATE 11
 
 static const struct { unsigned at, cls, arg; } ta_reloc_class[] = {
 	{  0, RC_DEST,  0 },
@@ -1914,6 +2059,7 @@ static const struct { unsigned at, cls, arg; } ta_reloc_class[] = {
 	{ 49, RC_FRAG,  0 }, { 50, RC_FRAG, 0 }, { 51, RC_FRAG, 0 },
 	{ 64, RC_DRAW,  1 }, { 65, RC_SKIP, 0 }, { 66, RC_SKIP, 0 },
 	{ 67, RC_SEC,   0 }, { 68, RC_PRI, 0 },
+	{ 69, RC_STATE, 0 },
 	{ 73, RC_DRAW,  2 }, { 74, RC_SKIP, 0 }, { 75, RC_SKIP, 0 },
 	{ 76, RC_TERM,  0 },
 };
@@ -2000,6 +2146,8 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			break;
 		case RC_SEC:
 			out[n] = xpsb_ta_relocs[i];
+			if (c->pds_dw)
+				out[n].where = c->pds_dw + XPSB_PDS_W_SEC;
 			if (c->sec_pds_off) {
 				out[n].pre_add = c->sec_pds_off;
 				out[n].background =
@@ -2035,8 +2183,16 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 				out[n].pre_add = 0x50;
 			n++;
 			break;
+		case RC_STATE:
+			out[n] = xpsb_ta_relocs[i];
+			if (c->state_off)
+				out[n].pre_add = c->state_off;
+			n++;
+			break;
 		case RC_PRI:
 			out[n] = xpsb_ta_relocs[i];
+			if (c->pds_dw)
+				out[n].where = c->pds_dw + XPSB_PDS_W_PRI;
 			/* The issue list's own count when it built the
 			 * program: sizing three issues through the plain
 			 * generator returns zero, which declares an empty

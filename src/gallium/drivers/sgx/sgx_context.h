@@ -175,7 +175,9 @@ struct sgx_context {
 
 	/* what the state translation produced, recomputed on bind rather than
 	 * on draw - Gallium binds state objects far less often than it draws */
-	uint32_t isp_word0, isp_word2, raster_word;
+	struct sgx_isp_set isp_ff, isp_bf;
+	uint32_t raster_word;
+	unsigned colormask;	/* the bound blend's PIPE_MASK_* set */
 	/* The largest extent any descriptor has named at each unit's fixed
 	 * address, which is what the fallback object there has to cover. */
 	uint64_t tex_need[SGX_MAX_TEX_UNITS];
@@ -222,7 +224,9 @@ struct sgx_context {
 	struct sgx_ctx_range {
 		unsigned first, count;
 		unsigned uni;		/* which uniform set it was opened with */
-		uint32_t isp;
+		/* The ISP state the record was opened with: the front set and,
+		 * under 2SIDED, the back one. */
+		struct sgx_isp_set isp, isp_bf;
 		/* The texture this group samples, as the PDS data needs it:
 		 * the two descriptor words and the address. A record after the
 		 * first carries its own copy of that data, so these are what

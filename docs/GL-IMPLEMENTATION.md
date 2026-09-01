@@ -840,6 +840,24 @@ whatever the caller asked for, and that a client which enables culling submits
 roughly twice the geometry the tiler needs — which is parameter memory it did
 not have to spend.
 
+Since then the block is laid out from the mask rather than by literal dword:
+`xpsb_heap_state_off()` computes a group's position from the groups present
+below it (sizes from the DDK's `EURASIA_TACTLPRES_*` emitter,
+`opengles2/validate.c:2630-2800`, summing to its
+`EURASIA_TACTL_ALL_SIZEINDWORDS` of 23), and `xpsb_heap_state_set()` puts a
+group in or takes it out, moving everything above it and the descriptor's
+count. The ISP words B (bit 1, under `EURASIA_ISPA_BPRES`) and C (bit 2,
+`CPRES`) go in right after A, and a back-face A/B/C set (bits 3–5) after
+those under `EURASIA_ISPA_2SIDED`, in the vendor's order
+(`validate.c:2644-2677`). Seventeen dwords is all the room between the mask at
+`0x1147` and the descriptor at `0x1158`; a block that needs more — a
+two-sided stencil, or a stencil test with a cull and a write mask — moves to
+`0x1167`, the free run past the descriptor in the same 0x100-byte window, and
+the descriptor's pointer follows it (`xpsb_heap_state_base()` tells the two
+apart by the descriptor's own dword count). A record's copy of the window is
+laid out the same way, so every record carries the ISP words it was opened
+with. See `work/feat-stateblock/README.md`.
+
 **29 features produce no mask change at all** — they are handled in the shader, on
 the CPU, or ignored: alpha-to-coverage, `GL_MULTISAMPLE`, anisotropic filtering, LOD
 bias, `glClipPlane`, `glDrawBuffer(GL_FRONT)`, lighting, line/point smoothing, line

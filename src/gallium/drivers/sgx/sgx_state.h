@@ -61,7 +61,36 @@ struct sgx_rasterizer_state {
 	 * path, where the draw module transformed on the CPU - which is what
 	 * bit 16 of the cull word reports. */
 	unsigned hw_transform;
+	/* glPolygonOffset, pipe_rasterizer_state's offset_tri, offset_units
+	 * and offset_scale. Only the part's transform applies it - the draw
+	 * module adds the bias itself on the CPU path. */
+	unsigned offset_tri;
+	float offset_units, offset_scale;
 };
+
+/* One ISP state: word A, and B and C when A says they follow (the DDK's
+ * EURASIA_ISPA_BPRES and CPRES, sgxdefs.h:1377-1378). Two of them under
+ * EURASIA_ISPA_2SIDED (:1375): the front-face set and the back-face set. */
+struct sgx_isp_set {
+	uint32_t a, b, c;
+};
+
+#define SGX_ISP_2SIDED		(1u << 11)
+#define SGX_ISP_BPRES		(1u << 9)
+#define SGX_ISP_CPRES		(1u << 8)
+/* Word B on this core (sgxdefs.h:1420-1438, the non-545 branch): the depth
+ * bias factor at [24:20] and units at [19:15], each a signed five-bit field,
+ * the user pass-spawn control at [7:4] and the visibility test at [3:0]. */
+#define SGX_ISPB_DBIASFACTOR_SHIFT	20
+#define SGX_ISPB_DBIASUNITS_SHIFT	15
+#define SGX_ISPB_UPASSCTL_SHIFT		4
+#define SGX_ISPB_UPASSCTL_MASK		(0xfu << SGX_ISPB_UPASSCTL_SHIFT)
+/* What the vendor sends for every draw with nothing set: all four channels
+ * (opengles2/validate.c:3609). A record whose word is this needs no B. */
+#define SGX_ISPB_DEFAULT		(0xfu << SGX_ISPB_UPASSCTL_SHIFT)
+/* Word C with the test off: ALWAYS and KEEP everywhere (sgxdefs.h:1451,
+ * 1470-1500). The vendor sends no C for it (validate.c:3887-3890). */
+#define SGX_ISPC_DEFAULT		(7u << 25)
 
 /* The two ISP words. Word 0 is always present; word 2 only when the stencil
  * test is on, which is what bit 8 of word 0 announces. */
@@ -151,14 +180,30 @@ int sgx_blend_wm_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 int sgx_logicop_insn(unsigned func, unsigned reg, uint64_t *out, unsigned *n);
 
 uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa);
-/* The same for one face of a two-sided state. The block carries a single ISP
- * set, so the face that will be visible is the one described. */
+/* The same for one face of a two-sided state: that face's reference, and
+ * CPRES when its word C is not the default. */
 uint32_t sgx_isp_word0_face(const struct sgx_dsa_state *dsa, unsigned face);
-/* Which face that is, by the vendor's rule (opengles2/validate.c:3722): the
- * one a cull leaves. Without a cull the front set has to stand for both. */
+/* Which face a single set describes, by the vendor's rule
+ * (opengles2/validate.c:3722-3737): the one a cull leaves. Without a cull the
+ * two faces get a set each - see sgx_isp_sets(). */
 unsigned sgx_isp_stencil_face(const struct sgx_dsa_state *dsa,
 			      const struct sgx_rasterizer_state *r);
 uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);
+/* Word B: the depth bias, only when the part transforms, and the write mask
+ * as the pass-spawn key. colormask is Mesa's PIPE_MASK_* set. */
+uint32_t sgx_isp_word1(const struct sgx_rasterizer_state *r, int hw_transform,
+		       unsigned colormask);
+/* Whether the face the ISP calls front under 2SIDED - clockwise in device
+ * space - is GL's front face. */
+int sgx_isp_front_is_gl_front(const struct sgx_rasterizer_state *r);
+/* The whole per-draw ISP state: the front set, and under 2SIDED the back
+ * set, from the depth/stencil state, the rasterizer state and the colour
+ * write mask. The object type, the pass type and the blend bit are the
+ * context's to add. */
+void sgx_isp_sets(const struct sgx_dsa_state *dsa,
+		  const struct sgx_rasterizer_state *r, int hw_transform,
+		  unsigned colormask, struct sgx_isp_set *ff,
+		  struct sgx_isp_set *bf);
 
 /* The object the ISP rasterises, ISP word A bits [18:15] - the DDK's
  * EURASIA_ISPA_OBJTYPE. A triangle is zero, which is what every frame this

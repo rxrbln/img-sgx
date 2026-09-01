@@ -184,11 +184,13 @@ int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords)
  * is what the fetch reads, this is what the vertex program writes. */
 int sgx_hwtcl_set_out_dwords(uint32_t *heap, unsigned dwords)
 {
+	uint32_t *g10;
+
 	if (!heap || !dwords || dwords > 31u)
 		return -EINVAL;
-	heap[XPSB_HEAP_STATE_G10] =
-		(heap[XPSB_HEAP_STATE_G10] & ~XPSB_STATE_G10_DW) |
-		((dwords << XPSB_STATE_G10_SHIFT) & XPSB_STATE_G10_DW);
+	g10 = heap + xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL);
+	*g10 = (*g10 & ~XPSB_STATE_G10_DW) |
+	       ((dwords << XPSB_STATE_G10_SHIFT) & XPSB_STATE_G10_DW);
 	return 0;
 }
 

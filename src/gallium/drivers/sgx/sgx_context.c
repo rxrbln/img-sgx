@@ -167,6 +167,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->ws = ws;
 	ctx->isp_dirty = 1;
+	ctx->colormask = 0xfu;
 	{
 		/* A diagnostic knob: each draw record is a primitive block and
 		 * the DPM allocates parameter memory per block, so a frame
@@ -755,6 +756,11 @@ void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
 	 * read from is taken as translucent, which is the safe way round. */
 	ctx->blend_translucent = b ? (b->have_insn ? b->translucent :
 				      ctx->blend_on) : 0;
+	/* The write mask is ISP word B's pass key, so it is state-word input
+	 * like the depth test. */
+	ctx->colormask = b ? b->colormask & 0xfu : 0xfu;
+	ctx->isp_dirty = 1;
+	ctx_update_state(ctx);
 }
 
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa)
@@ -781,34 +787,10 @@ void sgx_bind_rasterizer(struct sgx_context *ctx,
  * the draw path. */
 static void ctx_update_state(struct sgx_context *ctx)
 {
-	unsigned face;
-
 	if (!ctx->isp_dirty)
 		return;
-	face = sgx_isp_stencil_face(&ctx->dsa, &ctx->rast);
-	ctx->isp_word0 = sgx_isp_word0_face(&ctx->dsa, face);
-	ctx->isp_word2 = sgx_isp_word2(&ctx->dsa.stencil[face]);
-	/* The frame's state block has no ISP word C slot (TACTLPRES bit 2) nor a
-	 * back-face set, so CPRES/2SIDED would announce words that are not there. */
-	if (sgx_isp_has_stencil(&ctx->dsa)) {
-		static int said;
-
-		if (!said++)
-			fprintf(sgx_log(), "sgx: the stencil test is not carried "
-				"by the frame (no ISP word C); drawn without it - "
-				"what is drawn will not match what was asked for\n");
-		ctx->isp_word0 &= ~((1u << 11) | (1u << 8) | 0xffu);
-	}
-	if (ctx->dsa.stencil[1].enabled && !ctx->rast.cull_face) {
-		static int said;
-
-		if (!said) {
-			said = 1;
-			fprintf(sgx_log(), "sgx: two-sided stencil with no cull "
-				"face: the state block carries one set, so the "
-				"front face's is applied to both\n");
-		}
-	}
+	sgx_isp_sets(&ctx->dsa, &ctx->rast, ctx->hwtcl, ctx->colormask,
+		     &ctx->isp_ff, &ctx->isp_bf);
 	ctx->raster_word = sgx_raster_word(&ctx->rast);
 	ctx->isp_dirty = 0;
 }
@@ -1299,38 +1281,84 @@ static unsigned ctx_isp_passtype(const struct sgx_context *ctx)
 
 /* Both ISP fields at once: the pass type says how the object is scheduled,
  * the object type what shape is rasterised from its vertices. */
-static uint32_t ctx_isp_word(const struct sgx_context *ctx)
+static uint32_t ctx_isp_word_a(const struct sgx_context *ctx, uint32_t a)
 {
 	unsigned type = ctx_isp_passtype(ctx);
-	uint32_t w = sgx_isp_objtype(sgx_isp_passtype(ctx->isp_word0, type),
+	uint32_t w = sgx_isp_objtype(sgx_isp_passtype(a, type),
 				     ctx->prim_objtype,
 				     sgx_ctx_prim_width(ctx));
 
-	/* Punch-through has to reach the TSP to resolve its own coverage. */
+	/* No channel written is no pixel shaded: the vendor's ColorMask of
+	 * zero (validate.c:3624-3631). Punch-through still has to reach the
+	 * TSP to resolve its own coverage, so it wins below. */
+	if (!ctx->colormask)
+		w |= SGX_ISP_TAGWRITEDIS;
 	if (type == SGX_ISP_PASS_TRANSPT || type == SGX_ISP_PASS_FASTPT)
 		w &= ~SGX_ISP_TAGWRITEDIS;
 	return w;
 }
 
+/* The ISP state a draw opens its record with. */
+static void ctx_isp_words(const struct sgx_context *ctx,
+			  struct sgx_isp_set *ff, struct sgx_isp_set *bf)
+{
+	*ff = ctx->isp_ff;
+	*bf = ctx->isp_bf;
+	ff->a = ctx_isp_word_a(ctx, ff->a);
+	if (ff->a & SGX_ISP_2SIDED)
+		bf->a = ctx_isp_word_a(ctx, bf->a);
+}
+
+/* The vendor sends word B with every object - "HW doesn't have default for
+ * colormask" (validate.c:3884-3885) - so a frame in which any record carries
+ * one gives every record one, the default for those that had nothing to say.
+ * A frame with none keeps the captured block, which never had it. */
+static int ctx_frame_has_b(const struct sgx_context *ctx)
+{
+	unsigned k;
+
+	for (k = 0; k < ctx->nrange; k++)
+		if (ctx->range[k].isp.a & SGX_ISP_BPRES)
+			return 1;
+	return 0;
+}
+
+static void ctx_isp_for_record(const struct sgx_context *ctx, unsigned k,
+			       struct sgx_isp_set *ff, struct sgx_isp_set *bf)
+{
+	*ff = ctx->range[k].isp;
+	*bf = ctx->range[k].isp_bf;
+	if (ctx_frame_has_b(ctx) && !(ff->a & SGX_ISP_BPRES)) {
+		ff->a |= SGX_ISP_BPRES;
+		ff->b = SGX_ISPB_DEFAULT;
+	}
+}
+
 static int ctx_emit_state(struct sgx_context *ctx)
 {
 	uint32_t *heap;
+	struct sgx_isp_set ff, bf;
+	int ret;
 
 	if (!ctx->bo[SGX_CTX_BO_HEAP].map)
 		return -EINVAL;
 	heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-	if ((XPSB_HEAP_ISP + 1) * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
+	/* The block may move anywhere in its window. */
+	if (XPSB_HEAP_STATE_END * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
 		return -ENOSPC;
 	/* The frame's own, which the first record uses; the rest carry theirs
 	 * in a block of their own. */
-	heap[XPSB_HEAP_ISP] = (ctx->nrange && ctx->range) ? ctx->range[0].isp :
-			      ctx_isp_word(ctx);
+	if (ctx->nrange && ctx->range)
+		ctx_isp_for_record(ctx, 0, &ff, &bf);
+	else
+		ctx_isp_words(ctx, &ff, &bf);
+	ret = xpsb_heap_set_isp(heap, &ff.a, &bf.a);
+	if (ret)
+		return ret;
 	/* The cull and shade-model word was being computed and then dropped,
 	 * so the frame rasterised with whatever the captured block held -
 	 * which carries no cull group at all, meaning no culling whatever the
 	 * caller asked for. */
-	if ((XPSB_HEAP_STATE_G14 + 2) * 4 > ctx->bo[SGX_CTX_BO_HEAP].size)
-		return -ENOSPC;
 	/* On by default now. The group's position in the block was right all
 	 * along; what was missing was bit 16 of the word - the vertices
 	 * arrived already transformed - without which every triangle was
@@ -1350,8 +1378,22 @@ static int ctx_emit_state(struct sgx_context *ctx)
 			rw &= ~(1u << 16);
 			on = 1;
 		}
-		xpsb_heap_set_cull(heap, rw, on);
+		ret = xpsb_heap_state_set(heap, XPSB_STATE_CULL, on, &rw);
+		if (ret)
+			return ret;
 	}
+	/* Where the block ended up, for the descriptor that DMAs it. The
+	 * relocation writes the same address from cfg.state_off. */
+	heap[XPSB_HEAP_STATE_DESC] =
+		(uint32_t)(ctx->bo[SGX_CTX_BO_HEAP].gpu_va +
+			   xpsb_heap_state_base(heap) * 4u);
+	if (SGX_ENV("SGX_DEBUG"))
+		fprintf(sgx_log(), "sgx: state block at %04x, mask %08x, %u "
+			"dwords; isp %08x/%08x/%08x bf %08x/%08x/%08x\n",
+			xpsb_heap_state_base(heap),
+			heap[xpsb_heap_state_base(heap)],
+			xpsb_state_dwords(heap[xpsb_heap_state_base(heap)]),
+			ff.a, ff.b, ff.c, bf.a, bf.b, bf.c);
 	return 0;
 }
 
@@ -1402,10 +1444,9 @@ static unsigned ctx_tex_ds(const struct sgx_context *ctx, unsigned unit)
 	return ctx_tex_ds_fs(sgx_frame_fs(ctx), unit);
 }
 
-/* Group 8 of the MTE state block: six floats, offset then scale per axis,
- * at heap dwords 0x114c..0x1151. xpsb_gen_heap() fills them from the render
- * size, which is only right when the viewport covers the whole target. */
-#define SGX_HEAP_STATE_G8	0x114cu
+/* Group 8 of the MTE state block: six floats, offset then scale per axis.
+ * xpsb_gen_heap() fills them from the render size, which is only right when
+ * the viewport covers the whole target. */
 
 int sgx_set_viewport(struct sgx_context *ctx, const float *scale,
 		     const float *translate)
@@ -1428,12 +1469,14 @@ int sgx_set_viewport(struct sgx_context *ctx, const float *scale,
 static void ctx_set_mte_viewport(struct sgx_context *ctx)
 {
 	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+	uint32_t *g8;
 	unsigned i;
 
 	if (!heap || !ctx->vp_set || !sgx_mte_viewport())
 		return;
-	if ((SGX_HEAP_STATE_G8 + 6u) * 4u > ctx->bo[SGX_CTX_BO_HEAP].size)
+	if (XPSB_HEAP_STATE_END * 4u > ctx->bo[SGX_CTX_BO_HEAP].size)
 		return;
+	g8 = heap + xpsb_heap_state_off(heap, XPSB_STATE_VIEWPORT);
 	for (i = 0; i < 3; i++) {
 		float t = ctx->vp_translate[i], sc = ctx->vp_scale[i];
 
@@ -1460,8 +1503,8 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 			t -= (float)ctx->dmg_x0;
 		if (ctx->hwtcl && ctx->dmg_on > 0 && i == 1)
 			t -= (float)ctx->dmg_y0;
-		memcpy(&heap[SGX_HEAP_STATE_G8 + i * 2u], &t, 4);
-		memcpy(&heap[SGX_HEAP_STATE_G8 + i * 2u + 1u], &sc, 4);
+		memcpy(&g8[i * 2u], &t, 4);
+		memcpy(&g8[i * 2u + 1u], &sc, 4);
 	}
 	/* What was written, not what was asked for: the two differ on the
 	 * draw module's path and reporting the caller's numbers hid that. */
@@ -1469,7 +1512,7 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 		float w[6];
 
 		for (i = 0; i < 6; i++)
-			memcpy(&w[i], &heap[SGX_HEAP_STATE_G8 + i], 4);
+			memcpy(&w[i], &g8[i], 4);
 		fprintf(sgx_log(), "sgx: mte viewport: %g+%g %g+%g %g+%g "
 			"(hwtcl %d)\n", w[0], w[1], w[2], w[3], w[4], w[5],
 			ctx->hwtcl);
@@ -1806,11 +1849,10 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			fprintf(sgx_log(), "sgx: attribs: %u set(s), stride %u, "
 				"regs %u, g10 %08x, g14 %08x, itr %08x\n",
 				a->nset, ctx->vtx_floats,
-				heap[XPSB_HEAP_PDS_CTL] & XPSB_VARYING_MASK,
-				heap[XPSB_HEAP_STATE_G10],
-				heap[XPSB_HEAP_STATE_G14 +
-				     ((heap[XPSB_HEAP_STATE] &
-				       XPSB_STATE_CULL_BIT) ? 1u : 0u)],
+				heap[xpsb_heap_pds_dw(heap, XPSB_PDS_W_CTL)] &
+				XPSB_VARYING_MASK,
+				heap[xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL)],
+				heap[xpsb_heap_state_off(heap, XPSB_STATE_TEXSIZE)],
 				heap[XPSB_PRI_PDS_DW + 8 + 1]);
 	} else {
 		/* Silent until now, and a refused set is not the same as a
@@ -1834,15 +1876,17 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	 * of draw that needs it. Cleared as well as set, or it outlives the
 	 * frame that wanted it and every later record is read a dword long. */
 	if (ctx->point_size_in_record) {
-		heap[XPSB_HEAP_STATE_G10] |= XPSB_STATE_G10_SIZE;
+		heap[xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL)] |=
+			XPSB_STATE_G10_SIZE;
 		xpsb_heap_set_record_width(heap, ctx->vtx_floats);
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: point size in record: g10 "
 				"%08x, width %u, objtype %u\n",
-				heap[XPSB_HEAP_STATE_G10], ctx->vtx_floats,
-				ctx->prim_objtype);
+				heap[xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL)],
+				ctx->vtx_floats, ctx->prim_objtype);
 	} else {
-		heap[XPSB_HEAP_STATE_G10] &= ~XPSB_STATE_G10_SIZE;
+		heap[xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL)] &=
+			~XPSB_STATE_G10_SIZE;
 	}
 	/* The fetch, last, because both branches above sized it for what the
 	 * program emits rather than for what the record holds. */
@@ -2775,6 +2819,7 @@ int sgx_set_hwtcl(struct sgx_context *ctx, int on)
 	if (ctx->hwtcl == on)
 		return 0;
 	ctx->hwtcl = on;
+	ctx->isp_dirty = 1;	/* word B's bias follows the transform */
 	ctx->vtx_floats = on ? ctx_hwtcl_record_floats(ctx, ctx->vs_const_dwords) :
 			 SGX_VTX_FLOATS;
 	/* The record's width is built into the frame - the vertex DMA's
@@ -3154,11 +3199,19 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		}
 		/* The state as it is now: a record carries its own, so what
 		 * matters is what was bound when the group opened. */
-		ctx->range[ctx->nrange].isp = ctx_isp_word(ctx);
+		ctx_update_state(ctx);
+		ctx_isp_words(ctx, &ctx->range[ctx->nrange].isp,
+			      &ctx->range[ctx->nrange].isp_bf);
 		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(sgx_log(), "sgx: range %u isp %08x (blend %d, "
+			fprintf(sgx_log(), "sgx: range %u isp %08x b %08x c %08x "
+				"bf %08x/%08x/%08x (blend %d, "
 				"kill %d, passtype %u)\n", ctx->nrange,
-				ctx->range[ctx->nrange].isp,
+				ctx->range[ctx->nrange].isp.a,
+				ctx->range[ctx->nrange].isp.b,
+				ctx->range[ctx->nrange].isp.c,
+				ctx->range[ctx->nrange].isp_bf.a,
+				ctx->range[ctx->nrange].isp_bf.b,
+				ctx->range[ctx->nrange].isp_bf.c,
 				ctx->blend_translucent,
 				ctx->fs ? (int)ctx->fs->uses_kill : -1,
 				ctx_isp_passtype(ctx));
@@ -3512,7 +3565,7 @@ void sgx_context_dump_ranges(const struct sgx_context *ctx)
 	for (k = 0; k < ctx->nrange && k < 8; k++)
 		fprintf(sgx_log(), "sgx:   record %u: first %u count %u isp %08x\n",
 			k, ctx->range[k].first, ctx->range[k].count,
-			ctx->range[k].isp);
+			ctx->range[k].isp.a);
 	/* And where the geometry actually is. Every other field of a record
 	 * can be right while its vertices are somewhere the tile never sees,
 	 * and nothing printed them - so a draw that produces no pixels looked
@@ -3775,7 +3828,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 {
 	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	const struct sgx_shader *fs = sgx_frame_fs(ctx);
-	uint32_t ctl;
+	uint32_t ctl, *dms;
 	unsigned n;
 
 	/* Not only uniforms and constants: a program that samples for itself
@@ -3910,9 +3963,9 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	 * dword count itself gave every program under 128 dwords exactly one
 	 * block, which is the thirty-two registers past which the bank was
 	 * measured to corrupt run to run. */
-	heap[XPSB_HEAP_PDS_CTL] =
-		(heap[XPSB_HEAP_PDS_CTL] & ~XPSB_SA_BLOCK_MASK) |
-		((((n * 4u + 0x7fu) >> 7) << 18) & XPSB_SA_BLOCK_MASK);
+	dms = heap + xpsb_heap_pds_dw(heap, XPSB_PDS_W_CTL);
+	*dms = (*dms & ~XPSB_SA_BLOCK_MASK) |
+	       ((((n * 4u + 0x7fu) >> 7) << 18) & XPSB_SA_BLOCK_MASK);
 	/* The two task-size fields beside it. They used to be a division of a
 	 * guessed register pool by the program's own register count, clamped
 	 * to the captured 24 - two numbers with no hardware meaning, and the
@@ -3931,25 +3984,21 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	 * later, cruder one won. */
 	{
 		const char *e = SGX_ENVS("SGX_PART_COUNT");
-		unsigned pixel = heap[XPSB_HEAP_PDS_CTL] & XPSB_DMS_PIXELSIZE_MASK;
+		unsigned pixel = *dms & XPSB_DMS_PIXELSIZE_MASK;
 
 		/* n is a dword count and the calculation wants one: the
 		 * vendor hands CalculatePixelDMSInfo() its
 		 * ui32USESecAttribDataSizeInDwords. Bytes here counted four
 		 * secondary chunks for every real one. */
-		heap[XPSB_HEAP_PDS_CTL] =
-			xpsb_pds_dms_word(heap[XPSB_HEAP_PDS_CTL], pixel,
-					  fs ? fs->ntemps : 0u, n);
+		*dms = xpsb_pds_dms_word(*dms, pixel, fs ? fs->ntemps : 0u, n);
 		if (e && *e)
-			heap[XPSB_HEAP_PDS_CTL] =
-				(heap[XPSB_HEAP_PDS_CTL] & ~0x3e000000u) |
-				((strtoul(e, NULL, 0) << 25) & 0x3e000000u);
+			*dms = (*dms & ~0x3e000000u) |
+			       ((strtoul(e, NULL, 0) << 25) & 0x3e000000u);
 		e = SGX_ENVS("SGX_TMP_COUNT");
 		if (e && *e)
-			heap[XPSB_HEAP_PDS_CTL] =
-				(heap[XPSB_HEAP_PDS_CTL] & ~0x00030000u) |
-				(((strtoul(e, NULL, 0) - 1u) << 16) &
-				 0x00030000u);
+			*dms = (*dms & ~0x00030000u) |
+			       (((strtoul(e, NULL, 0) - 1u) << 16) &
+				0x00030000u);
 	}
 	return 4;
 }
@@ -4119,9 +4168,6 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
  * vertex data master at address zero. */
 #define SGX_PDS_COPY_BYTES	0x80u
 #define SGX_PDS_COPY_STEP	0x80u
-/* Where in the second block the pixel state's three PDS words sit: the second
- * of them is the primary program, (size << 24) | ((address >> 4) & 0xffffff). */
-#define SGX_STATE_PDS_PRI	(0x452cu - SGX_STATE_WINDOW_OFF)
 
 /* The window of heap a draw's state block lives in, and where in it the record
  * points. The captured user draw's block is at 0x4560 and the ISP word it uses
@@ -4136,11 +4182,13 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
  * and a record's state block was then overwritten by another record's
  * constants. Derived so they cannot overlap, and checked below. */
 #define SGX_STATE_COPY_OFF	0x100000u	/* well past the captured heap */
-/* Where in the state block the secondary PDS descriptor sits - heap dword
- * 0x1149, one before the control word and two before the primary. A record
- * with its own uniforms needs its own secondary program, because that program
- * is what names the block the uniforms are read from. */
-#define SGX_STATE_PDS_SEC	(0x4524u - SGX_STATE_WINDOW_OFF)
+/* A record with its own uniforms needs its own secondary program, because
+ * that program is what names the block the uniforms are read from; its
+ * binding is the first of the state block's PDS words. A record's copy of the
+ * window is addressed as if it were the heap - the same dwords, one window
+ * over - so the layout functions read the copy's own mask. */
+#define SGX_STATE_WINDOW_HEAP(heap, off) \
+	((heap) + ((off) - SGX_STATE_WINDOW_OFF) / 4u)
 /* Per-record copies of the secondary program and of the uniform block it
  * reads. Four dwords of program, and one block of constants each. */
 #define SGX_SEC_PDS_COPY_STEP	0x20u
@@ -4621,7 +4669,7 @@ static void ctx_check_record_fits(const struct sgx_context *ctx, unsigned k,
 		(*nsa)++;
 	if (!heap)
 		return;
-	split = (heap[XPSB_HEAP_PDS_CTL] >> 25) & 0x1fu;
+	split = (heap[xpsb_heap_pds_dw(heap, XPSB_PDS_W_CTL)] >> 25) & 0x1fu;
 	want = fs->ntemps + fs->nprimattr;
 	if (split && want && want > SGX_USE_REG_POOL / split)
 		(*nsplit)++;
@@ -4822,6 +4870,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 			uint32_t off = SGX_STATE_COPY_OFF + k * SGX_STATE_WINDOW;
 			uint64_t va = ctx->bo[SGX_CTX_BO_HEAP].gpu_va;
+			uint32_t *win;
 
 			if (!heap || off + SGX_STATE_WINDOW >
 			    ctx->bo[SGX_CTX_BO_HEAP].size)
@@ -4870,26 +4919,23 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			memcpy((char *)heap + off,
 			       (char *)heap + SGX_STATE_WINDOW_OFF,
 			       SGX_STATE_WINDOW);
-			/* The block's first dword points at a second one that
-			 * holds the ISP word, and the copy inherited a pointer
-			 * to the original - so the copy has to be told where
-			 * its own is. */
+			/* This record's own ISP words, laid out in the copy -
+			 * which may move its block, so the copy's descriptor
+			 * is pointed at the block afterwards rather than
+			 * inheriting the original's. */
 			{
-				uint32_t *blk = (uint32_t *)((char *)heap + off +
-							     SGX_STATE_IN_WINDOW);
-				uint32_t sub = blk[0] - (uint32_t)va -
-					       SGX_STATE_WINDOW_OFF;
+				struct sgx_isp_set ff, bf;
+				int ret;
 
-				if (sub < SGX_STATE_WINDOW)
-					blk[0] = (uint32_t)(va + off + sub);
+				win = SGX_STATE_WINDOW_HEAP(heap, off);
+				ctx_isp_for_record(ctx, k, &ff, &bf);
+				ret = xpsb_heap_set_isp(win, &ff.a, &bf.a);
+				if (ret)
+					return ret;
+				win[XPSB_HEAP_STATE_DESC] =
+					(uint32_t)(va + off - SGX_STATE_WINDOW_OFF +
+						   xpsb_heap_state_base(win) * 4u);
 			}
-			/* A probe: give the copy a depth test nothing passes.
-			 * If this record's geometry disappears and the first
-			 * record's stays, the block is the record's own. */
-			*(uint32_t *)((char *)heap + off +
-				      (XPSB_HEAP_ISP * 4 -
-				       SGX_STATE_WINDOW_OFF)) =
-				ctx->range[k].isp;
 
 			/* And its own copy of the PDS data, so the texture the
 			 * unit samples and the program it runs are this
@@ -5124,8 +5170,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						ctx->range[k].tex[0].bound,
 						ctx->range[k].tex[1].bound);
 				}
-				w = (uint32_t *)((char *)heap + off +
-						 SGX_STATE_PDS_PRI);
+				w = win + xpsb_heap_pds_dw(win, XPSB_PDS_W_PRI);
 				*w = (*w & 0xff000000u) |
 				     (uint32_t)(((va + pds) >> 4) & 0x00ffffffu);
 				/* And its size, which the frame's program set
@@ -5300,8 +5345,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * secondary program, so its uniforms were
 				 * never fetched and two of the three gears
 				 * stopped rendering. */
-				ws = (uint32_t *)((char *)heap + off +
-						  SGX_STATE_PDS_SEC);
+				ws = win + xpsb_heap_pds_dw(win, XPSB_PDS_W_SEC);
 				*ws = ((ctx->sec_pds_dwords & 0xffu) << 24) |
 				      (uint32_t)(((va + sp) >> 4) & 0x00ffffffu);
 				if (SGX_ENV("SGX_DEBUG")) {
@@ -5910,6 +5954,13 @@ int sgx_flush(struct sgx_context *ctx)
 		 * captured 0x100. */
 		cfg.frag_use_off = ctx->fs_use_off;
 		cfg.frag_use_size = ctx->fs_use_size;
+		/* The state block as ctx_emit_state() laid it out. */
+		{
+			const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+			cfg.state_off = xpsb_heap_state_base(heap) * 4u;
+			cfg.pds_dw = xpsb_heap_pds_dw(heap, 0);
+		}
 		cfg.sec_pds_dwords = ctx_sec_pds(ctx);
 		ctx->sec_pds_dwords = cfg.sec_pds_dwords;
 		if (cfg.sec_pds_dwords) {
@@ -6104,7 +6155,7 @@ int sgx_flush(struct sgx_context *ctx)
 			 * program, whose DOUTD feeds the fragment task its
 			 * constants. Stamping a HALT over its first word cost
 			 * three quarters of every primitive's pixels. */
-			heap[XPSB_HEAP_PDS_SEC] =
+			heap[xpsb_heap_pds_dw(heap, XPSB_PDS_W_SEC)] =
 				(uint32_t)(((sgx_ctx_va[SGX_CTX_BO_HEAP] +
 					     XPSB_SEC_PDS_OFF) >> 4) &
 					   0x00ffffffu);
@@ -6342,17 +6393,26 @@ drop:
 
 	if (SGX_ENV("SGX_DUMP_STATE")) {
 		const uint32_t *h = ctx->bo[SGX_CTX_BO_HEAP].map;
-		static const unsigned w[] = { 0x1147, 0x1148, XPSB_HEAP_PDS_SEC,
-					      XPSB_HEAP_PDS_CTL,
-					      XPSB_HEAP_PDS_PRI,
-					      XPSB_HEAP_STATE_G10, 0x1155 };
+		static const unsigned g[] = { XPSB_STATE_ISP_A, XPSB_STATE_ISP_B,
+					      XPSB_STATE_ISP_C, XPSB_STATE_PDS,
+					      XPSB_STATE_OUTSEL,
+					      XPSB_STATE_CULL,
+					      XPSB_STATE_TEXSIZE };
 		unsigned q;
 
 		/* After the submit, so the kernel's relocations are in - which
 		 * is what the hardware ran, not what the driver wrote. */
-		for (q = 0; h && q < sizeof w / sizeof w[0]; q++)
-			fprintf(sgx_log(), "sgx: state %04x %08x\n", w[q],
-				h[w[q]]);
+		if (h)
+			fprintf(sgx_log(), "sgx: state %04x %08x (mask)\n",
+				xpsb_heap_state_base(h),
+				h[xpsb_heap_state_base(h)]);
+		for (q = 0; h && q < sizeof g / sizeof g[0]; q++) {
+			int at = xpsb_heap_state_off(h, g[q]);
+
+			if (at >= 0)
+				fprintf(sgx_log(), "sgx: state %04x %08x\n",
+					at, h[at]);
+		}
 		/* SGX_DUMP_STATE=<hex byte off>:<count> dumps any heap window
 		 * after the submit; the default is the vertex PDS data
 		 * segment. */

@@ -4,14 +4,16 @@
  */
 #include "sgx_state.h"
 
-/* GL-IMPLEMENTATION.md section 3:
+/* GL-IMPLEMENTATION.md section 3, and the DDK's EURASIA_ISPA_* (sgxdefs.h):
  *   [24:22] depth compare function, GL order NEVER=0 .. ALWAYS=7
  *   [20]    depth WRITE DISABLE - note the inversion against Gallium's
  *           writemask, which is the kind of thing that renders almost right
- *   [8]     stencil test enable
- *   [7:0]   stencil reference
+ *   [11]    2SIDED: a back-face set follows the front one (:1375)
+ *   [9]     BPRES: word B follows (:1377)
+ *   [8]     CPRES: word C follows (:1378)
+ *   [7:0]   stencil reference, SREF (:1380)
  */
-uint32_t sgx_isp_word0_face(const struct sgx_dsa_state *dsa, unsigned face)
+static uint32_t isp_depth_word(const struct sgx_dsa_state *dsa)
 {
 	uint32_t w = 0;
 
@@ -21,15 +23,27 @@ uint32_t sgx_isp_word0_face(const struct sgx_dsa_state *dsa, unsigned face)
 					   : SGX_FUNC_ALWAYS) << 22;
 	if (!dsa->depth_writemask || !dsa->depth_enabled)
 		w |= 1u << 20;
-	if (sgx_isp_has_stencil(dsa)) {
-		w |= 1u << 8;
-		w |= (face ? dsa->stencil_ref_back : dsa->stencil_ref) & 0xff;
-	}
-	/* Bit 11 is EURASIA_ISPA_2SIDED: three back-face words follow the
-	 * front set in the state block. The block carries no such set, so the
-	 * bit stays clear - set without them, the ISP reads whatever comes
-	 * next as the back face's state. */
 	return w;
+}
+
+/* One face's reference and, when its word C says anything the hardware's
+ * default does not, CPRES - the vendor's rule (validate.c:3887-3890). */
+static uint32_t isp_face_word(const struct sgx_dsa_state *dsa, unsigned face,
+			      uint32_t depth)
+{
+	uint32_t w = depth;
+
+	if (!sgx_isp_has_stencil(dsa))
+		return w;
+	w |= (face ? dsa->stencil_ref_back : dsa->stencil_ref) & 0xff;
+	if (sgx_isp_word2(&dsa->stencil[face]) != SGX_ISPC_DEFAULT)
+		w |= SGX_ISP_CPRES;
+	return w;
+}
+
+uint32_t sgx_isp_word0_face(const struct sgx_dsa_state *dsa, unsigned face)
+{
+	return isp_face_word(dsa, face, isp_depth_word(dsa));
 }
 
 uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa)
@@ -44,6 +58,100 @@ unsigned sgx_isp_stencil_face(const struct sgx_dsa_state *dsa,
 		return 0;
 	/* The front faces are culled, so only the back set can matter. */
 	return (r && r->cull_face == 1) ? 1 : 0;
+}
+
+/* The MTE culls by device-space winding and the vendor's GL_BACK under a CCW
+ * front face is CULLMODE_CW (validate.c:3541-3545), so the part's clockwise
+ * face is GL's back face there. The ISP's two-sided front is that same
+ * clockwise face: the vendor hands the front set GL's front stencil only
+ * under glFrontFace(GL_CW) (:3739-3757), and inverts the winding again for a
+ * y-flipped surface (:3514-3524). */
+int sgx_isp_front_is_gl_front(const struct sgx_rasterizer_state *r)
+{
+	if (!r)
+		return 0;
+	return ((r->front_ccw ^ r->target_y_flipped) & 1u) == 0;
+}
+
+/* The vendor's conversion (validate.c:3590-3601): each of glPolygonOffset's
+ * two floats, times an app hint that defaults to 1.0 (misc.c:627-631),
+ * truncated to an integer and clamped to the signed five-bit field. The
+ * units are the part's own depth steps, not GL's minimum resolvable
+ * difference. */
+static uint32_t isp_bias_field(float v, unsigned shift)
+{
+	int i = (int)v;
+
+	if (i < -16)
+		i = -16;
+	if (i > 15)
+		i = 15;
+	return ((uint32_t)i & 0x1fu) << shift;
+}
+
+uint32_t sgx_isp_word1(const struct sgx_rasterizer_state *r, int hw_transform,
+		       unsigned colormask)
+{
+	uint32_t w = 0;
+	unsigned key;
+
+	if (r && r->offset_tri && hw_transform) {
+		w |= isp_bias_field(r->offset_units, SGX_ISPB_DBIASUNITS_SHIFT);
+		w |= isp_bias_field(r->offset_scale, SGX_ISPB_DBIASFACTOR_SHIFT);
+	}
+	/* UPASSCTL is the vendor's GLES2_COLORMASK set (state.h:103-106, the
+	 * branch without VEC34): red at the top, alpha at the bottom - the
+	 * reverse of Mesa's PIPE_MASK_* nibble. */
+	key = ((colormask & 0x1u) ? 8u : 0u) | ((colormask & 0x2u) ? 4u : 0u) |
+	      ((colormask & 0x4u) ? 2u : 0u) | ((colormask & 0x8u) ? 1u : 0u);
+	w |= key << SGX_ISPB_UPASSCTL_SHIFT;
+	return w;
+}
+
+/* validate.c:3722-3760. One set when the two faces agree, or when a cull
+ * leaves only one of them to matter; both, under 2SIDED, when they differ
+ * and nothing is culled. The back set carries every word (:2664-2677), so
+ * the front set is given B as well rather than leave a B behind an absent
+ * one. */
+void sgx_isp_sets(const struct sgx_dsa_state *dsa,
+		  const struct sgx_rasterizer_state *r, int hw_transform,
+		  unsigned colormask, struct sgx_isp_set *ff,
+		  struct sgx_isp_set *bf)
+{
+	uint32_t depth = isp_depth_word(dsa);
+	unsigned face = 0, gl_front;
+	int two;
+
+	ff->a = depth;
+	ff->b = sgx_isp_word1(r, hw_transform, colormask);
+	ff->c = SGX_ISPC_DEFAULT;
+	bf->a = 0;
+	bf->b = ff->b;
+	bf->c = SGX_ISPC_DEFAULT;
+	if (ff->b != SGX_ISPB_DEFAULT)
+		ff->a |= SGX_ISP_BPRES;
+	if (!sgx_isp_has_stencil(dsa))
+		return;
+	two = dsa->stencil[1].enabled &&
+	      (sgx_isp_word2(&dsa->stencil[1]) !=
+	       sgx_isp_word2(&dsa->stencil[0]) ||
+	       dsa->stencil_ref_back != dsa->stencil_ref);
+	if (two && r && r->cull_face) {
+		face = sgx_isp_stencil_face(dsa, r);
+		two = 0;
+	}
+	if (!two) {
+		ff->a = isp_face_word(dsa, face, ff->a);
+		ff->c = sgx_isp_word2(&dsa->stencil[face]);
+		return;
+	}
+	gl_front = sgx_isp_front_is_gl_front(r) ? 0u : 1u;
+	ff->a |= SGX_ISP_2SIDED | SGX_ISP_BPRES;
+	bf->a = ff->a;
+	ff->a = isp_face_word(dsa, gl_front, ff->a);
+	ff->c = sgx_isp_word2(&dsa->stencil[gl_front]);
+	bf->a = isp_face_word(dsa, gl_front ^ 1u, bf->a);
+	bf->c = sgx_isp_word2(&dsa->stencil[gl_front ^ 1u]);
 }
 
 /* The object type and, for a point or a line, its width. Both live in ISP

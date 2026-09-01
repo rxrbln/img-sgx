@@ -137,25 +137,95 @@ uint32_t xpsb_dma_ctl(unsigned d, unsigned ao);
  * so. */
 int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 
-/* Per-draw ISP word. Bits 24:22 are the depth compare function and bit 20 the
- * depth write-disable; bit 25 enables blending. */
-#define XPSB_HEAP_ISP     0x1148
-#define XPSB_ISP_BLEND    (1u << 25)
+/* The per-draw MTE state block: a EURASIA_TACTLPRES_* presence mask (DDK
+ * sgxdefs.h:1240-1255) followed by the groups it names, in bit order. Nothing
+ * in it has a fixed position but the mask: a group's dword is the sum of the
+ * groups present below it, so every user goes through xpsb_heap_state_off().
+ *
+ * The capture carries 0, 6, 8, 9, 10, 11 and 14 - fifteen dwords with the
+ * mask - at 0x1147, seventeen dwords short of the descriptor at 0x1158 that
+ * DMAs it. A block that outgrows that room moves past the descriptor to
+ * 0x1167, the last free run of the 0x100-byte window a record copies, and the
+ * descriptor's pointer follows it; xpsb_heap_state_base() says where it is
+ * from the descriptor's own dword count. */
+#define XPSB_HEAP_STATE      0x1147	/* the captured position          */
+#define XPSB_HEAP_STATE_ALT  0x1167	/* where it goes when it outgrows */
+#define XPSB_HEAP_STATE_DESC 0x1158	/* address, then XPSB_DMA_CTL(n)  */
+#define XPSB_HEAP_STATE_END  0x1180	/* the window's end               */
+#define XPSB_STATE_HOME_ROOM (XPSB_HEAP_STATE_DESC - XPSB_HEAP_STATE)
+#define XPSB_STATE_ALT_ROOM  (XPSB_HEAP_STATE_END - XPSB_HEAP_STATE_ALT)
+#define XPSB_STATE_DWORDS    15		/* the captured block, mask included */
+#define XPSB_STATE_MASK_CAPTURED 0x00004f41u
 
-/* The per-draw state block: a presence mask followed by the groups it names,
- * in bit order. The capture carries 0, 6, 8, 9, 10, 11 and 14 - fifteen dwords
- * and no cull group - so culling grows the block by one and moves the
- * coordinate-set word up. See GL-IMPLEMENTATION.md, "The captured state block
- * has no cull group". */
-#define XPSB_HEAP_STATE      0x1147
-#define XPSB_STATE_CULL_BIT  (1u << 12)
+/* The groups, by presence bit. TERMINATE (13) carries no dwords: the DDK's
+ * EURASIA_TACTL_ALL_SIZEINDWORDS is 23 for this core (sgxdefs.h:1265), which
+ * is every other group's size summed. */
+#define XPSB_STATE_ISP_A     0		/* ISPCTLFF0: ISP word A            */
+#define XPSB_STATE_ISP_B     1		/* ISPCTLFF1: word B, under BPRES   */
+#define XPSB_STATE_ISP_C     2		/* ISPCTLFF2: word C, under CPRES   */
+#define XPSB_STATE_ISP_BF_A  3		/* ISPCTLBF0-2: the back-face set,  */
+#define XPSB_STATE_ISP_BF_B  4		/*   all three, under word A 2SIDED */
+#define XPSB_STATE_ISP_BF_C  5
+#define XPSB_STATE_PDS       6		/* PDSSTATEPTR: three dwords        */
+#define XPSB_STATE_RGNCLIP   7		/* two dwords                       */
+#define XPSB_STATE_VIEWPORT  8		/* six floats, centre then scale    */
+#define XPSB_STATE_WRAP      9
+#define XPSB_STATE_OUTSEL    10		/* output selects, the G10 word     */
+#define XPSB_STATE_WCLAMP    11
+#define XPSB_STATE_CULL      12		/* MTECTRL: cull, shade, clip mode  */
+#define XPSB_STATE_TERMINATE 13
+#define XPSB_STATE_TEXSIZE   14		/* the coordinate-set word          */
+#define XPSB_STATE_TEXFLOAT  15
+#define XPSB_STATE_NGROUPS   16
+#define XPSB_STATE_MAX_DWORDS 24	/* mask + EURASIA_TACTL_ALL_SIZEINDWORDS */
+#define XPSB_STATE_CULL_BIT  (1u << XPSB_STATE_CULL)
+
+/* Dwords a group takes, or 0 for one the block does not know. */
+unsigned xpsb_state_size(unsigned group);
+/* Dwords a block with this mask takes, the mask dword included. */
+unsigned xpsb_state_dwords(uint32_t mask);
+/* Heap dword of the block's presence mask: home, or the alternate once the
+ * descriptor's count says the block has outgrown home. */
+unsigned xpsb_heap_state_base(const uint32_t *h);
+/* Heap dword of a group's first word, or -1 when the mask does not name it. */
+int xpsb_heap_state_off(const uint32_t *h, unsigned group);
+/* Put a group in (on, from words[]) or take it out, moving every later group,
+ * the descriptor's count and, when the room runs out, the block itself. A
+ * group already present is overwritten in place. Returns -ENOSPC when it
+ * cannot fit and -EINVAL for a group the block does not know; the heap is
+ * untouched on either. */
+int xpsb_heap_state_set(uint32_t *h, unsigned group, int on,
+			const uint32_t *words);
+
+/* ISP word A (EURASIA_ISPA_*, sgxdefs.h:1360-1381). Bits 24:22 are the depth
+ * compare function and bit 20 the depth write-disable; bit 25 enables
+ * blending. The three bits below say which further words follow it in the
+ * block, and xpsb_heap_set_isp() lays them out from them. */
+#define XPSB_ISP_BLEND    (1u << 25)
+#define XPSB_ISP_2SIDED   (1u << 11)	/* EURASIA_ISPA_2SIDED, :1375 */
+#define XPSB_ISP_BPRES    (1u << 9)	/* EURASIA_ISPA_BPRES, :1377  */
+#define XPSB_ISP_CPRES    (1u << 8)	/* EURASIA_ISPA_CPRES, :1378  */
+
+/* Install one ISP state: ff[0..2] are words A, B and C of the front set, bf
+ * the back set's, read only under 2SIDED. B goes in under BPRES and C under
+ * CPRES; a back set carries all three, which is what the vendor emits
+ * (opengles2/validate.c:2644-2677). Groups the words do not call for are
+ * taken out. */
+int xpsb_heap_set_isp(uint32_t *h, const uint32_t *ff, const uint32_t *bf);
+
+/* The PDS state pointer group: the secondary program's binding, the pixel
+ * data-master control word and the primary program's binding. */
+#define XPSB_PDS_W_SEC       0
+#define XPSB_PDS_W_CTL       1
+#define XPSB_PDS_W_PRI       2
+unsigned xpsb_heap_pds_dw(const uint32_t *h, unsigned w);
+
 /* Group 10 is the MTE's output selects. The vertex size is
  * EURASIA_MTE_VTXSIZE, whose clear mask on this core is 0x80FFFFFF - seven
  * bits at 24, not the five this once masked. Five truncated any record of
  * thirty-two floats or more, which nothing has reached yet but which the
  * field plainly allows. */
-#define XPSB_HEAP_STATE_G10  0x1153	/* record dwords in [30:24]          */
-#define XPSB_STATE_G10_DW    0x7f000000u
+#define XPSB_STATE_G10_DW    0x7f000000u	/* record dwords in [30:24] */
 #define XPSB_STATE_G10_SHIFT 24
 /* Bit 8 of the same word is the DDK's EURASIA_MTE_SIZE: the record
  * carries a point size for the MTE to read, beside WPRESENT at 12, the
@@ -163,10 +233,6 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
  * width field above was ever written here, so every presence bit in this
  * word is still whatever the captured frame carried. */
 #define XPSB_STATE_G10_SIZE  (1u << 8)
-#define XPSB_HEAP_STATE_G12  0x1155	/* where group 12 goes, once present */
-#define XPSB_HEAP_STATE_G14  0x1155	/* group 14 without it, +1 with it */
-#define XPSB_HEAP_STATE_DESC 0x1158
-#define XPSB_STATE_DWORDS    15
 
 /* USSE programs live in 32-byte slots in buffer 2. Slot 0x0100 is the
  * fragment program - one instruction in the captured frame, four slots' worth
@@ -243,9 +309,6 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 #define XPSB_SEC_PDS_NULL    0x380
 #define XPSB_SEC_PDS_OFF     0x400
 #define XPSB_SEC_PDS_MAX     XPSB_VIDSHADER_SA_PDS_MAX
-#define XPSB_HEAP_PDS_SEC    0x1149
-#define XPSB_HEAP_PDS_CTL    0x114a
-#define XPSB_HEAP_PDS_PRI    0x114b
 #define XPSB_SA_BLOCK_MASK   0x01fc0000u
 /* The pixel data-master control word's fields, as the DDK names them:
  * EURASIA_PDS_PIXELSIZE [6:0], SECATTRSIZE [24:18], USETASKSIZE [17:16] and
@@ -444,6 +507,12 @@ struct xpsb_reloc_cfg {
 	uint32_t tex_offset[XPSB_MAX_TEX];
 	uint32_t sec_pds_off;		/* 0 keeps the captured bare HALT */
 	unsigned sec_pds_dwords;
+	/* Where the state block is: the byte offset its descriptor names and
+	 * the dword its PDS pointer group starts at, both from the heap as
+	 * laid out (xpsb_heap_state_base(), xpsb_heap_pds_dw()). Zero keeps
+	 * the captured positions. */
+	uint32_t state_off;
+	unsigned pds_dw;
 	/* Heap offset the secondary program's DOUTD reads its constants from,
 	 * 0 when it carries none. Like every other heap-internal address in the
 	 * heap it is a placeholder the kernel relocates. */
