@@ -3037,7 +3037,14 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 				h ? h[XPSB_TEXSTATE_OFF / 4] : 0,
 				h ? h[XPSB_TEXSTATE_OFF / 4 + 1] : 0,
 				h ? h[XPSB_TEXCTL_OFF / 4] : 0);
-			if (h) {
+			/* Gated like everything around it. These two were bare
+			 * fprintf()s, so every flush wrote a line and up to
+			 * thirty-two hex words to stderr whether or not
+			 * anything was being debugged - per frame, on a part
+			 * whose frames are measured in tens of milliseconds,
+			 * and into the X server's log for every glamor
+			 * operation. */
+			if (h && sgx_debug()) {
 				const uint32_t *b = h + SGX_FS_CONST_OFF / 4;
 				unsigned q;
 
