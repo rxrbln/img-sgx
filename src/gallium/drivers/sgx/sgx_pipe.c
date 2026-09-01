@@ -3080,8 +3080,9 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 	}
 }
 
-/* Called on every draw whether the state means anything to the hardware or
- * not, so they exist to be called rather than to do anything. */
+/* The pattern is the draw module's: its pstipple stage wraps this entry,
+ * keeps the pattern and uploads it into its own texture. Nothing in the
+ * hardware takes one, so there is nothing to do here. */
 static void sgx_pipe_set_polygon_stipple(struct pipe_context *pc,
 					 const struct pipe_poly_stipple *st)
 {
@@ -4320,6 +4321,35 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		struct pipe_shader_state conv = *st;
 		void *sh;
 
+		/* The stipple stage's variant of a program samples its
+		 * pattern on the unit after the program's own, and the frame
+		 * issues SGX_MAX_TEX_UNITS; a unit past that reports itself
+		 * and samples black, which would stipple everything away. The
+		 * stage draws that program unstippled when this refuses. */
+		if (stage == UIR_STAGE_FRAGMENT) {
+			nir_foreach_uniform_variable(var, st->ir.nir) {
+				if (!glsl_type_is_sampler(var->type) ||
+				    !var->name ||
+				    strcmp(var->name, "stipple_tex") ||
+				    var->data.binding < SGX_MAX_TEX_UNITS)
+					continue;
+				{
+					static int said;
+
+					if (!said++)
+						fprintf(sgx_log(), "sgx: "
+							"glPolygonStipple on a "
+							"program using every "
+							"texture unit: it wants "
+							"unit %u of %u and "
+							"draws unstippled\n",
+							var->data.binding,
+							(unsigned)SGX_MAX_TEX_UNITS);
+				}
+				ralloc_free(st->ir.nir);
+				return NULL;
+			}
+		}
 		conv.type = PIPE_SHADER_IR_TGSI;
 		/* A 1D sample becomes a 2D one at t = 0.5 - row zero of the
 		 * one-row surface under every wrap mode - because the unit
@@ -5868,12 +5898,14 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 		if (r->fill_front != PIPE_POLYGON_MODE_FILL ||
 		    r->fill_back != PIPE_POLYGON_MODE_FILL ||
 		    r->offset_line || r->offset_point ||
-		    r->light_twoside || r->clip_plane_enable) {
+		    r->light_twoside || r->clip_plane_enable ||
+		    r->poly_stipple_enable) {
 			sgx_dbg("hwtcl: refused - polygon mode %u/%u, line/"
 				"point offset %u/%u, two-sided %u, clip planes "
-				"0x%x are the draw module's\n", r->fill_front,
-				r->fill_back, r->offset_line, r->offset_point,
-				r->light_twoside, r->clip_plane_enable);
+				"0x%x, stipple %u are the draw module's\n",
+				r->fill_front, r->fill_back, r->offset_line,
+				r->offset_point, r->light_twoside,
+				r->clip_plane_enable, r->poly_stipple_enable);
 			return 0;
 		}
 	}
@@ -6717,6 +6749,18 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	if (!c->blitter)
 		fprintf(sgx_log(), "sgx: no blitter; copies will go through "
 			"the CPU, which reads this memory slowly\n");
+	/* glPolygonStipple: the part has no stipple, so the draw module's
+	 * stage does it in the fragment program - a 32x32 A8 texture on one
+	 * more sampler unit, sampled at gl_FragCoord / 32, and a discard
+	 * (nir_draw_helpers.c nir_lower_pstipple_fs). It wraps the shader and
+	 * sampler entries of the table above, so it goes in after them, and
+	 * its variant of a program is built through sgx_pipe_create_fs()
+	 * like any other - which is where one that would need a fourth unit
+	 * is refused. Installed after the blitter so the blitter's own
+	 * programs are not wrapped. */
+	if (!draw_install_pstipple_stage(c->draw, &c->base))
+		fprintf(sgx_log(), "sgx: no polygon stipple stage; "
+			"glPolygonStipple will draw unstippled\n");
 	return &c->base;
 }
 
