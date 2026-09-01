@@ -146,6 +146,30 @@ int sgx_logicop_insn(unsigned func, unsigned reg, uint64_t *out, unsigned *n);
 
 uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa);
 uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);
+
+/* The object the ISP rasterises, ISP word A bits [18:15] - the DDK's
+ * EURASIA_ISPA_OBJTYPE. A triangle is zero, which is what every frame this
+ * driver has ever built carries. The vendor maps GL points to SPRITEUV and
+ * lines to LINE; SPRITE01UV is the form that also generates the sprite
+ * coordinate, for gl_PointCoord. */
+#define SGX_ISP_OBJTYPE_SHIFT	15
+#define SGX_ISP_OBJTYPE_MASK	(0xfu << SGX_ISP_OBJTYPE_SHIFT)
+#define SGX_ISP_OBJ_TRI		0u
+#define SGX_ISP_OBJ_LINE	1u
+#define SGX_ISP_OBJ_SPRITE10UV	2u
+#define SGX_ISP_OBJ_SPRITEUV	3u
+#define SGX_ISP_OBJ_SPRITE01UV	4u
+
+/* Point and line width, ISP word A bits [31:28], as width - 1. Four bits, so
+ * the widest the hardware rasterises is sixteen. */
+#define SGX_ISP_PLWIDTH_SHIFT	28
+#define SGX_ISP_PLWIDTH_MASK	(0xfu << SGX_ISP_PLWIDTH_SHIFT)
+#define SGX_ISP_PLWIDTH_MAX	16u
+
+/* Put an object type and a width into an ISP word A. width is in pixels and
+ * is only read for a point or a line; it is clamped to what the field can
+ * describe rather than refused. */
+uint32_t sgx_isp_objtype(uint32_t word0, unsigned objtype, unsigned width);
 uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r);
 
 /* Does this state need the second ISP word emitted? */

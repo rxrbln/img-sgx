@@ -51,6 +51,22 @@
 #define XPSB_VTX_STRIDE_MAX (8 + 3 * XPSB_NTEX_MAX)
 #define XPSB_DRAW_CMD_OFF 0x40
 #define XPSB_DRAW_CMD_TAG 0x81400000u
+
+/* The primitive type the VDM assembles from the index list, bits [29:26] of
+ * that command word - the DDK's EURASIA_VDM_TYPE. The captured tag above
+ * carries TRIS, which is zero, so a triangle stream is the tag unchanged.
+ *
+ * Only this field varies with the primitive: the index-presence bits beside
+ * it are written the same for every type (the vendor sets IDXPRES2, 3 and 45
+ * unconditionally), so they are part of the tag rather than something to
+ * compute. What changes with the type is how many indices the VDM consumes -
+ * one for a point, two for a line, three for a triangle - and that it works
+ * out for itself. */
+#define XPSB_VDM_TYPE_SHIFT 26
+#define XPSB_VDM_TRIS       0u
+#define XPSB_VDM_LINES      1u
+#define XPSB_VDM_POINTS     2u
+#define XPSB_VDM_TYPE(t)    ((uint32_t)(t) << XPSB_VDM_TYPE_SHIFT)
 #define XPSB_DRAW_TERM_CMD 0xc0000000u	/* word 2 of the terminator record */
 #define XPSB_DRAW_STRIDE  7		/* dwords per draw record */
 #define XPSB_NUM_DRAW     3		/* real records, terminator excluded */

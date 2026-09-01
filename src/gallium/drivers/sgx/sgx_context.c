@@ -94,6 +94,9 @@ int sgx_mte_viewport(void)
 	return v;
 }
 
+static uint32_t sgx_ctx_draw_cmd(const struct sgx_context *ctx, uint32_t n);
+static unsigned sgx_ctx_prim_width(const struct sgx_context *ctx);
+
 static const struct sgx_cookie_caps sgx_caps = { 0, 0 };
 
 /* Which window each object belongs in. Not an allocator choice - the hardware
@@ -557,7 +560,8 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	}
 	memcpy(v + XPSB_IDX_OFF, idx, sizeof idx);
 	ctx->nidx = 3;
-	*(uint32_t *)(v + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | ctx->nidx;
+	*(uint32_t *)(v + ctx->draw_cmd_off) =
+		sgx_ctx_draw_cmd(ctx, ctx->nidx);
 	return 0;
 }
 
@@ -1171,16 +1175,52 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
  * read-modify-write, and the vendor uses 4 for punch-through. XPSB_ISP_BLEND
  * is that field's low bit, so it has to be written as a field - or-ing a
  * constant in is only correct while the value cannot exceed one. */
-#define XPSB_ISP_OBJTYPE_MASK	(7u << 25)
+/* Bits [27:25] are the ISP's PASS type - how it schedules the object - not
+ * its object type, which is [18:15] and says what shape it is. The DDK names
+ * them EURASIA_ISPA_PASSTYPE_* and EURASIA_ISPA_OBJTYPE_*; this was called
+ * the object type until the second one was needed for points and lines, and
+ * the two are unrelated fields. */
+#define XPSB_ISP_PASSTYPE_MASK	(7u << 25)
 #define SGX_ISP_TAGWRITEDIS	(1u << 21)
-#define SGX_ISP_OBJ_OPAQUE	0u
-#define SGX_ISP_OBJ_TRANS	1u
-#define SGX_ISP_OBJ_TRANSPT	2u
-#define SGX_ISP_OBJ_FASTPT	4u
+#define SGX_ISP_PASS_OPAQUE	0u
+#define SGX_ISP_PASS_TRANS	1u
+#define SGX_ISP_PASS_TRANSPT	2u
+#define SGX_ISP_PASS_FASTPT	4u
 
-static uint32_t sgx_isp_objtype(uint32_t w, unsigned type)
+/* The VDM command word for a draw of n indices. The primitive type has to
+ * match the ISP object type the same frame carries: the VDM decides how many
+ * indices make a primitive, the ISP what shape to rasterise from them, and a
+ * disagreement between the two is geometry read at the wrong stride. */
+static uint32_t sgx_ctx_draw_cmd(const struct sgx_context *ctx, uint32_t n)
 {
-	return (w & ~XPSB_ISP_OBJTYPE_MASK) | ((type & 7u) << 25);
+	uint32_t t = ctx->prim_objtype == SGX_ISP_OBJ_LINE ? XPSB_VDM_LINES :
+		     ctx->prim_objtype == SGX_ISP_OBJ_TRI ? XPSB_VDM_TRIS :
+							    XPSB_VDM_POINTS;
+
+	return XPSB_DRAW_CMD_TAG | XPSB_VDM_TYPE(t) | n;
+}
+
+/* What width the ISP should draw a line at, in pixels.
+ *
+ * This field sizes lines and nothing else. The vendor writes it from
+ * sState.sLine.fWidth alone - validate.c:3511, the non-545 branch, as
+ * (width + 0.5) - 1 in four bits - and a point's size never reaches the ISP
+ * at all: it is a vertex program output, FFGEN_OUTPUT_POINTSIZE, which the
+ * MTE reads at EURASIA_MTE_OUTPUT_OFFSET_POINTSIZE. So a sized point needs
+ * the vertex stage to emit it, which this driver does not do yet, and
+ * widening a point here would only write a field the part ignores. */
+static unsigned sgx_ctx_prim_width(const struct sgx_context *ctx)
+{
+	float w = ctx->line_width;
+
+	if (ctx->prim_objtype != SGX_ISP_OBJ_LINE || !(w >= 1.0f))
+		return 1u;
+	return (unsigned)(w + 0.5f);
+}
+
+static uint32_t sgx_isp_passtype(uint32_t w, unsigned type)
+{
+	return (w & ~XPSB_ISP_PASSTYPE_MASK) | ((type & 7u) << 25);
 }
 
 /* The pass type the ISP sorts an object by, which is what decides whether the
@@ -1195,17 +1235,21 @@ static unsigned ctx_isp_passtype(const struct sgx_context *ctx)
 	int trans = ctx->blend_translucent;
 
 	if (kill)
-		return trans ? SGX_ISP_OBJ_TRANSPT : SGX_ISP_OBJ_FASTPT;
-	return trans ? SGX_ISP_OBJ_TRANS : SGX_ISP_OBJ_OPAQUE;
+		return trans ? SGX_ISP_PASS_TRANSPT : SGX_ISP_PASS_FASTPT;
+	return trans ? SGX_ISP_PASS_TRANS : SGX_ISP_PASS_OPAQUE;
 }
 
+/* Both ISP fields at once: the pass type says how the object is scheduled,
+ * the object type what shape is rasterised from its vertices. */
 static uint32_t ctx_isp_word(const struct sgx_context *ctx)
 {
 	unsigned type = ctx_isp_passtype(ctx);
-	uint32_t w = sgx_isp_objtype(ctx->isp_word0, type);
+	uint32_t w = sgx_isp_objtype(sgx_isp_passtype(ctx->isp_word0, type),
+				     ctx->prim_objtype,
+				     sgx_ctx_prim_width(ctx));
 
 	/* Punch-through has to reach the TSP to resolve its own coverage. */
-	if (type == SGX_ISP_OBJ_TRANSPT || type == SGX_ISP_OBJ_FASTPT)
+	if (type == SGX_ISP_PASS_TRANSPT || type == SGX_ISP_PASS_FASTPT)
 		w &= ~SGX_ISP_TAGWRITEDIS;
 	return w;
 }
@@ -2963,7 +3007,8 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->nrange++;
 		ctx->range_open = 1;
 	}
-	*(uint32_t *)(b + ctx->draw_cmd_off) = XPSB_DRAW_CMD_TAG | ctx->nidx;
+	*(uint32_t *)(b + ctx->draw_cmd_off) =
+		sgx_ctx_draw_cmd(ctx, ctx->nidx);
 	return 0;
 }
 
@@ -4460,7 +4505,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					    &base_frame))
 			nbase_off++;
 		memcpy(r, tmpl, sizeof tmpl);
-		r[2] = XPSB_DRAW_CMD_TAG | ctx->range[k].count;
+		r[2] = sgx_ctx_draw_cmd(ctx, ctx->range[k].count);
 		r[3] = idx_base + ctx->range[k].first * 2u;
 		/* Word 6 counts the vertex record in four-dword granules. The
 		 * template carries the count the frame was built with, which

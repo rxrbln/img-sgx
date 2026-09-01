@@ -134,6 +134,9 @@ struct sgx_vbuf {
 	size_t order_cap;		/* in indices */
 };
 
+static int sgx_vbuf_env_native_prim(void);
+static int sgx_vbuf_is_line(const struct sgx_vbuf *v);
+
 static int sgx_vbuf_in_band(const struct sgx_vbuf *v, const void *data,
 			    unsigned count)
 {
@@ -544,7 +547,26 @@ static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 
 static void sgx_vbuf_set_primitive(struct vbuf_render *r, enum mesa_prim prim)
 {
-	((struct sgx_vbuf *)r)->prim = prim;
+	struct sgx_vbuf *v = (struct sgx_vbuf *)r;
+	unsigned want;
+
+	v->prim = prim;
+
+	/* One frame rasterises one kind of object: the type and the width
+	 * live in the ISP word the state block carries, so a change of
+	 * primitive is a state change and the frame has to end. Points become
+	 * sprites, which is the vendor's own mapping and what a later
+	 * gl_PointCoord will need. */
+	want = prim == MESA_PRIM_POINTS ? SGX_ISP_OBJ_SPRITEUV :
+	       sgx_vbuf_is_line(v)      ? SGX_ISP_OBJ_LINE :
+					  SGX_ISP_OBJ_TRI;
+	if (!sgx_vbuf_env_native_prim())
+		want = SGX_ISP_OBJ_TRI;	/* widened on the CPU instead */
+	if (want != v->ctx->prim_objtype) {
+		if (v->ctx->draws && !sgx_flush(v->ctx))
+			sgx_set_clear_enable(v->ctx, 0);
+		v->ctx->prim_objtype = want;
+	}
 }
 
 static void sgx_vbuf_release_vertices(struct vbuf_render *r)
@@ -880,6 +902,34 @@ static int sgx_vbuf_is_line(const struct sgx_vbuf *v)
 	       v->prim == MESA_PRIM_LINE_LOOP;
 }
 
+/* Whether this draw's primitive goes to the ISP as itself.
+ *
+ * Off unless SGX_NATIVE_PRIM asks for it: every frame this driver has ever
+ * submitted carried triangles, the object-type and width fields have never
+ * been programmed on hardware, and a point or line stream that the VDM
+ * assembles differently from what the ISP expects reads geometry at the wrong
+ * stride rather than failing. Refused while the scissor is in force, because
+ * the clipper below only knows how to cut triangles.
+ *
+ * Points become SPRITEUV, lines LINE - the mapping the vendor's own primitive
+ * table uses. Strips and loops are already expanded to lists before here,
+ * which is required anyway: the line-strip VDM type is a later core's. */
+static int sgx_vbuf_env_native_prim(void)
+{
+	static signed char on = -1;
+
+	return sgx_vbuf_env_set("SGX_NATIVE_PRIM", &on);
+}
+
+static int sgx_vbuf_native_prim(const struct sgx_vbuf *v)
+{
+	if (!sgx_vbuf_env_native_prim())
+		return 0;
+	if (sgx_vbuf_scissoring(v))
+		return 0;
+	return v->ctx->prim_objtype != SGX_ISP_OBJ_TRI;
+}
+
 static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 {
 	static signed char dump = -1;
@@ -918,6 +968,16 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 			v->ctx->scissor_x0, v->ctx->scissor_y0,
 			v->ctx->scissor_x1, v->ctx->scissor_y1);
 
+	/* Widened into triangles unless the ISP is rasterising the primitive
+	 * itself, in which case the vertices go over as they are and the VDM
+	 * takes one or two indices at a time. The scissor clipper below only
+	 * knows about triangles, so a native point or line is emitted raw and
+	 * the frame keeps a scissor it cannot apply - which is why the native
+	 * path is refused while one is in force, in sgx_vbuf_native_prim(). */
+	if (sgx_vbuf_native_prim(v)) {
+		sgx_vbuf_emit_raw(v, data, count);
+		return;
+	}
 	if (sgx_vbuf_is_line(v) && count) {
 		float *wide = NULL;
 

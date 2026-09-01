@@ -305,6 +305,12 @@ struct sgx_context {
 	unsigned prim_dropped;	/* primitives with no path on this part */
 	float line_width;	/* what a widened line segment is drawn at */
 	float point_size;	/* and what a widened point is drawn at    */
+	/* The object the frame's primitives are, as SGX_ISP_OBJ_*. Triangles
+	 * unless the ISP is rasterising points or lines itself, in which case
+	 * the draw's indices are handed over one or two at a time instead of
+	 * being widened into triangles on the CPU. One frame is one type: a
+	 * change of primitive re-emits the ISP state, so the frame splits. */
+	unsigned prim_objtype;
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];	/* its uniforms, as the program reads them */
 	unsigned vs_const_dwords;
 	int vs_fixed;		/* run the built-in transform, not the caller's */

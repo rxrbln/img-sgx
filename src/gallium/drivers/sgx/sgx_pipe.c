@@ -666,10 +666,17 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->min_point_size_aa = 1;
 	c->line_width_granularity = 0.1f;
 	c->point_size_granularity = 0.1f;
-	c->max_line_width = 7.5f;
-	c->max_line_width_aa = 7.5f;
-	c->max_point_size = 255.0f;
-	c->max_point_size_aa = 255.0f;
+	/* What the hardware rasterises, when it is doing the rasterising: the
+	 * ISP's width field is four bits as width - 1, so sixteen pixels, and
+	 * a point may be up to EURASIA_MAX_POINT_SIZE. The CPU widening path
+	 * has no such limit, but claiming more than the part can draw would
+	 * be a promise the native path cannot keep. Antialiased points and
+	 * lines are not supported at all - the vendor reports 1.0 for both -
+	 * so the _aa caps say so rather than repeating the aliased figure. */
+	c->max_line_width = (float)SGX_ISP_PLWIDTH_MAX;
+	c->max_line_width_aa = 1.0f;
+	c->max_point_size = 511.0f;
+	c->max_point_size_aa = 1.0f;
 	/* The unit's ratio field reaches 16x, but only claim it where the
 	 * driver will actually program it - see sgx_aniso_enabled(). The
 	 * ratio alone does not expose the extension: Mesa gates that on the

@@ -31,6 +31,29 @@ uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa)
 	return w;
 }
 
+/* The object type and, for a point or a line, its width. Both live in ISP
+ * word A: the type at [18:15] and the width at [31:28] as width - 1.
+ *
+ * Note this is a different field from the one sgx_context.c calls the object
+ * type when it stamps a record read-modify-write - that is the pass type at
+ * [27:25], which says how the ISP schedules the object rather than what shape
+ * it is. */
+uint32_t sgx_isp_objtype(uint32_t word0, unsigned objtype, unsigned width)
+{
+	word0 = (word0 & ~SGX_ISP_OBJTYPE_MASK) |
+		((objtype << SGX_ISP_OBJTYPE_SHIFT) & SGX_ISP_OBJTYPE_MASK);
+	if (objtype != SGX_ISP_OBJ_TRI) {
+		if (!width)
+			width = 1u;
+		if (width > SGX_ISP_PLWIDTH_MAX)
+			width = SGX_ISP_PLWIDTH_MAX;
+		word0 = (word0 & ~SGX_ISP_PLWIDTH_MASK) |
+			(((width - 1u) << SGX_ISP_PLWIDTH_SHIFT) &
+			 SGX_ISP_PLWIDTH_MASK);
+	}
+	return word0;
+}
+
 int sgx_isp_has_stencil(const struct sgx_dsa_state *dsa)
 {
 	return dsa->stencil[0].enabled || dsa->stencil[1].enabled;
