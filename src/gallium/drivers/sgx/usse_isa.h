@@ -35,6 +35,13 @@ enum usse_bank {
 #define USSE_C_ZERO	48
 #define USSE_C_ONE	52
 
+/* The upper half of the special bank is the global registers (useasm.c
+ * CheckAndEncodeGlobalRegisterNumber: g<n> encodes as the SPECIAL bank with
+ * EURASIA_USE_SPECIAL_INTERNALDATA, 0x40, set). g16 is BFCONTROL, whose bit 0
+ * the ISP sets for a triangle wound clockwise in device space. */
+#define USSE_G_BASE		0x40
+#define USSE_G_BFCONTROL	(USSE_G_BASE + 16)
+
 enum usse_op {
 	USSE_MAD = 0,	/* dst = s0 * s1 + s2                       */
 	USSE_ADM,	/* semantics not determined                 */
@@ -102,9 +109,18 @@ struct usse_insn {
 #define USSE_TEST_TANZ	0x05	/* result != 0  (testtanz) */
 #define USSE_TEST_NAT	0x09	/* result <  0  (testnat)  */
 #define USSE_TEST_ALU_FADD	0x00
+	/* The ALU select in w0[19:18] (sgxdefs.h EURASIA_USE0_TEST_ALUSEL_*)
+	 * above the op in w0[17:14]: 3 is the bitwise unit and its AND is 0,
+	 * which is the form the vendor's compiler reads the face bit with
+	 * (usc2/icvt_core.c CheckFaceType: and.testnz on g16 and #1). */
+#define USSE_TEST_ALU_AND	0x30
 	uint8_t test_chan;	/* TEST: channel select, w1[6:4]         */
 	uint8_t test_alu;	/* TEST: ALU sub-operation, w0[19:14]    */
 	uint8_t test_pdst;	/* TEST: predicate written, p0..p3       */
+	/* TEST: the ALU result is written as well as the predicate, w0[20].
+	 * The vendor's assembler refuses the suppressed form for a bitwise
+	 * ALU, so that form always carries it. */
+	uint8_t test_wr;
 	uint8_t smp_dim;	/* 1,2,3 */
 	uint8_t smp_drc;
 	uint8_t smp_f16;	/* coordinate is an f16 pair, w1[3]      */

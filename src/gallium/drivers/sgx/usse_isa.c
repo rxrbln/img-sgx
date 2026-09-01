@@ -215,7 +215,7 @@ static int chk_num(unsigned bank, unsigned num, const char *what,
 	if (bank == USSE_TEMP)
 		max = 123;
 	else if (bank == USSE_CONST)
-		max = 63;
+		max = 127;	/* c0..c63, then the global bank as g0..g63 */
 	if (num <= max)
 		return 0;
 	snprintf(msg, sizeof msg, "%s register %s%u is past the %u the bank "
@@ -554,6 +554,7 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		putf(&w1, 6, 4, in->test_chan);
 		putf(&w1, 3, 2, in->test_pdst);
 		putf(&w0, 19, 14, in->test_alu);
+		putf(&w0, 20, 20, in->test_wr);
 		break;
 
 	case USSE_LIMM:
@@ -690,6 +691,7 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		o->test_chan = (uint8_t)getf(w1, 6, 4);
 		o->test_pdst = (uint8_t)getf(w1, 3, 2);
 		o->test_alu = (uint8_t)getf(w0, 19, 14);
+		o->test_wr = (uint8_t)getf(w0, 20, 20);
 		o->mask = (uint8_t)getf(w1, 15, 12);
 		o->skipinv = (uint8_t)getf(w1, 23, 23);
 		o->pred = (uint8_t)getf(w1, 26, 24);
@@ -923,6 +925,12 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 
 	if (in->op == USSE_SMP)
 		p = put(p, end, "smp%ud", in->smp_dim);
+	else if (in->op == USSE_TEST && (in->test_alu >> 4) == 3)
+		/* The bitwise unit's ops, as the vendor names the test by. */
+		p = put(p, end, "%s", (in->test_alu & 0xF) < 8 ?
+			(const char *const[]){ "and", "or", "xor", "shl", "shr",
+					       "rol", "?", "asr" }[in->test_alu & 0xF] :
+			"?");
 	else
 		p = put(p, end, "%s", op_names[in->op]);
 
@@ -966,7 +974,7 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	/* The vector write is suppressed on a test, which the disassembly
 	 * marks by negating the destination; the predicate it does write
 	 * follows it. */
-	if (in->op == USSE_TEST)
+	if (in->op == USSE_TEST && !in->test_wr)
 		p = put(p, end, "!");
 	p = put_dst(p, end, in);
 	if (in->op == USSE_TEST)
