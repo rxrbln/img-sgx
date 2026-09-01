@@ -33,6 +33,7 @@
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include "util/u_math.h"
+#include "util/u_prim.h"
 #include "draw/draw_context.h"
 #include "nir/nir_to_tgsi.h"
 #include "compiler/nir/nir.h"
@@ -4954,6 +4955,28 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 		return 0;
 	if (!sgx_hwtcl_prim_ok(info->mode))
 		return 0;
+	/* State the draw module applies in its own pipeline
+	 * (draw_need_pipeline()) and the part's transform has no path for:
+	 * an unfilled polygon mode, a depth bias, two-sided lighting and the
+	 * user clip planes. The ISP has a bias (word B [24:20] and [19:15])
+	 * and the MTE has clip planes, but the state block carries neither
+	 * yet, so the draw that needs them goes where it is rendered right. */
+	if (c->cur_rast) {
+		const struct pipe_rasterizer_state *r =
+			&((const struct sgx_pipe_rast *)c->cur_rast)->pipe;
+
+		if (r->fill_front != PIPE_POLYGON_MODE_FILL ||
+		    r->fill_back != PIPE_POLYGON_MODE_FILL ||
+		    r->offset_tri || r->offset_line || r->offset_point ||
+		    r->light_twoside || r->clip_plane_enable) {
+			sgx_dbg("hwtcl: refused - polygon mode %u/%u, offset "
+				"%u, two-sided %u, clip planes 0x%x are the "
+				"draw module's\n", r->fill_front, r->fill_back,
+				r->offset_tri, r->light_twoside,
+				r->clip_plane_enable);
+			return 0;
+		}
+	}
 	/* The record is fourteen dwords and attribute i sits at 4*i, so what
 	 * fits depends on whether the viewport still rides in dwords 8..13.
 	 * See sgx_hwtcl_max_in() and sgx_vs_add_epilogue(). */
@@ -5293,6 +5316,17 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 
 	sgx_dbg("draw_vbo: %u draw(s), mode %u, %u vertex buffer(s)\n",
 		num_draws, info ? info->mode : 0, c->nvb);
+	/* glCullFace(GL_FRONT_AND_BACK) rasterises no polygon - points and
+	 * lines still draw. The part's cull field is three-valued and the
+	 * translation reports both as the back, so this is the one place the
+	 * request can be honoured at all. */
+	if (info && c->cur_rast &&
+	    ((const struct sgx_pipe_rast *)c->cur_rast)->pipe.cull_face ==
+	    PIPE_FACE_FRONT_AND_BACK &&
+	    u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES) {
+		sgx_dbg("draw_vbo: both faces culled, nothing to rasterise\n");
+		return;
+	}
 	/* A frame that fell back to the draw module gets the part's transform
 	 * back here, where the frame is empty and changing the record's width
 	 * throws no geometry away. */
