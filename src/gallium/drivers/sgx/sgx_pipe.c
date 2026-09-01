@@ -4500,7 +4500,19 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			return -EINVAL;
 	}
 
+	/* The width the frame was configured for, not this function's own
+	 * idea of it. sgx_hwtcl_record_dwords() sizes a record at three floats
+	 * a set, which is what a sampled set carries; a set that is four wide
+	 * needs one more, and ctx_hwtcl_record_floats() already widens the
+	 * frame to suit. Building the staging record at the narrower figure
+	 * left the last set off the end of every vertex - a frame with a
+	 * three-float sampled set and a four-float one wants fifteen dwords
+	 * and got fourteen - so the second set's coordinates were never
+	 * written and the draw sampled with whatever the record happened to
+	 * hold. */
 	stride_dw = sgx_hwtcl_record_dwords(c->vs_const_n);
+	if (c->ctx.vtx_floats > stride_dw)
+		stride_dw = c->ctx.vtx_floats;
 	rec = calloc(nout, stride_dw * sizeof *rec);
 	if (!rec)
 		return -ENOMEM;
@@ -4607,6 +4619,14 @@ attribs:
 			}
 		}
 
+	if (getenv("SGX_DUMP_HWREC")) {
+		unsigned q;
+
+		fprintf(sgx_log(), "sgx: hwrec stride %u:", stride_dw);
+		for (q = 0; q < stride_dw && q < 20; q++)
+			fprintf(sgx_log(), " %g", rec[q]);
+		fprintf(sgx_log(), "\n");
+	}
 	memset(&sv, 0, sizeof sv);
 	sv.data = rec;
 	sv.stride = stride_dw * sizeof *rec;
