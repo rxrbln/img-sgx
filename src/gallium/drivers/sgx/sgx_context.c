@@ -3738,7 +3738,10 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
  * the relocation table's, for the record at heap dword 0xd0 with pre_add
  * 0x100: the register in [3:0], then the offset twice, and each write after
  * the first takes what the one before it left as its background. */
-#define SGX_USSE_GROUP_OFF	0x10000u
+/* Moved up from 0x10000 to leave room for the wider vertex program copies
+ * below it - see SGX_HWTCL_PROG_STRIDE. The object is two megabytes and the
+ * programs are packed from here, so the space this costs is not scarce. */
+#define SGX_USSE_GROUP_OFF	0x20000u
 /* The records' programs are packed from SGX_USSE_GROUP_OFF, each taking only
  * what it needs rounded to the sixteen bytes the USE word can name. A fixed
  * kilobyte per record held a hundred and twenty-eight instructions and refused

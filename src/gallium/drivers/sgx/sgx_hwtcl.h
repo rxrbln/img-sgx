@@ -148,7 +148,14 @@ int sgx_hwtcl_set_out_dwords(uint32_t *heap, unsigned dwords);
 
 /* Bytes between the per-record vertex program copies in the USSE object, and
  * where they start. The first copy is the program itself. */
-#define SGX_HWTCL_PROG_STRIDE	0x400u
+/* Doubled from 0x400. That held 128 instructions and was what refused
+ * glmark2's refract vertex program, which is 129 - so the scene ran its
+ * transform in the draw module's interpreter and spent 5.6 seconds a frame at
+ * 87% of a core, the same at 320x240 as at 1280x720. The copies run from
+ * SGX_HWTCL_USSE_OFF and must stay below the per-record fragment programs at
+ * SGX_USSE_GROUP_OFF, which moved up to make the room: 0x8000 + 31 * 0x800 is
+ * 0x17800, under 0x20000. */
+#define SGX_HWTCL_PROG_STRIDE	0x800u
 
 /* Where the per-record vertex PDS program copies go. Each is the frame's own
  * program - twelve data dwords at heap +0x3a0 and its code - copied verbatim
