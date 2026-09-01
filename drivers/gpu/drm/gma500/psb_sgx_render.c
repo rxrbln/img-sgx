@@ -41,6 +41,7 @@
 #include "sgx_drm.h"
 #include <asm/cacheflush.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-resv.h>
 #include <linux/file.h>
 
 #include <drm/drm_print.h>
@@ -979,6 +980,32 @@ static void sgx_drop_object(struct sgx_file *sf, struct drm_gem_object **obj,
 	*obj = NULL;
 }
 
+/* The shmem helper's vmap and vunmap are the _locked variants: they assert the
+ * object's reservation and count uses under it. Every object mapped here is
+ * the driver's own and reached under fire_lock, so nothing has raced - but the
+ * contract is the reservation, and lockdep says so on the first map. */
+static int sgx_obj_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+	int ret;
+
+	ret = dma_resv_lock(obj->resv, NULL);
+	if (ret)
+		return ret;
+	ret = drm_gem_shmem_vmap_locked(to_drm_gem_shmem_obj(obj), map);
+	dma_resv_unlock(obj->resv);
+	return ret;
+}
+
+static void sgx_obj_vunmap(struct drm_gem_object *obj, void *vaddr)
+{
+	struct iosys_map map;
+
+	iosys_map_set_vaddr(&map, vaddr);
+	dma_resv_lock(obj->resv, NULL);
+	drm_gem_shmem_vunmap_locked(to_drm_gem_shmem_obj(obj), &map);
+	dma_resv_unlock(obj->resv);
+}
+
 /* The scene has to be at least as large as the cookie says, and it grows with
  * the render target, so it is allocated on the first submit that needs it and
  * reallocated if a later one needs more. */
@@ -987,12 +1014,9 @@ static void sgx_drop_object(struct sgx_file *sf, struct drm_gem_object **obj,
  * pinned. */
 static void sgx_scene_unmap(struct sgx_scene *sc)
 {
-	struct iosys_map map;
-
 	if (!sc->cpu || !sc->obj)
 		return;
-	iosys_map_set_vaddr(&map, sc->cpu);
-	drm_gem_shmem_vunmap_locked(to_drm_gem_shmem_obj(sc->obj), &map);
+	sgx_obj_vunmap(sc->obj, sc->cpu);
 	sc->cpu = NULL;
 }
 
@@ -1061,12 +1085,9 @@ static int sgx_shared_bind(struct drm_device *dev, struct sgx_device *sgx,
 
 static void sgx_oom_pt_unmap(struct sgx_file *sf)
 {
-	struct iosys_map map;
-
 	if (!sf->oom_pt_cpu || !sf->oom_pt_obj)
 		return;
-	iosys_map_set_vaddr(&map, sf->oom_pt_cpu);
-	drm_gem_shmem_vunmap_locked(to_drm_gem_shmem_obj(sf->oom_pt_obj), &map);
+	sgx_obj_vunmap(sf->oom_pt_obj, sf->oom_pt_cpu);
 	sf->oom_pt_cpu = NULL;
 }
 
@@ -1115,8 +1136,7 @@ static int sgx_oom_pt_ensure(struct drm_device *dev, struct sgx_file *sf)
 			     &sf->oom_pt_obj, &sf->oom_pt_va);
 	if (ret)
 		return ret;
-	ret = drm_gem_shmem_vmap_locked(to_drm_gem_shmem_obj(sf->oom_pt_obj),
-					&map);
+	ret = sgx_obj_vmap(sf->oom_pt_obj, &map);
 	if (ret) {
 		drm_err(dev, "cannot map the recovery page table: %d\n", ret);
 		return ret;
@@ -1905,9 +1925,7 @@ static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx)
 		const u32 *heap = NULL;
 		unsigned int shown = 0;
 
-		if (sgx->param_obj &&
-		    !drm_gem_shmem_vmap_locked(
-			    to_drm_gem_shmem_obj(sgx->param_obj), &pm))
+		if (sgx->param_obj && !sgx_obj_vmap(sgx->param_obj, &pm))
 			heap = pm.vaddr;
 
 		for (k = 0; k < dw; k++) {
@@ -1932,12 +1950,8 @@ static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx)
 						 heap[(at >> 2) + q]);
 			}
 		}
-		if (heap) {
-			iosys_map_set_vaddr(&pm, (void *)heap);
-			drm_gem_shmem_vunmap_locked(
-				to_drm_gem_shmem_obj(sgx->param_obj),
-				&pm);
-		}
+		if (heap)
+			sgx_obj_vunmap(sgx->param_obj, (void *)heap);
 	}
 	if (sgx_regdump &&
 	    (!sgx_regdump_w || width == sgx_regdump_w)) {
@@ -2226,8 +2240,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		if (!sc->cpu) {
 			struct iosys_map map;
 
-			ret = drm_gem_shmem_vmap_locked(
-				to_drm_gem_shmem_obj(sc->obj), &map);
+			ret = sgx_obj_vmap(sc->obj, &map);
 			if (ret) {
 				drm_err(dev, "cannot map the scene: %d\n", ret);
 				goto unlock;
@@ -2483,8 +2496,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	if (sgx_dpm_watch && !ret && sgx->dpm_pt_obj) {
 		struct iosys_map m;
 
-		if (!drm_gem_shmem_vmap_locked(
-			    to_drm_gem_shmem_obj(sgx->dpm_pt_obj), &m)) {
+		if (!sgx_obj_vmap(sgx->dpm_pt_obj, &m)) {
 			const u32 *p = m.vaddr;
 			size_t i, nz = 0, dw = sgx->dpm_pt_size / 4;
 			u32 hi = 0;
@@ -2496,8 +2508,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				}
 			drm_info(dev, "DPM pt: %zu of %zu dwords set, highest %u\n",
 				 nz, dw, hi);
-			drm_gem_shmem_vunmap_locked(
-				to_drm_gem_shmem_obj(sgx->dpm_pt_obj), &m);
+			sgx_obj_vunmap(sgx->dpm_pt_obj, m.vaddr);
 		}
 	}
 	if (sgx_dpm_watch && !ret)
