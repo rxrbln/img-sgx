@@ -3695,7 +3695,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		res->pool_dwords = QUAD * c.npool;
 		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);
 		res->nlimm = c.nlimm;
-		res->needs_dst = (uint32_t)c.uses_kill;
+		res->uses_kill = (uint32_t)c.uses_kill;
 	}
 	if (lay) {
 		for (i = 0; i < c.npool; i++) {

@@ -200,6 +200,23 @@ static int sgx_blend_op_code(unsigned func, unsigned *op, int *swap)
 	}
 }
 
+/* A source factor that scales by what is already in the framebuffer, so the
+ * object cannot be removed before the one under it has been shaded. */
+static int bf_reads_dst(unsigned f)
+{
+	return f == SGX_BF_DST_ALPHA || f == SGX_BF_DST_COLOR ||
+	       f == SGX_BF_SRC_ALPHA_SAT || f == SGX_BF_INV_DST_ALPHA ||
+	       f == SGX_BF_INV_DST_COLOR;
+}
+
+int sgx_blend_translucent(unsigned rgb_src, unsigned rgb_dst,
+			  unsigned alpha_src, unsigned alpha_dst)
+{
+	if (rgb_dst != SGX_BF_ZERO || alpha_dst != SGX_BF_ZERO)
+		return 1;
+	return bf_reads_dst(rgb_src) || bf_reads_dst(alpha_src);
+}
+
 int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
 		   unsigned alpha_dst, unsigned rgb_func, unsigned alpha_func,
 		   uint32_t *hi, uint32_t *lo)

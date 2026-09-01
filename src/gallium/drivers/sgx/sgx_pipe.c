@@ -1692,6 +1692,13 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 				   &s->hi, &s->lo)) {
 		s->have_insn = 1;
 	}
+	/* Whether the ISP sorts it as translucent, which a write mask or a
+	 * logic op does not make it. */
+	s->translucent = b->rt[0].blend_enable &&
+			 sgx_blend_translucent(b->rt[0].rgb_src_factor,
+					       b->rt[0].rgb_dst_factor,
+					       b->rt[0].alpha_src_factor,
+					       b->rt[0].alpha_dst_factor);
 	if (getenv("SGX_DUMP_BLEND"))
 		fprintf(sgx_log(), "sgx: blend: enable %d rgb %u/%u alpha %u/%u "
 			"eq %u/%u mask 0x%x -> op %d insn %d hi %08x lo %08x\n",

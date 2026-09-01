@@ -69,7 +69,7 @@ struct sgx_shader {
 	unsigned char *uni_width;
 	/* Ends by selecting against o0's incoming value (it discards), so the
 	 * draw needs the read-modify-write object type. */
-	unsigned needs_dst;
+	unsigned uses_kill;
 	/* What the frame must iterate for this program: which coordinate sets
 	 * the record carries, how wide they are, and which are sampled. */
 	struct xpsb_attribs attribs;

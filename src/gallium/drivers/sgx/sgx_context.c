@@ -690,6 +690,11 @@ void sgx_bind_blend(struct sgx_context *ctx, const struct sgx_blend_state *b)
 	ctx->blend_on = ctx->blend_insn || ctx->logicop ||
 			(ctx->blend_op != SGX_BLEND_NONE &&
 			 ctx->blend_op != SGX_BLEND_SRC);
+	/* Blending and translucency are different questions - see
+	 * sgx_blend_translucent(). A named operator the factors could not be
+	 * read from is taken as translucent, which is the safe way round. */
+	ctx->blend_translucent = b ? (b->have_insn ? b->translucent :
+				      ctx->blend_on) : 0;
 }
 
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa)
@@ -1101,12 +1106,42 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
  * is that field's low bit, so it has to be written as a field - or-ing a
  * constant in is only correct while the value cannot exceed one. */
 #define XPSB_ISP_OBJTYPE_MASK	(7u << 25)
+#define SGX_ISP_TAGWRITEDIS	(1u << 21)
 #define SGX_ISP_OBJ_OPAQUE	0u
-#define SGX_ISP_OBJ_RMW		1u
+#define SGX_ISP_OBJ_TRANS	1u
+#define SGX_ISP_OBJ_TRANSPT	2u
+#define SGX_ISP_OBJ_FASTPT	4u
 
 static uint32_t sgx_isp_objtype(uint32_t w, unsigned type)
 {
 	return (w & ~XPSB_ISP_OBJTYPE_MASK) | ((type & 7u) << 25);
+}
+
+/* The pass type the ISP sorts an object by, which is what decides whether the
+ * part may remove it before shading. The vendor picks it in validate.c: a
+ * translucent blend is TRANS, and a program that can discard is punch-through
+ * - TRANSPT when it also blends, FASTPT when it does not. Discard was being
+ * sent as TRANS here, which asks for no hidden surface removal at all and
+ * shades every covered fragment of every alpha-tested surface. */
+static unsigned ctx_isp_passtype(const struct sgx_context *ctx)
+{
+	int kill = ctx->fs && ctx->fs->uses_kill;
+	int trans = ctx->blend_translucent;
+
+	if (kill)
+		return trans ? SGX_ISP_OBJ_TRANSPT : SGX_ISP_OBJ_FASTPT;
+	return trans ? SGX_ISP_OBJ_TRANS : SGX_ISP_OBJ_OPAQUE;
+}
+
+static uint32_t ctx_isp_word(const struct sgx_context *ctx)
+{
+	unsigned type = ctx_isp_passtype(ctx);
+	uint32_t w = sgx_isp_objtype(ctx->isp_word0, type);
+
+	/* Punch-through has to reach the TSP to resolve its own coverage. */
+	if (type == SGX_ISP_OBJ_TRANSPT || type == SGX_ISP_OBJ_FASTPT)
+		w &= ~SGX_ISP_TAGWRITEDIS;
+	return w;
 }
 
 static int ctx_emit_state(struct sgx_context *ctx)
@@ -1121,11 +1156,7 @@ static int ctx_emit_state(struct sgx_context *ctx)
 	/* The frame's own, which the first record uses; the rest carry theirs
 	 * in a block of their own. */
 	heap[XPSB_HEAP_ISP] = (ctx->nrange && ctx->range) ? ctx->range[0].isp :
-			      sgx_isp_objtype(ctx->isp_word0,
-					      (ctx->blend_on ||
-					       (ctx->fs && ctx->fs->needs_dst)) ?
-					      SGX_ISP_OBJ_RMW :
-					      SGX_ISP_OBJ_OPAQUE);
+			      ctx_isp_word(ctx);
 	/* The cull and shade-model word was being computed and then dropped,
 	 * so the frame rasterised with whatever the captured block held -
 	 * which carries no cull group at all, meaning no culling whatever the
@@ -2784,18 +2815,14 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		}
 		/* The state as it is now: a record carries its own, so what
 		 * matters is what was bound when the group opened. */
-		/* A discarding program ends by selecting against o0, so it
-		 * needs the destination there even with blending off. */
-		ctx->range[ctx->nrange].isp =
-			sgx_isp_objtype(ctx->isp_word0,
-					(ctx->blend_on ||
-					 (ctx->fs && ctx->fs->needs_dst)) ?
-					SGX_ISP_OBJ_RMW : SGX_ISP_OBJ_OPAQUE);
+		ctx->range[ctx->nrange].isp = ctx_isp_word(ctx);
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: range %u isp %08x (blend %d, "
-				"needs_dst %d)\n", ctx->nrange,
-				ctx->range[ctx->nrange].isp, ctx->blend_on,
-				ctx->fs ? (int)ctx->fs->needs_dst : -1);
+				"kill %d, passtype %u)\n", ctx->nrange,
+				ctx->range[ctx->nrange].isp,
+				ctx->blend_translucent,
+				ctx->fs ? (int)ctx->fs->uses_kill : -1,
+				ctx_isp_passtype(ctx));
 		ctx->range[ctx->nrange].fs = ctx->fs;
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: range %u opens with fs %p, "

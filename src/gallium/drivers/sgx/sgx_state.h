@@ -91,7 +91,30 @@ struct sgx_blend_state {
 	unsigned logicop;
 	unsigned logicop_func;
 	int logicop_ok;
+	/* Whether the ISP has to treat the object as translucent, which is not
+	 * the same question as whether it blends: see sgx_blend_translucent().
+	 * A write mask or a logic op still reads the destination back and is
+	 * still sorted as an opaque object. */
+	int translucent;
 };
+
+/* Gallium's blend factor codes, for the places that classify a blend rather
+ * than encode it. Named here because sgx_state.c is built without the pipe
+ * headers so it can be tested on the host. */
+#define SGX_BF_ZERO		0x11u
+#define SGX_BF_DST_ALPHA	0x04u
+#define SGX_BF_DST_COLOR	0x05u
+#define SGX_BF_SRC_ALPHA_SAT	0x06u
+#define SGX_BF_INV_DST_ALPHA	0x14u
+#define SGX_BF_INV_DST_COLOR	0x15u
+
+/* The vendor's IsBlendTranslucent(): the destination survives the blend, so
+ * the part may not remove the object before shading it. True when either
+ * destination factor is not ZERO, or a source factor reads the destination.
+ * Everything else - a write mask, a logic op, a blend that discards what was
+ * there - stays opaque and keeps hidden surface removal. */
+int sgx_blend_translucent(unsigned rgb_src, unsigned rgb_dst,
+			  unsigned alpha_src, unsigned alpha_dst);
 
 /* Build the SOP2 blend instruction for one render target's blend state.
  *

@@ -1689,8 +1689,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		memcpy(sh->uni_base, res.uni_base, res.nuniform);
 		memcpy(sh->uni_width, res.uni_width, res.nuniform);
 	}
+	sh->uses_kill = res.uses_kill;
 	uir_codegen_result_fini(&res);
-	sh->needs_dst = res.needs_dst;
 	sh->tex_preiterated = (unsigned)opts.frag_tex_preiterated;
 
 	if (!ends(sh->code, sh->ninsns)) {

@@ -320,6 +320,7 @@ struct sgx_context {
 	uint32_t blend_hi, blend_lo;	/* the instruction the factors built */
 	int blend_insn;			/* and whether they built one */
 	int blend_on;
+	int blend_translucent;
 	int clear_on;		/* the frame begins by clearing colour and depth */
 	int zclear_on;		/* ... or depth alone, for a depth-only clear */
 	/* Whether the depth buffer holds every tile of the picture, which is

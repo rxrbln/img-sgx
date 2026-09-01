@@ -341,7 +341,7 @@ struct uir_codegen_result {
 	 * computed and o0's incoming value. The driver has to draw it with the
 	 * read-modify-write object type so that o0 arrives holding the
 	 * destination. */
-	uint32_t needs_dst;
+	uint32_t uses_kill;
 };
 
 /* Releases what a result carries. Safe on a zeroed result and on one from a
