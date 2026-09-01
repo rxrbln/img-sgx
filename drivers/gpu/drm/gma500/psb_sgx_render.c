@@ -3010,6 +3010,21 @@ void psb_sgx_resume(struct sgx_device *sgx)
 	mutex_unlock(&sgx->fire_lock);
 }
 
+/* A system suspend. A submit may have come back with its render still on the
+ * core, and nothing else drains it before the island loses power: the frame
+ * is lost either way, but pend stays armed across the resume, and the next
+ * thing to take fire_lock then waits a full timeout on a core that was reset
+ * underneath it and recovers a stall that never happened. Before the interrupt
+ * is uninstalled, because the wait sleeps on it. */
+void psb_sgx_suspend(struct sgx_device *sgx)
+{
+	if (!sgx->regs)
+		return;
+	mutex_lock(&sgx->fire_lock);
+	(void)sgx_render_wait(sgx->ddev, sgx);
+	mutex_unlock(&sgx->fire_lock);
+}
+
 static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 			      const char *what)
 {

@@ -181,6 +181,8 @@ int gma_power_suspend(struct device *_dev)
 	struct pci_dev *pdev = to_pci_dev(_dev);
 	struct drm_device *dev = pci_get_drvdata(pdev);
 
+	/* The render core first: a deferred render sleeps on the interrupt. */
+	psb_sgx_suspend(&to_drm_psb_private(dev)->sgx);
 	gma_irq_uninstall(dev);
 	gma_suspend_display(dev);
 	gma_suspend_pci(pdev);
