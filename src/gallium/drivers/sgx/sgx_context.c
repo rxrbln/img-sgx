@@ -1213,6 +1213,16 @@ static unsigned sgx_ctx_prim_width(const struct sgx_context *ctx)
 {
 	float w = ctx->line_width;
 
+	/* SGX_POINT_WIDTH asks the same field for a sprite, which the vendor
+	 * never does. It is here to tell a point that rasterises nothing
+	 * because it has no size from one that rasterises nothing for another
+	 * reason - a sprite may want the reserved coordinate hole before it
+	 * draws at all. */
+	if (ctx->prim_objtype == SGX_ISP_OBJ_SPRITEUV) {
+		const char *e = SGX_ENVS("SGX_POINT_WIDTH");
+
+		return e && *e ? (unsigned)strtoul(e, NULL, 0) : 1u;
+	}
 	if (ctx->prim_objtype != SGX_ISP_OBJ_LINE || !(w >= 1.0f))
 		return 1u;
 	return (unsigned)(w + 0.5f);
@@ -1697,6 +1707,14 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			ctx->vtx_floats = ctx->frame_vtx_floats;
 			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
 		}
+		/* And whether the MTE should look for a point size at the end
+		 * of it. Cleared as well as set: the bit outlives the frame
+		 * that wanted it otherwise, and every later record would be
+		 * read one dword longer than it is. */
+		if (ctx->point_size_in_record)
+			heap[XPSB_HEAP_STATE_G10] |= XPSB_STATE_G10_SIZE;
+		else
+			heap[XPSB_HEAP_STATE_G10] &= ~XPSB_STATE_G10_SIZE;
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: attribs: %u set(s), stride %u, "
 				"regs %u, g10 %08x, g14 %08x, itr %08x\n",

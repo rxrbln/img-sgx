@@ -153,6 +153,12 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 #define XPSB_HEAP_STATE_G10  0x1153	/* record dwords in [30:24]          */
 #define XPSB_STATE_G10_DW    0x7f000000u
 #define XPSB_STATE_G10_SHIFT 24
+/* Bit 8 of the same word is the DDK's EURASIA_MTE_SIZE: the record
+ * carries a point size for the MTE to read, beside WPRESENT at 12, the
+ * base colour at 11, the offset colour at 10 and the fog at 9. Only the
+ * width field above was ever written here, so every presence bit in this
+ * word is still whatever the captured frame carried. */
+#define XPSB_STATE_G10_SIZE  (1u << 8)
 #define XPSB_HEAP_STATE_G12  0x1155	/* where group 12 goes, once present */
 #define XPSB_HEAP_STATE_G14  0x1155	/* group 14 without it, +1 with it */
 #define XPSB_HEAP_STATE_DESC 0x1158

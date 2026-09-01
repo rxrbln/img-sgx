@@ -311,6 +311,12 @@ struct sgx_context {
 	 * being widened into triangles on the CPU. One frame is one type: a
 	 * change of primitive re-emits the ISP state, so the frame splits. */
 	unsigned prim_objtype;
+	/* Set when the record carries a point size for the MTE to read. A
+	 * sprite takes its size from the vertex, not from any ISP field -
+	 * measured: the width at [31:28] leaves a native point rasterising
+	 * nothing at 1, 8 and 16 alike - so the size rides at the end of the
+	 * record and bit 8 of the output selects says it is there. */
+	int point_size_in_record;
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];	/* its uniforms, as the program reads them */
 	unsigned vs_const_dwords;
 	int vs_fixed;		/* run the built-in transform, not the caller's */

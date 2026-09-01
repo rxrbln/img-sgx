@@ -328,6 +328,34 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	} else {
 		draw_emit_vertex_attr(vi, EMIT_3F, tex < 0 ? 0 : tex);
 	}
+	/* A native point takes its size from the record. The ISP has no point
+	 * width - the field at [31:28] sizes lines, and a sprite rasterises
+	 * nothing whatever it is set to - so the size is a vertex output the
+	 * MTE reads, the way the vendor emits FFGEN_OUTPUT_POINTSIZE. The
+	 * offsets in the DDK put it after the coordinate sets and before the
+	 * fog, so it goes on the end here, and bit 8 of the output selects
+	 * tells the MTE to look for it.
+	 *
+	 * Only for a native point: a widened one is already the size it should
+	 * be, and the extra dword would leave the record disagreeing with what
+	 * the frame declares.
+	 *
+	 * The primitive is not known here - the draw module asks for the
+	 * layout before it says what it is drawing - so this follows the
+	 * vertex program instead: a program that writes a size gets a dword
+	 * for it. A triangle ignores the size it is handed, and the record
+	 * still says how wide it is, so carrying it costs one dword. */
+	v->ctx->point_size_in_record = 0;
+	if (sgx_vbuf_env_native_prim()) {
+		int psz = draw_find_shader_output(v->draw,
+						  TGSI_SEMANTIC_PSIZE, 0);
+
+		sgx_dbg("layout: point size output %d\n", psz);
+		if (psz >= 0) {
+			draw_emit_vertex_attr(vi, EMIT_1F, psz);
+			v->ctx->point_size_in_record = 1;
+		}
+	}
 	draw_compute_vertex_size(vi);
 	v->vertex_size = vi->size * 4;
 }
