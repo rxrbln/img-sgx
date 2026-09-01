@@ -222,15 +222,15 @@ struct sgx_pipe_vs {
 	 * caller's tokens are freed once create returns. */
 	struct pipe_shader_state src;
 	int have_src;
-	/* A few, kept rather than replaced: a frame already submitted can
-	 * still be reading the one a new pairing would displace, and freeing
-	 * it under the X server is a use-after-free that took it down. Four
-	 * covers the shapes a client actually cycles through; past that the
-	 * forms compiled at create time serve. */
-#define SGX_VS_VARIANTS 4
-	struct sgx_shader *hw_var[SGX_VS_VARIANTS];
-	unsigned var_key[SGX_VS_VARIANTS];
-	unsigned nvar;
+	/* Kept rather than replaced: a frame already submitted can still be
+	 * reading the one a new pairing would displace, and freeing it under
+	 * the X server is a use-after-free that took it down. Grown as the
+	 * client cycles through pairings - a fixed four meant ioquake3 ran out
+	 * and fell back to a form compiled for another layout, which fetched
+	 * the record at a stride nothing had written and faulted the MMU. */
+	struct sgx_shader **hw_var;
+	unsigned *var_key;
+	unsigned nvar, avar;
 };
 
 struct sgx_pipe_fence {
@@ -2039,14 +2039,49 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				v.nlevels = l - f + 1u;
 			}
 			{
-				int ret = sgx_set_sampler_view(&c->ctx,
-							       start + i, &v);
+				int ret;
+				/* A view has to describe no more than the
+				 * object behind it. Nothing checked, and a
+				 * sample of the rows past the end faults the
+				 * MMU with the texture cache as requestor -
+				 * which is what ioquake3 does once it starts
+				 * minifying. Clamp to what is there and say
+				 * so; the descriptor that asked for more is
+				 * the defect to find. */
+				uint64_t off = v.gpu_va - r->r.bo.gpu_va;
+				uint64_t have = r->r.bo.size > off ?
+						r->r.bo.size - off : 0;
+				uint64_t want = (uint64_t)v.height * v.stride;
+
+				/* Only when the object's size is known and the
+				 * clamp leaves something to sample: a shared
+				 * or imported object carries no size here, and
+				 * clamping that to nothing renders nothing. */
+				if (v.stride && r->r.bo.size && want > have &&
+				    have >= v.stride) {
+					unsigned rows =
+						(unsigned)(have / v.stride);
+
+					sgx_dbg("view %u: %ux%u at stride %u "
+						"needs %llu byte(s) and the "
+						"object holds %llu - clamped "
+						"to %u row(s)\n", start + i,
+						v.width, v.height, v.stride,
+						(unsigned long long)want,
+						(unsigned long long)have,
+						rows);
+					v.height = rows;
+				}
+				ret = sgx_set_sampler_view(&c->ctx,
+							   start + i, &v);
 
 				sgx_dbg("view %u: va 0x%08x fmt %d %ux%u "
-					"stride %u levels %u tw %u -> %d\n",
+					"stride %u levels %u tw %u size %llu "
+					"-> %d\n",
 					start + i, v.gpu_va, (int)v.format,
 					v.width, v.height, v.stride,
-					v.nlevels, v.twiddled, ret);
+					v.nlevels, v.twiddled,
+					(unsigned long long)r->r.bo.size, ret);
 			}
 		}
 	}
@@ -3883,8 +3918,21 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 	for (i = 0; i < v->nvar; i++)
 		if (v->var_key[i] == key)
 			return v->hw_var[i];
-	if (v->nvar >= SGX_VS_VARIANTS)
-		return NULL;
+	if (v->nvar == v->avar) {
+		unsigned want = v->avar ? v->avar * 2u : 4u;
+		struct sgx_shader **hv;
+		unsigned *vk;
+
+		hv = realloc(v->hw_var, want * sizeof(*hv));
+		if (!hv)
+			return NULL;
+		v->hw_var = hv;
+		vk = realloc(v->var_key, want * sizeof(*vk));
+		if (!vk)
+			return NULL;
+		v->var_key = vk;
+		v->avar = want;
+	}
 
 	memset(slot, 0, sizeof(slot));
 	memset(dw, 0, sizeof(dw));
@@ -4186,6 +4234,8 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 		sgx_shader_fini(v->hw_var[i]);
 		free(v->hw_var[i]);
 	}
+	free(v->hw_var);
+	free(v->var_key);
 	if (v->have_src && v->src.ir.nir)
 		ralloc_free(v->src.ir.nir);
 	free(v);
