@@ -5002,8 +5002,10 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						"frame slot %08x %08x %08x, "
 						"nuniform %u, preiter %u, "
 						"secpds[0] %08x\n", k, set,
-						ctx->fs_uni_set_dwords[set],
-						ctx->fs_uni_set[set][0], sp,
+						uni_dw,
+						uni_dw ?
+						ctx->fs_uni_set[set][0] : 0u,
+						sp,
 						ctx->sec_pds_dwords, cb,
 						rb[0], rb[1], rb[2], rb[3],
 						rb[4u * rfs->nuniform + 0],
