@@ -2305,7 +2305,7 @@ static void emit_in_unpack(struct cg *c)
 			proto.op = USSE_UNPCKF32U8;
 			proto.mask = 1;
 			proto.scale = 1;
-			proto.bytemask = 1;
+			proto.bytemask = 0xF;	/* an f32 is written whole */
 			proto.dst.bank = USSE_TEMP;
 			proto.dst.num = (uint8_t)(c->in_unpack[i] + k);
 			proto.src[1].bank = USSE_PA;
@@ -2945,7 +2945,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 					p2.op = USSE_UNPCKF32U8;
 					p2.mask = 1;
 					p2.scale = 1;
-					p2.bytemask = 1;
+					p2.bytemask = 0xF;
 					p2.dst.bank = USSE_TEMP;
 					p2.dst.num = (uint8_t)(d.base + k);
 					p2.src[1].bank = USSE_PA;
@@ -3160,7 +3160,7 @@ smp_unpack:
 					proto.op = USSE_UNPCKF32U8;
 					proto.mask = 1;
 					proto.scale = 1;
-					proto.bytemask = 1;
+					proto.bytemask = 0xF;	/* an f32 is written whole */
 					proto.dst.bank = USSE_TEMP;
 					proto.dst.num = (uint8_t)(d.base + k);
 					proto.src[1].bank = USSE_TEMP;

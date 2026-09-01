@@ -379,6 +379,18 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 	case USSE_UNPCKF32U8:
 	case USSE_PCKU8F32:
 	case USSE_PCKF16F32:
+		/* The byte mask has to cover the destination format: an f32
+		 * whole, an f16 as one or both halves. useasm refuses anything
+		 * else (EncodePackInstruction, "Invalid bytemask specified"). */
+		if (in->op == USSE_UNPCKF32U8 && in->bytemask != 0xF) {
+			*err = "an f32 unpack destination takes bytemask1111 only";
+			return -1;
+		}
+		if (in->op == USSE_PCKF16F32 && in->bytemask != 0xF &&
+		    in->bytemask != 0xC && in->bytemask != 0x3) {
+			*err = "an f16 pack destination takes bytemask 1111, 1100 or 0011";
+			return -1;
+		}
 		putf(&w1, 31, 27, 0x08);
 		/* The two format fields name the destination and the source;
 		 * unpacking is the same instruction with them swapped.
