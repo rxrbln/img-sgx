@@ -4829,18 +4829,34 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			 * keep the frame's own secondary program: repointing
 			 * it at a copy naming an empty block cost two of the
 			 * three gears. */
-			if (ctx->range[k].fs_uni < ctx->nfs_uni_set &&
-			    ctx->fs_uni_set &&
-			    ctx->fs_uni_set_dwords[ctx->range[k].fs_uni] &&
+			/* A literal pool counts as much as a uniform does. The
+			 * pool shares the block the secondary program loads,
+			 * so a record left on the frame's program never gets
+			 * its constants - it reads whatever the bank last
+			 * held. glmark2's ideas logo is exactly that: its
+			 * colour is the literal vec4(0.5,0.4,0.7,1) in
+			 * ideas-logo.frag and nothing else, its uniform is
+			 * unused and optimised away, and it rendered white.
+			 * Cutting the shader down to that one constant showed
+			 * it plainly - softpipe drew 128,102,178 and this
+			 * driver drew 255,255,255 - while the same shader
+			 * offscreen, in a frame of its own, was right. */
+			{
+			const struct sgx_shader *rfs0 = ctx->range[k].fs ?
+							ctx->range[k].fs :
+							ctx->fs;
+			unsigned uni_dw = (ctx->range[k].fs_uni <
+					   ctx->nfs_uni_set && ctx->fs_uni_set) ?
+					  ctx->fs_uni_set_dwords[ctx->range[k].fs_uni] : 0u;
+
+			if ((uni_dw || (rfs0 && rfs0->pool_dwords)) &&
 			    !SGX_ENV("SGX_NO_PER_RECORD_UNI")) {
 				unsigned set = ctx->range[k].fs_uni;
 				/* The record's own program. The frame's is a
 				 * different one with a different uniform count
 				 * and its own sampling mode, and a frame of
 				 * ninety draws holds many. */
-				const struct sgx_shader *rfs =
-					ctx->range[k].fs ? ctx->range[k].fs :
-							   ctx->fs;
+				const struct sgx_shader *rfs = rfs0;
 				uint32_t cb = SGX_FS_CONST_COPY_OFF +
 					      k * SGX_FS_CONST_COPY_STEP;
 				uint32_t sp = SGX_SEC_PDS_COPY_OFF +
@@ -4862,8 +4878,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				memcpy((char *)heap + cb,
 				       (const char *)heap + SGX_FS_CONST_OFF,
 				       SGX_FS_CONST_COPY_STEP);
-				{
-					unsigned nu = ctx->fs_uni_set_dwords[set];
+				if (uni_dw) {
+					unsigned nu = uni_dw;
 
 					/* The same bound ctx_refresh_fs_constants()
 					 * applies to the frame's block: a program
@@ -5029,6 +5045,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					ctx->range[k].fs_uni < ctx->nfs_uni_set &&
 					ctx->fs_uni_set_dwords ?
 					ctx->fs_uni_set_dwords[ctx->range[k].fs_uni] : 0);
+			}
 			}
 			if (SGX_ENV("SGX_DUMP_STATEBLK") && k < 8) {
 				const uint32_t *o = (const uint32_t *)
