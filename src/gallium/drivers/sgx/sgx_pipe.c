@@ -3886,13 +3886,22 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 	if (v->nvar >= SGX_VS_VARIANTS)
 		return NULL;
 
+	memset(slot, 0, sizeof(slot));
+	memset(dw, 0, sizeof(dw));
 	for (i = 0; i < n && i < 16; i++) {
 		int at = -1;
 
 		sem[i] = fsem[i];
 		idx[i] = fidx ? fidx[i] : 0;
 		if (fs->packed_in >= 0 && (int)i == fs->packed_in) {
+			/* The colour is the second fixed quad of the record.
+			 * Its dword was left unwritten here, so the vertex
+			 * program was told to put it at whatever the stack
+			 * held - which is one of the two reasons a program
+			 * that samples and reads its own attributes could not
+			 * take the part's transform. */
 			slot[i] = 1;
+			dw[i] = SGX_VTX_COLOUR_DW;
 			continue;
 		}
 		for (q = 0; q < fs->attribs.nset && q < XPSB_NSET_MAX; q++)
@@ -3906,14 +3915,28 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 		 * begins at eight plus the widths before it, not at a quad
 		 * per slot. */
 		if (at >= 0) {
-			unsigned w = 8, q2;
+			unsigned w = SGX_VTX_SET_DW, q2;
 
 			for (q2 = 0; q2 < (unsigned)at &&
 				     q2 < XPSB_NSET_MAX; q2++)
 				w += fs->attribs.set[q2].width;
 			dw[i] = (unsigned char)w;
+		} else if (sem[i] == SGX_SEM_COLOR) {
+			/* A colour the fragment program reads beside a set of
+			 * its own. It belongs in the record's colour quad;
+			 * this used to give it dword 8, which is where set 0
+			 * begins, so it landed on top of a sampled coordinate
+			 * and both came out wrong. */
+			slot[i] = 1;
+			dw[i] = SGX_VTX_COLOUR_DW;
 		} else {
-			dw[i] = (unsigned char)(4u * slot[i]);
+			/* Neither a coordinate set nor the colour, so nothing
+			 * in the record iterates it and there is no honest
+			 * place to write it. Refuse the variant rather than
+			 * put it somewhere and render whatever that gives. */
+			sgx_dbg("vs variant: input %u semantic %u is neither a "
+				"coordinate set nor the colour\n", i, sem[i]);
+			return NULL;
 		}
 	}
 
@@ -3975,7 +3998,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 			sampled += fs->attribs.set[q].sampled ? 1 : 0;
 	}
 	int on = c->hwtcl && v && v->hw &&
-		 !(fs && fs->nprimattr && sampled) &&
+		 (!(fs && fs->nprimattr && sampled) || getenv("SGX_SAMPITER")) &&
 		 (sgx_mte_viewport() || !(fs && fs->attribs.nset));
 
 	/* Where the two stages disagree about a second coordinate set. The

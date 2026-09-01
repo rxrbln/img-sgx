@@ -38,6 +38,17 @@
 #define SGX_SHADER_CODE_INITIAL	512
 #define SGX_SHADER_MAX_CODE	8192
 
+/* The record's two fixed quads, ahead of the coordinate sets: the vertex
+ * program writes position at 0 and colour at 4, and set k begins at 8 plus the
+ * widths of the sets before it. */
+#define SGX_VTX_POS_DW		0u
+#define SGX_VTX_COLOUR_DW	4u
+#define SGX_VTX_SET_DW		8u
+
+/* Gallium's semantic for a colour input, which is the one the layout has to
+ * tell apart from a coordinate set. */
+#define SGX_SEM_COLOR		1
+
 struct sgx_shader {
 	int stage;			/* UIR_STAGE_VERTEX or _FRAGMENT */
 	/* The program as it was handed over, kept so it can be built again

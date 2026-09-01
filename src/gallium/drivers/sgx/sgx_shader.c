@@ -53,7 +53,6 @@ static int ends(const uint64_t *code, unsigned n)
 /* TGSI semantic names, transcribed rather than included: this file compiles
  * without a Mesa tree, which is what lets the compiler be tested on its own. */
 #define SGX_SEM_POSITION	0
-#define SGX_SEM_COLOR		1
 #define SGX_SEM_GENERIC		5
 #define SGX_SEM_TEXCOORD	19
 
