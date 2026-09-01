@@ -2705,11 +2705,14 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		break;
 
 	/* Both sources the same register, which is what Imagination's
-	 * compiler emits for dFdx: "fdsx r0, r0, r0". */
+	 * compiler emits for dFdx: "fdsx r0, r0, r0". Its own model restricts
+	 * both sources of a gradient to the temporary and primary attribute
+	 * banks (usc2/inst.c g_apfDSXDSYSourceBankRestrictions), so anything
+	 * else is copied first. */
 	case UIR_DDX:
 	case UIR_DDY:
 		d = resolve(c, &n->dst);
-		s[1] = s[2] = resolve(c, &n->src[0]);
+		s[1] = s[2] = legal_src0(c, resolve(c, &n->src[0]), 0, mask);
 		emit_vec(c, n->op == UIR_DDX ? USSE_DSX : USSE_DSY, &d, mask,
 			 s, 0x6, &proto);
 		break;
