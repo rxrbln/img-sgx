@@ -96,6 +96,12 @@ struct xpsb_pds_tex {
 
 /* DOUTU word 0's dependency bits: the task waits for the issues it is told to
  * expect, so they have to match the DOUTI/DOUTT list exactly. */
+/* DOUTU word 1's punch-through field, EURASIA_PDS_DOUTU1_PUNCHTHROUGH: 0 is
+ * disabled, 1 is phase one, 2 phase two. The vendor sets phase one whenever
+ * the program can discard. */
+#define XPSB_DOUTU1_PUNCHTHROUGH	(3u << 24)
+#define XPSB_DOUTU1_PUNCHTHROUGH_PHASE1	(1u << 24)
+
 #define XPSB_DOUTU_ITERDEP	(1u << 19)
 #define XPSB_DOUTU_TEXDEP	(1u << 20)
 

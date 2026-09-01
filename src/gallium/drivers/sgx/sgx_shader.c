@@ -1654,6 +1654,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * fields above, because the count is not known until codegen has
 	 * run - reading it earlier is reading an uninitialised result. */
 	sh->attribs.ntemps = res.ntemps;
+	sh->attribs.uses_kill = res.uses_kill;
 	sh->nsecattr = res.nsecattr;
 
 	/* Flatten the pool into the dword order the driver uploads. The

@@ -1085,6 +1085,13 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		use[0] &= ~XPSB_DOUTU_TEXDEP;
 	else
 		use[0] |= XPSB_DOUTU_TEXDEP;
+	/* A discarding program is a punch-through object and the task has to
+	 * say so, or it runs as if it were opaque. The vendor sets this in
+	 * validate.c from the same alpha-test flags that pick the ISP pass
+	 * type. SGX_NO_PUNCHTHROUGH leaves it alone. */
+	use[1] &= ~XPSB_DOUTU1_PUNCHTHROUGH;
+	if (a->uses_kill && !XPSB_ENVS("SGX_NO_PUNCHTHROUGH"))
+		use[1] |= XPSB_DOUTU1_PUNCHTHROUGH_PHASE1;
 	/* And the same for the iterator, which was never managed at all: the
 	 * bit was left at whatever the captured template carried. A frame that
 	 * iterates a set the template did not has to say so, or the task runs

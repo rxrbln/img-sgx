@@ -701,6 +701,11 @@ struct xpsb_attribs {
 	 * pixels - and zero means the caller does not know, which leaves the
 	 * task size bounded by the attribute space alone. */
 	unsigned ntemps;
+	/* The program can discard. The vendor sets DOUTU1's punch-through
+	 * field to phase 1 for exactly this - validate.c, beside the ISP pass
+	 * type that already knows about it - and a punch-through object is
+	 * shaded in two passes, so the task has to be told which it is. */
+	unsigned uses_kill;
 };
 
 /* Install an attribute configuration: the primary PDS program's issue list,
