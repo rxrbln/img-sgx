@@ -907,12 +907,17 @@ static void sgx_mmu_enable_requestors(struct sgx_device *sgx)
  * MMU without ever appearing there - so a VM_BIND at any of their addresses
  * was accepted and replaced their entries, which the uapi header says is
  * refused. A reservation carries no object; the unbind path refuses to drop
- * one and the teardown does not put it. */
+ * one and the teardown does not put it.
+ *
+ * The caller holds vm_lock. Every caller is under fire_lock as well, and
+ * VM_BIND takes vm_lock before fire_lock, so taking vm_lock here was the
+ * other half of a deadlock. */
 static int sgx_vm_reserve(struct sgx_file *sf, u64 va, u64 size)
 {
 	struct sgx_binding *b;
 	unsigned int w;
 
+	lockdep_assert_held(&sf->vm_lock);
 	for (w = 0; w < SGX_VM_COUNT; w++)
 		if (sgx_in_window(va, size, sgx_windows[w].start,
 				  sgx_windows[w].size))
@@ -920,26 +925,19 @@ static int sgx_vm_reserve(struct sgx_file *sf, u64 va, u64 size)
 	/* Outside every window there is nothing a client could bind. */
 	if (w == SGX_VM_COUNT)
 		return 0;
-	mutex_lock(&sf->vm_lock);
-	if (sgx_vm_find(&sf->vm[w], va, size)) {
-		mutex_unlock(&sf->vm_lock);
+	if (sgx_vm_find(&sf->vm[w], va, size))
 		return 0;		/* already reserved */
-	}
 	b = kzalloc(sizeof(*b), GFP_KERNEL);
-	if (!b) {
-		mutex_unlock(&sf->vm_lock);
+	if (!b)
 		return -ENOMEM;
-	}
 	b->gpu_va = va;
 	b->size = size;
 	b->obj = NULL;
 	b->window = w;
 	if (sgx_vm_insert(&sf->vm[w], b)) {
 		kfree(b);
-		mutex_unlock(&sf->vm_lock);
 		return -EBUSY;
 	}
-	mutex_unlock(&sf->vm_lock);
 	return 0;
 }
 
@@ -1284,8 +1282,9 @@ static int sgx_ioctl_vm_bind(struct drm_device *dev, void *data,
 	 * at the fixed address the frame names could move the translation
 	 * out from under a render already reading it. Ordinary for a client
 	 * that changes texture between frames, which is why the one that does
-	 * it constantly is the one whose renders did not finish. Nothing
-	 * takes fire_lock and then vm_lock, so this order is the only one. */
+	 * it constantly is the one whose renders did not finish. The submit
+	 * takes the two in this order as well; nothing takes them the other
+	 * way round. */
 	mutex_lock(&sf->vm_lock);
 	mutex_lock(&sgx->fire_lock);
 	/* And against a render that was fired and not waited for: holding
@@ -2051,7 +2050,6 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	struct sgx_scene *sc;
 	ktime_t t_in = ktime_get(), t_ta = 0;
 	u32 *cookie;
-	u32 scene_size;
 	u32 *ta = NULL, *ras = NULL, *oom = NULL;
 	u32 fire_flags = SGX_S_FIRE_FLAG_RASTER_DEALLOC;
 	unsigned int noom = 0;
@@ -2108,24 +2106,6 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		kfree(handles);
 	}
 
-	/* The scene cookie: macro-tile geometry and the heap layout the fire
-	 * path reads. Userspace does not supply it and must not - the recovery
-	 * path depends on the sizes matching what the DPM was programmed with.
-	 *
-	 * Built once per geometry and kept: the fire writes scene state back
-	 * into it, and handing it a fresh one every frame is what made the DPM
-	 * allocate new parameter pages for each and never reuse any. */
-	sc = &sf->scenes[sf->cur_scene];
-	cookie = sc->cookie;
-	if (sc->w != args->width || sc->h != args->height) {
-		sgx_scene_info(&caps, args->width, args->height, cookie,
-			       &sc->need, &sc->clear_start, &sc->clear_pages);
-		sc->w = args->width;
-		sc->h = args->height;
-		sc->cleared = false;
-	}
-	scene_size = sc->need;
-
 	ta = memdup_user(u64_to_user_ptr(args->ta_stream),
 			 args->ta_stream_count * sizeof(u32));
 	if (IS_ERR(ta))
@@ -2168,17 +2148,18 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	/* The fire path's offset is the *scene*, not the parameter heap:
 	 * cookie[7] through cookie[11] are offsets into the scene, and on this
 	 * hardware the two live in different windows. */
-	ret = sgx_scene_ensure(dev, sf, sc, scene_size);
-	if (ret)
-		goto out;
-	heap_va = sc->va;
+	/* Both locks, in the order VM_BIND and SCANOUT take them. The shared
+	 * heap, the scene and the recovery's page table are all reserved in
+	 * sf->vm[] from under fire_lock, so the address-space lock has to be
+	 * held before it - taken inside, it waited on a VM_BIND that was
+	 * holding it and waiting for fire_lock. */
+	mutex_lock(&sf->vm_lock);
 	mutex_lock(&sgx->fire_lock);
 	/* Checked inside the lock, not before it: the mapping can go away
 	 * between the test and the first register write otherwise. */
 	if (!sgx->regs) {
-		mutex_unlock(&sgx->fire_lock);
 		ret = -ENODEV;
-		goto out;
+		goto unlock_early;
 	}
 	/* The frame before this one may still be on the core. Everything below
 	 * rearms the MMU, clears a scene and reprograms the DPM out from under
@@ -2191,10 +2172,34 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * middle of that, which is what a failed submit has always meant here -
 	 * the caller drops it and builds the next one from scratch. */
 	ret = sgx_render_wait(dev, sgx);
-	if (ret) {
-		mutex_unlock(&sgx->fire_lock);
-		goto out;
+	if (ret)
+		goto unlock_early;
+
+	/* The scene cookie: macro-tile geometry and the heap layout the fire
+	 * path reads. Userspace does not supply it and must not - the recovery
+	 * path depends on the sizes matching what the DPM was programmed with.
+	 *
+	 * Built once per geometry and kept: the fire writes scene state back
+	 * into it, and handing it a fresh one every frame is what made the DPM
+	 * allocate new parameter pages for each and never reuse any.
+	 *
+	 * Under both locks and after the drain: a size change drops the scene
+	 * object and allocates another, and two threads of one process
+	 * submitting at once raced here, one freeing what the other had just
+	 * taken and both writing the same page tables. */
+	sc = &sf->scenes[sf->cur_scene];
+	cookie = sc->cookie;
+	if (sc->w != args->width || sc->h != args->height) {
+		sgx_scene_info(&caps, args->width, args->height, cookie,
+			       &sc->need, &sc->clear_start, &sc->clear_pages);
+		sc->w = args->width;
+		sc->h = args->height;
+		sc->cleared = false;
 	}
+	ret = sgx_scene_ensure(dev, sf, sc, sc->need);
+	if (ret)
+		goto unlock_early;
+	heap_va = sc->va;
 	/* psb_schedule.c:150-188: a scene keeps the hardware context it last
 	 * fired on if nothing has taken it since, otherwise it takes the least
 	 * recently returned one. The context goes back on the tail when the
@@ -2605,7 +2610,9 @@ unlock:
 		list_add_tail(&sc->hw->head, &sgx->hw_scenes);
 	sc->cleared = false;
 	sf->cur_scene = (sf->cur_scene + 1) % SGX_SCENES_PER_FILE;
+unlock_early:
 	mutex_unlock(&sgx->fire_lock);
+	mutex_unlock(&sf->vm_lock);
 	if (ret)
 		goto out;
 
@@ -2731,10 +2738,9 @@ static int sgx_ioctl_scanout(struct drm_device *dev, void *data,
 	(void)sgx_render_wait(dev, psb_sgx_of(dev));
 	ret = sgx_mmu_bind_phys(&sf->mmu, va, phys, size);
 	mutex_unlock(&psb_sgx_of(dev)->fire_lock);
+	if (!ret)
+		ret = sgx_vm_reserve(sf, va, size);
 	mutex_unlock(&sf->vm_lock);
-	if (ret)
-		return ret;
-	ret = sgx_vm_reserve(sf, va, size);
 	if (ret)
 		return ret;
 
