@@ -44,6 +44,7 @@
 #include "draw/draw_vbuf.h"
 
 #include "sgx_pipe_vbuf.h"
+#include "util/u_blitter.h"
 #include "sgx_hwtcl.h"
 
 #include "sgx_context.h"
@@ -140,6 +141,27 @@ struct sgx_pipe_context {
 	 * open record was built for. */
 	unsigned fs_const_serial, frame_fs_const_serial;
 	struct pipe_resource *cur_tex, *frame_tex;
+
+	/* A copy between two surfaces is a draw on this part, not a memcpy -
+	 * the CPU cannot read the write-combining mapping at any speed - so
+	 * the blitter runs one. It binds its own state and expects the driver
+	 * to put the caller's back, which means the driver has to know what
+	 * the caller had: these are the Gallium objects as bound, kept for no
+	 * other purpose. */
+	struct blitter_context *blitter;
+	void *cur_dsa, *cur_rast;
+	void *cur_samplers[SGX_MAX_TEX_UNITS];
+	unsigned ncur_samplers;
+	struct pipe_sampler_view *cur_views[SGX_MAX_TEX_UNITS];
+	unsigned ncur_views;
+	struct pipe_scissor_state scissor_state;
+	struct pipe_stencil_ref stencil_ref;
+	/* The fragment constants as the caller set them. The blitter binds its
+	 * own and restores from here; without it every draw after a copy read
+	 * the blitter's uniforms, which is why shaders that touch no texture
+	 * at all came back the wrong colour. */
+	struct pipe_constant_buffer cur_fs_cb;
+	int in_blit;			/* no recursion back into the blitter */
 };
 
 /* A resource is a Gallium object in front of one of ours. The layout - and in
@@ -1138,6 +1160,10 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 		u_upload_destroy(c->base.stream_uploader);
 	if (c->draw)
 		draw_destroy(c->draw);
+	if (c->blitter) {
+		util_blitter_destroy(c->blitter);
+		c->blitter = NULL;
+	}
 	util_unreference_framebuffer_state(&c->fb);
 	free(c->swz);
 	c->swz = NULL;
@@ -1249,13 +1275,32 @@ static void sgx_pipe_bind_dsa(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
+	c->cur_dsa = state;
 	if (state)
 		sgx_bind_dsa(&c->ctx, (const struct sgx_dsa_state *)state);
 }
 
 static void sgx_pipe_delete_state(struct pipe_context *pc, void *state)
 {
-	(void)pc;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned i;
+
+	/* Forget it first. These are tracked only so the blitter can put the
+	 * caller's state back, and the blitter binds what it is handed: an
+	 * entry left pointing at a deleted object is bound after it has been
+	 * freed, which aborted the server inside malloc rather than anywhere
+	 * near here. */
+	if (c) {
+		if (c->cur_dsa == state)
+			c->cur_dsa = NULL;
+		if (c->cur_rast == state)
+			c->cur_rast = NULL;
+		if (c->cur_blend == state)
+			c->cur_blend = NULL;
+		for (i = 0; i < SGX_MAX_TEX_UNITS; i++)
+			if (c->cur_samplers[i] == state)
+				c->cur_samplers[i] = NULL;
+	}
 	free(state);
 }
 
@@ -1343,6 +1388,8 @@ static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_rast *r = state;
+
+	c->cur_rast = state;
 
 	/* Before the driver's own, as the draw module's note asks: it binds
 	 * its own rasterizer state and would undo this. */
@@ -1792,7 +1839,10 @@ static void sgx_pipe_set_blend_color(struct pipe_context *pc,
 static void sgx_pipe_set_stencil_ref(struct pipe_context *pc,
 				     const struct pipe_stencil_ref ref)
 {
-	(void)pc; (void)ref;
+	/* Nothing reads it yet - the ISP takes its reference from the state
+	 * block - but it is kept so the blitter can put back what the caller
+	 * set after binding its own. */
+	((struct sgx_pipe_context *)pc)->stencil_ref = ref;
 }
 
 static void sgx_pipe_set_sample_mask(struct pipe_context *pc, unsigned mask)
@@ -1813,6 +1863,8 @@ static void sgx_pipe_set_scissor_states(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
 	(void)start;
+	if (n && sc)
+		c->scissor_state = sc[0];
 	if (!n || !sc) {
 		c->ctx.scissor_on = 0;
 		return;
@@ -1874,6 +1926,10 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 	 * and a shader whose colour is a uniform painted with whatever was
 	 * there. */
 	if (stage == MESA_SHADER_FRAGMENT && index == 0) {
+		if (cb)
+			c->cur_fs_cb = *cb;
+		else
+			memset(&c->cur_fs_cb, 0, sizeof c->cur_fs_cb);
 		sgx_set_fs_constants(&c->ctx, p, p ? size / 4 : 0);
 		/* Inside the test: the serial opens a new draw record when it
 		 * moves, and bumping it for a vertex-stage upload too started
@@ -1997,6 +2053,11 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				c->srgb_mask &= ~bit;
 		}
 		sgx_set_unit_swizzle(c, start + i, pv);
+		if (start + i < SGX_MAX_TEX_UNITS) {
+			c->cur_views[start + i] = pv;
+			if (start + i + 1u > c->ncur_views)
+				c->ncur_views = start + i + 1u;
+		}
 
 		if (!pv || !pv->texture) {
 			/* Not just the view: the caller's buffer is still
@@ -2219,7 +2280,15 @@ sgx_pipe_create_sampler_view(struct pipe_context *pc,
 static void sgx_pipe_sampler_view_destroy(struct pipe_context *pc,
 					  struct pipe_sampler_view *v)
 {
-	(void)pc;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned i;
+
+	/* Same reason as the state objects above: the blitter would reference
+	 * a view that no longer exists. */
+	if (c)
+		for (i = 0; i < SGX_MAX_TEX_UNITS; i++)
+			if (c->cur_views[i] == v)
+				c->cur_views[i] = NULL;
 	pipe_resource_reference(&v->texture, NULL);
 	FREE(v);
 }
@@ -2319,9 +2388,15 @@ static void sgx_pipe_bind_sampler_states(struct pipe_context *pc,
 
 	if (stage != MESA_SHADER_FRAGMENT)
 		return;
-	for (i = 0; i < n; i++)
+	for (i = 0; i < n; i++) {
+		if (start + i < SGX_MAX_TEX_UNITS) {
+			c->cur_samplers[start + i] = states ? states[i] : NULL;
+			if (start + i + 1u > c->ncur_samplers)
+				c->ncur_samplers = start + i + 1u;
+		}
 		sgx_bind_sampler_state(&c->ctx, start + i,
 				       states ? states[i] : NULL);
+	}
 }
 
 /* --- transfers ---------------------------------------------------------- */
@@ -2609,6 +2684,31 @@ static void *sgx_pipe_map_res(struct sgx_pipe_context *c,
 	return sgx_pipe_map_res_level(c, pres, 0, stride, fmt);
 }
 
+/* What the caller had bound, handed to the blitter so it can put it back
+ * after binding its own. The blitter restores from these; the driver keeps
+ * them for no other reason. */
+static void sgx_blitter_save(struct sgx_pipe_context *c)
+{
+	util_blitter_save_blend(c->blitter, c->cur_blend);
+	util_blitter_save_depth_stencil_alpha(c->blitter, c->cur_dsa);
+	util_blitter_save_stencil_ref(c->blitter, &c->stencil_ref);
+	util_blitter_save_rasterizer(c->blitter, c->cur_rast);
+	util_blitter_save_fragment_shader(c->blitter, c->cur_fs);
+	util_blitter_save_vertex_shader(c->blitter, c->vs);
+	util_blitter_save_vertex_elements(c->blitter, c->velems);
+	util_blitter_save_viewport(c->blitter, &c->viewport);
+	util_blitter_save_scissor(c->blitter, &c->scissor_state);
+	util_blitter_save_framebuffer(c->blitter, &c->fb);
+	util_blitter_save_fragment_sampler_states(c->blitter,
+						  c->ncur_samplers,
+						  c->cur_samplers);
+	util_blitter_save_fragment_sampler_views(c->blitter, c->ncur_views,
+						 c->cur_views);
+	util_blitter_save_vertex_buffers(c->blitter, c->vb, c->nvb);
+	util_blitter_save_fragment_constant_buffer_slot(c->blitter,
+							&c->cur_fs_cb);
+}
+
 static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 					  struct pipe_resource *dst,
 					  unsigned dst_level, unsigned dstx,
@@ -2623,6 +2723,48 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	void *dp, *sp;
 
 	(void)dstz;
+	/* On the part, as a textured draw, whenever it can be. The path below
+	 * is a CPU copy, and the CPU reads this memory through a
+	 * write-combining mapping - which is an order of magnitude slower than
+	 * a cached read, and is what made a window move take seconds: 86% of
+	 * the server's time went to util_copy_rect while the core sat idle.
+	 *
+	 * Linear surfaces of one format only. A twiddled level has no row
+	 * order - the CPU path goes through a map that knows the swizzle - and
+	 * a copy that also converts is not a copy: taking those broke every
+	 * texture test, which is what a texture upload is, a 32x32 from one
+	 * format into another. util_blitter_is_copy_supported() accepts both;
+	 * the hardware here does not. What is left is the case that matters,
+	 * a surface copied to a surface like it, which is every window move
+	 * and every scroll.
+	 *
+	 * in_blit stops the recursion: the blitter draws, the draw flushes,
+	 * and a flush can want a copy of its own. */
+	if (c->blitter && !c->in_blit && !SGX_ENVS("SGX_NO_GPU_COPY") &&
+	    dst->target != PIPE_BUFFER && src->target != PIPE_BUFFER &&
+	    !((struct sgx_pipe_resource *)dst)->r.twiddled &&
+	    !((struct sgx_pipe_resource *)src)->r.twiddled &&
+	    dst->format == src->format &&
+	    util_blitter_is_copy_supported(c->blitter, dst, src)) {
+		/* The caller's frame goes first. A frame carries one render
+		 * target and one set of state, and the blit is a draw into a
+		 * different target - joining what the caller has open mixes
+		 * the two, which took out even the shader cases that sample
+		 * nothing. */
+		sgx_dbg("gpu copy: %ux%u+%d+%d -> +%u+%u, dst fmt %u tw %u, "
+			"src fmt %u tw %u\n", box->width, box->height, box->x,
+			box->y, dstx, dsty, (unsigned)dst->format,
+			((struct sgx_pipe_resource *)dst)->r.twiddled,
+			(unsigned)src->format,
+			((struct sgx_pipe_resource *)src)->r.twiddled);
+		c->in_blit = 1;
+		sgx_pipe_submit_pending(c);
+		sgx_blitter_save(c);
+		util_blitter_copy_texture(c->blitter, dst, dst_level, dstx,
+					  dsty, dstz, src, src_level, box);
+		c->in_blit = 0;
+		return;
+	}
 	/* This copy is done by the CPU, so the frame the caller has been
 	 * building has to have happened first. sgx_resource_map() waits for
 	 * what is already submitted, which is not the same thing: draws sit
@@ -5445,6 +5587,13 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.set_debug_callback = sgx_pipe_set_debug_callback;
 	c->base.resource_copy_region = sgx_pipe_resource_copy_region;
 	c->base.blit = sgx_pipe_blit;
+	/* Last, because it calls back into the table above to build the
+	 * shaders and states it draws with. A context without one still works:
+	 * every copy simply takes the slow path. */
+	c->blitter = util_blitter_create(&c->base);
+	if (!c->blitter)
+		fprintf(sgx_log(), "sgx: no blitter; copies will go through "
+			"the CPU, which reads this memory slowly\n");
 	return &c->base;
 }
 
