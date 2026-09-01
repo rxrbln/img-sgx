@@ -4346,6 +4346,27 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		 (!(fs && fs->nprimattr && sampled) || SGX_ENVS("SGX_SAMPITER")) &&
 		 (sgx_mte_viewport() || !(fs && fs->attribs.nset));
 
+	/* Not while anything is clipped. The scissor is enforced by cutting
+	 * the triangles up in sgx_vbuf_emit(), which is the draw module's
+	 * path: on the part's own transform nothing cuts them and the clip is
+	 * simply not applied. Measured against a server with no acceleration
+	 * at all, every clipped draw came out unclipped - a rectangle clip
+	 * filled 1600 pixels where 576 were asked for, and a bitmap clip 1600
+	 * where 208 were - while all nineteen other requests matched exactly.
+	 * That is a window manager's buttons drawn as solid blocks and the
+	 * black bar across the top of a Window Maker screen.
+	 *
+	 * Refused rather than fixed here: the honest fix is a scissor the
+	 * hardware applies, and this is the same rule sgx_vbuf_native_prim()
+	 * already follows for the same reason. SGX_HWTCL_SCISSOR keeps the
+	 * transform on, which is what this did before. */
+	if (on && c->ctx.scissor_on && c->ctx.scissor_enable &&
+	    !SGX_ENVS("SGX_HWTCL_SCISSOR")) {
+		sgx_dbg("settle hwtcl: a scissor is in force and only the "
+			"draw module applies one\n");
+		on = 0;
+	}
+
 	/* Where the two stages disagree about a second coordinate set. The
 	 * vertex program writes output slot k at emitted dword 4*k - position,
 	 * colour, then a set per slot - while the iterator packs the sets by
