@@ -1151,11 +1151,66 @@ static int sgx_oom_pt_ensure(struct drm_device *dev, struct sgx_file *sf)
 	return 0;
 }
 
+/* Drop every binding and reservation a file holds. */
+static void sgx_vm_release(struct sgx_file *sf)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(sf->vm); i++) {
+		struct rb_node *n = rb_first(&sf->vm[i]);
+
+		while (n) {
+			struct sgx_binding *b =
+				rb_entry(n, struct sgx_binding, node);
+
+			n = rb_next(n);
+			/* A reservation carries no object: the driver's own
+			 * mapping is torn down with the objects it owns. */
+			if (b->obj) {
+				sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0,
+					     b->size, true);
+				sgx_obj_unpin(b->obj);
+			}
+			rb_erase(&b->node, &sf->vm[i]);
+			if (b->obj)
+				drm_gem_object_put(b->obj);
+			kfree(b);
+		}
+	}
+}
+
+/* The addresses the driver's own objects sit at are the file's from the
+ * start: the shared parameter heap and the DPM's table, the recovery's page
+ * table and both scene slots. Reserved at the first submit instead, a client
+ * could bind there first; the driver's bind then replaced the client's
+ * entries while the client's record stayed in the tree, and its later unbind
+ * cleared the driver's mapping. Now such a bind is refused outright. */
+static int sgx_vm_reserve_fixed(struct sgx_file *sf)
+{
+	unsigned int i;
+	int ret;
+
+	mutex_lock(&sf->vm_lock);
+	ret = sgx_vm_reserve(sf, SGX_PARAM_VA, SGX_PARAM_BYTES);
+	if (!ret)
+		ret = sgx_vm_reserve(sf, SGX_DPM_PT_VA,
+				     sgx_dpm_pt_bytes(SGX_PARAM_VA,
+						      (u32)(SGX_PARAM_BYTES >> 12)));
+	if (!ret)
+		ret = sgx_vm_reserve(sf, SGX_OOM_PT_VA, PAGE_SIZE);
+	for (i = 0; !ret && i < SGX_SCENES_PER_FILE; i++)
+		ret = sgx_vm_reserve(sf, SGX_SCENE_VA + i * SGX_SCENE_SLOT_SPAN,
+				     SGX_SCENE_SLOT_SPAN);
+	mutex_unlock(&sf->vm_lock);
+	return ret;
+}
+
 static int sgx_open(struct drm_device *dev, struct drm_file *file)
 {
 	struct sgx_file *sf = kzalloc(sizeof(*sf), GFP_KERNEL);
 	struct sgx_device *sgx = psb_sgx_of(dev);
 	unsigned int i;
+	int ret;
 
 	if (!sf)
 		return -ENOMEM;
@@ -1166,6 +1221,14 @@ static int sgx_open(struct drm_device *dev, struct drm_file *file)
 		mutex_destroy(&sf->vm_lock);
 		kfree(sf);
 		return -ENOMEM;
+	}
+	ret = sgx_vm_reserve_fixed(sf);
+	if (ret) {
+		sgx_vm_release(sf);
+		sgx_mmu_fini(&sf->mmu);
+		mutex_destroy(&sf->vm_lock);
+		kfree(sf);
+		return ret;
 	}
 	/* Published only once it is whole. It was on sgx->files and counted in
 	 * open_count before the page tables existed, and the failure path then
@@ -1208,27 +1271,7 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 			sgx_mmu_point(sgx, sgx->null_pd_phys);
 		mutex_unlock(&sgx->fire_lock);
 	}
-	for (i = 0; i < ARRAY_SIZE(sf->vm); i++) {
-		struct rb_node *n = rb_first(&sf->vm[i]);
-
-		while (n) {
-			struct sgx_binding *b =
-				rb_entry(n, struct sgx_binding, node);
-
-			n = rb_next(n);
-			/* A reservation carries no object: the driver's own
-			 * mapping is torn down with the objects it owns. */
-			if (b->obj) {
-				sgx_mmu_bind(&sf->mmu, b->obj, b->gpu_va, 0,
-					     b->size, true);
-				sgx_obj_unpin(b->obj);
-			}
-			rb_erase(&b->node, &sf->vm[i]);
-			if (b->obj)
-				drm_gem_object_put(b->obj);
-			kfree(b);
-		}
-	}
+	sgx_vm_release(sf);
 	for (i = 0; i < SGX_SCENES_PER_FILE; i++) {
 		struct sgx_scene *sc = &sf->scenes[i];
 
