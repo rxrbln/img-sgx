@@ -87,6 +87,11 @@ enum uir_op {
 	 * 0x04 - and Imagination's own compiler emits "fdsx r0, r0, r0" for
 	 * dFdx, both sources the same register, which is the form below. */
 	UIR_DDX, UIR_DDY,
+	/* The face the fragment belongs to, as a float: +1.0 for a triangle
+	 * wound counter-clockwise in device space, -1.0 clockwise. Read from
+	 * the ISP's backface bit the way the vendor's compiler reads it
+	 * (usc2/icvt_f32.c UF_MISC_FACETYPE), so it needs no varying. */
+	UIR_FACE,
 	UIR_OP_COUNT
 };
 

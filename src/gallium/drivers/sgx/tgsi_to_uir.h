@@ -35,6 +35,14 @@ enum tgsi_file {
 	TGSI_F_SYSTEM_VALUE
 };
 
+/* A SYSTEM_VALUE operand is named by its TGSI semantic, not by its
+ * declaration index: tgsi_parse.c rewrites the index from the declaration, and
+ * a driver that synthesises one writes the semantic directly. FACE is the only
+ * one this hardware has a source for - the ISP's backface bit - and it comes
+ * out as +1.0 for a front-facing fragment and -1.0 otherwise, which is the
+ * float form Mesa's FACE input takes. The number is Mesa's TGSI_SEMANTIC_FACE. */
+#define TGSI_SEM_FACE	7
+
 struct tgsi_src {
 	enum tgsi_file file;
 	unsigned index;

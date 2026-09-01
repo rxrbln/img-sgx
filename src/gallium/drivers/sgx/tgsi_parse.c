@@ -78,6 +78,7 @@ static int tgsi_probe(void)
 #define SEM_INDEX(w)	F(w, 8, 16)
 #define TGSI_FILE_IN	2
 #define TGSI_FILE_OUT	3
+#define TGSI_FILE_SV	8
 
 #define TOKEN_DECLARATION	0
 #define TOKEN_IMMEDIATE		1
@@ -150,6 +151,19 @@ static void io_note(struct tgsi_io *io, unsigned file, unsigned first,
 	}
 }
 
+/* A system value's declaration index is only meaningful against its
+ * declaration, so the operand is renamed to the semantic the declaration
+ * carries (tgsi_to_uir.h: TGSI_SEM_FACE), and the translator never sees the
+ * index at all. Declarations precede instructions in a token stream. */
+static void sv_note(uint8_t *sv_sem, unsigned first, unsigned last,
+		    unsigned name)
+{
+	unsigned r;
+
+	for (r = first; r <= last && r < TGSI_PARSE_MAX_IO; r++)
+		sv_sem[r] = (uint8_t)name;
+}
+
 enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 					    unsigned ntok,
 					    struct tgsi_insn *out, unsigned cap,
@@ -157,8 +171,10 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 					    struct tgsi_io *io)
 {
 	float imm[TGSI_PARSE_MAX_IMM][4];
+	uint8_t sv_sem[TGSI_PARSE_MAX_IO];
 	unsigned nimm = 0, i = 0, n = 0;
 
+	memset(sv_sem, 0xff, sizeof sv_sem);
 	if (io) {
 		memset(io, 0, sizeof *io);
 		memset(io->in_semantic, 0xff, sizeof io->in_semantic);
@@ -275,6 +291,12 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 						(unsigned)s->swizzle);
 				s->absolute = (unsigned char)SRC_ABS(sw);
 				s->negate = (unsigned char)SRC_NEG(sw);
+				if (s->file == TGSI_F_SYSTEM_VALUE) {
+					if (s->index >= TGSI_PARSE_MAX_IO ||
+					    sv_sem[s->index] == 0xff)
+						return BAD("a system value with no declaration");
+					s->index = sv_sem[s->index];
+				}
 				/* The decoded form carries values, not indices,
 				 * so an immediate is resolved here. */
 				if (s->file == TGSI_F_IMMEDIATE) {
@@ -314,12 +336,17 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 			 * they can at least be stepped over correctly. */
 			if (!nrtok || i + nrtok > ntok)
 				return TGSI_PARSE_TRUNCATED;
-			if (type == TOKEN_DECLARATION && io && DCL_SEM(t) &&
+			if (type == TOKEN_DECLARATION && DCL_SEM(t) &&
 			    nrtok >= 3) {
 				unsigned at = i + 2 + DCL_DIM(t) +
 					      DCL_INTERP(t);
 
-				if (at < i + nrtok)
+				if (at < i + nrtok && DCL_FILE(t) == TGSI_FILE_SV)
+					sv_note(sv_sem,
+						DCL_FIRST(tokens[i + 1]),
+						DCL_LAST(tokens[i + 1]),
+						SEM_NAME(tokens[at]));
+				else if (at < i + nrtok && io)
 					io_note(io, DCL_FILE(t),
 						DCL_FIRST(tokens[i + 1]),
 						DCL_LAST(tokens[i + 1]),

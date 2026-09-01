@@ -366,15 +366,58 @@ enum tgsi_xlat_status tgsi_insn_to_uir(struct uir_shader *s,
 	return tgsi_insn_to_uir_ctx(s, NULL, in);
 }
 
+/* A system value has no register the instruction could read, so it is
+ * computed into a virtual register just ahead of its user and the instruction
+ * reads that instead. Returns 1 with *copy rewritten, 0 when there was nothing
+ * to do, -1 for a value this hardware cannot produce. */
+static int lower_sysvals(struct uir_shader *s, const struct tgsi_insn *in,
+			 struct tgsi_insn *copy)
+{
+	unsigned j;
+	int done = 0;
+
+	for (j = 0; j < in->nsrc; j++) {
+		struct uir_insn *f;
+		uint32_t v;
+
+		if (in->src[j].file != TGSI_F_SYSTEM_VALUE)
+			continue;
+		if (in->src[j].index != TGSI_SEM_FACE)
+			return -1;
+		if (!done)
+			*copy = *in;
+		v = uir_alloc_virt(s);
+		f = uir_emit(s, UIR_FACE);
+		if (!f)
+			return -1;
+		f->type = UIR_F32;
+		f->writemask = 0xf;
+		f->dst = uir_reg(UIR_REG_VIRT, v);
+		f->nsrc = 0;
+		copy->src[j].file = TGSI_F_TEMPORARY;
+		copy->src[j].index = v;
+		done = 1;
+	}
+	return done;
+}
+
 enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 					   struct tgsi_xlat_ctx *ctx,
 					   const struct tgsi_insn *in)
 {
 	struct uir_insn *out;
+	struct tgsi_insn sv;
 	unsigned i, j;
+	int lowered;
 
 	if (!s || !in)
 		return TGSI_XLAT_BAD_OPERANDS;
+
+	lowered = lower_sysvals(s, in, &sv);
+	if (lowered < 0)
+		return TGSI_XLAT_UNSUPPORTED_FILE;
+	if (lowered)
+		in = &sv;
 
 	switch (in->opcode) {
 	case T_IF: case T_ELSE: case T_ENDIF:

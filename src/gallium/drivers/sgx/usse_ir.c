@@ -33,7 +33,7 @@ static const char *const op_name[UIR_OP_COUNT] = {
 	"nop", "mov", "add", "sub", "mul", "mad", "min", "max", "frc", "floor",
 	"rcp", "rsq", "log2", "exp2", "sqrt", "dp3", "dp4", "cross", "nrm",
 	"slt", "sge", "seq", "sne", "cmp", "tex", "texproj", "texlod", "kill",
-	"emit", "br", "brc", "label", "ret", "ddx", "ddy"
+	"emit", "br", "brc", "label", "ret", "ddx", "ddy", "face"
 };
 
 static const unsigned char op_nsrc[UIR_OP_COUNT] = {
@@ -41,7 +41,8 @@ static const unsigned char op_nsrc[UIR_OP_COUNT] = {
 	1, 1, 1, 1, 1, 2, 2, 2, 1,
 	2, 2, 2, 2, 3, 2, 2, 3, 1,
 	0, 0, 1, 0, 0,
-	1, 1				/* ddx, ddy */
+	1, 1,				/* ddx, ddy */
+	0				/* face */
 };
 
 static const char *const type_name[] = { "f32", "i32", "i16", "i8", "i10" };

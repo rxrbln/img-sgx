@@ -2717,6 +2717,48 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			 s, 0x6, &proto);
 		break;
 
+	/* The face, the way the vendor's compiler reads it (usc2/icvt_core.c
+	 * CheckFaceType, icvt_f32.c UF_MISC_FACETYPE): a bitwise test of bit 0
+	 * of the special bank's BFCONTROL register sets a predicate for a
+	 * clockwise triangle, +1.0 is written, and the predicated negate turns
+	 * it into -1.0 where the bit was set. The bitwise form writes its ALU
+	 * result as well as the predicate - the vendor's assembler refuses
+	 * the suppressed form - so it lands in a scratch register. The same
+	 * TEST-then-predicated pair UIR_BRC emits, on p0. */
+	case UIR_FACE: {
+		struct opnd bd = scratch_qw(c, 1, 1);
+
+		d = resolve(c, &n->dst);
+		memset(&proto, 0, sizeof proto);
+		proto.op = USSE_TEST;
+		proto.skipinv = 1;
+		proto.mask = 1;
+		proto.test_type = USSE_TEST_TANZ;
+		proto.test_alu = USSE_TEST_ALU_AND;
+		proto.test_wr = 1;
+		proto.test_pdst = 0;		/* p0 */
+		proto.dst.bank = bd.bank;
+		proto.dst.num = bd.base;
+		proto.src[1].bank = USSE_CONST;
+		proto.src[1].num = USSE_G_BFCONTROL;
+		proto.src[2].bank = USSE_IMMB;
+		proto.src[2].num = 1;
+		emit(c, &proto);
+
+		memset(&proto, 0, sizeof proto);
+		memset(s, 0, sizeof s);
+		s[1] = konst(USSE_C_ONE, 0);
+		emit_vec(c, USSE_MOV, &d, mask, s, 0x2, &proto);
+
+		memset(&proto, 0, sizeof proto);
+		memset(s, 0, sizeof s);
+		proto.pred = 1;			/* p0: clockwise */
+		s[1] = konst(USSE_C_ONE, 1);
+		s[2] = konst(USSE_C_ONE, 1);
+		emit_vec(c, USSE_MIN, &d, mask, s, 0x6, &proto);
+		break;
+	}
+
 	case UIR_FRC:
 		d = resolve(c, &n->dst);
 		s[1] = s[2] = resolve(c, &n->src[0]);
