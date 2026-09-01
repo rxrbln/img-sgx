@@ -58,6 +58,21 @@
 #include <stdio.h>
 #include <string.h>
 
+/* getenv() is a linear scan of the environment and glibc's does a strncmp per
+ * entry; these knobs sit in per-draw paths, and asking per draw measured at
+ * nearly two fifths of ioquake3's CPU. The answer cannot change during a run,
+ * so each site remembers it. */
+#define SGX_ENVS(name) __extension__({					\
+	static const char *sgx_envs_cached_;				\
+	static int sgx_envs_got_;					\
+	if (!sgx_envs_got_) {						\
+		sgx_envs_cached_ = getenv(name);			\
+		sgx_envs_got_ = 1;					\
+	}								\
+	sgx_envs_cached_;						\
+})
+
+
 struct sgx_pipe_screen {
 	struct pipe_screen base;
 	int fd;
@@ -152,7 +167,7 @@ static int sgx_debug(void)
 	static int on = -1;
 
 	if (on < 0) {
-		const char *e = getenv("SGX_DEBUG");
+		const char *e = SGX_ENVS("SGX_DEBUG");
 
 		on = e && *e && *e != '0';
 	}
@@ -167,7 +182,7 @@ static int sgx_hud_trace(void)
 	static int on = -1;
 
 	if (on < 0) {
-		const char *e = getenv("SGX_HUD_TRACE");
+		const char *e = SGX_ENVS("SGX_HUD_TRACE");
 
 		on = e && *e && *e != '0';
 	}
@@ -477,7 +492,7 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 	{
 		unsigned nu = (unsigned)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_UNITS);
 
-		if (getenv("SGX_SAMPLERS_SERVED") && nu > SGX_MAX_TEX_UNITS)
+		if (SGX_ENVS("SGX_SAMPLERS_SERVED") && nu > SGX_MAX_TEX_UNITS)
 			nu = SGX_MAX_TEX_UNITS;
 		if (nu > SGX_MAX_SAMPLERS)
 			nu = SGX_MAX_SAMPLERS;
@@ -767,7 +782,7 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		 * for the work that fixes the layout. */
 		if (nl > 1 && templ->target != PIPE_BUFFER &&
 		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
-		    getenv("SGX_TWIDDLE_MIPS"))
+		    SGX_ENVS("SGX_TWIDDLE_MIPS"))
 			tw = 1;
 		/* A single level was never twiddled either, so every sample of
 		 * an ordinary texture reads a linear surface - which is the
@@ -775,14 +790,14 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		 * reason of its own; one level has no chain to get wrong. */
 		if (nl == 1 && templ->target != PIPE_BUFFER &&
 		    fmt != SGX_FMT_NONE &&
-		    sgx_resource_can_twiddle(w, h) && getenv("SGX_TWIDDLE_1")) {
+		    sgx_resource_can_twiddle(w, h) && SGX_ENVS("SGX_TWIDDLE_1")) {
 			tw = 1;
-			if (getenv("SGX_DEBUG"))
+			if (SGX_ENVS("SGX_DEBUG"))
 				fprintf(sgx_log(), "sgx: twiddling %ux%u level "
 					"texture, bind 0x%x\n", w, h,
 					templ->bind);
 		}
-		if (getenv("SGX_NO_TWIDDLE"))
+		if (SGX_ENVS("SGX_NO_TWIDDLE"))
 			tw = 0;
 		/* A cube is six faces in one object at the stride the texture
 		 * unit assumes, so it has an allocator of its own rather than
@@ -821,7 +836,7 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 	 * wherever it is blended by source alpha, which is how ioquake3 draws
 	 * its cinematics - the video played as a black rectangle. */
 	r->no_alpha = !util_format_has_alpha(templ->format);
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENVS("SGX_DEBUG"))
 		fprintf(sgx_log(), "sgx: resource: pipe format %u (%s), alpha %d, "
 			"%ux%u bind 0x%x\n", templ->format,
 			util_format_short_name(templ->format),
@@ -1201,7 +1216,7 @@ static void *sgx_pipe_create_dsa(struct pipe_context *pc,
 		return NULL;
 	/* A knob to take the depth test out of the picture while a rendering
 	 * defect is being narrowed down; not a supported mode. */
-	d->depth_enabled = getenv("SGX_NO_DEPTH") ? 0 : in->depth_enabled;
+	d->depth_enabled = SGX_ENVS("SGX_NO_DEPTH") ? 0 : in->depth_enabled;
 	d->depth_writemask = in->depth_writemask;
 	d->depth_func = sgx_func_of(in->depth_func);
 	for (i = 0; i < 2; i++) {
@@ -1293,7 +1308,7 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 	 * viewport transform flips y, and this frame's always does - but with
 	 * it clear, culling removed every triangle rather than half of them,
 	 * so the sense is being established on hardware rather than assumed. */
-	r->hw.target_y_flipped = getenv("SGX_YFLIP") ? 1 : 0;
+	r->hw.target_y_flipped = SGX_ENVS("SGX_YFLIP") ? 1 : 0;
 	/* Set when the draw actually runs on the part; the rasterizer state is
 	 * bound before that is known, so the context corrects it per draw. */
 	r->hw.hw_transform = 0;
@@ -1343,8 +1358,8 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 		 * sgx_pipe_flush() never sees these frames - which is every
 		 * frame a display server renders into a pixmap. */
 		{
-			const char *path = getenv("SGX_DUMP_RT");
-			const char *wo = getenv("SGX_DUMP_RT_W");
+			const char *path = SGX_ENVS("SGX_DUMP_RT");
+			const char *wo = SGX_ENVS("SGX_DUMP_RT_W");
 
 			if (path && wo && *wo && !ret &&
 			    c->ctx.fb.width &&
@@ -1521,7 +1536,7 @@ static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
 	 * and it holds sixty thousand, at 12.8 fps against 16.0. The split is
 	 * now the thing corrupting the frame. SGX_VP_SPLIT puts it back. */
 	if (c->ctx.draws && memcmp(&c->viewport, &vp[0], sizeof vp[0]) &&
-	    getenv("SGX_VP_SPLIT")) {
+	    SGX_ENVS("SGX_VP_SPLIT")) {
 		sgx_dbg("viewport changed with %u draw(s) in the frame; it "
 			"ends here\n", c->ctx.draws);
 		sgx_perf_note("viewport");
@@ -1602,7 +1617,7 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 	(void)pc;
 	if (!s)
 		return NULL;
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENVS("SGX_DEBUG"))
 		fprintf(sgx_log(), "sgx: create blend: logicop %u func %u, "
 			"blend_enable %u, mask 0x%x\n", b->logicop_enable,
 			b->logicop_func, b->rt[0].blend_enable,
@@ -1699,7 +1714,7 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 					       b->rt[0].rgb_dst_factor,
 					       b->rt[0].alpha_src_factor,
 					       b->rt[0].alpha_dst_factor);
-	if (getenv("SGX_DUMP_BLEND"))
+	if (SGX_ENVS("SGX_DUMP_BLEND"))
 		fprintf(sgx_log(), "sgx: blend: enable %d rgb %u/%u alpha %u/%u "
 			"eq %u/%u mask 0x%x -> op %d insn %d hi %08x lo %08x\n",
 			b->rt[0].blend_enable, b->rt[0].rgb_src_factor,
@@ -1875,7 +1890,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 	 * frame in a game - and what left a record naming whatever landed at
 	 * that address last. SGX_TEX_MOVE_VA restores the old scheme. */
 	if (move_va < 0)
-		move_va = getenv("SGX_TEX_MOVE_VA") != NULL;
+		move_va = SGX_ENVS("SGX_TEX_MOVE_VA") != NULL;
 	for (i = 0; i < n; i++) {
 		struct pipe_sampler_view *pv = views ? views[i] : NULL;
 		struct sgx_sampler_view v;
@@ -2125,7 +2140,7 @@ static int sgx_aniso_enabled(void)
 	static int on = -1;
 
 	if (on < 0) {
-		const char *e = getenv("SGX_ANISO");
+		const char *e = SGX_ENVS("SGX_ANISO");
 
 		on = e && *e && *e != '0';
 	}
@@ -2310,7 +2325,7 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 	 * writes these directly rather than going through texture_subdata.
 	 * Without it an RGB texture blended by its source alpha disappears:
 	 * ioquake3's cinematics played as a black rectangle. */
-	if (getenv("SGX_DEBUG") && r && r->no_alpha)
+	if (SGX_ENVS("SGX_DEBUG") && r && r->no_alpha)
 		fprintf(sgx_log(), "sgx: unmap: no-alpha resource, map %p bpp %u "
 			"usage 0x%x box %dx%d\n", r->r.map,
 			xpsb_format_bpp((uint32_t)r->r.format), t->usage,
@@ -2327,7 +2342,7 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 
 		for (i = 3; i < n; i += 4)
 			px[i] = 0xff;
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENVS("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: unmap: filled alpha over %u "
 				"bytes, first texel now %08x\n",
 				(unsigned)n, ((const uint32_t *)r->r.map)[0]);
@@ -2440,7 +2455,7 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 		ret = sgx_flush(&c->ctx);
 		sgx_dbg("readback flush: %u draw(s), %d\n", n, ret);
 		{
-			const char *path = getenv("SGX_DUMP_RT");
+			const char *path = SGX_ENVS("SGX_DUMP_RT");
 
 			if (path)
 				sgx_dump_target(&c->ctx, path);
@@ -2560,7 +2575,7 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 			util_format_short_name(sf), util_format_short_name(df));
 	/* What landed, read back out of the destination: a copy that names the
 	 * right rectangle says nothing about the bytes in it. */
-	if (getenv("SGX_DUMP_COPY") && box->height > 4) {
+	if (SGX_ENVS("SGX_DUMP_COPY") && box->height > 4) {
 		const uint32_t *row = (const uint32_t *)((const char *)dp +
 					(size_t)(dsty + box->height / 2) * ds) +
 				      dstx;
@@ -2809,12 +2824,12 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		 * to after each frame, as a binary PPM. Reasoning from a
 		 * single sampled pixel is how several evenings went. */
 		{
-			const char *path = getenv("SGX_DUMP_RT");
+			const char *path = SGX_ENVS("SGX_DUMP_RT");
 			/* SGX_DUMP_RT_W dumps only frames whose target is that
 			 * wide, each to its own file: under X every frame
 			 * overwrites the last, so a pixmap drawn once is gone
 			 * before it can be looked at. */
-			const char *wo = getenv("SGX_DUMP_RT_W");
+			const char *wo = SGX_ENVS("SGX_DUMP_RT_W");
 
 			if (path && wo && *wo) {
 				static unsigned seq;
@@ -2875,7 +2890,7 @@ static void sgx_nir_flatten_cf(struct nir_shader *nir)
 		.expensive_alu_ok = true,
 		.discard_ok = true,
 	};
-	const char *e = getenv("SGX_CF_LIMIT");
+	const char *e = SGX_ENVS("SGX_CF_LIMIT");
 	bool progress;
 	unsigned round = 0;
 
@@ -3020,7 +3035,7 @@ static int sgx_fs_lay_coord(struct tgsi_insn *insns, unsigned n, int *in_out,
 	 * the program's reads, and doing it while the record is written the
 	 * other way round leaves the two disagreeing - the cube renders black
 	 * and reports sixty frames a second doing it. */
-	if (!getenv("SGX_COORD_SPLIT"))
+	if (!SGX_ENVS("SGX_COORD_SPLIT"))
 		return 0;
 	for (i = 0; i < n; i++) {
 		unsigned char a = 0, b = 0;
@@ -3115,7 +3130,7 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 {
 	unsigned i, j, k, out = 0;
 
-	if (getenv("SGX_NO_DEAD_MOVE"))
+	if (SGX_ENVS("SGX_NO_DEAD_MOVE"))
 		return n;
 	for (i = 0; i < n; i++) {
 		int dead = insns[i].opcode == 1 &&
@@ -3163,7 +3178,7 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 {
 	unsigned i;
 
-	if (getenv("SGX_NO_COORD_FOLD"))
+	if (SGX_ENVS("SGX_NO_COORD_FOLD"))
 		return;
 	for (i = 0; i < n; i++) {
 		unsigned char c0 = 0, c1 = 0;
@@ -3353,7 +3368,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	 * TGSI Mesa prints is not this: the driver parses it into its own
 	 * form, and a coordinate the iterator could serve or not is decided on
 	 * these operands. */
-	if (getenv("SGX_DUMP_TGSI")) {
+	if (SGX_ENVS("SGX_DUMP_TGSI")) {
 		unsigned k, s2;
 
 		fprintf(sgx_log(), "sgx: stage %d, %u instruction(s):\n", stage, n);
@@ -3382,7 +3397,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		/* SGX_NO_ITER_FIRST goes back to letting each program's own
 		 * shape choose the path, which accelerates more of them but
 		 * draws the X server's text as solid boxes. */
-		int iter_first = getenv("SGX_NO_ITER_FIRST") == NULL;
+		int iter_first = SGX_ENVS("SGX_NO_ITER_FIRST") == NULL;
 
 		sgx_shader_compile_lock();
 		sgx_shader_prefer_preiterated(iter_first ? 1 : -1);
@@ -3403,7 +3418,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		 * retries without the repeat sampler, so the desktop keeps
 		 * what it had. SGX_NO_SMP_FALLBACK restores the old refusal. */
 		if (st != SGX_SHADER_OK && stage == UIR_STAGE_FRAGMENT &&
-		    !getenv("SGX_NO_SMP_FALLBACK")) {
+		    !SGX_ENVS("SGX_NO_SMP_FALLBACK")) {
 			struct sgx_shader *sh2 = calloc(1, sizeof(*sh2));
 
 			/* The reason the iterator could not serve it, which
@@ -3471,7 +3486,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	 *
 	 * So they are let through. SGX_ITER_FIRST=1 puts the refusal back. */
 	if (stage == UIR_STAGE_FRAGMENT && sh->compiled &&
-	    !sh->tex_preiterated && getenv("SGX_ITER_FIRST")) {
+	    !sh->tex_preiterated && SGX_ENVS("SGX_ITER_FIRST")) {
 		unsigned u, ntex = 0;
 
 		/* Indexed by varying, counting the samplers that read it. */
@@ -3687,7 +3702,7 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 	 * in the viewport MADs that follow. */
 	if (mte)
 		goto varyings;
-	if (getenv("SGX_VS_NODIV"))
+	if (SGX_ENVS("SGX_VS_NODIV"))
 		goto viewport;
 	o = &insns[(*n)++];
 	memset(o, 0, sizeof *o);
@@ -3713,7 +3728,7 @@ viewport:
 	 * running it through the viewport, so a caller that already writes
 	 * window coordinates drives the hardware path as a pass-through -
 	 * which is what the software path does, and that renders. */
-	if (getenv("SGX_VS_NOVP")) {
+	if (SGX_ENVS("SGX_VS_NOVP")) {
 		o = &insns[(*n)++];
 		memset(o, 0, sizeof *o);
 		o->opcode = 1;			/* MOV */
@@ -4046,7 +4061,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 			sampled += fs->attribs.set[q].sampled ? 1 : 0;
 	}
 	int on = c->hwtcl && v && v->hw &&
-		 (!(fs && fs->nprimattr && sampled) || getenv("SGX_SAMPITER")) &&
+		 (!(fs && fs->nprimattr && sampled) || SGX_ENVS("SGX_SAMPITER")) &&
 		 (sgx_mte_viewport() || !(fs && fs->attribs.nset));
 
 	/* Where the two stages disagree about a second coordinate set. The
@@ -4065,7 +4080,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * no longer has to refuse the transform. SGX_NO_PACKED_VSOUT puts the
 	 * old refusal back. */
 	if (on && fs && fs->attribs.nset > 1 && fs->attribs.set[0].width != 4 &&
-	    getenv("SGX_NO_PACKED_VSOUT")) {
+	    SGX_ENVS("SGX_NO_PACKED_VSOUT")) {
 		sgx_dbg("settle hwtcl: %u coordinate set(s), the first %u "
 			"float(s) wide - the second would not line up with "
 			"the vertex program's slots\n", fs->attribs.nset,
@@ -4092,7 +4107,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * throughout the frame, and used to split on every change in either
 	 * direction. SGX_SPLIT_BOTH_WAYS restores that. */
 	if (on && !c->ctx.hwtcl && c->ctx.draws &&
-	    !getenv("SGX_SPLIT_BOTH_WAYS")) {
+	    !SGX_ENVS("SGX_SPLIT_BOTH_WAYS")) {
 		sgx_dbg("settle hwtcl: staying on the draw module for the "
 			"rest of the frame rather than splitting it\n");
 		on = 0;
@@ -4123,7 +4138,7 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 	 * they read out of the stale register painted a blue rectangle behind
 	 * every run of text. */
 	if (c->ctx.draws && state && c->cur_fs && state != c->cur_fs &&
-	    !getenv("SGX_NO_ATTRIB_SPLIT")) {
+	    !SGX_ENVS("SGX_NO_ATTRIB_SPLIT")) {
 		const struct sgx_shader *ns = state, *os = c->cur_fs;
 
 		/* SGX_FS_SPLIT_ALL ends the frame on any program change, not
@@ -4139,7 +4154,7 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		 * the fix - 6 of 8 frames correct against 0 of 32 for four
 		 * other configurations - and two fresh runs with the same
 		 * rule made default were 0 of 24. Off. */
-		if (getenv("SGX_FS_SPLIT_ALL") ||
+		if (SGX_ENVS("SGX_FS_SPLIT_ALL") ||
 		    ns->attribs.nset != os->attribs.nset ||
 		    ns->packed_in != os->packed_in ||
 		    memcmp(ns->attribs.set, os->attribs.set,
@@ -4153,8 +4168,8 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 			 * framebuffer switch, so this is where they can be
 			 * looked at. Same gate: SGX_DUMP_RT plus a width. */
 			{
-				const char *dp = getenv("SGX_DUMP_RT");
-				const char *dw = getenv("SGX_DUMP_RT_W");
+				const char *dp = SGX_ENVS("SGX_DUMP_RT");
+				const char *dw = SGX_ENVS("SGX_DUMP_RT_W");
 
 				if (dp && dw && *dw && !fret && c->ctx.fb.width &&
 				    c->ctx.fb.width <= (unsigned)atoi(dw)) {
@@ -4359,7 +4374,7 @@ static unsigned sgx_hwtcl_max_in(void)
 	static int n = -1;
 
 	if (n < 0) {
-		const char *e = getenv("SGX_HWTCL_MAX_IN");
+		const char *e = SGX_ENVS("SGX_HWTCL_MAX_IN");
 		unsigned room = sgx_hwtcl_record_dwords(0) / 4u;
 
 		n = e && *e ? atoi(e) : (sgx_mte_viewport() ? 3 : 2);
@@ -4624,7 +4639,7 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 
 			/* The viewport, in the dwords the attributes leave
 			 * free, where the epilogue reads it from. */
-			if (getenv("SGX_DEBUG") && src == 0)
+			if (SGX_ENVS("SGX_DEBUG") && src == 0)
 				fprintf(sgx_log(), "sgx: hwtcl viewport: scale "
 					"%g %g %g translate %g %g %g\n",
 					c->viewport.scale[0],
@@ -4699,7 +4714,7 @@ attribs:
 			}
 		}
 
-	if (getenv("SGX_DUMP_HWREC")) {
+	if (SGX_ENVS("SGX_DUMP_HWREC")) {
 		unsigned q;
 
 		fprintf(sgx_log(), "sgx: hwrec stride %u:", stride_dw);
@@ -4736,7 +4751,7 @@ attribs:
 	 * window coordinates. The caller's constants are the columns of its
 	 * own matrix, so this transposes them and folds the viewport in - the
 	 * same arrangement sgxtri renders with. */
-	if (getenv("SGX_HWTCL_FIXED") && c->vs_const_n >= 16) {
+	if (SGX_ENVS("SGX_HWTCL_FIXED") && c->vs_const_n >= 16) {
 		float r[16];
 		unsigned i, j;
 
@@ -4898,7 +4913,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	}
 	sgx_dbg("draw_vbo: mode %u, %u range(s), %u instance(s), %u buffer(s)\n",
 		info->mode, num_draws, info->instance_count, c->nvb);
-	if (getenv("SGX_DEBUG")) {
+	if (SGX_ENVS("SGX_DEBUG")) {
 		const uint32_t *h = c->ctx.bo[SGX_CTX_BO_HEAP].map;
 
 		if (h)
@@ -4982,7 +4997,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	/* SGX_ONE_DRAW ends the frame after every draw, so a defect that only
 	 * shows when several records share a frame can be told from one in the
 	 * record itself. */
-	if (getenv("SGX_ONE_DRAW"))
+	if (SGX_ENVS("SGX_ONE_DRAW"))
 		sgx_flush(&c->ctx);
 }
 
@@ -5075,7 +5090,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 		const char *e;
 
 		c->hwtcl = c->hwtcl_want = sgx_hwtcl_wanted();
-		e = getenv("SGX_SPLIT_EVERY");
+		e = SGX_ENVS("SGX_SPLIT_EVERY");
 		c->split_every = (e && *e) ? (unsigned)atoi(e) : 0;
 	}
 	c->draw = draw_create(&c->base);

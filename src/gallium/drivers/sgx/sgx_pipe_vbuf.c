@@ -27,12 +27,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* getenv() is a linear scan of the environment and glibc's does a strncmp per
+ * entry; these knobs sit in per-draw paths, and asking per draw measured at
+ * nearly two fifths of ioquake3's CPU. The answer cannot change during a run,
+ * so each site remembers it. */
+#define SGX_ENVS(name) __extension__({					\
+	static const char *sgx_envs_cached_;				\
+	static int sgx_envs_got_;					\
+	if (!sgx_envs_got_) {						\
+		sgx_envs_cached_ = getenv(name);			\
+		sgx_envs_got_ = 1;					\
+	}								\
+	sgx_envs_cached_;						\
+})
+
+
 static int sgx_vbuf_debug(void)
 {
 	static int on = -1;
 
 	if (on < 0) {
-		const char *e = getenv("SGX_DEBUG");
+		const char *e = SGX_ENVS("SGX_DEBUG");
 
 		on = e && *e && *e != '0';
 	}
@@ -806,7 +821,7 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 	static float mn = -1.0f;
 
 	if (mn < 0.0f) {
-		const char *e = getenv("SGX_PT_MIN");
+		const char *e = SGX_ENVS("SGX_PT_MIN");
 
 		mn = e && *e ? (float)atof(e) : 0.0f;
 		if (mn < 0.0f)

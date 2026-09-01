@@ -33,6 +33,20 @@
 #include "xpsb_heap.h"
 #include "xpsb_pds.h"
 
+/* getenv() is a linear scan of the environment and glibc's does a strncmp per
+ * entry. These are asked per issue list and per record, which measured at a
+ * large part of a frame's CPU; the answer cannot change during a run. */
+#define XPSB_ENVS(name) __extension__({					\
+	static const char *xpsb_envs_cached_;				\
+	static int xpsb_envs_got_;					\
+	if (!xpsb_envs_got_) {						\
+		xpsb_envs_cached_ = getenv(name);			\
+		xpsb_envs_got_ = 1;					\
+	}								\
+	xpsb_envs_cached_;						\
+})
+
+
 /* ---- psb / DRM ABI ----
  *
  * Mirrored from the GPL kernel module's drm.h and psb_drm.h. The command
@@ -286,7 +300,7 @@ static void heap_dest_fields(uint32_t *h, int w, int hgt, unsigned sp,
 	 * that applies them from one that ignores them: if the picture does
 	 * not follow this, the group is not in circuit. */
 	{
-		const char *vs = getenv("XPSB_VP_SCALE");
+		const char *vs = XPSB_ENVS("XPSB_VP_SCALE");
 		float k = vs && *vs ? (float)atof(vs) : 1.0f;
 		float a = hw2 * k, b = hh2 * k, c = nh2 * k;
 
@@ -431,7 +445,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			 * works, and the second texel is still absent - so it
 			 * is not the field. A recorded negative. */
 			out[n].texissue = a->set[i].sampled ?
-					  (getenv("SGX_TEXISSUE_ZERO") ? 0u :
+					  (XPSB_ENVS("SGX_TEXISSUE_ZERO") ? 0u :
 					   (uint8_t)i) : XPSB_DOUTI_NONE;
 			/* Not a width: [9:8] of the word is the DDK's TEXPROJ,
 			 * and 3 - encoded as 2 - divides the coordinate by
@@ -497,7 +511,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	 * unchanged at 58 of 63 with no faults, the textured cases among them,
 	 * and the cube's brightness and coverage match the frame it drew
 	 * before. SGX_NO_DUMMY_TEX puts it back. */
-	if (n && !getenv("SGX_NO_DUMMY_TEX")) {
+	if (n && !XPSB_ENVS("SGX_NO_DUMMY_TEX")) {
 		unsigned q;
 
 		for (q = 0; q < n; q++)
@@ -541,7 +555,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			 * descriptor, the shed below drops the dummy first
 			 * and the frame is exactly what it was. */
 			if (n + 1u <= XPSB_PDS_MAX_ISSUE &&
-			    !getenv("SGX_NO_DUMMY_TAIL")) {
+			    !XPSB_ENVS("SGX_NO_DUMMY_TAIL")) {
 				memset(&out[n], 0, sizeof out[n]);
 				out[n].texissue = 0;
 				/* No projection. This field is DOUTI[9:8],
@@ -558,7 +572,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 				out[n].usedim = 1;
 				out[n].dummy = 1;
 				n++;
-			} else if (getenv("SGX_DUMMY_ANY")) {
+			} else if (XPSB_ENVS("SGX_DUMMY_ANY")) {
 				for (q = 0; q < n; q++) {
 					unsigned u = out[q].useissue;
 
@@ -593,7 +607,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	    out[0].useissue != XPSB_DOUTI_NONE &&
 	    out[1].texissue != XPSB_DOUTI_NONE &&
 	    out[1].useissue == XPSB_DOUTI_NONE &&
-	    getenv("SGX_ISSUE_MERGE")) {
+	    XPSB_ENVS("SGX_ISSUE_MERGE")) {
 		out[0].texissue = out[1].texissue;
 		out[0].texdim = out[1].texdim;
 		n = 1;
@@ -692,7 +706,7 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 
 	if (colour)
 		*colour = 0;
-	if (getenv("SGX_DUMP_ISSUES")) {
+	if (XPSB_ENVS("SGX_DUMP_ISSUES")) {
 		unsigned q;
 
 		fprintf(stderr, "xpsb: in nset %u colour %u", a->nset,
@@ -835,7 +849,7 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 	 * field set at all - so a sweep is the only way to tell whether this
 	 * word is what a two-set frame gets wrong. */
 	{
-		const char *e = getenv("SGX_TCSET_WORD");
+		const char *e = XPSB_ENVS("SGX_TCSET_WORD");
 
 		if (e && *e)
 			return (uint32_t)strtoul(e, NULL, 0);
@@ -1091,7 +1105,7 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF) {
 		unsigned kept = 0;
 
-		if (getenv("SGX_PDS_ROOM"))
+		if (XPSB_ENVS("SGX_PDS_ROOM"))
 			fprintf(stderr, "xpsb: pds: %u issue(s) want data %u + "
 				"code %u = %u byte(s) at 0x%x, and the vertex "
 				"descriptor is at 0x%x\n", n, off, nc * 4,
@@ -1120,7 +1134,7 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF)
 			return -1;
 	}
-	if (getenv("SGX_ISSUE_PROBE")) {
+	if (XPSB_ENVS("SGX_ISSUE_PROBE")) {
 		unsigned q, ntex = 0, ndum = 0;
 
 		for (q = 0; q < n; q++) {
@@ -1145,7 +1159,7 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	 * its inputs - most likely the attribute register budget, which is
 	 * the one number taken from the microkernel rather than a header -
 	 * is still wrong. */
-	if (getenv("SGX_DMS_CALC"))
+	if (XPSB_ENVS("SGX_DMS_CALC"))
 		h[XPSB_HEAP_PDS_CTL] =
 			xpsb_pds_dms_word(h[XPSB_HEAP_PDS_CTL],
 					  xpsb_pds_issue_regs(n, issue),
@@ -1154,7 +1168,7 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		h[XPSB_HEAP_PDS_CTL] =
 			(h[XPSB_HEAP_PDS_CTL] & ~XPSB_VARYING_MASK) |
 			(xpsb_pds_issue_regs(n, issue) & XPSB_VARYING_MASK);
-	if (getenv("SGX_DMS_PROBE"))
+	if (XPSB_ENVS("SGX_DMS_PROBE"))
 		fprintf(stderr, "sgx: dms %08x: pixelsize %u, usetask %u, "
 			"pdstask %u, secattr %u (issue regs %u)\n",
 			h[XPSB_HEAP_PDS_CTL],
@@ -2081,7 +2095,7 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 	 * in place, to sweep for the one that makes a pass load the depth it
 	 * stored rather than start from the background at 0x4b8. */
 	{
-		const char *e = getenv("SGX_RASTER_SET");
+		const char *e = XPSB_ENVS("SGX_RASTER_SET");
 
 		while (e && *e) {
 			unsigned long reg = strtoul(e, (char **)&e, 0);
@@ -2197,17 +2211,17 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on)
  * clearing pass too, and SGX_ZLS_BG replaces the background depth at 0x4b8. */
 void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on)
 {
-	const char *ea = getenv("SGX_ZLS_AND"), *eo = getenv("SGX_ZLS_OR");
+	const char *ea = XPSB_ENVS("SGX_ZLS_AND"), *eo = XPSB_ENVS("SGX_ZLS_OR");
 	uint32_t and_m = ea ? (uint32_t)strtoul(ea, NULL, 0) : XPSB_ZLS_LOAD_AND;
 	uint32_t or_m = eo ? (uint32_t)strtoul(eo, NULL, 0) : XPSB_ZLS_LOAD_OR;
 	unsigned i;
 
-	if (!p || (!on && !getenv("SGX_ZLS_ALL")))
+	if (!p || (!on && !XPSB_ENVS("SGX_ZLS_ALL")))
 		return;
 	for (i = 0; i + 1 < n; i += 2) {
 		if (p[i] == 0x0480) {
 			p[i + 1] = (p[i + 1] & and_m) | or_m;
-			if (getenv("SGX_DEBUG"))
+			if (XPSB_ENVS("SGX_DEBUG"))
 				fprintf(stderr, "sgx: z load: 0x0480 = "
 					"%08x\n", p[i + 1]);
 		}
@@ -2223,15 +2237,15 @@ void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on)
 		/* The background object's depth, per pass: whether it writes
 		 * the tile depth here is what decides if a load could survive
 		 * it. */
-		else if (p[i] == 0x04b8 && getenv("SGX_ZLS_BG"))
-			p[i + 1] = (uint32_t)strtoul(getenv("SGX_ZLS_BG"),
+		else if (p[i] == 0x04b8 && XPSB_ENVS("SGX_ZLS_BG"))
+			p[i + 1] = (uint32_t)strtoul(XPSB_ENVS("SGX_ZLS_BG"),
 						     NULL, 0);
 	}
 	/* SGX_ZLS_SET=reg:val[,reg:val] is SGX_RASTER_SET restricted to this
 	 * pass, so a candidate can be tried on the continuation without also
 	 * changing the pass that clears. */
 	{
-		const char *e = getenv("SGX_ZLS_SET");
+		const char *e = XPSB_ENVS("SGX_ZLS_SET");
 
 		while (e && *e) {
 			unsigned long reg = strtoul(e, (char **)&e, 0), val;

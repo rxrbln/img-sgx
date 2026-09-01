@@ -30,6 +30,21 @@
 	sgx_env_cached_;						\
 })
 
+/* The same for a knob whose value is read, not just its presence. getenv() is
+ * a linear scan of the environment and glibc's does a strncmp per entry, which
+ * measured at nearly two fifths of ioquake3's CPU once the per-record loops
+ * below started asking it per record and per texture unit. The answer cannot
+ * change during a run, so each site remembers it. */
+#define SGX_ENVS(name) __extension__({					\
+	static const char *sgx_envs_cached_;				\
+	static int sgx_envs_got_;					\
+	if (!sgx_envs_got_) {						\
+		sgx_envs_cached_ = getenv(name);			\
+		sgx_envs_got_ = 1;					\
+	}								\
+	sgx_envs_cached_;						\
+})
+
 
 /* Whether the MTE applies the viewport, rather than a shader epilogue reading
  * it out of the vertex record. The vendor programs group 8 of the state block
@@ -55,7 +70,7 @@ FILE *sgx_log(void)
 	static int tried;
 
 	if (!tried) {
-		const char *e = getenv("SGX_LOG");
+		const char *e = SGX_ENVS("SGX_LOG");
 
 		tried = 1;
 		if (e && *e) {
@@ -72,7 +87,7 @@ int sgx_mte_viewport(void)
 	static int v = -1;
 
 	if (v < 0) {
-		const char *e = getenv("SGX_MTE_VP");
+		const char *e = SGX_ENVS("SGX_MTE_VP");
 
 		v = !(e && *e == '0');
 	}
@@ -153,7 +168,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 		/* A diagnostic knob: each draw record is a primitive block and
 		 * the DPM allocates parameter memory per block, so a frame
 		 * with several may need a bigger heap than one with one. */
-		const char *e = getenv("SGX_MAX_PRIMS");
+		const char *e = SGX_ENVS("SGX_MAX_PRIMS");
 
 		ctx->max_prims = (e && *e) ? (uint32_t)strtoul(e, NULL, 0) :
 				 SGX_DPM_DEFAULT_MAX_PRIMS;
@@ -168,7 +183,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	 * SGX_ASYNC=0 puts the wait back inside the ioctl; sgx_async=0 on the
 	 * kernel module does the same for a machine that cannot be rebuilt. */
 	{
-		const char *e = getenv("SGX_ASYNC");
+		const char *e = SGX_ENVS("SGX_ASYNC");
 
 		sgx_winsys_set_async(ws, !e || *e != '0');
 	}
@@ -221,7 +236,7 @@ static int sgx_tex_keep_va(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = getenv("SGX_TEX_KEEP_VA") != NULL;
+		v = SGX_ENVS("SGX_TEX_KEEP_VA") != NULL;
 	return v;
 }
 
@@ -348,7 +363,7 @@ static int ctx_ta_inblock(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = getenv("SGX_TA_INBLOCK") != NULL;
+		v = SGX_ENVS("SGX_TA_INBLOCK") != NULL;
 	return v;
 }
 
@@ -799,7 +814,7 @@ unsigned sgx_sa_max(void)
 	static int n = -1;
 
 	if (n < 0) {
-		const char *e = getenv("SGX_SA_MAX");
+		const char *e = SGX_ENVS("SGX_SA_MAX");
 
 		n = (e && *e) ? atoi(e) : (int)SGX_SA_MAX;
 		if (n < 4)
@@ -1555,7 +1570,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	 * it, which is one set described a float wider than it is.
 	 *
 	 * SGX_NO_PACKED_VSOUT puts both halves back together. */
-	if (ctx->hwtcl && a && a->nset && getenv("SGX_NO_PACKED_VSOUT")) {
+	if (ctx->hwtcl && a && a->nset && SGX_ENVS("SGX_NO_PACKED_VSOUT")) {
 		unsigned q;
 
 		if (a != &hw)
@@ -1698,11 +1713,11 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				ctx->vs ? ctx->vs->nvtxout * 4u : 0);
 	}
 	{
-		const char *e = getenv("SGX_HEAP_POKE_OFF");
+		const char *e = SGX_ENVS("SGX_HEAP_POKE_OFF");
 
 		if (e && *e) {
 			unsigned off = (unsigned)strtoul(e, NULL, 0);
-			const char *v = getenv("SGX_HEAP_POKE_VAL");
+			const char *v = SGX_ENVS("SGX_HEAP_POKE_VAL");
 
 			heap[off / 4] ^= v ? (uint32_t)strtoul(v, NULL, 0) : 1u;
 			fprintf(sgx_log(), "sgx: poked heap[0x%x] -> %08x\n",
@@ -2417,7 +2432,7 @@ int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
 	 * them, where it used to write only the low twenty-one. */
 	packed &= 0x00ffffffu;
 	{
-		const char *f = getenv("SGX_FORCE_CLEAR");
+		const char *f = SGX_ENVS("SGX_FORCE_CLEAR");
 
 		if (f)
 			packed = (uint32_t)strtoul(f, NULL, 0) & 0x00ffffffu;
@@ -3419,7 +3434,7 @@ temps:
 		 * both directions. */
 		unsigned t = fs ? ctx->fs_ntemps : 0;
 		unsigned n, hi;
-		const char *e = getenv("SGX_TEMPS");
+		const char *e = SGX_ENVS("SGX_TEMPS");
 
 		if (!sgx_temp_ok(t))
 			return -ENOSPC;
@@ -3574,7 +3589,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	 * xpsb_heap_set_attribs(): two places set the same field and the
 	 * later, cruder one won. */
 	{
-		const char *e = getenv("SGX_PART_COUNT");
+		const char *e = SGX_ENVS("SGX_PART_COUNT");
 		unsigned pixel = heap[XPSB_HEAP_PDS_CTL] & XPSB_DMS_PIXELSIZE_MASK;
 
 		heap[XPSB_HEAP_PDS_CTL] =
@@ -3584,7 +3599,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 			heap[XPSB_HEAP_PDS_CTL] =
 				(heap[XPSB_HEAP_PDS_CTL] & ~0x3e000000u) |
 				((strtoul(e, NULL, 0) << 25) & 0x3e000000u);
-		e = getenv("SGX_TMP_COUNT");
+		e = SGX_ENVS("SGX_TMP_COUNT");
 		if (e && *e)
 			heap[XPSB_HEAP_PDS_CTL] =
 				(heap[XPSB_HEAP_PDS_CTL] & ~0x00030000u) |
@@ -4360,18 +4375,18 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	 * that renders alone but not beside another says the defect is in
 	 * carrying several primitive blocks, not in the record itself. */
 	{
-		const char *e = getenv("SGX_ONLY_RECORD");
+		const char *e = SGX_ENVS("SGX_ONLY_RECORD");
 
 		only = (e && *e) ? (int)strtol(e, NULL, 0) : -1;
 		/* SGX_MAX_RECORD=n keeps records 0..n, so a defect that needs
 		 * several records together can be bisected where SGX_ONLY_-
 		 * RECORD, which keeps one, shows nothing. */
-		e = getenv("SGX_MAX_RECORD");
+		e = SGX_ENVS("SGX_MAX_RECORD");
 		upto = (e && *e) ? (int)strtol(e, NULL, 0) : -1;
 		/* And SGX_SKIP_RECORD=n drops just that one, which is what
 		 * bisects a defect that only appears once several records are
 		 * drawn together. */
-		e = getenv("SGX_SKIP_RECORD");
+		e = SGX_ENVS("SGX_SKIP_RECORD");
 		skip = (e && *e) ? (int)strtol(e, NULL, 0) : -1;
 	}
 	for (k = 0; k < ctx->nrange; k++) {
@@ -4593,7 +4608,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					 * that never executes at all. */
 					if (t == 1) {
 						const char *e =
-						  getenv("SGX_TEX1_ADDR");
+						  SGX_ENVS("SGX_TEX1_ADDR");
 
 						if (e && *e)
 							d[SGX_PDS_TEX_ADDR + ds] =
@@ -5061,7 +5076,7 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 	static int novs = -1;
 
 	if (novs < 0)
-		novs = getenv("SGX_NO_VS_UPLOAD") != NULL;
+		novs = SGX_ENVS("SGX_NO_VS_UPLOAD") != NULL;
 	if (novs) {
 		/* Neither program is written, so the USSE object keeps
 		 * whatever the frame put there. */
@@ -5297,7 +5312,7 @@ int sgx_flush(struct sgx_context *ctx)
 	 * shader constants. This is the wait the submit no longer does, put
 	 * where it costs the least - the application's draw calls for this
 	 * frame have already run against the GPU rather than after it. */
-	if (sgx_wait_idle(ctx->ws) && getenv("SGX_DEBUG"))
+	if (sgx_wait_idle(ctx->ws) && SGX_ENVS("SGX_DEBUG"))
 		fprintf(sgx_log(), "sgx: flush: the frame before this one did not "
 			"finish; building this one anyway\n");
 
@@ -5950,7 +5965,7 @@ drop:
 		{
 			unsigned off = 0x3a0u, cnt = 24u;
 
-			sscanf(getenv("SGX_DUMP_STATE"), "%x:%u", &off, &cnt);
+			sscanf(SGX_ENVS("SGX_DUMP_STATE"), "%x:%u", &off, &cnt);
 			if (cnt > 256u)
 				cnt = 256u;
 			for (q = 0; h && q < cnt; q++)
