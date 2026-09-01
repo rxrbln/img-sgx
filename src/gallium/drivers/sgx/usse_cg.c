@@ -16,7 +16,11 @@
 #define NOREG		0xFFFFFFFFu
 #define DEFAULT_TEMPS	64
 /* Scratch quads a lowering may name; see scratch_q(). */
-#define SCRATCH_QUADS	4u
+/* Four for the lowerings, and one more reserved for the write-after-read fix
+ * in emit_vec() - which runs inside a lowering and so must not take a quad
+ * that lowering is still holding. */
+#define SCRATCH_QUADS	5u
+#define SCRATCH_WAR	4u
 /* Registers a sampler's state block takes in the sa bank: {ctl, fmt, addr}.
  * Must match SGX_SMP_SLOT in the driver. */
 #define SMP_SLOT	3u
@@ -95,6 +99,7 @@ struct cg {
 	uint8_t pool_spill[UIR_MAX_POOL];	/* materialised, not banked */
 	uint32_t pool_reads[UIR_MAX_POOL];	/* reads, to pick the spill */
 	uint8_t last_op;		/* what the previous slot holds     */
+	uint8_t in_war_fix;		/* emit_vec() is already fixing one */
 	uint32_t pairfix;		/* padding inserted to split pairs  */
 	uint32_t npool, pool_base;	/* literal pool, sa bank            */
 	uint32_t nkept;			/* pool entries the bank holds      */
@@ -341,6 +346,9 @@ static unsigned chan(unsigned swz, unsigned k)
 	return (swz >> (2 * k)) & 3;
 }
 
+static unsigned mask_width(unsigned mask);
+static struct opnd scratch_qw(struct cg *c, unsigned no, unsigned w);
+
 /* Emit one IR-level vector operation. slots is a bitmask of the USSE source
  * slots used; a single-channel mask is resolved to plain scalar registers so
  * no MOE programming is needed. */
@@ -385,6 +393,49 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 		set_moe(c, want);
 		emit(c, &in);
 		return;
+	}
+
+	/* A destination that shares a register with a source read through a
+	 * swizzle is a write-after-read hazard. The MOE steps the destination
+	 * one register an iteration while a swizzled source keeps reading the
+	 * registers it started from, so the first iteration overwrites what
+	 * the later ones still need - where the IR means all sources read
+	 * before anything is written.
+	 *
+	 * It is what made a vec3 divided by a scalar come out shifted:
+	 * `frcp r0, sa3` then `fmad r0.xyz, r0, sa0, sa4` computed (0,0,5)
+	 * where (0,5,10) belongs, because iterations one and two read the r0
+	 * that iteration zero had already written. glmark2's ideas logo and
+	 * its cast shadow rendered white for it - see
+	 * work/hw-features/sgx_egl_vec3div.c.
+	 *
+	 * The result goes to a scratch quad of its own and is copied back.
+	 * Only when the swizzle really differs: a destination and source
+	 * stepping together read and write the same register each iteration,
+	 * which is safe and much the commoner shape. */
+	if (popcount4(mask) > 1 && !c->in_war_fix) {
+		unsigned hazard = 0, w = mask_width(mask);
+
+		for (i = 0; i < 3; i++) {
+			if (!((slots >> i) & 1))
+				continue;
+			if (s[i].bank != d->bank || s[i].swz == UIR_SWZ_XYZW)
+				continue;
+			if (s[i].base < d->base + w && d->base < s[i].base + QUAD)
+				hazard = 1;
+		}
+		if (hazard) {
+			struct opnd t = scratch_qw(c, SCRATCH_WAR, w);
+			struct opnd mv[3];
+
+			c->in_war_fix = 1;
+			emit_vec(c, uop, &t, mask, s, slots, proto);
+			memset(mv, 0, sizeof mv);
+			mv[1] = t;
+			emit_vec(c, USSE_MOV, d, mask, mv, 0x2, proto);
+			c->in_war_fix = 0;
+			return;
+		}
 	}
 
 	for (i = 0; i < 3; i++)
