@@ -148,6 +148,11 @@ struct sgx_device {
 	u64 param_va, param_size;
 	struct drm_gem_object *dpm_pt_obj;
 	u64 dpm_pt_va, dpm_pt_size;
+
+	/* An empty page directory, installed when a file closes so the BIF
+	 * never holds one that has been freed. */
+	u32 *null_pd;
+	unsigned long null_pd_phys;
 };
 
 int psb_sgx_init(struct drm_device *dev);

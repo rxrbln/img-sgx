@@ -844,15 +844,20 @@ static void sgx_mmu_invalidate(struct sgx_device *sgx)
 	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
 }
 
-static void sgx_mmu_arm(struct sgx_device *sgx, struct sgx_mmu *m)
+/* Point the BIF at a directory. Both hardware contexts get the same one. The
+ * bank field layout is not documented anywhere, so whichever context a
+ * requestor picks is then correct - which is what psb_drv.c:637-639 does. */
+static void sgx_mmu_point(struct sgx_device *sgx, unsigned long pd_phys)
 {
-	/* Both hardware contexts get the same directory. The bank field
-	 * layout is not documented anywhere, so whichever context a requestor
-	 * picks is then correct - which is what psb_drv.c:637-639 does. */
-	writel((u32)m->pd_phys, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE0);
-	writel((u32)m->pd_phys, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE1 + 4);
+	writel((u32)pd_phys, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE0);
+	writel((u32)pd_phys, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE1 + 4);
 	wmb();
 	sgx_mmu_invalidate(sgx);
+}
+
+static void sgx_mmu_arm(struct sgx_device *sgx, struct sgx_mmu *m)
+{
+	sgx_mmu_point(sgx, m->pd_phys);
 
 	/* Read the directory back once. If the hardware did not take it,
 	 * every translation fails and the first requestor to try reports a
@@ -1195,6 +1200,12 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 		 * the objects below, and both go away here. */
 		(void)sgx_render_wait(dev, sgx);
 		list_del(&sf->node);
+		/* The directory the BIF holds is this file's, and it is freed
+		 * below. Until the next submit re-arms, anything the core
+		 * translates would walk a recycled page; give it an empty
+		 * directory instead, which faults. */
+		if (sgx->regs)
+			sgx_mmu_point(sgx, sgx->null_pd_phys);
 		mutex_unlock(&sgx->fire_lock);
 	}
 	for (i = 0; i < ARRAY_SIZE(sf->vm); i++) {
@@ -3097,6 +3108,11 @@ int psb_sgx_init(struct drm_device *dev)
 	ret = drmm_mutex_init(sgx->ddev, &sgx->fire_lock);
 	if (ret)
 		return ret;
+	sgx->null_pd = (u32 *)get_zeroed_page(GFP_KERNEL);
+	if (!sgx->null_pd)
+		return -ENOMEM;
+	sgx->null_pd_phys = virt_to_phys(sgx->null_pd);
+	sgx_mmu_flush_range(sgx->null_pd, PAGE_SIZE);
 	spin_lock_init(&sgx->fence_lock);
 	spin_lock_init(&sgx->event_lock);
 	init_waitqueue_head(&sgx->event_wq);
@@ -3173,6 +3189,10 @@ void psb_sgx_fini(struct drm_device *dev)
 		drm_gem_shmem_unpin(to_drm_gem_shmem_obj(sgx->param_obj));
 		drm_gem_object_put(sgx->param_obj);
 		sgx->param_obj = NULL;
+	}
+	if (sgx->null_pd) {
+		free_page((unsigned long)sgx->null_pd);
+		sgx->null_pd = NULL;
 	}
 	sgx->dpm_loaded = false;
 }
