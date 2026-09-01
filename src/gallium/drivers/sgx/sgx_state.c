@@ -104,7 +104,11 @@ uint32_t sgx_isp_word2(const struct sgx_stencil_face *f)
  * hardware discards by device-space signed area, so which value culls which
  * face depends on the winding and on whether the target is y-flipped. Getting
  * this from three booleans rather than a lookup is why it is written out.
- * [18:17] shade model, EURASIA_MTE_SHADE_*: 0 GOURAUD, 1 VERTEX0, 3 VERTEX2. */
+ * [18:17] shade model, the DDK's EURASIA_MTE_SHADE_* on this core: 0 GOURAUD,
+ * then VERTEX0, VERTEX1, VERTEX2 - flat, taking the colour from the corner
+ * named. GL's provoking vertex is the last corner, or the first under
+ * glProvokingVertex(GL_FIRST_VERTEX_CONVENTION); the decomposition of strips,
+ * fans and quads puts it at the corner this field names. */
 uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 {
 	uint32_t w = 0;

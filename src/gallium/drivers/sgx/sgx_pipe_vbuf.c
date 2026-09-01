@@ -1370,6 +1370,12 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
  * than drawn as something else. */
 static unsigned sgx_vbuf_tris(struct sgx_vbuf *v, unsigned nr, unsigned *out)
 {
+	/* The MTE's flat-shade field names the corner the colour is taken
+	 * from - the last, or the first under flatshade_first - so GL's
+	 * provoking vertex has to sit at that corner; see sgx_hwtcl_corner()
+	 * for the same rule on the part's transform path. */
+	unsigned first = v->ctx->rast.flatshade_first;
+	unsigned flat = v->ctx->rast.flatshade;
 	unsigned i, n = 0;
 
 	switch (v->prim) {
@@ -1380,32 +1386,58 @@ static unsigned sgx_vbuf_tris(struct sgx_vbuf *v, unsigned nr, unsigned *out)
 		break;
 	case MESA_PRIM_TRIANGLE_STRIP:
 		for (i = 0; i + 2 < nr; i++) {
-			if (i & 1) {
-				out[n++] = i + 1; out[n++] = i; out[n++] = i + 2;
-			} else {
+			if (!(i & 1)) {
 				out[n++] = i; out[n++] = i + 1; out[n++] = i + 2;
+			} else if (first) {
+				out[n++] = i; out[n++] = i + 2; out[n++] = i + 1;
+			} else {
+				out[n++] = i + 1; out[n++] = i; out[n++] = i + 2;
 			}
 		}
 		break;
 	case MESA_PRIM_TRIANGLE_FAN:
+		for (i = 1; i + 1 < nr; i++) {
+			if (first) {
+				out[n++] = i; out[n++] = i + 1; out[n++] = 0;
+			} else {
+				out[n++] = 0; out[n++] = i; out[n++] = i + 1;
+			}
+		}
+		break;
+	/* A polygon's provoking vertex is its first under either convention. */
 	case MESA_PRIM_POLYGON:
 		for (i = 1; i + 1 < nr; i++) {
-			out[n++] = 0; out[n++] = i; out[n++] = i + 1;
+			if (first) {
+				out[n++] = 0; out[n++] = i; out[n++] = i + 1;
+			} else {
+				out[n++] = i; out[n++] = i + 1; out[n++] = 0;
+			}
 		}
 		break;
 	/* Quads reach here whole: the draw module hands the backend the
 	 * caller's own mode when no pipeline stage runs, and dropping them
-	 * lost every gear tooth in glxgears. */
+	 * lost every gear tooth in glxgears. A quad's provoking vertex is
+	 * its fourth, which only the other diagonal puts in both triangles -
+	 * taken for a flat-shaded draw alone. */
 	case MESA_PRIM_QUADS:
 		for (i = 0; i + 3 < nr; i += 4) {
-			out[n++] = i;     out[n++] = i + 1; out[n++] = i + 2;
-			out[n++] = i;     out[n++] = i + 2; out[n++] = i + 3;
+			if (flat && !first) {
+				out[n++] = i;     out[n++] = i + 1; out[n++] = i + 3;
+				out[n++] = i + 1; out[n++] = i + 2; out[n++] = i + 3;
+			} else {
+				out[n++] = i;     out[n++] = i + 1; out[n++] = i + 2;
+				out[n++] = i;     out[n++] = i + 2; out[n++] = i + 3;
+			}
 		}
 		break;
 	case MESA_PRIM_QUAD_STRIP:
 		for (i = 0; i + 3 < nr; i += 2) {
 			out[n++] = i;     out[n++] = i + 1; out[n++] = i + 3;
-			out[n++] = i;     out[n++] = i + 3; out[n++] = i + 2;
+			if (first) {
+				out[n++] = i;     out[n++] = i + 3; out[n++] = i + 2;
+			} else {
+				out[n++] = i + 2; out[n++] = i;     out[n++] = i + 3;
+			}
 		}
 		break;
 	/* One index per point; sgx_vbuf_emit() widens it to two triangles. */

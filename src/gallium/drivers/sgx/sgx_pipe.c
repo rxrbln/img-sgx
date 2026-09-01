@@ -4901,28 +4901,47 @@ static unsigned sgx_hwtcl_tri_verts(unsigned mode, unsigned n)
 	}
 }
 
-/* The corner-th corner of the tri-th triangle, as an offset into the draw. */
-static unsigned sgx_hwtcl_corner(unsigned mode, unsigned tri, unsigned corner)
+/* The corner-th corner of the tri-th triangle, as an offset into the draw.
+ *
+ * The MTE's flat-shade field names the corner the colour is taken from -
+ * the last by default, the first under flatshade_first (sgx_raster_word())
+ * - so the decomposition puts GL's provoking vertex at that corner. A
+ * rotation of the three corners keeps the winding. */
+static unsigned sgx_hwtcl_corner(unsigned mode, unsigned tri, unsigned corner,
+				 unsigned first, unsigned flat)
 {
 	switch (mode) {
 	case MESA_PRIM_TRIANGLES:
 		return tri * 3 + corner;
 	case MESA_PRIM_TRIANGLE_STRIP:
-		/* Odd triangles wind the other way, so two corners swap. */
+		/* Odd triangles wind the other way, so two corners swap; the
+		 * provoking vertex is tri + 2, or tri under the first
+		 * convention. */
 		if (tri & 1)
-			return tri + (corner == 0 ? 1 : corner == 1 ? 0 : 2);
+			return first ?
+			       tri + (corner == 0 ? 0 : corner == 1 ? 2 : 1) :
+			       tri + (corner == 0 ? 1 : corner == 1 ? 0 : 2);
 		return tri + corner;
 	case MESA_PRIM_TRIANGLE_FAN:
+		/* Provoking vertex tri + 2, or tri + 1 under the first one. */
+		if (first)
+			return corner == 2 ? 0 : tri + 1 + corner;
 		return corner == 0 ? 0 : tri + corner;
 	case MESA_PRIM_QUADS: {
+		/* A quad's provoking vertex is its fourth, and only the other
+		 * diagonal has it in both triangles - taken for a flat-shaded
+		 * draw alone, so a smooth one keeps the split it had. */
 		static const unsigned c[6] = { 0, 1, 2, 0, 2, 3 };
+		static const unsigned cl[6] = { 0, 1, 3, 1, 2, 3 };
 
-		return (tri / 2) * 4 + c[(tri & 1) * 3 + corner];
+		return (tri / 2) * 4 +
+		       (flat && !first ? cl : c)[(tri & 1) * 3 + corner];
 	}
 	case MESA_PRIM_QUAD_STRIP: {
 		static const unsigned c[6] = { 0, 1, 3, 0, 3, 2 };
+		static const unsigned cl[6] = { 0, 1, 3, 2, 0, 3 };
 
-		return (tri / 2) * 2 + c[(tri & 1) * 3 + corner];
+		return (tri / 2) * 2 + (first ? c : cl)[(tri & 1) * 3 + corner];
 	}
 	default:
 		return 0;
@@ -5122,7 +5141,9 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 
 	for (t = 0; t < ntri; t++)
 		for (k = 0; k < 3; k++) {
-			unsigned at = sgx_hwtcl_corner(info->mode, t, k);
+			unsigned at = sgx_hwtcl_corner(info->mode, t, k,
+						       c->ctx.rast.flatshade_first,
+						       c->ctx.rast.flatshade);
 			unsigned src = d->start + at;
 			float *o = rec + (size_t)(t * 3 + k) * stride_dw;
 
