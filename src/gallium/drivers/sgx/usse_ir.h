@@ -253,6 +253,12 @@ struct uir_codegen_opts {
 	 * anyway, so it can patch the values in without recompiling - the
 	 * result reports where they sit. */
 	int vtx_uniform_limm;
+	/* How many output slots the MTE emits per vertex, which is the
+	 * record's width in quads. The backend fills the ones the program
+	 * does not write: the part emits them whatever they hold. Zero means
+	 * the caller does not know and only the gaps below the highest
+	 * written slot are filled. */
+	unsigned vtx_out_slots_emitted;
 	unsigned char vtx_out_slot[16];
 	int vtx_out_slots;
 	/* Where each vertex output starts, in emitted dwords. The slot map

@@ -128,6 +128,12 @@ struct sgx_shader {
 	uint8_t set_varying[XPSB_NSET_MAX];
 	/* The input handed over as the packed colour, -1 for none. */
 	int packed_in;
+	/* The program is a pass-through of an interpolated colour and nothing
+	 * else - frag_in_is_packed_colour(). Every fixed-function fragment
+	 * shader is this, and paired with a transform that writes a colour it
+	 * is the shape that stops the part; sgx_pipe_settle_hwtcl() keeps it
+	 * off the hardware path. */
+	int colour_passthrough;
 	/* Which two components of that varying carry the set's coordinate.
 	 * Normally 0 and 1; a coordinate Mesa packed behind another sits at
 	 * 2 and 3, and the record moves them to the front. */

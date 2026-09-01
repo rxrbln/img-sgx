@@ -4368,6 +4368,31 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		 (!(fs && fs->nprimattr && sampled) || SGX_ENVS("SGX_SAMPITER")) &&
 		 (sgx_mte_viewport() || !(fs && fs->attribs.nset));
 
+	/* A fixed-function draw: the fragment program passes an interpolated
+	 * colour straight out and declares no coordinate set of its own. Given
+	 * to the part this stops it - the tiling engine halts mid-scene with
+	 * no MMU fault and the frame is lost, about nine frames in ten, and
+	 * the kernel recovers the core each time. Reduced to twenty seconds by
+	 * driver/test/sgx_ff_quads.c, which needs only a transform and a
+	 * per-vertex colour; the primitive, the geometry, the program's size
+	 * and the lighting arithmetic are all beside the point.
+	 *
+	 * What it is has not been found: the frame is byte-identical to a
+	 * shader-written one that runs, the program decodes clean on the
+	 * vendor's own decoder, and the record, the issues, the emitted output
+	 * slots and the packed colour have each been ruled out by measurement.
+	 * So it is refused here, where the answer is that the draw module runs
+	 * it - glxgears goes from 8 fps with nine frames in ten lost to 45 fps
+	 * with none - rather than discovered by the part, which costs a core
+	 * recovery every time. SGX_FF_COLOUR_HWTCL runs it anyway, which is
+	 * how the defect is reproduced. */
+	if (on && fs && fs->colour_passthrough && !fs->attribs.nset &&
+	    !SGX_ENVS("SGX_FF_COLOUR_HWTCL")) {
+		sgx_dbg("settle hwtcl: a fixed-function colour pass-through "
+			"stops the part\n");
+		on = 0;
+	}
+
 	/* Not while anything is clipped. The scissor is enforced by cutting
 	 * the triangles up in sgx_vbuf_emit(), which is the draw module's
 	 * path: on the part's own transform nothing cuts them and the clip is

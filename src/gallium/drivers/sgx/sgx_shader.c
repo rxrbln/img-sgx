@@ -1120,6 +1120,12 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			return SGX_SHADER_TRANSLATE_FAILED;
 		}
 		opts.vtx_out_slots = 1;
+		/* The record's width in quads, which is what the MTE emits per
+		 * vertex: the backend fills every slot in it the program does
+		 * not write. Rounded up, so a width that is not a whole number
+		 * of quads still has its last, partly used slot covered. */
+		opts.vtx_out_slots_emitted =
+			(sgx_hwtcl_record_dwords(0) + 3u) / 4u;
 		if (sgx_vtx_have_dw) {
 			unsigned q;
 
@@ -1231,7 +1237,12 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
 		unsigned tex_base[XPSB_MAX_TEX] = { 0 }, i, ntex = 0, nvary = 0;
 		unsigned pass;
-		int in_packed = frag_in_is_packed_colour(insns, n);
+		/* SGX_NO_PACKED_COLOUR carries a pass-through colour as an
+		 * ordinary coordinate set instead of the record's packed
+		 * colour dword, which is the shape a shader-written varying
+		 * takes and the one measured to run on the part. */
+		int in_packed = !getenv("SGX_NO_PACKED_COLOUR") &&
+				frag_in_is_packed_colour(insns, n);
 		/* A varying the program computes with can come over packed as
 		 * well, and be unpacked at entry. Iterating one as a
 		 * coordinate set instead is what the frame spends its time on:
@@ -1311,6 +1322,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			}
 		}
 		memset(&sh->attribs, 0, sizeof sh->attribs);
+		sh->colour_passthrough = in_packed;
 		sh->packed_in = -1;
 		sh->fragcoord_set = -1;
 		sh->coord_split_in = -1;
@@ -1355,6 +1367,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				/* Recorded here too, or the record's colour
 				 * slot is chosen by a different rule than the
 				 * one the program was compiled against. */
+				/* And the backend told, as the branch below
+				 * tells it. packed_in alone makes the vertex
+				 * program pack the colour into the record's
+				 * one colour dword while the fragment program
+				 * is still compiled to read four iterated
+				 * ones, so the fragment task waited on three
+				 * the frame never issued: under the part's
+				 * transform every frame of a fixed-function
+				 * draw was lost, tiling engine stopped and no
+				 * MMU fault. Both halves say packed now. */
+				opts.frag_in_packed |= 1u << i;
 				if (sh->packed_in < 0)
 					sh->packed_in = (int)i;
 				continue;	/* it is the packed colour */

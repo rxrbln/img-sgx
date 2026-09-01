@@ -1655,9 +1655,20 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	 * asked for. Only when the program reads primary attributes at all: a
 	 * flat-colour program reads none, and describing sets for it stopped
 	 * the fans and the mat4 cases rendering anything. */
+	/* Slot 1 is the record's colour quad, not a coordinate set:
+	 * sgx_vs_out_slots() puts a colour at SGX_VTX_COLOUR_DW and the sets
+	 * begin at SGX_VTX_SET_DW behind it, so the sets are the outputs above
+	 * slot 1 and nvtxout counts from slot 0. Taking nvtxout - 1 counted
+	 * the colour as a set: a fixed-function transform, which writes
+	 * position and a colour and nothing else, declared one iterated set at
+	 * dword eight and emitted only dwords nought to seven, and the
+	 * fragment task waited for an iteration the vertex stage never sent -
+	 * every such frame lost with the tiling engine stopped and no MMU
+	 * fault. That is glxgears, and any lit or per-vertex-coloured
+	 * fixed-function draw. */
 	if (ctx->hwtcl && fs && fs->nprimattr && ctx->vs &&
-	    ctx->vs->nvtxout > 1 && (!a || !a->nset)) {
-		unsigned n = ctx->vs->nvtxout - 1u;
+	    ctx->vs->nvtxout > 2 && (!a || !a->nset)) {
+		unsigned n = ctx->vs->nvtxout - 2u;
 
 		if (n > XPSB_NSET_MAX)
 			n = XPSB_NSET_MAX;
@@ -1779,13 +1790,14 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * program with none: the frame then keeps the template's
 		 * iterators and the fragment task waits on issues its program
 		 * never asks for. */
+		unsigned n = ctx->hwtcl ? (unsigned)sgx_hwtcl_ntex() :
+					  ctx->nviews;
+
 		if (fs && fs->attribs.nset && SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: attribs: %u set(s) refused; the "
 				"frame keeps the template's iterators\n",
 				fs->attribs.nset);
-		xpsb_heap_set_ntex(heap, ctx->hwtcl ?
-					 (unsigned)sgx_hwtcl_ntex() :
-					 ctx->nviews);
+		xpsb_heap_set_ntex(heap, n);
 	}
 	}
 	/* Whether the MTE should look for a point size at the end of the

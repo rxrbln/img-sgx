@@ -3379,6 +3379,22 @@ smp_unpack:
 			for (sl = 0; sl < 32; sl++)
 				if (c->out_slot_written & (1u << sl))
 					top = sl;
+			/* Up to what the part emits, not up to the highest
+			 * slot the program happens to write. The gaps below
+			 * that were filled and the slots above it were not,
+			 * so a program writing a position and a colour and
+			 * nothing else - which is every fixed-function
+			 * transform - left the two slots behind them holding
+			 * whatever the output bank had, and the part emitted
+			 * them: the tiling engine stopped mid-scene with no
+			 * MMU fault and the frame was lost. Intermittently,
+			 * because it depends on what the last program left
+			 * there. */
+			top = top + 1u;
+			if (c->opts.vtx_out_slots_emitted > top)
+				top = c->opts.vtx_out_slots_emitted;
+			if (top > 32u)
+				top = 32u;
 			for (sl = 0; sl < top; sl++) {
 				static const uint16_t reset[4] = {
 					MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
