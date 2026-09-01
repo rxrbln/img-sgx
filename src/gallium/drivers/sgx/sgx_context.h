@@ -176,6 +176,9 @@ struct sgx_context {
 	/* what the state translation produced, recomputed on bind rather than
 	 * on draw - Gallium binds state objects far less often than it draws */
 	uint32_t isp_word0, isp_word2, raster_word;
+	/* The largest extent any descriptor has named at each unit's fixed
+	 * address, which is what the fallback object there has to cover. */
+	uint64_t tex_need[SGX_MAX_TEX_UNITS];
 	float vp_scale[3], vp_translate[3];
 	int vp_set;
 	int isp_dirty;

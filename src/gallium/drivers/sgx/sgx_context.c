@@ -358,6 +358,23 @@ static unsigned ctx_ta_prefix(const struct sgx_context *ctx)
 	       SGX_HWTCL_TA_PREFIX_DW : 0u;
 }
 
+/* How large the object behind a texture unit's fixed address has to be. The
+ * unit's address is fixed and a draw record keeps the descriptor it was built
+ * with, so the fallback has to cover the largest extent any descriptor has
+ * named there - otherwise a record outliving its caller's texture samples past
+ * the smaller object and faults the texture cache, which is what ioquake3 did
+ * once or twice a minute. */
+static uint64_t ctx_tex_fallback_size(const struct sgx_context *ctx,
+				      unsigned unit)
+{
+	enum sgx_ctx_bo slot = unit ? SGX_CTX_BO_TEX2 : SGX_CTX_BO_TEX;
+	uint64_t want = sgx_ctx_size[slot];
+
+	if (unit < SGX_MAX_TEX_UNITS && ctx->tex_need[unit] > want)
+		want = (ctx->tex_need[unit] + 0xfffull) & ~0xfffull;
+	return want;
+}
+
 static int ctx_build_frame(struct sgx_context *ctx)
 {
 	struct xpsb_surface_desc dest, tex;
@@ -608,10 +625,15 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	ret = ctx_alloc(ctx, SGX_CTX_BO_VTX, sgx_ctx_size[SGX_CTX_BO_VTX]);
 	if (ret)
 		return ret;
-	if (!ctx->tex_bo[0]) {
+	/* Also when what is already there is too small for the largest extent
+	 * a record can name at the address - ctx_alloc() replaces it. Only
+	 * while the context's own object is the one bound: a caller's texture
+	 * holds the address itself, and allocating over that is refused. */
+	if (!ctx->tex_bo[0] ||
+	    ctx->bo[SGX_CTX_BO_TEX].size < ctx_tex_fallback_size(ctx, 0)) {
 		ret = ctx_alloc(ctx, SGX_CTX_BO_TEX,
-				sgx_ctx_size[SGX_CTX_BO_TEX]);
-		if (ret)
+				ctx_tex_fallback_size(ctx, 0));
+		if (ret && !ctx->tex_bo[0])
 			return ret;
 	}
 	/* The second unit's descriptor is read whether or not anything samples
@@ -631,10 +653,11 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * address path the caller's texture is the unit's address and
 	 * allocating over it is refused. */
 	if (!ctx->tex_bo[1] ||
+	    ctx->bo[SGX_CTX_BO_TEX2].size < ctx_tex_fallback_size(ctx, 1) ||
 	    (sgx_tex_keep_va() &&
 	     ctx->tex_bo[1]->gpu_va != sgx_ctx_va[SGX_CTX_BO_TEX2])) {
 		ret = ctx_alloc(ctx, SGX_CTX_BO_TEX2,
-				sgx_ctx_size[SGX_CTX_BO_TEX2]);
+				ctx_tex_fallback_size(ctx, 1));
 		if (ret && !ctx->tex_bo[1])
 			return ret;
 	}
@@ -1066,6 +1089,19 @@ int sgx_set_sampler_view(struct sgx_context *ctx, unsigned unit,
 			return -EINVAL;
 		ctx->views[unit] = *v;
 		ctx->view_bound |= 1u << unit;
+		/* The two units have a fixed address, and a draw record keeps
+		 * the descriptor it was built with. So a record can still name
+		 * a caller texture's extent at that address after the
+		 * caller's object has gone and the context's own is mapped
+		 * there again - and the sample then reads past it and faults
+		 * the texture cache. Remember the largest extent described
+		 * here so the fallback object can cover it. */
+		if (unit < SGX_MAX_TEX_UNITS) {
+			uint64_t need = (uint64_t)v->height * v->stride;
+
+			if (need > ctx->tex_need[unit])
+				ctx->tex_need[unit] = need;
+		}
 	}
 	/* Recount rather than track: unbinding the highest unit has to shrink
 	 * it, and a stale count submits a unit with no view. */
