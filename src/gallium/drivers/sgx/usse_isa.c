@@ -200,29 +200,65 @@ static int alu_group(unsigned op, unsigned *grp, unsigned *sub)
 	}
 }
 
+/* Register numbers per bank. The field carries 0..127, but the top four
+ * temporaries are the internal registers i0..i3 under another name (useasm.c
+ * CheckAndEncodeRegisterNumber, EURASIA_USE_NUM_TEMPS_MAPPED_TO_FPI) and the
+ * constant bank has 64 entries (EURASIA_USE_FPCONSTANT_BANK_SIZE); a number
+ * past either selects something else without a word said. */
+static int chk_num(unsigned bank, unsigned num, const char *what,
+		   const char **err)
+{
+	static char msg[96];
+	unsigned max = 127;
+
+	if (bank >= USSE_BANK_COUNT) { *err = "bad register bank"; return -1; }
+	if (bank == USSE_TEMP)
+		max = 123;
+	else if (bank == USSE_CONST)
+		max = 63;
+	if (num <= max)
+		return 0;
+	snprintf(msg, sizeof msg, "%s register %s%u is past the %u the bank "
+		 "holds", what, bank_pfx[bank], num, max);
+	*err = msg;
+	return -1;
+}
+
+/* Source 0 has no extended bank set, so an internal register there is one
+ * of the top four temporaries (useasm.c GPIRegistersUseTempBank: the
+ * dedicated bank exists only where the extended set does). */
+static int s0_num(const struct usse_operand *s, unsigned *num, const char **err)
+{
+	if (s->bank == USSE_INTERNAL) {
+		if (s->num > 3) {
+			*err = "source 0 reaches internal registers i0..i3 only";
+			return -1;
+		}
+		*num = s->num + 124;
+		return 0;
+	}
+	if (s->bank != USSE_TEMP && s->bank != USSE_PA) {
+		*err = "src0 can only address the temporary, primary attribute or internal bank";
+		return -1;
+	}
+	*num = s->num;
+	return 0;
+}
+
 static int enc_src(uint32_t *w0, uint32_t *w1, unsigned slot,
 		   const struct usse_operand *s, const char **err)
 {
-	unsigned code;
+	unsigned code, num;
 
-	if (s->bank >= USSE_BANK_COUNT) { *err = "bad source bank"; return -1; }
-	code = src_bank_code[s->bank];
-	if (s->num > 127) {
-		static char msg[80];
-
-		snprintf(msg, sizeof msg, "source register %s%u is past the "
-			 "127 the encoding holds", bank_pfx[s->bank], s->num);
-		*err = msg;
+	if (chk_num(s->bank, s->num, "source", err))
 		return -1;
-	}
+	code = src_bank_code[s->bank];
 
 	switch (slot) {
 	case 0:
-		if (s->bank != USSE_TEMP && s->bank != USSE_PA) {
-			*err = "src0 can only address the temporary or primary attribute bank";
+		if (s0_num(s, &num, err))
 			return -1;
-		}
-		putf(w0, 20, 14, s->num);
+		putf(w0, 20, 14, num);
 		putf(w1, 2, 2, s->bank == USSE_PA);
 		putf(w1, 7, 7, s->neg);
 		putf(w1, 8, 8, s->abs);
@@ -251,6 +287,10 @@ static void dec_src(uint32_t w0, uint32_t w1, unsigned slot, struct usse_operand
 	case 0:
 		s->num = getf(w0, 20, 14);
 		s->bank = getf(w1, 2, 2) ? USSE_PA : USSE_TEMP;
+		if (s->bank == USSE_TEMP && s->num >= 124) {
+			s->bank = USSE_INTERNAL;
+			s->num -= 124;
+		}
 		s->neg = getf(w1, 7, 7);
 		s->abs = getf(w1, 8, 8);
 		break;
@@ -278,15 +318,8 @@ static int enc_dst(uint32_t *w0, uint32_t *w1, const struct usse_operand *d,
 		*err = "bad destination bank";
 		return -1;
 	}
-	if (d->num > 127) {
-		static char msg[80];
-
-		snprintf(msg, sizeof msg, "destination register %s%u is past "
-			 "the 127 the encoding holds", bank_pfx[d->bank],
-			 d->num);
-		*err = msg;
+	if (chk_num(d->bank, d->num, "destination", err))
 		return -1;
-	}
 	code = dst_bank_code[d->bank];
 	putf(w0, 27, 21, d->num);
 	putf(w1, 1, 0, code & 3);
@@ -365,11 +398,10 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		    enc_src(&w0, &w1, 1, &in->src[1], err) ||
 		    enc_src(&w0, &w1, 2, &in->src[2], err))
 			return -1;
-		if (in->src[0].bank != USSE_TEMP && in->src[0].bank != USSE_PA) {
-			*err = "movc condition must be a temporary or primary attribute";
+		if (chk_num(in->src[0].bank, in->src[0].num, "movc condition", err) ||
+		    s0_num(&in->src[0], &i, err))
 			return -1;
-		}
-		putf(&w0, 20, 14, in->src[0].num);
+		putf(&w0, 20, 14, i);
 		putf(&w1, 2, 2, in->src[0].bank == USSE_PA);
 		putf(&w1, 7, 7, in->movc_test == USSE_MOVC_TNZ);
 		putf(&w1, 22, 22, in->movc_test == USSE_MOVC_TN);
@@ -402,6 +434,9 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		putf(&w0, 18, 18, in->scale);
 		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err))
 			return -1;
+		if (chk_num(in->src[1].bank, in->src[1].num, "pack source", err) ||
+		    chk_num(in->src[2].bank, in->src[2].num, "pack source", err))
+			return -1;
 		putf(&w0, 13, 7, in->src[1].num);
 		putf(&w0, 31, 30, src_bank_code[in->src[1].bank] & 3);
 		putf(&w1, 17, 17, src_bank_code[in->src[1].bank] >> 2);
@@ -425,6 +460,22 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 			*err = "a sample cannot carry syncstart";
 			return -1;
 		}
+		/* Two of rev 1.2.1's errata, as useasm states them: a sample
+		 * cannot be predicated (BRN25355, useasm.c:11438) and cannot
+		 * repeat or take a mask other than .x (BRN26681,
+		 * useasm.c:11255). */
+		if (in->pred) {
+			*err = "a sample cannot be predicated on this core (BRN25355)";
+			return -1;
+		}
+		if (in->repeat || in->mask != 1) {
+			*err = "a sample cannot repeat on this core (BRN26681)";
+			return -1;
+		}
+		if (in->smp_drc > 1) {
+			*err = "the part has two dependent read counters";
+			return -1;
+		}
 		putf(&w1, 31, 27, 0x1C);
 		if (in->smp_dim < 1 || in->smp_dim > 3) {
 			*err = "sample coordinate dimension must be 1, 2 or 3";
@@ -440,12 +491,18 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 			*err = "sample destination must be a temporary or primary attribute";
 			return -1;
 		}
+		if (chk_num(in->dst.bank, in->dst.num, "sample destination", err))
+			return -1;
 		putf(&w0, 27, 21, in->dst.num);
 		putf(&w1, 7, 7, in->dst.bank == USSE_PA);
-		if (smp_s0_code[in->src[0].bank] == 0xFF) {
+		if (in->src[0].bank >= USSE_BANK_COUNT ||
+		    smp_s0_code[in->src[0].bank] == 0xFF) {
 			*err = "sample coordinate bank not addressable by src0";
 			return -1;
 		}
+		if (chk_num(in->src[0].bank, in->src[0].num, "sample coordinate", err) ||
+		    chk_num(in->src[1].bank, in->src[1].num, "sample state", err))
+			return -1;
 		putf(&w0, 20, 14, in->src[0].num);
 		putf(&w1, 2, 2, smp_s0_code[in->src[0].bank] & 1);
 		putf(&w1, 18, 18, smp_s0_code[in->src[0].bank] >> 1);
@@ -477,6 +534,16 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		if (in->src[1].neg || in->src[1].abs ||
 		    in->src[2].neg || in->src[2].abs) {
 			*err = "test takes no source modifiers";
+			return -1;
+		}
+		if (in->test_pdst > 3) {
+			*err = "the part has four predicates";
+			return -1;
+		}
+		/* useasm.c EncodeTestInstruction_Repeat: with a repeat mask
+		 * other than .x the predicate written has to be p0. */
+		if (in->mask != 1 && in->test_pdst) {
+			*err = "a test with a repeat mask can only write p0";
 			return -1;
 		}
 		putf(&w1, 31, 27, 0x09);
@@ -532,6 +599,10 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 	 * program reads the texel register before the texture unit has
 	 * written it. */
 	case USSE_WDF:
+		if (in->smp_drc > 1) {
+			*err = "the part has two dependent read counters";
+			return -1;
+		}
 		putf(&w1, 31, 27, 0x1F);
 		putf(&w1, 26, 24, 1);
 		putf(&w1, 21, 20, 2);
@@ -732,8 +803,7 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 			dec_src(w0, w1, i, &o->src[i]);
 	dec_common(w1, o);
 	if (o->op == USSE_MOVC) {
-		o->src[0].num = getf(w0, 20, 14);
-		o->src[0].bank = getf(w1, 2, 2) ? USSE_PA : USSE_TEMP;
+		dec_src(w0, w1, 0, &o->src[0]);
 		o->src[0].neg = o->src[0].abs = 0;
 		o->movc_test = getf(w1, 22, 22) ? USSE_MOVC_TN
 			     : (getf(w1, 7, 7) ? USSE_MOVC_TNZ : USSE_MOVC_TZ);
