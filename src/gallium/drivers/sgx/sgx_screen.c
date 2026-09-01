@@ -130,3 +130,65 @@ uint32_t sgx_surface_format_word(enum sgx_format fmt)
 		return 0;
 	return 0x60000000u | ((uint32_t)fmt << 24);
 }
+
+static unsigned pack_chan(float v, unsigned bits)
+{
+	unsigned top = (1u << bits) - 1u;
+
+	if (!(v > 0.0f))		/* also NaN */
+		return 0;
+	if (v >= 1.0f)
+		return top;
+	return (unsigned)(v * (float)top + 0.5f);
+}
+
+/* The byte orders are gl-re/textures.md section 10.1, measured: 0xAARRGGBB
+ * for A8R8G8B8, 0xAABBGGRR for A8B8G8R8, and the 16-bit forms as their
+ * names read from the top bit down. AL88 is luminance in the low byte. */
+unsigned sgx_format_pack(enum sgx_format fmt, const float rgba[4],
+			 unsigned char *out)
+{
+	uint32_t v;
+	unsigned n;
+
+	switch (fmt) {
+	case SGX_FMT_A8:
+		v = pack_chan(rgba[3], 8);
+		n = 1;
+		break;
+	case SGX_FMT_AL88:
+		v = pack_chan(rgba[0], 8) | (pack_chan(rgba[3], 8) << 8);
+		n = 2;
+		break;
+	case SGX_FMT_A4R4G4B4:
+		v = (pack_chan(rgba[3], 4) << 12) | (pack_chan(rgba[0], 4) << 8) |
+		    (pack_chan(rgba[1], 4) << 4) | pack_chan(rgba[2], 4);
+		n = 2;
+		break;
+	case SGX_FMT_A1R5G5B5:
+		v = (pack_chan(rgba[3], 1) << 15) | (pack_chan(rgba[0], 5) << 10) |
+		    (pack_chan(rgba[1], 5) << 5) | pack_chan(rgba[2], 5);
+		n = 2;
+		break;
+	case SGX_FMT_R5G6B5:
+		v = (pack_chan(rgba[0], 5) << 11) | (pack_chan(rgba[1], 6) << 5) |
+		    pack_chan(rgba[2], 5);
+		n = 2;
+		break;
+	case SGX_FMT_A8R8G8B8:
+		v = (pack_chan(rgba[3], 8) << 24) | (pack_chan(rgba[0], 8) << 16) |
+		    (pack_chan(rgba[1], 8) << 8) | pack_chan(rgba[2], 8);
+		n = 4;
+		break;
+	case SGX_FMT_A8B8G8R8:
+		v = (pack_chan(rgba[3], 8) << 24) | (pack_chan(rgba[2], 8) << 16) |
+		    (pack_chan(rgba[1], 8) << 8) | pack_chan(rgba[0], 8);
+		n = 4;
+		break;
+	default:
+		return 0;
+	}
+	for (unsigned i = 0; i < n; i++)
+		out[i] = (unsigned char)(v >> (8u * i));
+	return n;
+}

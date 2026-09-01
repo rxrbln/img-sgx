@@ -19,27 +19,46 @@ const char *sgx_sampler_status_name(enum sgx_sampler_status st)
 	case SGX_SAMPLER_BAD_SIZE:	return "size out of range";
 	case SGX_SAMPLER_BAD_STRIDE:	return "stride is not the required one";
 	case SGX_SAMPLER_UNBOUND:	return "no view bound to that unit";
+	case SGX_SAMPLER_NO_BORDER_MAP:	return "a border mode needs a border map";
 	}
 	return "?";
 }
 
 /* Gallium's wrap enumeration is not the hardware's. The index here is into
  * xpsb_tex_state_mode()'s addr_code[], which holds the hardware codes: 0
- * REPEAT, 2 CLAMP, 7 OGLCLAMP, 1 FLIP, 3 FLIPCLAMP.
- *
- * GL_CLAMP_TO_BORDER is still not here: it needs a border map in memory
- * rather than a mode, and mapping it to a clamp would sample the wrong texels
- * at the edges without saying so. */
+ * REPEAT, 2 CLAMP, 7 OGLCLAMP, 1 FLIP, 3 FLIPCLAMP, 5 CLAMPBDR,
+ * 6 CLAMPBDRMEM, 4 REPEATBDRMEM. */
 static uint32_t wrap_hw(enum sgx_wrap w)
 {
 	switch (w) {
-	case SGX_WRAP_CLAMP_TO_EDGE:	return 1;
-	case SGX_WRAP_MIRROR_REPEAT:	return 3;
-	case SGX_WRAP_CLAMP:		return 2;
+	case SGX_WRAP_CLAMP_TO_EDGE:	return XPSB_WRAP_CLAMP;
+	case SGX_WRAP_MIRROR_REPEAT:	return XPSB_WRAP_MIRROR;
+	case SGX_WRAP_CLAMP:		return XPSB_WRAP_CLAMPGL;
 	case SGX_WRAP_MIRROR_CLAMP:	return 4;
+	case SGX_WRAP_CLAMP_TO_BORDER_FIXED:
+					return XPSB_WRAP_CLAMP_BORDER;
+	case SGX_WRAP_CLAMP_TO_BORDER:	return XPSB_WRAP_CLAMP_BORDER_MAP;
+	case SGX_WRAP_REPEAT_BORDER:	return XPSB_WRAP_REPEAT_BORDER_MAP;
 	case SGX_WRAP_REPEAT:
-	default:			return 0;
+	default:			return XPSB_WRAP_REPEAT;
 	}
+}
+
+int sgx_sampler_uses_border(const struct sgx_sampler_state *st)
+{
+	return st && (sgx_wrap_needs_map(st->wrap_s) ||
+		      sgx_wrap_needs_map(st->wrap_t) ||
+		      sgx_wrap_needs_map(st->wrap_r));
+}
+
+uint32_t sgx_sampler_view_base(const struct sgx_sampler_view *v,
+			       const struct sgx_sampler_state *st)
+{
+	if (!v)
+		return 0;
+	if (v->border_map && !v->border_base && sgx_sampler_uses_border(st))
+		return v->gpu_va - v->border_map;
+	return v->gpu_va;
 }
 
 static uint32_t filter_hw(enum sgx_filter f)
@@ -95,6 +114,21 @@ enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v)
 	} else if (v->stride != bpp * ((v->width + 31u) & ~31u)) {
 		return SGX_SAMPLER_BAD_STRIDE;
 	}
+	/* A volume is described in log2 on every axis, so it is twiddled and
+	 * its depth is a power of two within the same size cap. */
+	if (v->depth > 1) {
+		if (!v->twiddled || v->cube ||
+		    (v->depth & (v->depth - 1u)) ||
+		    v->depth > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE))
+			return SGX_SAMPLER_BAD_SIZE;
+	}
+	/* The map's table is square: a map on any other shape describes
+	 * texels at offsets the unit will not read from. */
+	if (v->border_map &&
+	    (!v->twiddled || v->cube || v->depth > 1 ||
+	     v->width != v->height ||
+	     v->border_map != bpp * xpsb_border_map_texels(v->width)))
+		return SGX_SAMPLER_BAD_SIZE;
 	if (v->nlevels > 15u)
 		return SGX_SAMPLER_BAD_SIZE;
 	return SGX_SAMPLER_OK;
@@ -112,15 +146,29 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 	s = sgx_sampler_view_check(v);
 	if (s != SGX_SAMPLER_OK)
 		return s;
+	/* Not approximated here: which mode replaces it, and that it has,
+	 * is the caller's to say. */
+	if (sgx_sampler_uses_border(st) && !v->border_map)
+		return SGX_SAMPLER_NO_BORDER_MAP;
 
 	memset(&d, 0, sizeof(d));
-	d.offset = v->gpu_va;
+	d.offset = sgx_sampler_view_base(v, st);
 	d.w = v->width;
 	d.h = v->height;
 	d.stride = v->stride;
 	d.format = (uint32_t)v->format;
 	d.umode = wrap_hw(st->wrap_s);
 	d.vmode = wrap_hw(st->wrap_t);
+	d.border_map = v->border_map ? 1u : 0u;
+	d.gamma = v->srgb ? 1u : 0u;
+	d.chanrep = v->chanrep ? 1u : 0u;
+	/* The slice axis. A volume is one of the log2 encodings, so it is
+	 * twiddled whatever the resource said. */
+	if (v->depth > 1) {
+		d.depth = v->depth;
+		d.smode = wrap_hw(st->wrap_r);
+		d.twiddled = 1u;
+	}
 	d.minfilter = filter_hw(st->min_filter);
 	d.magfilter = filter_hw(st->mag_filter);
 	/* The ratio alone does nothing: the unit only reads ANISOCTL when the

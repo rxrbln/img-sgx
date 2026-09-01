@@ -495,6 +495,7 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 				o[2] = 1.0f;
 			}
 		} else if (at->set[s].sampled && w >= 3 && preiter &&
+			   !at->set[s].volume &&
 			   off + 3u <= v->vertex_size / 4u) {
 			/* Only when the texture unit iterates the coordinate:
 			 * it reads three components and waits for the third,

@@ -170,6 +170,11 @@ struct sgx_pipe_context {
 	void *cur_dsa, *cur_rast;
 	void *cur_samplers[SGX_MAX_TEX_UNITS];
 	unsigned ncur_samplers;
+	/* A border-mode sampler bound to a unit whose texture has no border
+	 * map is bound to the context as clamp-to-edge instead; this is which
+	 * units hold that substitute, so a texture that does have one gets
+	 * the real state back. */
+	unsigned char border_sub[SGX_MAX_TEX_UNITS];
 	struct pipe_sampler_view *cur_views[SGX_MAX_TEX_UNITS];
 	unsigned ncur_views;
 	struct pipe_scissor_state scissor_state;
@@ -330,8 +335,9 @@ static enum sgx_format sgx_format_of(enum pipe_format f)
 	case PIPE_FORMAT_B8G8R8X8_UNORM:	return SGX_FMT_A8R8G8B8;
 	case PIPE_FORMAT_R8G8B8A8_UNORM:	return SGX_FMT_A8B8G8R8;
 	/* The part has no sRGB code: the bytes are stored and fetched as
-	 * plain 8888 and the conversion to linear is emitted into the
-	 * fragment program at the sample (sgx_shader.c). */
+	 * plain 8888, and the view's GAMMA bit has the unit decode them
+	 * (sgx_srgb_hw()); the fragment program's own decode (sgx_shader.c)
+	 * is the fallback. */
 	case PIPE_FORMAT_B8G8R8A8_SRGB:		return SGX_FMT_A8R8G8B8;
 	case PIPE_FORMAT_R8G8B8A8_SRGB:		return SGX_FMT_A8B8G8R8;
 	case PIPE_FORMAT_YUYV:			return SGX_FMT_YUY2;
@@ -403,14 +409,21 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	(void)ps;
 	if (sample_count > 1 || storage_sample_count > 1)
 		return false;		/* no multisample path on this part */
-	/* A cube is a texture type of its own in the descriptor, so it is
-	 * described rather than refused; a volume still is not. A 1D texture
-	 * is a 2D one a row high - the unit has no 1D type, and the sample is
-	 * lowered to a 2D one in sgx_pipe_create_shader(). */
+	/* A cube and a volume are texture types of their own in the
+	 * descriptor, so they are described rather than refused. A 1D
+	 * texture is a 2D one a row high - the unit has no 1D type, and the
+	 * sample is lowered to a 2D one in sgx_pipe_create_shader(). */
 	if (target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_RECT &&
 	    target != PIPE_BUFFER && target != PIPE_TEXTURE_CUBE &&
-	    target != PIPE_TEXTURE_1D)
-		return false;		/* no 3D descriptor */
+	    target != PIPE_TEXTURE_1D && target != PIPE_TEXTURE_3D)
+		return false;		/* no array descriptor */
+	/* A volume is sampled and nothing else: every 3D encoding is a
+	 * twiddled one, which the raster pass cannot write, and the packed
+	 * YUV pair has no twiddled form at all. */
+	if (target == PIPE_TEXTURE_3D &&
+	    ((bind & ~(unsigned)PIPE_BIND_SAMPLER_VIEW) ||
+	     f == SGX_FMT_YUY2 || f == SGX_FMT_UYVY))
+		return false;
 	/* The depth buffer is the frame's own, four bytes a pixel and never
 	 * described by a surface descriptor, so it has no code in the format
 	 * table - it is answered for here rather than being refused as an
@@ -683,10 +696,11 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->generate_mipmap = true;
 	c->max_texture_2d_size =
 		(unsigned)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE);
-	c->max_texture_3d_levels = 0;
-	/* The unit describes a cube face by log2 of one side, four bits, so a
-	 * face may be 4096 - the same ceiling a 2D texture has. The levels
-	 * count is that log2 plus one. */
+	/* The unit describes a cube face, and every axis of a volume, by log2
+	 * of one side, four bits, so each may be 4096 - the same ceiling a 2D
+	 * texture has. The levels count is that log2 plus one. */
+	c->max_texture_3d_levels =
+		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
 	c->max_texture_cube_levels =
 		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
 	c->vertex_color_unclamped = true;
@@ -887,6 +901,23 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 			if (sgx_resource_create_cube(&r->r, s->ws, fmt, w,
 						     bind, nl) !=
 			    SGX_RESOURCE_OK) {
+				FREE(r);
+				return NULL;
+			}
+		} else if (templ->target == PIPE_TEXTURE_3D) {
+			/* Every axis a log2: a volume that is not a power of
+			 * two in all three has no descriptor, and is refused
+			 * here as GL_OUT_OF_MEMORY rather than described at
+			 * the next size up, which would scale its
+			 * coordinates. */
+			enum sgx_resource_status st =
+				sgx_resource_create_3d(&r->r, s->ws, fmt, w, h,
+						       templ->depth0, bind, nl);
+
+			if (st != SGX_RESOURCE_OK) {
+				sgx_dbg("resource: %ux%ux%u volume refused: "
+					"%s\n", w, h, templ->depth0,
+					sgx_resource_status_name(st));
 				FREE(r);
 				return NULL;
 			}
@@ -2104,6 +2135,89 @@ static unsigned sgx_swz_chan(unsigned char s)
 	}
 }
 
+/* DOUTT0 CHANREPLICATE on AL88, which the vendor sets for A8L8 alongside
+ * the one-byte formats (sgx535pixfmts.h:603, opengles2/texmgmt.c:3466-3480,
+ * "to reduce swizzle requirements") and this driver has never set. What the
+ * unit delivers for U88 with the bit is not in the DDK's text; the lumalpha
+ * feature case reads it out under both settings. Off until it has. */
+static int sgx_al88_replicate(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = SGX_ENVS("SGX_AL88_REPLICATE");
+
+		on = e && *e && *e != '0';
+	}
+	return on;
+}
+
+/* Which unpacked slot byte 0 and byte 1 of an AL88 texel arrive in. */
+static void sgx_al88_slots(unsigned *s0, unsigned *s1)
+{
+	static int a = -1, b = -1;
+
+	if (a < 0) {
+		const char *e = SGX_ENVS("SGX_AL88_SWZ");
+
+		if (e && e[0] >= '0' && e[0] <= '3' && e[1] >= '0' &&
+		    e[1] <= '3') {
+			a = e[0] - '0';
+			b = e[1] - '0';
+		} else if (sgx_al88_replicate()) {
+			a = 2;
+			b = 3;
+		} else {
+			a = 2;
+			b = 1;
+		}
+	}
+	*s0 = (unsigned)a;
+	*s1 = (unsigned)b;
+}
+
+/* Whether the texture unit decodes sRGB before it filters - DOUTT0 GAMMA,
+ * bit 27 on this core (sgxdefs.h:4344, SGX_FEATURE_GAMMACORRECT_TEXTURES) -
+ * or the fragment program decodes the filtered texel as before.
+ * SGX_SRGB_SHADER=1 keeps the program's decode, which is the control the
+ * srgbdecode feature case compares against. */
+static int sgx_srgb_hw(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = SGX_ENVS("SGX_SRGB_SHADER");
+
+		on = !(e && *e && *e != '0');
+	}
+	return on;
+}
+
+/* GL_CLAMP_TO_BORDER on this part: 0 approximates it as clamp to edge and
+ * says so; 1 and 2 lay a border map out in front of every square twiddled
+ * texture and select CLAMPBDRMEM, naming the map's base (1) or the texels
+ * (2) as the texture address - the DDK gives the map's size and not which
+ * end the unit is handed; "fixed" selects CLAMPBDR, the form without a map,
+ * to see what it clamps to. */
+static int sgx_border_mode(void)
+{
+	static int mode = -1;
+
+	if (mode < 0) {
+		const char *e = SGX_ENVS("SGX_BORDER");
+
+		if (!e || !*e || *e == '0')
+			mode = 0;
+		else if (!strcmp(e, "fixed"))
+			mode = 3;
+		else if (*e == '2')
+			mode = 2;
+		else
+			mode = 1;
+	}
+	return mode;
+}
+
 static void sgx_set_unit_swizzle(struct sgx_pipe_context *c, unsigned unit,
 				 const struct pipe_sampler_view *pv)
 {
@@ -2128,6 +2242,25 @@ static void sgx_set_unit_swizzle(struct sgx_pipe_context *c, unsigned unit,
 			for (i = 0; i < 4; i++)
 				if (ch[i] < 4u)
 					ch[i] = 3u;
+		/* The two-byte format's bytes land where the same bytes of a
+		 * 32-bit texel would: byte 0 in blue, byte 1 in green -
+		 * measured raw in gl-re/textures.md section 10.1, a U88
+		 * texel 0x14C8 sampling as (0, 20, 200). A view names them as
+		 * red and green, so both are moved. With CHANREPLICATE set
+		 * (SGX_AL88_REPLICATE) the vendor reads luminance from
+		 * channel 0 and alpha from channel 3, so byte 1 is taken
+		 * from alpha then; SGX_AL88_SWZ=<slot0><slot1> overrides
+		 * either default while the lumalpha case settles it. */
+		if (sgx_format_of(pv->format) == SGX_FMT_AL88) {
+			unsigned s0, s1;
+
+			sgx_al88_slots(&s0, &s1);
+			for (i = 0; i < 4; i++)
+				if (ch[i] == 0u)
+					ch[i] = s0;
+				else if (ch[i] == 1u)
+					ch[i] = s1;
+		}
 		k = SGX_SWZ_MAKE(ch[0], ch[1], ch[2], ch[3]);
 	}
 
@@ -2188,10 +2321,12 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 		struct pipe_sampler_view *pv = views ? views[i] : NULL;
 		struct sgx_sampler_view v;
 
+		/* The program's decode only where the unit's is not used. */
 		if (start + i < 32) {
 			unsigned bit = 1u << (start + i);
 
-			if (pv && util_format_is_srgb(pv->format))
+			if (pv && util_format_is_srgb(pv->format) &&
+			    !sgx_srgb_hw())
 				c->srgb_mask |= bit;
 			else
 				c->srgb_mask &= ~bit;
@@ -2319,12 +2454,19 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			}
 			c->cur_tex = pv->texture;
 			memset(&v, 0, sizeof(v));
-			v.gpu_va = (uint32_t)r->r.bo.gpu_va;
+			/* The texels, behind the border map if there is one. */
+			v.gpu_va = (uint32_t)r->r.bo.gpu_va + r->r.border_map;
 			v.format = r->r.format;
 			v.width = r->r.width;
 			v.height = r->r.height;
 			v.stride = r->r.stride;
 			v.twiddled = r->r.twiddled;
+			v.depth = r->r.depth;
+			v.border_map = r->r.border_map;
+			v.border_base = sgx_border_mode() == 2;
+			v.srgb = util_format_is_srgb(pv->format) && sgx_srgb_hw();
+			v.chanrep = r->r.format == SGX_FMT_AL88 &&
+				    sgx_al88_replicate();
 			/* A twiddled chain is described to the hardware. A
 			 * linear one is laid out the vendor's way now - the
 			 * STRIDE rule in sgx_resource_level_texels() - which
@@ -2349,11 +2491,20 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 
 				if (l < f)
 					l = f;
-				v.gpu_va += r->r.level[f].offset;
+				v.gpu_va += r->r.level[f].offset -
+					    r->r.level[0].offset;
 				v.width = r->r.level[f].width;
 				v.height = r->r.level[f].height;
 				v.stride = r->r.level[f].stride;
+				v.depth = r->r.level[f].depth > 1 ?
+					  r->r.level[f].depth : 0u;
 				v.nlevels = l - f + 1u;
+				/* The map's rings for the smaller levels sit
+				 * at its start, not at a fixed distance ahead
+				 * of level f, so a view from a lower level
+				 * has no map the unit could be pointed at. */
+				if (f)
+					v.border_map = 0;
 			}
 			{
 				int ret;
@@ -2490,6 +2641,11 @@ static int sgx_linear_mips(void)
  * this part is a border map in memory rather than a mode; that is the one wrap
  * this driver still approximates, and it is the one GL_CLAMP_TO_BORDER cap
  * stays false for. */
+/* GL_CLAMP_TO_BORDER is the unit's CLAMPBDRMEM, reading a border map the
+ * resource layer lays out in front of a square twiddled texture - under
+ * SGX_BORDER, see sgx_border_mode(); a texture with no map is caught at draw
+ * time by sgx_pipe_settle_borders(). GL_MIRROR_CLAMP_TO_BORDER has no form
+ * on this part at all and stays an approximation. */
 static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap)
 {
 	switch (pipe_wrap) {
@@ -2498,6 +2654,12 @@ static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap)
 	case PIPE_TEX_WRAP_MIRROR_CLAMP:
 	case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
 						return SGX_WRAP_MIRROR_CLAMP;
+	case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
+		if (sgx_border_mode() == 3)
+			return SGX_WRAP_CLAMP_TO_BORDER_FIXED;
+		if (sgx_border_mode())
+			return SGX_WRAP_CLAMP_TO_BORDER;
+		return SGX_WRAP_CLAMP_TO_EDGE;
 	default:				return SGX_WRAP_CLAMP_TO_EDGE;
 	}
 }
@@ -2524,11 +2686,19 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 	 * it does, which is what every driver without a border colour does. */
 	s->wrap_s = sgx_wrap_of(st->wrap_s);
 	s->wrap_t = sgx_wrap_of(st->wrap_t);
-	if (st->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-	    st->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-	    st->wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ||
-	    st->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER)
+	s->wrap_r = sgx_wrap_of(st->wrap_r);
+	memcpy(s->border_color, st->border_color.f, sizeof s->border_color);
+	if (!sgx_border_mode() &&
+	    (st->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+	     st->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+	     st->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER))
 		sgx_unsupported("a border-colour wrap mode is sampled as clamp "
+				"to edge (SGX_BORDER=1 lays out the map)");
+	if (st->wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ||
+	    st->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ||
+	    st->wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER)
+		sgx_unsupported("mirror-clamp-to-border has no address mode "
+				"on this part and is sampled as mirror clamp "
 				"to edge");
 	/* Neither the descriptor nor the TGSI frontend carries a shadow compare. */
 	if (st->compare_mode != PIPE_TEX_COMPARE_NONE)
@@ -2565,11 +2735,65 @@ static void sgx_pipe_bind_sampler_states(struct pipe_context *pc,
 	for (i = 0; i < n; i++) {
 		if (start + i < SGX_MAX_TEX_UNITS) {
 			c->cur_samplers[start + i] = states ? states[i] : NULL;
+			c->border_sub[start + i] = 0;
 			if (start + i + 1u > c->ncur_samplers)
 				c->ncur_samplers = start + i + 1u;
 		}
 		sgx_bind_sampler_state(&c->ctx, start + i,
 				       states ? states[i] : NULL);
+	}
+}
+
+/* A border-mode sampler needs the map its texture was laid out with, and
+ * the map needs the sampler's colour - two objects that only meet at a draw.
+ * A texture without a map (not square, not a power of two, not twiddled, or
+ * viewed from a lower level) is sampled clamp-to-edge and said so, exactly
+ * as the whole mode was before; one with a map gets it filled here. */
+static void sgx_pipe_settle_borders(struct sgx_pipe_context *c)
+{
+	unsigned u;
+
+	if (!sgx_border_mode())
+		return;
+	for (u = 0; u < c->ncur_samplers && u < SGX_MAX_TEX_UNITS; u++) {
+		const struct sgx_sampler_state *st = c->cur_samplers[u];
+		struct pipe_sampler_view *pv = u < c->ncur_views ?
+					       c->cur_views[u] : NULL;
+		struct sgx_pipe_resource *r = pv ?
+			(struct sgx_pipe_resource *)pv->texture : NULL;
+		int has_map;
+
+		if (!st || !sgx_sampler_uses_border(st))
+			continue;
+		has_map = r && r->r.border_map && !pv->u.tex.first_level;
+		if (has_map) {
+			enum sgx_resource_status rs =
+				sgx_resource_fill_border(&r->r, c->ctx.ws,
+							 st->border_color);
+
+			if (rs != SGX_RESOURCE_OK)
+				sgx_dbg("unit %u: border map not filled: %s\n",
+					u, sgx_resource_status_name(rs));
+			if (c->border_sub[u]) {
+				c->border_sub[u] = 0;
+				sgx_bind_sampler_state(&c->ctx, u, st);
+			}
+		} else if (!c->border_sub[u]) {
+			struct sgx_sampler_state edge = *st;
+
+			if (sgx_wrap_needs_map(edge.wrap_s))
+				edge.wrap_s = SGX_WRAP_CLAMP_TO_EDGE;
+			if (sgx_wrap_needs_map(edge.wrap_t))
+				edge.wrap_t = SGX_WRAP_CLAMP_TO_EDGE;
+			if (sgx_wrap_needs_map(edge.wrap_r))
+				edge.wrap_r = SGX_WRAP_CLAMP_TO_EDGE;
+			sgx_unsupported("a border-colour wrap on a texture "
+					"without a border map - not square, "
+					"power of two and twiddled - is sampled "
+					"as clamp to edge");
+			c->border_sub[u] = 1;
+			sgx_bind_sampler_state(&c->ctx, u, &edge);
+		}
 	}
 }
 
@@ -2598,6 +2822,9 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	struct sgx_transfer *t;
 	uint32_t lstride = 0;
 	unsigned face = r && r->r.nfaces ? (unsigned)box->z : 0u;
+	/* box->z is a cube's face or a volume's slice; a volume's level is
+	 * staged whole, so its slices are all there. */
+	unsigned slice = r && r->r.depth ? (unsigned)box->z : 0u;
 	void *p = NULL;
 
 	/* One face of a cube at a time: its faces are separate chains, and a
@@ -2656,18 +2883,23 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	 * pointer handed back is one face's level, so the caller cannot step
 	 * to the next; the depth check above makes sure it does not try. */
 	t->base.layer_stride = r->r.nfaces ? r->r.face_stride :
-			       t->base.stride * pres->height0;
+			       t->base.stride *
+			       (r->r.depth && level < r->r.nlevels ?
+				r->r.level[level].height : pres->height0);
 	t->face = face;
 	t->level_base = p;
 	t->level_stride = lstride;
 	t->level_rows = r->r.nlevels ? r->r.level[level].height :
 			r->r.height;
+	if (r->r.depth && level < r->r.nlevels)
+		t->level_rows *= r->r.level[level].depth;
 	*out = &t->base;
 	{
 		unsigned bpp = r->r.format != SGX_FMT_NONE ?
 			       xpsb_format_bpp((uint32_t)r->r.format) : 1;
 
-		return (char *)p + (size_t)box->y * t->base.stride +
+		return (char *)p + (size_t)slice * t->base.layer_stride +
+		       (size_t)box->y * t->base.stride +
 		       (size_t)box->x * (bpp ? bpp : 1);
 	}
 }
@@ -2783,17 +3015,32 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 			return;
 		if (!dstride)
 			dstride = r->r.stride;
-		sgx_dbg("subdata: face %u level %u box %d,%d %dx%d stride %u "
-			"-> off %u\n", (unsigned)box->z + z, level, box->x,
-			box->y, box->width, box->height, dstride,
+		/* A volume's slices are the level's height apart in the
+		 * staging copy; box->z and depth walk them. */
+		size_t dslice = r->r.depth && level < r->r.nlevels ?
+				(size_t)dstride * r->r.level[level].height : 0;
+		int slices = r->r.depth ? box->depth : 1;
+
+		sgx_dbg("subdata: face %u level %u box %d,%d,%d %dx%dx%d "
+			"stride %u -> off %u\n", (unsigned)box->z + z, level,
+			box->x, box->y, box->z, box->width, box->height,
+			box->depth, dstride,
 			sgx_resource_face_offset(&r->r, (uint32_t)box->z + z,
 						 level));
-		for (y = 0; y < (int)box->height; y++) {
-			char *row = (char *)p + (size_t)(box->y + y) * dstride +
+		if (r->r.depth && (unsigned)box->z + (unsigned)slices >
+		    r->r.level[level].depth) {
+			sgx_resource_unmap_level(&r->r);
+			return;
+		}
+		for (y = 0; y < slices * (int)box->height; y++) {
+			int sl = y / (int)box->height, yy = y % (int)box->height;
+			char *row = (char *)p +
+				    (size_t)(r->r.depth ? box->z + sl : 0) * dslice +
+				    (size_t)(box->y + yy) * dstride +
 				    (size_t)box->x * bpp;
 
-			memcpy(row, src + (size_t)y * stride,
-			       (size_t)box->width * bpp);
+			memcpy(row, src + (size_t)sl * layer_stride +
+			       (size_t)yy * stride, (size_t)box->width * bpp);
 			/* A format without alpha is stored in one that has
 			 * it, and the caller's rows carry nothing useful in
 			 * that byte. GL says the texture samples alpha as
@@ -3446,9 +3693,10 @@ static bool sgx_pipe_generate_mipmap(struct pipe_context *pc,
 	(void)format;
 	if (!r || !bpp || !r->r.nlevels || last_level >= r->r.nlevels)
 		return false;
-	/* A format the filter cannot take apart is refused so Mesa does it. */
+	/* A format the filter cannot take apart is refused so Mesa does it,
+	 * and so is a volume: the reduction here is a 2D one. */
 	nch = sgx_texel_channels(r->r.format, ch);
-	if (!nch)
+	if (!nch || r->r.depth)
 		return false;
 	faces = r->r.nfaces ? r->r.nfaces : 1u;
 	if (first_layer >= faces || last_layer >= faces ||
@@ -5914,10 +6162,11 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		sgx_dbg("draw_vbo: a new frame, so the part's transform is "
 			"back on\n");
 	}
-	/* An sRGB view has to be converted to linear as it is sampled, and
-	 * this part has no sRGB texture format, so the conversion lives in the
-	 * fragment program - which means the program depends on which units
-	 * carry one. Usually none, and then this costs a comparison. */
+	sgx_pipe_settle_borders(c);
+	/* An sRGB view has to be converted to linear as it is sampled. The
+	 * texture unit does that itself under DOUTT0 GAMMA; with the program
+	 * decoding instead (SGX_SRGB_SHADER) the program depends on which
+	 * units carry one. Usually none, and then this costs a comparison. */
 	if (c->cur_fs &&
 	    ((struct sgx_shader *)c->cur_fs)->srgb_key != c->srgb_mask &&
 	    sgx_shader_retarget_srgb((struct sgx_shader *)c->cur_fs,

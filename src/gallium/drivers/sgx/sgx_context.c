@@ -2608,7 +2608,8 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 					ctx->nviews, ctx->view_bound, nu, base);
 			blk[base + 0] = w0;
 			blk[base + 1] = w1;
-			blk[base + 2] = rva ? rva : (uint32_t)v->gpu_va;
+			/* The map's base for a border mode, the texels else. */
+			blk[base + 2] = rva ? rva : sgx_sampler_view_base(v, st);
 		}
 	}
 }
@@ -3279,7 +3280,8 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			ctx->range[ctx->nrange].tex[u].w0 = w0;
 			ctx->range[ctx->nrange].tex[u].w1 = w1;
 			ctx->range[ctx->nrange].tex[u].va =
-				ctx->views[u].gpu_va;
+				sgx_sampler_view_base(&ctx->views[u],
+						      &ctx->samplers[u]);
 			ctx->range[ctx->nrange].tex[u].obj = tbo;
 			ctx->range[ctx->nrange].tex[u].bound = 1;
 			/* Its own cue to end the frame, which was dropped

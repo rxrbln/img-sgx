@@ -110,16 +110,32 @@ uint32_t sgx_resource_level_texels(uint32_t w0, uint32_t h0, int twiddled,
 	return off;
 }
 
+/* A volume's chain: each level w*h*d texels packed, every axis halving to a
+ * floor of one - the twiddled rule above with a third axis, which is not the
+ * vendor's (nothing in the vendor stack lays a volume out) but the only one
+ * consistent with it. */
+static uint32_t level_texels(const struct sgx_resource *r, uint32_t level)
+{
+	if (r->depth)
+		return xpsb_twiddle3_level_offset(r->width, r->height,
+						  r->depth, level);
+	return sgx_resource_level_texels(r->width, r->height,
+					 (int)r->twiddled, level);
+}
+
 static void layout_levels(struct sgx_resource *r, unsigned bpp)
 {
-	uint32_t w = r->width, h = r->height, off, i;
+	uint32_t w = r->width, h = r->height, d = r->depth ? r->depth : 1u;
+	uint32_t off, i;
 
 	for (i = 0; i < r->nlevels; i++) {
 		r->level[i].width = w;
 		r->level[i].height = h;
-		r->level[i].offset = bpp *
-			sgx_resource_level_texels(r->width, r->height,
-						  (int)r->twiddled, i);
+		r->level[i].depth = d;
+		/* The border map, when there is one, sits ahead of level 0
+		 * and the chain follows it. */
+		r->level[i].offset = r->border_map +
+				     bpp * level_texels(r, i);
 		/* The pitch is never a choice: the descriptor has no pitch
 		 * field, so the hardware reads a level at ALIGN(width,32)
 		 * whatever is allocated. A twiddled level has none. */
@@ -127,9 +143,9 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 				     bpp * ((w + 31u) & ~31u);
 		w = w > 1u ? w >> 1 : 1u;
 		h = h > 1u ? h >> 1 : 1u;
+		d = d > 1u ? d >> 1 : 1u;
 	}
-	off = bpp * sgx_resource_level_texels(r->width, r->height,
-					      (int)r->twiddled, r->nlevels);
+	off = r->border_map + bpp * level_texels(r, r->nlevels);
 	/* A cube map is six of that chain in one object, and the hardware
 	 * finds a face by multiplying the index by a stride it is never told -
 	 * so the stride has to be the one the unit assumes. The DDK aligns it
@@ -172,15 +188,36 @@ unsigned sgx_resource_slack_rows(void)
 	return (unsigned)rows;
 }
 
-/* The one allocator behind both the 2D and the cube entry points. faces is
- * zero for an ordinary texture and six for a cube; it has to be threaded here
- * rather than set by the caller because the descriptor is zeroed below, and a
- * face count set before the call would be the first thing lost. */
+int sgx_resource_border_maps(void)
+{
+	const char *e = getenv("SGX_BORDER");
+
+	return e && *e && *e != '0';
+}
+
+enum xpsb_twiddle3 sgx_resource_twiddle3_order(void)
+{
+	static int order = -1;
+
+	if (order < 0) {
+		const char *e = getenv("SGX_3D_LAYOUT");
+
+		order = e && !strcmp(e, "slices") ? XPSB_TWIDDLE3_SLICES
+						   : XPSB_TWIDDLE3_MORTON;
+	}
+	return (enum xpsb_twiddle3)order;
+}
+
+/* The one allocator behind the 2D, cube and volume entry points. faces is
+ * zero for an ordinary texture and six for a cube, depth zero except for a
+ * volume; they have to be threaded here rather than set by the caller because
+ * the descriptor is zeroed below, and a count set before the call would be
+ * the first thing lost. */
 static enum sgx_resource_status
 create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 		 enum sgx_format fmt, uint32_t w, uint32_t h,
 		 unsigned bind, uint32_t nlevels, int twiddled,
-		 uint32_t faces)
+		 uint32_t faces, uint32_t depth)
 {
 	int window;
 	unsigned bpp, need = 0;
@@ -190,9 +227,13 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 		nlevels = 1;
 	if (!r || !ws || !w || !h)
 		return SGX_RESOURCE_BAD_SIZE;
-	if (nlevels == 1 && !twiddled && !faces)
+	if (nlevels == 1 && !twiddled && !faces && !depth)
 		return sgx_resource_create(r, ws, fmt, w, h, bind);
 	if (twiddled && !sgx_resource_can_twiddle(w, h))
+		return SGX_RESOURCE_BAD_SIZE;
+	/* A volume has only the log2 encoding, in every axis. */
+	if (depth && (!twiddled || faces || (depth & (depth - 1u)) ||
+		      depth > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)))
 		return SGX_RESOURCE_BAD_SIZE;
 
 	window = sgx_resource_window(bind);
@@ -212,7 +253,7 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 		return SGX_RESOURCE_BAD_SIZE;
 	/* A chain longer than the size allows would place levels the hardware
 	 * never reads, and the top level index has only four bits. */
-	for (max = 1; (w >> max) || (h >> max); max++)
+	for (max = 1; (w >> max) || (h >> max) || (depth >> max); max++)
 		;
 	if (nlevels > max || nlevels > SGX_MAX_LEVELS || nlevels > 15u)
 		return SGX_RESOURCE_BAD_SIZE;
@@ -226,6 +267,14 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 	r->nlevels = nlevels;
 	r->twiddled = twiddled ? 1u : 0u;
 	r->nfaces = faces;
+	r->depth = depth;
+	r->twiddle3 = (uint32_t)sgx_resource_twiddle3_order();
+	/* The border map is the DDK's square table, in the texture's own
+	 * format, ahead of the texels; a shape it has no entry for gets none
+	 * and the border modes are refused on it. */
+	if (sgx_resource_border_maps() && twiddled && !faces && !depth &&
+	    w == h && (bind & SGX_BIND_SAMPLER_VIEW))
+		r->border_map = bpp * xpsb_border_map_texels(w);
 	/* Laid out before anything is allocated, so the chain is allocated
 	 * once at its real extent rather than allocated flat and grown. */
 	layout_levels(r, bpp);
@@ -255,7 +304,47 @@ sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 			enum sgx_format fmt, uint32_t w, uint32_t h,
 			unsigned bind, uint32_t nlevels, int twiddled)
 {
-	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, twiddled, 0u);
+	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, twiddled, 0u,
+				0u);
+}
+
+enum sgx_resource_status
+sgx_resource_create_3d(struct sgx_resource *r, struct sgx_winsys *ws,
+		       enum sgx_format fmt, uint32_t w, uint32_t h, uint32_t d,
+		       unsigned bind, uint32_t nlevels)
+{
+	if (!r || !d)
+		return SGX_RESOURCE_BAD_SIZE;
+	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, 1, 0u, d);
+}
+
+enum sgx_resource_status
+sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
+			 const float rgba[4])
+{
+	enum sgx_resource_status st;
+	unsigned char texel[4];
+	unsigned bpp, i;
+	void *p = NULL;
+
+	if (!r || !rgba)
+		return SGX_RESOURCE_NOT_MAPPED;
+	if (!r->border_map)
+		return SGX_RESOURCE_BAD_BIND;
+	if (r->border_filled && !memcmp(r->border_rgba, rgba, sizeof r->border_rgba))
+		return SGX_RESOURCE_OK;
+	bpp = sgx_format_pack(r->format, rgba, texel);
+	if (!bpp || bpp != xpsb_format_bpp((uint32_t)r->format))
+		return SGX_RESOURCE_BAD_FORMAT;
+	st = sgx_resource_map(r, ws, &p);
+	if (st != SGX_RESOURCE_OK)
+		return st;
+	for (i = 0; i < r->border_map; i += bpp)
+		memcpy((char *)p + i, texel, bpp);
+	sgx_resource_unmap(r);
+	memcpy(r->border_rgba, rgba, sizeof r->border_rgba);
+	r->border_filled = 1;
+	return SGX_RESOURCE_OK;
 }
 
 /* Six faces of one chain in one object. The unit takes a single base address
@@ -277,7 +366,7 @@ sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
 	if (!size || (size & (size - 1u)))
 		return SGX_RESOURCE_BAD_SIZE;
 	return create_tex_faces(r, ws, fmt, size, size, bind, nlevels, 1,
-				SGX_CUBE_FACES);
+				SGX_CUBE_FACES, 0u);
 }
 
 uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
@@ -323,9 +412,9 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 	}
 
 	bpp = xpsb_format_bpp((uint32_t)r->format);
-	if (r->stage_size < bpp * r->width * r->height) {
+	if (r->stage_size < bpp * r->width * r->height * r->level[0].depth) {
 		free(r->stage);
-		r->stage_size = bpp * r->width * r->height;
+		r->stage_size = bpp * r->width * r->height * r->level[0].depth;
 		r->stage = malloc(r->stage_size);
 		if (!r->stage) {
 			r->stage_size = 0;
@@ -336,9 +425,20 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 	/* The staging copy starts out as what is already there. Without this a
 	 * caller that writes part of a level would twiddle undefined bytes
 	 * over the rest of it, and one that only reads would see nothing. */
-	xpsb_untwiddle_level(r->stage, (char *)p + at,
-			     r->level[level].width, r->level[level].height,
-			     bpp * r->level[level].width, bpp);
+	if (r->depth)
+		xpsb_untwiddle3_level(r->stage, (char *)p + at,
+				      r->level[level].width,
+				      r->level[level].height,
+				      r->level[level].depth,
+				      bpp * r->level[level].width,
+				      bpp * r->level[level].width *
+				      r->level[level].height, bpp,
+				      (enum xpsb_twiddle3)r->twiddle3);
+	else
+		xpsb_untwiddle_level(r->stage, (char *)p + at,
+				     r->level[level].width,
+				     r->level[level].height,
+				     bpp * r->level[level].width, bpp);
 	r->stage_level = level;
 	r->stage_face = face;
 	r->stage_dirty = 1;
@@ -362,11 +462,21 @@ enum sgx_resource_status sgx_resource_unmap_level(struct sgx_resource *r)
 		unsigned bpp = xpsb_format_bpp((uint32_t)r->format);
 		uint32_t l = r->stage_level;
 
-		xpsb_twiddle_level((char *)r->map +
-				   sgx_resource_face_offset(r, r->stage_face, l),
-				   r->stage, r->level[l].width,
-				   r->level[l].height,
-				   bpp * r->level[l].width, bpp);
+		char *at = (char *)r->map +
+			   sgx_resource_face_offset(r, r->stage_face, l);
+
+		if (r->depth)
+			xpsb_twiddle3_level(at, r->stage, r->level[l].width,
+					    r->level[l].height,
+					    r->level[l].depth,
+					    bpp * r->level[l].width,
+					    bpp * r->level[l].width *
+					    r->level[l].height, bpp,
+					    (enum xpsb_twiddle3)r->twiddle3);
+		else
+			xpsb_twiddle_level(at, r->stage, r->level[l].width,
+					   r->level[l].height,
+					   bpp * r->level[l].width, bpp);
 		r->stage_dirty = 0;
 	}
 	return sgx_resource_unmap(r);

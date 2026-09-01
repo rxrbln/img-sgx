@@ -77,4 +77,11 @@ unsigned sgx_format_bytes(enum sgx_format fmt);
 /* The surface-descriptor word a render target of this format needs. */
 uint32_t sgx_surface_format_word(enum sgx_format fmt);
 
+/* One texel of the format from an rgba colour in [0,1], written little-endian
+ * into out. Returns the texel's size in bytes, or 0 for a format with no
+ * per-texel encoding (the packed YUV pair). What the border map is filled
+ * with, so it packs exactly what the unit unpacks. */
+unsigned sgx_format_pack(enum sgx_format fmt, const float rgba[4],
+			 unsigned char *out);
+
 #endif

@@ -42,12 +42,12 @@
  * 2 CLAMP, 3 FLIPCLAMP, 4-6 the border-map forms, 7 OGLCLAMP; this enum is
  * the driver's own and xpsb_tex_state_mode() maps it.
  *
- * The two border modes are absent deliberately: a border colour on this part
- * is not a register but a border map laid out in front of the texture in
- * memory, in the texture's own format, at the offsets the DDK's
- * EURASIA_TAG_BORDERMAP_* table gives. Nothing in the vendor stack ever
- * builds one, so GL_CLAMP_TO_BORDER stays unimplemented rather than being
- * mapped to something that silently is not it. */
+ * A border colour on this part is not a register but a border map laid out
+ * in front of the texture in memory, in the texture's own format, at the
+ * offsets the DDK's EURASIA_TAG_BORDERMAP_* table gives (sgxdefs.h:5061).
+ * Nothing in the vendor stack ever builds one, so the modes that read it are
+ * offered only on a view that carries a map - sgx_sampler_view.border_map -
+ * and refused otherwise, which the caller reports rather than approximates. */
 enum sgx_wrap {
 	SGX_WRAP_REPEAT = 0,
 	SGX_WRAP_CLAMP_TO_EDGE,
@@ -58,8 +58,26 @@ enum sgx_wrap {
 	 * clampGL symbol selects. */
 	SGX_WRAP_CLAMP,
 	/* GL_MIRROR_CLAMP_TO_EDGE. */
-	SGX_WRAP_MIRROR_CLAMP
+	SGX_WRAP_MIRROR_CLAMP,
+	/* GL_CLAMP_TO_BORDER: EURASIA_PDS_DOUTT0_ADDRMODE_CLAMPBDRMEM (6),
+	 * the border texel read from the map. */
+	SGX_WRAP_CLAMP_TO_BORDER,
+	/* CLAMPBDR (5), the form without the MEM suffix. What it clamps to
+	 * with no map is not stated by the DDK; it is here so the question
+	 * can be put to the hardware, and sgx_pipe.c selects it only under
+	 * SGX_BORDER=fixed. */
+	SGX_WRAP_CLAMP_TO_BORDER_FIXED,
+	/* REPEATBDRMEM (4): repeat, with the border map's texels at the
+	 * seams. No GL wrap mode is this; it is reachable for the same
+	 * experiment. */
+	SGX_WRAP_REPEAT_BORDER
 };
+
+/* Whether a mode reads the border map, and so needs a view that has one. */
+static inline int sgx_wrap_needs_map(enum sgx_wrap w)
+{
+	return w == SGX_WRAP_CLAMP_TO_BORDER || w == SGX_WRAP_REPEAT_BORDER;
+}
 
 enum sgx_filter {
 	SGX_FILTER_NEAREST = 0,
@@ -76,7 +94,9 @@ enum sgx_mipfilter {
 };
 
 struct sgx_sampler_state {
-	enum sgx_wrap wrap_s, wrap_t;
+	/* wrap_r is the slice axis of a volume - DOUTT0 SADDRMODE - and is
+	 * not written for a 2D view. */
+	enum sgx_wrap wrap_s, wrap_t, wrap_r;
 	enum sgx_filter min_filter, mag_filter;
 	enum sgx_mipfilter mip_filter;
 	/* GL_TEXTURE_LOD_BIAS, in levels. The unit has a six-bit adjust for
@@ -91,6 +111,10 @@ struct sgx_sampler_state {
 	/* GL_TEXTURE_MAX_ANISOTROPY_EXT, as the caller asked for it. Rounded
 	 * down to a ratio the unit has by sgx_aniso_code(). */
 	float max_anisotropy;
+	/* GL_TEXTURE_BORDER_COLOR, rgba. Not a descriptor field: it is what
+	 * the view's border map is filled with when a border mode is bound -
+	 * sgx_resource_fill_border() - so it is carried here for that. */
+	float border_color[4];
 };
 
 /* The anisotropic ratio field's encoding: 0 none, 1 2x, 2 4x, 3 8x, 4 16x.
@@ -114,6 +138,21 @@ struct sgx_sampler_view {
 	 * their size is described as log2 - and the layout is the resource
 	 * layer's sgx_resource_create_cube(). */
 	uint32_t cube;
+	/* A volume: slices, a power of two, twiddled in the order
+	 * sgx_resource_create_3d() chose. 0 and 1 are a 2D view. */
+	uint32_t depth;
+	/* Bytes of border map in front of gpu_va, zero for none. A border
+	 * mode names the map's base as the texture's address -
+	 * sgx_sampler_view_base() - and every other mode names gpu_va;
+	 * border_base non-zero names gpu_va for a border mode as well, the
+	 * other reading of "offset to the first map face". */
+	uint32_t border_map, border_base;
+	/* The texels are sRGB and the unit is to decode them before it
+	 * filters: DOUTT0 GAMMA. */
+	uint32_t srgb;
+	/* DOUTT0 CHANREPLICATE on a format the one-byte rule leaves it off
+	 * for - the AL88 experiment, sgx_pipe.c. */
+	uint32_t chanrep;
 };
 
 enum sgx_sampler_status {
@@ -122,7 +161,8 @@ enum sgx_sampler_status {
 	SGX_SAMPLER_BAD_FORMAT,		/* not samplable on this hardware */
 	SGX_SAMPLER_BAD_SIZE,
 	SGX_SAMPLER_BAD_STRIDE,		/* not bpp * align(width, 32) */
-	SGX_SAMPLER_UNBOUND		/* no view on that unit */
+	SGX_SAMPLER_UNBOUND,		/* no view on that unit */
+	SGX_SAMPLER_NO_BORDER_MAP	/* a border mode on a view without one */
 };
 
 const char *sgx_sampler_status_name(enum sgx_sampler_status st);
@@ -136,5 +176,14 @@ enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v)
 enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 					  const struct sgx_sampler_state *st,
 					  uint32_t *w0, uint32_t *w1);
+
+/* The address the descriptor's third word names for this pair: gpu_va, or
+ * the border map's base in front of it when the state reads the map. Which
+ * of the two the unit wants for a map is the first thing the hardware is
+ * asked - SGX_BORDER=2 in sgx_pipe.c keeps gpu_va either way. */
+uint32_t sgx_sampler_view_base(const struct sgx_sampler_view *v,
+			       const struct sgx_sampler_state *st);
+/* Whether the state selects a mode that reads the border map on any axis. */
+int sgx_sampler_uses_border(const struct sgx_sampler_state *st);
 
 #endif

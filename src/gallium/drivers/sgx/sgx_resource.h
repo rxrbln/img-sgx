@@ -48,6 +48,7 @@
 struct sgx_resource_level {
 	uint32_t offset;		/* bytes from the start of the object */
 	uint32_t width, height;
+	uint32_t depth;			/* slices; 1 for a 2D level */
 	uint32_t stride;		/* 0 for a twiddled level, which has no
 					 * pitch at all */
 };
@@ -77,6 +78,16 @@ struct sgx_resource {
 	uint32_t nfaces;
 	/* Bytes from one face's level 0 to the next. Zero unless nfaces. */
 	uint32_t face_stride;
+	/* Slices of a volume, zero for everything else, in the 3D twiddle
+	 * order twiddle3 (enum xpsb_twiddle3) - which order the unit walks is
+	 * not in the DDK, so it is a switch until the hardware has said. */
+	uint32_t depth;
+	uint32_t twiddle3;
+	/* Bytes of border map ahead of level 0 - the texels the border modes
+	 * read - and the colour it currently holds. Zero for none. */
+	uint32_t border_map;
+	float border_rgba[4];
+	int border_filled;
 	struct sgx_resource_level level[SGX_MAX_LEVELS];
 	/* A twiddled level cannot be written a row at a time, so the CPU gets
 	 * a linear staging copy and the swizzle happens on unmap. */
@@ -145,14 +156,38 @@ sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
 			 enum sgx_format fmt, uint32_t size,
 			 unsigned bind, uint32_t nlevels);
 
+/* A volume: depth slices of every level in one object, twiddled in all
+ * three axes, which is what the unit's 3D texture type describes (every
+ * axis a log2, so a power of two throughout). The chain halves every axis
+ * to a floor of one. */
+enum sgx_resource_status
+sgx_resource_create_3d(struct sgx_resource *r, struct sgx_winsys *ws,
+		       enum sgx_format fmt, uint32_t w, uint32_t h, uint32_t d,
+		       unsigned bind, uint32_t nlevels);
+
 /* Where a face's level begins, in bytes from the object's start. */
 uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
 				  uint32_t face, uint32_t level);
 
+/* Whether a square, twiddled, sampled texture is laid out with a border map
+ * in front of it. SGX_BORDER, off by default: the map's size is the DDK's,
+ * which end of it the unit is given is not, so this is an experiment until
+ * work/feat-texunit/TESTPLAN.md has run. */
+int sgx_resource_border_maps(void);
+/* The 3D twiddle order volumes are laid out in: SGX_3D_LAYOUT=slices for
+ * the per-slice form, the three-axis interleave otherwise. */
+enum xpsb_twiddle3 sgx_resource_twiddle3_order(void);
+/* Fill the border map with one colour, in the resource's own format. A
+ * no-op when it already holds that colour. */
+enum sgx_resource_status
+sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
+			 const float rgba[4]);
+
 /* Map one level of one face. For a twiddled resource this hands back linear
  * staging that sgx_resource_unmap_level() swizzles into place - one level at
  * a time, so a second map before the unmap would alias the first. Face is 0
- * for anything but a cube. */
+ * for anything but a cube. A volume's staging is the whole level, slices at
+ * stride * level height. */
 enum sgx_resource_status
 sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 			    uint32_t face, uint32_t level, void **out,
