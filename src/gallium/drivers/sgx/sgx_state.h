@@ -159,6 +159,8 @@ uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);
 #define SGX_ISP_OBJ_SPRITE10UV	2u
 #define SGX_ISP_OBJ_SPRITEUV	3u
 #define SGX_ISP_OBJ_SPRITE01UV	4u
+#define SGX_ISP_OBJ_LINETRI	5u
+#define SGX_ISP_OBJ_POINTTRI	6u
 
 /* Point and line width, ISP word A bits [31:28], as width - 1. Four bits, so
  * the widest the hardware rasterises is sixteen. */

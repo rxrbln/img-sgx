@@ -545,6 +545,7 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
 const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);
 void sgx_update_vtx_floats(struct sgx_context *ctx);
+unsigned sgx_record_extra_dwords(const struct sgx_context *ctx);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);
 
 /* pipe_context::set_sampler_views and ::bind_sampler_states. A NULL view

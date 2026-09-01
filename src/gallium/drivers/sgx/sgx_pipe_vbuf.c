@@ -132,9 +132,19 @@ struct sgx_vbuf {
 	 * MALLOC and a FREE on every draw_elements() and draw_arrays(). */
 	unsigned *order;
 	size_t order_cap;		/* in indices */
+	/* Which dword of the record carries gl_PointSize, or -1. The widening
+	 * reads it per vertex; the ISP reads it for a native point. */
+	int psize_dw;
 };
 
 static int sgx_vbuf_env_native_prim(void);
+
+static unsigned sgx_point_objtype(void)
+{
+	const char *e = SGX_ENVS("SGX_POINT_OBJTYPE");
+
+	return e && *e ? (unsigned)strtoul(e, NULL, 0) : SGX_ISP_OBJ_SPRITEUV;
+}
 static int sgx_vbuf_is_line(const struct sgx_vbuf *v);
 
 static int sgx_vbuf_in_band(const struct sgx_vbuf *v, const void *data,
@@ -184,6 +194,8 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	int fcset = sgx_fs_fragcoord_set(v->ctx);
 	int pos, i;
 
+	v->ctx->point_size_in_record = 0;
+	v->psize_dw = -1;
 	pos = draw_find_shader_output(v->draw, TGSI_SEMANTIC_POSITION, 0);
 
 	/* The vertex output each fragment input reads, looked up by the
@@ -282,6 +294,17 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * carries it at its own width in the third slot, and the colour slot
 	 * keeps whatever the shader put there. */
 	draw_emit_vertex_attr(vi, EMIT_4F, colour < 0 ? 0 : colour);
+	/* SGX_POINT_SIZE_FIRST puts the size ahead of the coordinate sets
+	 * instead of after them. The DDK's offsets ascend past the texcoords
+	 * before reaching the size, so after is the reading; this is here to
+	 * try the other one rather than argue about it. */
+	if (sgx_vbuf_env_native_prim() && SGX_ENVS("SGX_POINT_SIZE_FIRST") &&
+	    draw_find_shader_output(v->draw, TGSI_SEMANTIC_PSIZE, 0) >= 0) {
+		draw_emit_vertex_attr(vi, EMIT_1F,
+			draw_find_shader_output(v->draw,
+						TGSI_SEMANTIC_PSIZE, 0));
+		v->ctx->point_size_in_record = 1;
+	}
 	if (at) {
 		/* One coordinate set per fragment input, in declaration order,
 		 * each at the width the program's issue list claims. A shader
@@ -345,13 +368,14 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * vertex program instead: a program that writes a size gets a dword
 	 * for it. A triangle ignores the size it is handed, and the record
 	 * still says how wide it is, so carrying it costs one dword. */
-	v->ctx->point_size_in_record = 0;
-	if (sgx_vbuf_env_native_prim()) {
+	if (sgx_vbuf_env_native_prim() && !SGX_ENVS("SGX_POINT_SIZE_FIRST")) {
 		int psz = draw_find_shader_output(v->draw,
 						  TGSI_SEMANTIC_PSIZE, 0);
 
 		sgx_dbg("layout: point size output %d\n", psz);
 		if (psz >= 0) {
+			v->psize_dw = (int)(sgx_vbuf_emit_off(v,
+						vi->num_attribs) / 4u);
 			draw_emit_vertex_attr(vi, EMIT_1F, psz);
 			v->ctx->point_size_in_record = 1;
 		}
@@ -585,7 +609,11 @@ static void sgx_vbuf_set_primitive(struct vbuf_render *r, enum mesa_prim prim)
 	 * primitive is a state change and the frame has to end. Points become
 	 * sprites, which is the vendor's own mapping and what a later
 	 * gl_PointCoord will need. */
-	want = prim == MESA_PRIM_POINTS ? SGX_ISP_OBJ_SPRITEUV :
+	/* SGX_POINT_OBJTYPE varies which of the part's point shapes a point
+	 * is sent as. The vendor's table says SPRITEUV, and a sprite may want
+	 * a coordinate hole this record has no room for, so the two triangle
+	 * forms - LINETRI and POINTTRI - are worth asking about too. */
+	want = prim == MESA_PRIM_POINTS ? sgx_point_objtype() :
 	       sgx_vbuf_is_line(v)      ? SGX_ISP_OBJ_LINE :
 					  SGX_ISP_OBJ_TRI;
 	if (!sgx_vbuf_env_native_prim())
@@ -864,6 +892,11 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 {
 	unsigned floats = v->vertex_size / 4;
 	unsigned pt, m = 0;
+	/* The size the shader gave this point, if it gave one. gl_PointSize is
+	 * per vertex and the rasterizer's constant is only the fallback: the
+	 * draw module's own wide-point stage is refused here because it sizes
+	 * against a viewport this driver's epilogue has already applied, so
+	 * the per-vertex size has to be read out of the record instead. */
 	float hw = v->ctx->point_size * 0.5f;
 	/* SGX_PT_MIN raises the square's half-width, to tell a square that is
 	 * too small for the tiler from one the tiler simply will not take.
@@ -895,6 +928,15 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 		hw = 0.5f;
 	for (pt = 0; pt < nverts; pt++) {
 		const float *a = in + (size_t)pt * floats;
+		/* The rasterizer's constant, not the record's dword. A
+		 * per-vertex gl_PointSize is not available here: the draw
+		 * module only computes that output when point_size_per_vertex
+		 * is set, and setting it puts its own wide-point stage in the
+		 * pipeline, which sizes against a viewport this driver's
+		 * epilogue has already applied. Reading the slot regardless
+		 * read whatever was left in it - the position, which drew a
+		 * one pixel point sixteen wide. */
+		float phw = hw;
 		/* two triangles over the square's corners */
 		static const unsigned char cx[6] = { 0, 1, 1, 0, 1, 0 };
 		static const unsigned char cy[6] = { 0, 0, 1, 0, 1, 1 };
@@ -904,9 +946,10 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 		 * landed on a half coordinate - and the tiler stalled on it,
 		 * which is what made a point never draw and left the X
 		 * server's core-font text as filled blocks. */
-		float x0 = floorf(a[0] - hw + 0.5f);
-		float y0 = floorf(a[1] - hw + 0.5f);
-		float w = hw * 2.0f < 1.0f ? 1.0f : floorf(hw * 2.0f + 0.5f);
+		float x0 = floorf(a[0] - phw + 0.5f);
+		float y0 = floorf(a[1] - phw + 0.5f);
+		float w = phw * 2.0f < 1.0f ? 1.0f :
+			  floorf(phw * 2.0f + 0.5f);
 		unsigned k;
 
 		for (k = 0; k < 6; k++) {

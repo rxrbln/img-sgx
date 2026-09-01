@@ -1042,13 +1042,22 @@ int sgx_fs_fragcoord_set(const struct sgx_context *ctx)
  * carries it at its own width, so the record is wider than the captured
  * eleven - and the element list is checked against this before the frame is
  * built, so it has to follow the binding rather than the flush. */
+/* The dword a point size adds to the record, if one is riding in it. The
+ * width the frame declares has to include it or the fetch walks the buffer at
+ * the wrong stride - measured: the vertices went over 48 bytes wide while the
+ * frame said 44, and the size the point needed was never read. */
+unsigned sgx_record_extra_dwords(const struct sgx_context *ctx)
+{
+	return ctx && ctx->point_size_in_record ? 1u : 0u;
+}
+
 void sgx_update_vtx_floats(struct sgx_context *ctx)
 {
 	if (!ctx || ctx->hwtcl)
 		return;
-	ctx->vtx_floats = (ctx->fs && ctx->fs->attribs.nset) ?
-			  xpsb_attrib_stride(&ctx->fs->attribs) :
-			  SGX_VTX_FLOATS;
+	ctx->vtx_floats = ((ctx->fs && ctx->fs->attribs.nset) ?
+			   xpsb_attrib_stride(&ctx->fs->attribs) :
+			   SGX_VTX_FLOATS) + sgx_record_extra_dwords(ctx);
 }
 
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx)
@@ -1675,7 +1684,8 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	}
 	if (a && a->nset &&
 	    !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
-		ctx->vtx_floats = xpsb_attrib_stride(a);
+		ctx->vtx_floats = xpsb_attrib_stride(a) +
+				  sgx_record_extra_dwords(ctx);
 		/* The width the records were actually written at wins. This
 		 * is computed from whatever program is bound when the frame
 		 * is flushed, which is the last one the caller happened to
