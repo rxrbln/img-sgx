@@ -43,6 +43,46 @@ struct sgx_vm_range {
 	struct sgx_vm_range *next;
 };
 
+/* The USE base registers this file may be granted, and how much of the address
+ * space one covers. Both are the kernel's, in sgx_use.h: thirteen registers
+ * from three, each covering 512 KiB. Mirrored rather than included because the
+ * winsys builds against the uapi header alone. */
+#define SGX_USE_CACHE_NUM	13u
+#define SGX_USE_CACHE_WINDOW	0x80000u
+
+/* Released buffers kept for reuse, and the most memory they may hold between
+ * them. Both are policy rather than hardware: enough to cover a display
+ * server's pixmap churn without hoarding. */
+#define SGX_BO_CACHE_NUM	64u
+#define SGX_BO_CACHE_BYTES	(24u * 1024u * 1024u)
+
+/* getenv() walks the environment, and the debug test below sits on a path
+ * taken per relocation. Asked once. */
+/* Asked once, like the debug test: this sits on the free path. */
+static int sgx_ws_env(const char *name, signed char *cache)
+{
+	if (*cache < 0)
+		*cache = getenv(name) != NULL;
+	return *cache;
+}
+
+#define SGX_ENVS_WS(n) __extension__({					\
+	static signed char sgx_ws_env_cached_ = -1;			\
+	sgx_ws_env(n, &sgx_ws_env_cached_);				\
+})
+
+static int sgx_ws_debug(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SGX_DEBUG");
+
+		on = e && *e && *e != '0';
+	}
+	return on;
+}
+
 /* One entry per place a wait came from, allocated as they turn up - the set is
  * whatever the caller happens to have, not a table to be kept in step. The
  * name is __func__, so it is a pointer comparison. */
@@ -71,6 +111,44 @@ struct sgx_winsys {
 	unsigned lost_gen;
 	unsigned deferred;		/* submits that did not wait */
 	struct sgx_wait_site *sites;	/* where the waits landed */
+	/* The USE base registers the kernel has handed out, mirrored so a
+	 * repeat of the same question is answered here. sgx_use_grab() is a
+	 * search for a register that already covers the range and only claims
+	 * a free one when none does, and nothing releases them for the life
+	 * of the file - so this can be an exact copy rather than a guess.
+	 *
+	 * It matters because the question is asked per relocation while a
+	 * frame is built: one twm menu asked it 2844 times, which was 93% of
+	 * the server's system time and most of the second the menu took to
+	 * appear. */
+	struct {
+		uint32_t base;		/* window base, va - offset */
+		uint32_t reg;
+		uint8_t dm;
+		uint8_t valid;
+	} use[SGX_USE_CACHE_NUM];
+	unsigned use_hit, use_miss;
+	/* Buffers a caller has released, kept rather than handed back to the
+	 * kernel. Creating one costs set_pages_array_wc() over its pages, a
+	 * zeroing memset and the page allocation itself, and freeing costs
+	 * set_pages_array_wb() - which is why a twm menu, which creates and
+	 * destroys forty of them, spent a quarter of its time in
+	 * change_page_attr_set_clr() and memset() with the GPU idle.
+	 *
+	 * A parked buffer keeps its mapping and its binding, so a hit also
+	 * saves the map and the ten binds each one costs.
+	 *
+	 * safe_after is what makes reuse safe: a render already fired may
+	 * still be reading the buffer, so an entry parked while the core was
+	 * busy cannot be handed out until a wait has completed. */
+	struct {
+		struct sgx_bo bo;
+		unsigned safe_after;
+		uint8_t valid;
+	} cache[SGX_BO_CACHE_NUM];
+	unsigned completed;		/* waits that have finished */
+	uint64_t cached_bytes;
+	unsigned bo_hit, bo_miss;
 };
 
 int sgx_winsys_fd(struct sgx_winsys *ws)
@@ -147,6 +225,7 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
 	 * and the kernel has already dropped it. Leaving the flag set would
 	 * make every later map retry a wait for nothing. */
 	ws->busy = 0;
+	ws->completed++;
 	if (ret) {
 		/* Unconditionally: this is a frame that will not arrive, and
 		 * behind SGX_DEBUG a locked core looked like a slow one. */
@@ -250,6 +329,26 @@ int sgx_bo_new(struct sgx_winsys *ws, struct sgx_bo *bo, uint64_t size,
 
 	if (!ws || !bo || !size)
 		return -EINVAL;
+	a.size = (size + 0xfff) & ~0xfffull;
+	/* A buffer of exactly this size that nothing can still be reading.
+	 * Exactly, not at least: the caller is told the size it got and the
+	 * frame is built from it, so handing back a larger one would describe
+	 * a surface that is not the one asked for. */
+	if (!flags) {
+		unsigned i;
+
+		for (i = 0; i < SGX_BO_CACHE_NUM; i++)
+			if (ws->cache[i].valid &&
+			    ws->cache[i].bo.size == a.size &&
+			    ws->completed >= ws->cache[i].safe_after) {
+				*bo = ws->cache[i].bo;
+				ws->cache[i].valid = 0;
+				ws->cached_bytes -= bo->size;
+				ws->bo_hit++;
+				return 0;
+			}
+	}
+	ws->bo_miss++;
 	memset(&a, 0, sizeof a);
 	a.size = (size + 0xfff) & ~0xfffull;
 	a.flags = flags;
@@ -297,14 +396,32 @@ int sgx_get_scanout(struct sgx_winsys *ws, struct sgx_scanout *out)
 	return 0;
 }
 
+/* The kernel's own test, in sgx_use_grab(): the range has to sit inside the
+ * register's 512 KiB window and want the same data master. */
+static int use_covers(uint32_t base, uint64_t va, uint32_t size)
+{
+	return base <= va && va - base < SGX_USE_CACHE_WINDOW &&
+	       size < SGX_USE_CACHE_WINDOW - (uint32_t)(va - base);
+}
+
 int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 		 uint32_t data_master, uint32_t *reg, uint32_t *offset)
 {
 	struct drm_sgx_use_base a;
+	unsigned i;
 	int ret;
 
 	if (!ws || !reg || !offset)
 		return -EINVAL;
+	for (i = 0; i < SGX_USE_CACHE_NUM; i++)
+		if (ws->use[i].valid && ws->use[i].dm == data_master &&
+		    use_covers(ws->use[i].base, gpu_va, size)) {
+			*reg = ws->use[i].reg;
+			*offset = (uint32_t)(gpu_va - ws->use[i].base);
+			ws->use_hit++;
+			return 0;
+		}
+	ws->use_miss++;
 	memset(&a, 0, sizeof a);
 	a.gpu_va = gpu_va;
 	a.size = size;
@@ -312,10 +429,21 @@ int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_USE_BASE, &a);
 	if (ret)
 		return ret;
-	if (getenv("SGX_DEBUG"))
+	if (sgx_ws_debug())
 		fprintf(stderr, "sgx: use base: va 0x%llx size %u dm %u -> "
 			"reg %u offset 0x%x\n", (unsigned long long)gpu_va,
 			size, data_master, a.reg, a.offset);
+	/* Record the window the kernel granted. Its base is what the address
+	 * was less the offset it came back with, which is the same value the
+	 * kernel keeps. */
+	for (i = 0; i < SGX_USE_CACHE_NUM; i++)
+		if (!ws->use[i].valid) {
+			ws->use[i].base = (uint32_t)(gpu_va - a.offset);
+			ws->use[i].reg = a.reg;
+			ws->use[i].dm = (uint8_t)data_master;
+			ws->use[i].valid = 1;
+			break;
+		}
 	*reg = a.reg;
 	*offset = a.offset;
 	return 0;
@@ -482,6 +610,7 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 {
 	struct drm_gem_close c;
+	unsigned i;
 
 	if (!ws || !bo || !bo->handle)
 		return;
@@ -501,6 +630,33 @@ void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 		(void)ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
 		range_drop(ws, bo->window, bo->gpu_va);
 	}
+
+	/* Park it rather than give it back, unless the cache is full or
+	 * already holding enough. The binding has just been dropped above and
+	 * the mapping is kept, so what comes back out is what a fresh buffer
+	 * looks like - unbound, with an address the caller chooses - which is
+	 * what callers expect: they bind only when gpu_va is zero, and a
+	 * parked binding left them naming an address the frame never meant.
+	 *
+	 * SGX_NO_BO_CACHE gives the buffer straight back, as this did before. */
+	if (!SGX_ENVS_WS("SGX_NO_BO_CACHE") &&
+	    ws->cached_bytes + bo->size <= SGX_BO_CACHE_BYTES)
+		for (i = 0; i < SGX_BO_CACHE_NUM; i++)
+			if (!ws->cache[i].valid) {
+				ws->cache[i].bo = *bo;
+				ws->cache[i].bo.gpu_va = 0;
+				ws->cache[i].bo.window = 0;
+				/* Nothing outstanding means nothing can still
+				 * be reading it, so it is free at once;
+				 * otherwise it waits for a completion. */
+				ws->cache[i].safe_after = ws->busy ?
+							  ws->completed + 1u :
+							  0u;
+				ws->cache[i].valid = 1;
+				ws->cached_bytes += bo->size;
+				memset(bo, 0, sizeof *bo);
+				return;
+			}
 
 	/* The mapping outlives the handle otherwise: nothing else drops it,
 	 * so a client that allocates and frees - a display server does it per
