@@ -3831,13 +3831,20 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	if (!ctl)
 		return 0;
 	ctx->sec_sa_dwords = n;
-	/* Two data dwords, then the code: the binding says the code segment
-	 * starts at data + 4 * size. Dword 0 is the source address and is a
-	 * placeholder the relocation fills. */
+	/* A four-dword data segment, then the code. The binding's size field
+	 * is EURASIA_PDS_DATASIZE, bits 31:26 in sixteen-byte units, so a data
+	 * segment is a whole unit: two dwords encoded as 2 << 24 declared a
+	 * size of zero with bit 25 - EURASIA_PDS_DEBUG - set, and the code was
+	 * taken to start on the DMA descriptor itself. The vendor's
+	 * PDSGeneratePixelShaderSAProgram() rounds this segment to sixteen
+	 * bytes. Dword 0 is the source address and is a placeholder the
+	 * relocation fills. */
 	heap[XPSB_SEC_PDS_OFF / 4 + 0] = 0;
 	heap[XPSB_SEC_PDS_OFF / 4 + 1] = ctl;
-	heap[XPSB_SEC_PDS_OFF / 4 + 2] = SGX_PDS_DOUTD_0;
-	heap[XPSB_SEC_PDS_OFF / 4 + 3] = XPSB_PDS_HALT;
+	heap[XPSB_SEC_PDS_OFF / 4 + 2] = 0;
+	heap[XPSB_SEC_PDS_OFF / 4 + 3] = 0;
+	heap[XPSB_SEC_PDS_OFF / 4 + 4] = SGX_PDS_DOUTD_0;
+	heap[XPSB_SEC_PDS_OFF / 4 + 5] = XPSB_PDS_HALT;
 	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(sgx_log(), "sgx: sec pds: %u dwords from sa0 (%u uniform "
 			"quads, pool at sa%u, %u dwords), ctl 0x%08x, "
@@ -3890,7 +3897,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 				(((strtoul(e, NULL, 0) - 1u) << 16) &
 				 0x00030000u);
 	}
-	return 2;
+	return 4;
 }
 
 static int ctx_upload_pools(struct sgx_context *ctx)
