@@ -1001,7 +1001,9 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex)
 
 /* Group 14 holds three bits per coordinate set: 1 for two floats, 3 for three,
  * 5 for three delivered projected - which is what a sampled set is - and 7 for
- * four. The captured word is 0x00000005, one projected set. */
+ * four. The captured word is 0x00000005, one projected set. The DDK names
+ * them EURASIA_MTE_TEXDIM_UV, UVS, UVT and UVST (sgxdefs.h:2061-2065): the
+ * three-float form is S present, so it is also a volume's slice coordinate. */
 static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 {
 	/* SGX_TCSET_WORD overrides group 14 outright. The codes below past
@@ -1032,6 +1034,9 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 		 * the two disagreeing about the vertex. */
 		if (a->set[i].projected)
 			v = 7;
+		else if (a->set[i].volume && a->set[i].sampled &&
+			 a->set[i].width == 3)
+			v = 3;
 		else if (a->set[i].sampled && a->set[i].width < 4)
 			v = 5;
 		else if (a->set[i].width >= 4)
@@ -1433,8 +1438,18 @@ int xpsb_surface_check(const struct xpsb_surface_desc *s)
 		errno = EINVAL;
 		return -1;
 	}
+	/* A volume is a log2 encoding in all three axes - SSIZE is four bits
+	 * like USIZE and VSIZE - so it is twiddled or it is nothing. */
+	if (s->depth > 1 &&
+	    (!s->twiddled || s->depth > 4096 || exact_log2(s->depth) < 0)) {
+		errno = EINVAL;
+		return -1;
+	}
 	if (s->nlevels > 1) {
 		uint32_t d = s->w > s->h ? s->w : s->h, n = 1;
+
+		if (s->depth > d)
+			d = s->depth;
 
 		while (d > 1u) { d >>= 1; n++; }
 		if (s->nlevels > n || s->nlevels > 15u) {
@@ -1521,6 +1536,105 @@ int xpsb_untwiddle_level(void *dst, const void *src, uint32_t w, uint32_t h,
 			    bpp, 0);
 }
 
+uint32_t xpsb_twiddle3_index(uint32_t x, uint32_t y, uint32_t z,
+			     uint32_t log2w, uint32_t log2h, uint32_t log2d,
+			     enum xpsb_twiddle3 order)
+{
+	uint32_t idx = 0, bit = 0, c;
+
+	if (order == XPSB_TWIDDLE3_SLICES)
+		return (z << (log2w + log2h)) |
+		       xpsb_twiddle_index(x, y, log2w, log2h);
+	/* One bit from each axis that still has one, y then x then z, until
+	 * only one axis is left - whose remaining bits are then contiguous,
+	 * which is what the 2D rule does with the longer axis. */
+	for (c = 0; c < log2w || c < log2h || c < log2d; c++) {
+		if (c < log2h)
+			idx |= ((y >> c) & 1u) << bit++;
+		if (c < log2w)
+			idx |= ((x >> c) & 1u) << bit++;
+		if (c < log2d)
+			idx |= ((z >> c) & 1u) << bit++;
+	}
+	return idx;
+}
+
+uint32_t xpsb_twiddle3_level_offset(uint32_t w, uint32_t h, uint32_t d,
+				    uint32_t level)
+{
+	uint32_t off = 0, i;
+
+	for (i = 0; i < level; i++) {
+		off += w * h * d;
+		w = w > 1u ? w >> 1 : 1u;
+		h = h > 1u ? h >> 1 : 1u;
+		d = d > 1u ? d >> 1 : 1u;
+	}
+	return off;
+}
+
+static int twiddle3_both(void *tw, void *lin, uint32_t w, uint32_t h,
+			 uint32_t d, uint32_t lin_stride, uint32_t lin_slice,
+			 unsigned bpp, enum xpsb_twiddle3 order,
+			 int to_twiddled)
+{
+	int lw = exact_log2(w), lh = exact_log2(h), ld = exact_log2(d);
+	unsigned char *t8 = tw, *l8 = lin;
+	uint32_t x, y, z;
+
+	if (lw < 0 || lh < 0 || ld < 0 || !bpp || !tw || !lin) {
+		errno = EINVAL;
+		return -1;
+	}
+	for (z = 0; z < d; z++)
+		for (y = 0; y < h; y++)
+			for (x = 0; x < w; x++) {
+				uint32_t i = xpsb_twiddle3_index(x, y, z,
+						(uint32_t)lw, (uint32_t)lh,
+						(uint32_t)ld, order);
+				unsigned char *a = t8 + (size_t)i * bpp;
+				unsigned char *b = l8 + (size_t)z * lin_slice +
+						   (size_t)y * lin_stride +
+						   (size_t)x * bpp;
+
+				if (to_twiddled) memcpy(a, b, bpp);
+				else		 memcpy(b, a, bpp);
+			}
+	return 0;
+}
+
+int xpsb_twiddle3_level(void *dst, const void *src, uint32_t w, uint32_t h,
+			uint32_t d, uint32_t src_stride, uint32_t src_slice,
+			unsigned bpp, enum xpsb_twiddle3 order)
+{
+	return twiddle3_both(dst, (void *)(uintptr_t)src, w, h, d, src_stride,
+			     src_slice, bpp, order, 1);
+}
+
+int xpsb_untwiddle3_level(void *dst, const void *src, uint32_t w, uint32_t h,
+			  uint32_t d, uint32_t dst_stride, uint32_t dst_slice,
+			  unsigned bpp, enum xpsb_twiddle3 order)
+{
+	return twiddle3_both((void *)(uintptr_t)src, dst, w, h, d, dst_stride,
+			     dst_slice, bpp, order, 0);
+}
+
+/* EURASIA_TAG_BORDERMAP_CORNERS_OFFSET is 52 and the per-size offsets run
+ * 56, 64, 80, ... 16432 for 1x1 to 2048x2048: each doubling adds four edges
+ * of the new top level, so the table is closed-form up to there. 545's table
+ * (56, 60, 68, ...) is one level longer and confirms the reading. The 535
+ * table's last entry, 4096x4096, is 32820 - four texels more than the form
+ * gives and the same number as 545's - so it is carried as written rather
+ * than derived; nothing here reaches it, the texture size cap is 2048. */
+uint32_t xpsb_border_map_texels(uint32_t size)
+{
+	if (!size || size > 4096u || exact_log2(size) < 0)
+		return 0;
+	if (size == 4096u)
+		return 32820u;
+	return 48u + 8u * size;
+}
+
 /* Word 1 agrees with both decodes bit for bit. Word 0 differs: a clamp/nearest
  * 8888 texture is 0x03fe0090 in the captured GL stream and 0x001e0092 in
  * Xpsb.so.
@@ -1552,10 +1666,11 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	 * entry stays for the callers that use it, but the Gallium driver no
 	 * longer selects it: code 7 renders nothing on this part, and no
 	 * vendor code chooses it either. See sgx_wrap_of().
-	 * Codes 4 to 6 are the border-map forms and are not offered: they
-	 * need a border map laid out in memory ahead of the texture, which
-	 * nothing in the vendor stack builds. */
-	static const uint32_t addr_code[5] = { 0, 2, 7, 1, 3 };
+	 * Codes 4 to 6 are the border forms - CLAMPBDR 5, CLAMPBDRMEM 6,
+	 * REPEATBDRMEM 4 - which nothing in the vendor stack selects; the
+	 * two MEM forms need the border map in front of the texels, which
+	 * the caller says it laid out with border_map. */
+	static const uint32_t addr_code[8] = { 0, 2, 7, 1, 3, 5, 6, 4 };
 	/* The filter field is two bits, not one: 0 POINT, 1 LINEAR, 2 ANISO,
 	 * 3 ANISOPOINT (EURASIA_PDS_DOUTT0_MINFILTER_*). The ratio in
 	 * ANISOCTL is only acted on when the filter itself names ANISO, so
@@ -1568,10 +1683,22 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 		return -1;
 	}
 	if (xpsb_surface_check(s)) return -1;
-	if (s->umode > 4 || s->vmode > 4 ||
+	if (s->umode > 7 || s->vmode > 7 || s->smode > 7 ||
 	    s->minfilter > 3 || s->magfilter > 3) {
 		errno = EINVAL;
 		return -1;
+	}
+	/* A border-map mode without a map would read whatever precedes the
+	 * texels as its border. The map's table is square and log2-sized, so
+	 * that is the only shape it is offered on. */
+	if (s->umode >= XPSB_WRAP_CLAMP_BORDER_MAP ||
+	    s->vmode >= XPSB_WRAP_CLAMP_BORDER_MAP ||
+	    s->smode >= XPSB_WRAP_CLAMP_BORDER_MAP) {
+		if (!s->border_map || !s->twiddled || s->w != s->h ||
+		    !xpsb_border_map_texels(s->w)) {
+			errno = EINVAL;
+			return -1;
+		}
 	}
 
 	base = mode == XPSB_TEXCTL_XPSB ? 0x001e0002u : 0x03fe0000u;
@@ -1580,7 +1707,13 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	    | ((addr_code[s->vmode] << 3) & 0x00000038u)
 	    | ((filter_code[s->minfilter] << 10) & 0x00000c00u)
 	    | ((filter_code[s->magfilter] << 12) & 0x00003000u)
-	    | (xpsb_format_bpp(s->format) == 1 ? 0x40000000u : 0u);
+	    | (xpsb_format_bpp(s->format) == 1 ? 0x40000000u : 0u)
+	    | (s->chanrep ? 0x40000000u : 0u)
+	    | (s->gamma ? 0x08000000u : 0u);
+	/* The slice axis, [2:0]. Left at the captured word's zero for a 2D
+	 * texture, which is REPEAT and which no 2D sample consults. */
+	if (s->depth > 1)
+		*w0 = (*w0 & ~0x00000007u) | (addr_code[s->smode] & 7u);
 	/* Bits 20:17 are the top level index, and the 0xF both bases carry is
 	 * that field saturated - which is how the blob spells "not mipmapped".
 	 * A real chain replaces it with its own last level. */
@@ -1614,15 +1747,21 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	    s->max_level < s->nlevels - 1u)
 		*w0 = (*w0 & ~0x001e0000u)
 		    | ((s->max_level & 0xfu) << 17);
-	if (s->twiddled)
+	if (s->twiddled) {
 		/* Texture type zero, the twiddled 2D form, unless the caller
 		 * names another - a cube is type 2 with the same log2 sizes,
-		 * its faces found by the unit from one base address. */
-		*w1 = ((s->textype & 7u) << 29)
+		 * its faces found by the unit from one base address. A volume
+		 * is type 1 and carries its depth in the same form at
+		 * [15:12]. */
+		uint32_t type = s->depth > 1 ? XPSB_TEXTYPE_3D : s->textype;
+
+		*w1 = ((type & 7u) << 29)
 		    | ((uint32_t)s->format << 24)
 		    | ((uint32_t)exact_log2(s->w) << 16)
 		    | ((uint32_t)exact_log2(s->h));
-	else
+		if (s->depth > 1)
+			*w1 |= (uint32_t)exact_log2(s->depth) << 12;
+	} else
 		*w1 = XPSB_SURF_FMT(s->format)
 		    | (((s->w - 1u) << 12) & 0x00fff000u)
 		    | ((s->h - 1u) & 0x00000fffu);

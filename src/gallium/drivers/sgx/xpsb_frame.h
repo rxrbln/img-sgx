@@ -372,6 +372,14 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 #define XPSB_WRAP_CLAMP     1
 #define XPSB_WRAP_CLAMPGL   2
 #define XPSB_WRAP_MIRROR    3
+/* The three border forms, EURASIA_PDS_DOUTT0_ADDRMODE_CLAMPBDR (5),
+ * CLAMPBDRMEM (6) and REPEATBDRMEM (4), sgxdefs.h:4411-4413. The two MEM
+ * forms read a border map laid out in front of the texture -
+ * xpsb_border_map_texels() - and are refused without one; CLAMPBDR carries no
+ * MEM suffix and what it clamps to without a map is not stated anywhere. */
+#define XPSB_WRAP_CLAMP_BORDER      5
+#define XPSB_WRAP_CLAMP_BORDER_MAP  6
+#define XPSB_WRAP_REPEAT_BORDER_MAP 7
 #define XPSB_FILTER_NEAREST 0
 #define XPSB_FILTER_LINEAR  1
 
@@ -390,9 +398,10 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 #define XPSB_TEXCTL_XPSB    1
 
 /* Texture types, DOUTT1[31:29] - the DDK's EURASIA_PDS_DOUTT1_TEXTYPE_*.
- * 2D and CEM are log2-size (twiddled) encodings; STRIDE is the linear one the
- * non-twiddled branch builds. 3D exists on this part too but nothing here
- * describes a volume yet. */
+ * 2D, 3D and CEM are log2-size (twiddled) encodings; STRIDE is the linear one
+ * the non-twiddled branch builds. 3D is sgxdefs.h:4557, inside
+ * SGX_FEATURE_VOLUME_TEXTURES, which the SGX535 block at
+ * sgxfeaturedefs.h:193 defines; its depth is SSIZE, DOUTT1[15:12]. */
 #define XPSB_TEXTYPE_2D     0u
 #define XPSB_TEXTYPE_3D     1u
 #define XPSB_TEXTYPE_CEM    2u
@@ -470,7 +479,65 @@ struct xpsb_surface_desc {
 	 * is non-zero, because zero is a legal clamp - it is the vendor's own
 	 * MIPMAPCLAMP_MIN - and could not otherwise be told from "unset". */
 	uint32_t max_level, max_level_set;
+	/* A volume: depth slices behind each level, log2 in DOUTT1 SSIZE
+	 * [15:12] (sgxdefs.h:4730-4744) with the texture type 3D, and the
+	 * third axis wrapped by DOUTT0 SADDRMODE [2:0] (sgxdefs.h:4440-4449).
+	 * 0 and 1 are a 2D texture, whose [2:0] stay at the captured word's.
+	 * smode is an XPSB_WRAP_* index like umode. Twiddled only: every
+	 * volume encoding is a log2 one. */
+	uint32_t depth, smode;
+	/* DOUTT0 bit 27, EURASIA_PDS_DOUTT0_GAMMA (sgxdefs.h:4344): the unit
+	 * converts the texel from sRGB before it filters. SGX535 has the
+	 * feature (SGX_FEATURE_GAMMACORRECT_TEXTURES, sgxfeaturedefs.h:192);
+	 * no vendor code path sets the bit on this core. */
+	uint32_t gamma;
+	/* DOUTT0 bit 30, CHANREPLICATE (sgxdefs.h:4335), on a format the
+	 * one-byte rule below does not already set it for. The vendor sets it
+	 * for A8L8 too (sgx535pixfmts.h:603, opengles2/texmgmt.c:3466). */
+	uint32_t chanrep;
+	/* A border map is laid out in front of the texels: offset names the
+	 * map and the texels are xpsb_border_map_texels(w) texels further on
+	 * (EURASIA_TAG_BORDERMAP_*, sgxdefs.h:5061-5077). Needed by the two
+	 * *_BORDER_MAP address modes, refused without. */
+	uint32_t border_map;
 };
+
+/* The border map's size in texels for a square power-of-two texture of the
+ * given top-level size, from EURASIA_TAG_BORDERMAP_OFFSET_* on this core:
+ * 52 corner texels - four per level, thirteen levels from 1x1 to 4096x4096 -
+ * then four edges of every level from 1x1 up to the top, so 48 + 8 * size.
+ * Zero for a size the table has no entry for. The map is in the texture's
+ * own format; the order of texels inside it is not stated by the DDK, which
+ * does not matter for a single border colour. */
+uint32_t xpsb_border_map_texels(uint32_t size);
+
+/* The 3D twiddle. The DDK names the type and the size field and nothing
+ * about the order of texels in a volume; the two orders below are the
+ * candidates, and which the unit walks is settled on hardware
+ * (work/feat-texunit/TESTPLAN.md). MORTON interleaves the three axes a bit
+ * at a time, y then x then z, exactly as the 2D order interleaves y and x,
+ * with an axis that runs out of bits dropping out of the rotation and the
+ * last one's excess linear on top - the 2D rule with a third axis. SLICES is
+ * the 2D twiddle per slice, slices consecutive. */
+enum xpsb_twiddle3 {
+	XPSB_TWIDDLE3_MORTON = 0,
+	XPSB_TWIDDLE3_SLICES
+};
+uint32_t xpsb_twiddle3_index(uint32_t x, uint32_t y, uint32_t z,
+			     uint32_t log2w, uint32_t log2h, uint32_t log2d,
+			     enum xpsb_twiddle3 order);
+/* Texels from the start of a chain to the given level of a volume: each
+ * level is w*h*d texels and every axis halves to a floor of one. */
+uint32_t xpsb_twiddle3_level_offset(uint32_t w, uint32_t h, uint32_t d,
+				    uint32_t level);
+/* A whole level between its twiddled form and a linear volume of
+ * src_stride bytes per row and src_slice bytes per slice. */
+int xpsb_twiddle3_level(void *dst, const void *src, uint32_t w, uint32_t h,
+			uint32_t d, uint32_t src_stride, uint32_t src_slice,
+			unsigned bpp, enum xpsb_twiddle3 order);
+int xpsb_untwiddle3_level(void *dst, const void *src, uint32_t w, uint32_t h,
+			  uint32_t d, uint32_t dst_stride, uint32_t dst_slice,
+			  unsigned bpp, enum xpsb_twiddle3 order);
 
 struct xpsb_reloc {
 	uint32_t reloc_op, where, buffer, mask, shift;
@@ -808,6 +875,10 @@ struct xpsb_attribs {
 		 * and never from the register file - so the divide has to
 		 * happen on the way in. */
 		uint8_t projected;
+		/* The third float is a volume's slice coordinate, not a
+		 * divisor: the set goes to the unit as UVS
+		 * (EURASIA_MTE_TEXDIM_UVS, sgxdefs.h:2064) rather than UVT. */
+		uint8_t volume;
 	} set[XPSB_NSET_MAX];
 	/* Temporaries the fragment program needs. Only the pixel data-master
 	 * word reads this - a task holding more temporaries holds fewer
