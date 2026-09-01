@@ -2386,6 +2386,16 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 	 * it does, which is what every driver without a border colour does. */
 	s->wrap_s = sgx_wrap_of(st->wrap_s);
 	s->wrap_t = sgx_wrap_of(st->wrap_t);
+	if (st->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+	    st->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+	    st->wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ||
+	    st->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER)
+		sgx_unsupported("a border-colour wrap mode is sampled as clamp "
+				"to edge");
+	/* Neither the descriptor nor the TGSI frontend carries a shadow compare. */
+	if (st->compare_mode != PIPE_TEX_COMPARE_NONE)
+		sgx_unsupported("a shadow sampler's comparison is not performed "
+				"and the depth is sampled as a colour");
 	/* The unit has a LOD adjust and a maximum-level clamp, so both are
 	 * carried rather than dropped. There is no minimum-LOD field on this
 	 * part, so st->min_lod cannot be honoured; GL asks for a clamp the
