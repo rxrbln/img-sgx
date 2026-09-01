@@ -103,6 +103,12 @@ struct sgx_pipe_context {
 	 * comes out is what the hardware's pass-through program expects. */
 	struct draw_context *draw;
 	struct vbuf_render *vbuf;
+	/* The staging record sgx_hwtcl_draw() builds, kept across draws.
+	 * It was calloc'd and freed per draw - 1.2 MB for a seven thousand
+	 * triangle model - so every draw took fresh pages from the kernel and
+	 * paid the fault and the kernel's zeroing for them. */
+	float *hwrec;
+	size_t hwrec_floats;
 
 	struct pipe_framebuffer_state fb;
 	struct pipe_viewport_state viewport;
@@ -1195,6 +1201,9 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 		c->blitter = NULL;
 	}
 	util_unreference_framebuffer_state(&c->fb);
+	free(c->hwrec);
+	c->hwrec = NULL;
+	c->hwrec_floats = 0;
 	free(c->swz);
 	c->swz = NULL;
 	c->nswz = 0;
@@ -5432,9 +5441,23 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 	stride_dw = sgx_hwtcl_record_dwords(c->vs_const_n);
 	if (c->ctx.vtx_floats > stride_dw)
 		stride_dw = c->ctx.vtx_floats;
-	rec = calloc(nout, stride_dw * sizeof *rec);
-	if (!rec)
-		return -ENOMEM;
+	{
+		size_t want = (size_t)nout * stride_dw;
+
+		if (want > c->hwrec_floats) {
+			float *n = realloc(c->hwrec, want * sizeof *n);
+
+			if (!n)
+				return -ENOMEM;
+			c->hwrec = n;
+			c->hwrec_floats = want;
+		}
+		rec = c->hwrec;
+		/* Still cleared: the loop below writes the attributes, the
+		 * viewport and the uniforms, and whatever the record's width
+		 * leaves between them has to read as zero. */
+		memset(rec, 0, want * sizeof *rec);
+	}
 
 	for (t = 0; t < ntri; t++)
 		for (k = 0; k < 3; k++) {
@@ -5509,10 +5532,8 @@ attribs:
 
 				size_t at, end;
 
-				if (!p || !stride) {
-					free(rec);
+				if (!p || !stride)
 					return -EINVAL;
-				}
 				at = vb->buffer_offset + el->src_offset +
 				     (size_t)src * stride;
 				end = at + nc * sizeof(float);
@@ -5527,10 +5548,8 @@ attribs:
 					const struct pipe_resource *res =
 						vb->buffer.resource;
 
-					if (!res || end > res->width0) {
-						free(rec);
+					if (!res || end > res->width0)
 						return -EINVAL;
-					}
 				}
 				p += at;
 				memcpy(o + 4 * e, p, nc * sizeof(float));
@@ -5561,10 +5580,8 @@ attribs:
 	 * vertex buffer was not. */
 	memset(se, 0, sizeof se);
 	nel = (stride_dw + 3u) / 4u;
-	if (nel > SGX_MAX_VERTEX_ELEMENTS) {
-		free(rec);
+	if (nel > SGX_MAX_VERTEX_ELEMENTS)
 		return -ENOSPC;
-	}
 	for (e = 0; e < nel; e++) {
 		unsigned left = stride_dw - e * 4u;
 
@@ -5628,7 +5645,6 @@ attribs:
 	}
 	sgx_dbg("hwtcl: the part ran the vertex program, %u element(s), %d\n",
 		c->velems->n, ret);
-	free(rec);
 	return ret;
 }
 
