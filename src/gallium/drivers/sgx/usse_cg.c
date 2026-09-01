@@ -2390,13 +2390,19 @@ static void lower_dot(struct cg *c, const struct uir_insn *n, unsigned terms)
 	emit_vec(c, USSE_MOV, &d, n->writemask, s, 0x2, &proto);
 }
 
+/* dst = test(a - b) ? 1 : 0, or with invert the other way round. SGE is the
+ * inverted form: a >= b is !(a - b < 0). It used to be lowered as b - a < 0,
+ * which is a > b - the equal case came out 0, so step(x, x) and any
+ * comparison against the value's own bound went the wrong way. movc's .tn is
+ * a strict less-than-zero test (usedisasm.c maps EXTSIGNED to
+ * USEASM_TEST_LTZERO), and a - a is +0.0, which it does not take. */
 static void lower_cmpset(struct cg *c, const struct uir_insn *n, unsigned test,
-			 int swap)
+			 int invert)
 {
 	struct usse_insn proto;
 	struct opnd s[3], t, d;
-	struct opnd a = resolve(c, &n->src[swap ? 1 : 0]);
-	struct opnd b = resolve(c, &n->src[swap ? 0 : 1]);
+	struct opnd a = resolve(c, &n->src[0]);
+	struct opnd b = resolve(c, &n->src[1]);
 
 	memset(&proto, 0, sizeof proto);
 	memset(s, 0, sizeof s);
@@ -2414,8 +2420,8 @@ static void lower_cmpset(struct cg *c, const struct uir_insn *n, unsigned test,
 	memset(s, 0, sizeof s);
 	proto.movc_test = (uint8_t)test;
 	s[0] = t;
-	s[1] = konst(USSE_C_ONE, 0);
-	s[2] = konst(USSE_C_ZERO, 0);
+	s[1] = konst(invert ? USSE_C_ZERO : USSE_C_ONE, 0);
+	s[2] = konst(invert ? USSE_C_ONE : USSE_C_ZERO, 0);
 	emit_vec(c, USSE_MOVC, &d, n->writemask, s, 0x7, &proto);
 }
 
