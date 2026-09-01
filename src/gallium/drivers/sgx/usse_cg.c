@@ -1637,7 +1637,19 @@ static int place_scratch(struct cg *c, uint32_t *peak, uint32_t budget)
 	c->outreg_hole = NOREG;
 	c->fixed_top = top;
 	c->scratch = top;
-	if (!c->scratch_regs || !n || getenv("SGX_NO_SCRATCH_PLACE")) {
+	/* Off by default. Placing scratch in the holes between live values is
+	 * sound in principle and wrong somewhere in practice: glamor's masked
+	 * composite - two samplers, each correct on its own - comes back white
+	 * with it and correct without, and so does the feature suite's
+	 * glamormask and glamor composite, 85 of 99 against 83. The live
+	 * intervals are not the reason; SGX_CHECK_LIVE reports every one of
+	 * them covering its range. So something occupies a register that this
+	 * occupancy map does not model, and until that is found the
+	 * optimisation is not worth what it breaks: measured, it buys nothing
+	 * anyway - glmark2-drm build 14 and 14, shading 15 and 15, texture 31
+	 * against 29, ioquake3 9.6 either way. SGX_SCRATCH_PLACE turns it back
+	 * on. */
+	if (!c->scratch_regs || !n || !getenv("SGX_SCRATCH_PLACE")) {
 		*peak = top + c->scratch_regs;
 		return 1;
 	}
