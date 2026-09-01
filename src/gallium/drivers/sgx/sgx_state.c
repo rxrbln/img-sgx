@@ -331,6 +331,22 @@ static int bf_decode(unsigned f, struct sgx_bf *b)
 	}
 }
 
+/* The ISP's translucent pass type: any factor that reads the destination.
+ * A write mask or a logic op does not make an object translucent. */
+int sgx_blend_translucent(unsigned rgb_src, unsigned rgb_dst,
+			  unsigned alpha_src, unsigned alpha_dst)
+{
+	struct sgx_bf s, a;
+
+	if (rgb_dst != SGX_BF_ZERO || alpha_dst != SGX_BF_ZERO)
+		return 1;
+	/* A source factor that reads the destination, or its alpha. */
+	return (!bf_decode(rgb_src, &s) &&
+		(s.kind == SGX_BK_DST || s.kind == SGX_BK_ASAT)) ||
+	       (!bf_decode(alpha_src, &a) &&
+		(a.kind == SGX_BK_DST || a.kind == SGX_BK_ASAT));
+}
+
 static const struct sgx_bf bf_one = { SGX_BK_ZERO, 0, 1 };
 
 /* What the factor contributes to the alpha channel: a colour select's alpha
