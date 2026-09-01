@@ -32,42 +32,46 @@ static const char *const bank_pfx[USSE_BANK_COUNT] = {
 
 static const uint8_t smp_s0_from[4] = { USSE_TEMP, USSE_PA, USSE_OUT, USSE_SA };
 
-/* Which source slots each modelled opcode reads. */
-static const uint8_t op_srcs[USSE_OP_COUNT] = {
+/* Which source slots each modelled opcode reads. Unsized on purpose: with an
+ * explicit [USSE_OP_COUNT] the assert below is a tautology, and that is how
+ * both tables came to be two entries short of the enum - DSX and DSY were
+ * added to the opcode list and not here - so every opcode from DSX on read
+ * its neighbour's row. A DSX encoded without its second source, a sample
+ * whose coordinate and state registers were never counted, and a listing
+ * that rendered a branch as "wdf" were all that one gap. */
+static const uint8_t op_srcs[] = {
 	0x7, 0x7, 0x7, 0x6,		/* MAD ADM MSA SUBFLR   */
 	0x2, 0x2, 0x2, 0x2,		/* RCP RSQ LOG EXP      */
 	0x6,				/* DP                   */
 	0x6, 0x6,			/* MIN MAX              */
+	0x6, 0x6,			/* DSX DSY              */
 	0x2, 0x7,			/* MOV MOVC             */
 	0x6, 0x6,			/* PCKU8F32 UNPCKF32U8  */
 	0x3,				/* SMP: src0 + src1     */
 	0x0, 0x0, 0x0, 0x0, 0x0, 0x0,	/* LIMM SMLSI EMIT NOP BA BR */
 	0x6, 0x0,			/* TEST WDF             */
-	/* Missing entirely, so it defaulted to zero: the pack's two sources
-	 * are the sample's coordinate registers, and with no slots declared
-	 * note_use() never saw them. The program read primary attributes the
-	 * frame was never told about, which left the fragment task waiting on
-	 * iterators its program had not asked for - and it also blanked the
-	 * operands in every disassembly of a sample. */
 	0x6				/* PCKF16F32            */
 };
 
-/* A table indexed by the opcode enum has to have an entry for every opcode.
- * op_srcs[] was one short of USSE_OP_COUNT and C filled the gap with zero, so
- * the last opcode read no sources as far as register accounting was concerned
- * and nothing said so. These fail the build instead. */
 _Static_assert(sizeof op_srcs / sizeof op_srcs[0] == USSE_OP_COUNT,
 	       "op_srcs[] must have one entry per opcode");
 
-static const char *const op_names[USSE_OP_COUNT] = {
+static const char *const op_names[] = {
 	"fmad", "fadm", "fmsa", "fsubflr",
 	"frcp", "frsq", "flog", "fexp",
 	"fdp", "fmin", "fmax",
+	"fdsx", "fdsy",
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
 	"ba", "br", "fadd", "wdf", "pckf16f32"
 };
 _Static_assert(sizeof op_names / sizeof op_names[0] == USSE_OP_COUNT,
 	       "op_names[] must have one entry per opcode");
+
+static int is_pck(unsigned op)
+{
+	return op == USSE_PCKU8F32 || op == USSE_UNPCKF32U8 ||
+	       op == USSE_PCKF16F32;
+}
 
 const char *usse_op_name(unsigned op)
 {
@@ -83,7 +87,7 @@ int usse_op_has_skipinv(unsigned op)
 {
 	switch (op) {
 	case USSE_SMLSI: case USSE_EMIT: case USSE_NOP:
-	case USSE_BA: case USSE_BR:
+	case USSE_BA: case USSE_BR: case USSE_WDF:
 		return 0;
 	default:
 		return op < USSE_OP_COUNT;
@@ -575,6 +579,7 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 	case 0x01: o->op = USSE_RCP + sub; break;
 	case 0x02: if (sub) return -1; o->op = USSE_DP; break;
 	case 0x03: if (sub > 1) return -1; o->op = USSE_MIN + sub; break;
+	case 0x04: if (sub > 1) return -1; o->op = USSE_DSX + sub; break;
 	case 0x05:
 		if (getf(w1, 10, 8) == 0)
 			o->op = USSE_MOV;
@@ -583,11 +588,19 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		else
 			return -1;
 		break;
-	case 0x08:
-		if (getf(w1, 8, 6) != 0 || getf(w1, 11, 9) != 6)
+	case 0x08: {
+		unsigned df = getf(w1, 8, 6), sf = getf(w1, 11, 9);
+
+		if (df == 0 && sf == 6)
+			o->op = USSE_PCKU8F32;
+		else if (df == 6 && sf == 0)
+			o->op = USSE_UNPCKF32U8;
+		else if (df == 5 && sf == 6)
+			o->op = USSE_PCKF16F32;
+		else
 			return -1;
-		o->op = USSE_PCKU8F32;
 		break;
+	}
 	case 0x09:
 		o->op = USSE_TEST;
 		o->test_type = (uint8_t)getf(w1, 11, 7);
@@ -676,6 +689,8 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		o->smp_f16 = getf(w1, 3, 3);
 		return 0;
 	case USSE_PCKU8F32:
+	case USSE_UNPCKF32U8:
+	case USSE_PCKF16F32:
 		o->dst.num = getf(w0, 27, 21);
 		o->dst.bank = dst_bank_from[getf(w1, 1, 0) | (getf(w1, 19, 19) << 2)];
 		o->bytemask = getf(w1, 5, 2);
@@ -757,7 +772,8 @@ static char *put_dst(char *p, char *end, const struct usse_insn *in)
 	unsigned i;
 
 	p = put_reg(p, end, in->dst.bank, in->dst.num);
-	if (in->op == USSE_PCKU8F32 || in->op == USSE_PCKF16F32)
+	/* The vendor leaves a full byte mask unsaid. */
+	if (is_pck(in->op) && in->bytemask != 0xF)
 		p = put(p, end, ".bytemask%u%u%u%u", (in->bytemask >> 3) & 1,
 			(in->bytemask >> 2) & 1, (in->bytemask >> 1) & 1,
 			in->bytemask & 1);
@@ -833,14 +849,21 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	if (in->nosched && (feat & F_NOSCH)) p = put(p, end, ".nosched");
 	if (in->end && (feat & F_END)) p = put(p, end, ".end");
 	if (in->op == USSE_MOVC) p = put(p, end, ".flt");
-	if (in->op == USSE_PCKU8F32 && in->scale) p = put(p, end, ".scale");
+	if (is_pck(in->op) && in->scale) p = put(p, end, ".scale");
 	if (in->repeat > 1 && op_has_repeat(in->op))
 		p = put(p, end, ".repeat%u", in->repeat);
 	if (in->op == USSE_MOVC) p = put(p, end, "%s", movc_sfx[in->movc_test % 3]);
-	if (in->op == USSE_TEST)
-		p = put(p, end, "%s.chan%u",
-			in->test_type == USSE_TEST_POZ ? ".testpoz" : ".test",
-			in->test_chan);
+	/* test<sign><combine><zero>, the vendor's own spelling: sign t/n/p
+	 * from w1[11:10], combine o/a from w1[7], zero t/z/nz from w1[9:8]. */
+	if (in->op == USSE_TEST) {
+		static const char sign[4] = { 't', 'n', 'p', '?' };
+		static const char *const zero[4] = { "t", "z", "nz", "?" };
+
+		p = put(p, end, ".test%c%c%s.chan%u",
+			sign[(in->test_type >> 3) & 3],
+			(in->test_type & 1) ? 'a' : 'o',
+			zero[(in->test_type >> 1) & 3], in->test_chan);
+	}
 
 	if (in->op == USSE_WDF) {
 		put(p, end, " drc%u", in->smp_drc & 3);
@@ -884,8 +907,8 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 		if (!((op_srcs[in->op] >> i) & 1))
 			continue;
 		p = put(p, end, ", ");
-		p = put_src(p, end, &in->src[i], in->op == USSE_PCKU8F32);
+		p = put_src(p, end, &in->src[i], is_pck(in->op));
 	}
-	if (in->op == USSE_PCKU8F32)
+	if (is_pck(in->op))
 		put(p, end, ", nearest");
 }
