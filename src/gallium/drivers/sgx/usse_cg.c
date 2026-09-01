@@ -2973,6 +2973,17 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		 * divisor and the iterator applies it, which is what the
 		 * three-floats-projected set encoding is for. */
 		if (coord.bank == USSE_PA && !getenv("SGX_SMP_F16_COORD")) {
+			static const uint16_t reset[4] = {
+				MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+			};
+
+			/* Emitted straight, like the packs: a swizzle the last
+			 * vector instruction left on a source slot moves this
+			 * sample's coordinate or state register by that
+			 * swizzle's first channel. The f16 path resets the MOE
+			 * before its pack; this path went out under whatever
+			 * was in force. */
+			set_moe(c, reset);
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_SMP;
 			proto.smp_dim = 2;
