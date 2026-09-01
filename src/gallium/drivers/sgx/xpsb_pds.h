@@ -15,7 +15,9 @@
  * program's own data at heap+0x3a0 - which is what caps this at three, not
  * anything in the hardware. A wider list needs the primary program moved the
  * way the driver already moves its per-record copies. */
-#define XPSB_PDS_MAX_ISSUE 3
+/* One per coordinate set, plus the dummy texture issue that keeps a
+ * textureless pixel task at full rate. */
+#define XPSB_PDS_MAX_ISSUE 4
 #define XPSB_PDS_MAX_DATA  16
 #define XPSB_PDS_MAX_CODE  8   /* 6 emitted + room for the XPSB_PDS_INJECT test hook */
 

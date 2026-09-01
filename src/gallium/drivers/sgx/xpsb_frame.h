@@ -671,7 +671,14 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex);
  * varying does not need a third set; it comes over as the packed colour,
  * which is how the captured two-unit frame carries its iterated colour while
  * both sets go to the two units. */
-#define XPSB_NSET_MAX	2
+/* Three. The captured frame carries two because it binds two texture units,
+ * and a third varying was expected to ride as the packed colour - but that is
+ * eight bits a channel, so a float varying loses its value there. glmark2's
+ * ideas logo is the case: ideas-logo.frag reads vertex_normal, vertex_position
+ * and eye_direction, ten components across three sets, and with only two the
+ * third never arrived, its lighting saturated and the logo and its cast shadow
+ * rendered white instead of purple. The part addresses TC0..TC9. */
+#define XPSB_NSET_MAX	3
 
 /* What a draw hands the fragment stage. The record is position, colour, then
  * each coordinate set in order at its own width; a set may be sampled by a
