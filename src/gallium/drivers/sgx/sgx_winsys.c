@@ -4,6 +4,7 @@
  */
 #include "sgx_winsys.h"
 #include "sgx_drm.h"
+#include "sgx_twod.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -149,6 +150,11 @@ struct sgx_winsys {
 	unsigned completed;		/* waits that have finished */
 	uint64_t cached_bytes;
 	unsigned bo_hit, bo_miss;
+	/* The 2D block: whether the kernel has it, and where its request
+	 * base is. -1 until asked. */
+	int twod;
+	uint64_t twod_base;
+	unsigned twod_jobs, twod_blits;
 };
 
 int sgx_winsys_fd(struct sgx_winsys *ws)
@@ -285,6 +291,14 @@ struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
 		 * frame's own block needs. */
 		ws->next[i] = win[i].dyn;
 	}
+	ws->twod = -1;
+	/* The kernel reserves the last page the 2D block can reach for its
+	 * own sequence number (psb_sgx_render.c, sgx_twod_fence_va()), so the
+	 * allocator must not hand it out: a bind there is refused. */
+	if (range_add(ws, SGX_VM_SURFACE,
+		      win[SGX_VM_SURFACE].start + SGX_2D_REACH - 0x1000u,
+		      0x1000u))
+		goto bad;
 	return ws;
 bad:
 	free(ws);
@@ -476,6 +490,16 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	if (va < win[window].start ||
 	    va + bo->size > win[window].start + win[window].size)
 		return -ENOSPC;
+	/* What this layer already knows is taken - the kernel's reserved
+	 * pages among it - is refused here, where the caller can be told,
+	 * rather than by the kernel after the object was pinned. */
+	{
+		const struct sgx_vm_range *r;
+
+		for (r = ws->live[window]; r && r->va < va + bo->size; r = r->next)
+			if (r->va + r->size > va)
+				return -EEXIST;
+	}
 
 	memset(&a, 0, sizeof a);
 	a.handle = bo->handle;
@@ -759,6 +783,345 @@ int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 int sgx_winsys_lost(const struct sgx_winsys *ws)
 {
 	return ws ? ws->lost : 0;
+}
+
+/* ---- the 2D block ---- */
+
+struct sgx_twod {
+	struct sgx_winsys *ws;
+	uint32_t *w;			/* the stream, grown as blits are added */
+	unsigned n, cap;
+	uint32_t *handles;		/* every object the stream names */
+	unsigned nh, hcap;
+	unsigned blits;
+	/* What the engine currently has bound, so a surface is described once
+	 * per run of blits into it rather than once per blit. */
+	struct sgx_twod_surf dst, src;
+	int dst_set, src_set;
+	/* Blits per job before it is submitted on its own: SGX_2D_BATCH, and
+	 * unlimited by default. Multi-blit streams are the vendor's shape;
+	 * this is the knob that tests one blit per job on hardware. */
+	unsigned batch;
+};
+
+int sgx_twod_available(struct sgx_winsys *ws)
+{
+	struct drm_sgx_get_param p;
+
+	if (!ws)
+		return 0;
+	if (ws->twod < 0) {
+		memset(&p, 0, sizeof p);
+		p.param = SGX_PARAM_TWOD_BASE;
+		ws->twod = !ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_GET_PARAM,
+					  &p) && !SGX_ENVS_WS("SGX_NO_2D");
+		ws->twod_base = p.value;
+		if (ws->twod && ws->twod_base != win[SGX_VM_SURFACE].start) {
+			/* The allocator kept the sequence page at a place
+			 * derived from the window start; a base elsewhere
+			 * would put the kernel's page somewhere else. */
+			if (sgx_ws_debug())
+				fprintf(stderr, "sgx: 2D base 0x%llx is not "
+					"the surface window; 2D off\n",
+					(unsigned long long)ws->twod_base);
+			ws->twod = 0;
+		}
+	}
+	return ws->twod > 0;
+}
+
+struct sgx_twod *sgx_twod_begin(struct sgx_winsys *ws)
+{
+	struct sgx_twod *t;
+	const char *e;
+
+	if (!sgx_twod_available(ws))
+		return NULL;
+	t = calloc(1, sizeof *t);
+	if (!t)
+		return NULL;
+	t->ws = ws;
+	e = getenv("SGX_2D_BATCH");
+	t->batch = e && *e ? (unsigned)strtoul(e, NULL, 0) : 0u;
+	return t;
+}
+
+static int twod_room(struct sgx_twod *t, unsigned dwords)
+{
+	if (t->n + dwords > t->cap) {
+		unsigned cap = t->cap ? t->cap * 2u : 64u;
+		uint32_t *w;
+
+		while (cap < t->n + dwords)
+			cap *= 2u;
+		w = realloc(t->w, cap * sizeof *w);
+		if (!w)
+			return -ENOMEM;
+		t->w = w;
+		t->cap = cap;
+	}
+	return 0;
+}
+
+static int twod_name(struct sgx_twod *t, uint32_t handle)
+{
+	unsigned i;
+
+	for (i = 0; i < t->nh; i++)
+		if (t->handles[i] == handle)
+			return 0;
+	if (t->nh == t->hcap) {
+		unsigned cap = t->hcap ? t->hcap * 2u : 8u;
+		uint32_t *h = realloc(t->handles, cap * sizeof *h);
+
+		if (!h)
+			return -ENOMEM;
+		t->handles = h;
+		t->hcap = cap;
+	}
+	t->handles[t->nh++] = handle;
+	return 0;
+}
+
+/* The offset a surface word carries, or -ERANGE for one the engine cannot
+ * reach: unbound, in another window, above the 28-bit field, or with rows
+ * past the object. rows is how many the caller will touch from the top. */
+static int twod_surf_offset(const struct sgx_winsys *ws,
+			    const struct sgx_twod_surf *s, unsigned rows,
+			    uint32_t *out)
+{
+	uint64_t at;
+
+	if (!s || !s->bo || !s->bo->gpu_va || s->bo->window != SGX_VM_SURFACE)
+		return -ERANGE;
+	at = s->bo->gpu_va + s->offset;
+	if (at < ws->twod_base || at - ws->twod_base >= SGX_2D_REACH)
+		return -ERANGE;
+	if (!s->stride || (s->stride & 3u) ||
+	    s->stride > SGX_2D_SURF_STRIDE_MASK || (s->offset & 3u))
+		return -EINVAL;
+	if (!sgx_2d_format_bpp(s->format))
+		return -EINVAL;
+	if ((uint64_t)s->offset + (uint64_t)rows * s->stride > s->bo->size)
+		return -EINVAL;
+	*out = (uint32_t)(at - ws->twod_base);
+	return 0;
+}
+
+static int twod_same_surf(const struct sgx_twod_surf *a,
+			  const struct sgx_twod_surf *b)
+{
+	return a->bo == b->bo && a->offset == b->offset &&
+	       a->stride == b->stride && a->format == b->format;
+}
+
+static int twod_submit(struct sgx_twod *t);
+
+/* Describe a surface to the engine if it is not the one it has. The vendor
+ * driver puts a FENCE before every blit after the first and before a
+ * surface it re-describes (psb_accel.c:752, :801, :902); the same shape here. */
+static int twod_bind(struct sgx_twod *t, unsigned bh,
+		     const struct sgx_twod_surf *s, uint32_t off)
+{
+	struct sgx_twod_surf *cur = bh == SGX_2D_DST_SURF_BH ? &t->dst : &t->src;
+	int *set = bh == SGX_2D_DST_SURF_BH ? &t->dst_set : &t->src_set;
+	int ret;
+
+	if (*set && twod_same_surf(cur, s))
+		return 0;
+	ret = twod_room(t, 2);
+	if (ret)
+		return ret;
+	t->w[t->n++] = sgx_2d_surf_word(bh, s->format, s->stride);
+	t->w[t->n++] = off & SGX_2D_ADDR_MASK;
+	*cur = *s;
+	*set = 1;
+	return twod_name(t, s->bo->handle);
+}
+
+/* A job that has grown to the kernel's limit, or to the batch size, goes on
+ * its own; the caller's next blit starts a fresh one. */
+static int twod_make_room(struct sgx_twod *t, unsigned dwords)
+{
+	if (t->n + dwords + 1u + SGX_2D_TRAILER_DWORDS > SGX_2D_MAX_DWORDS ||
+	    (t->batch && t->blits >= t->batch))
+		return twod_submit(t);
+	return 0;
+}
+
+static int twod_fence(struct sgx_twod *t)
+{
+	int ret = twod_room(t, 1);
+
+	if (ret)
+		return ret;
+	if (t->blits)
+		t->w[t->n++] = SGX_2D_FENCE_BH;
+	return 0;
+}
+
+int sgx_twod_copy(struct sgx_twod *t, const struct sgx_twod_surf *dst,
+		  int dx, int dy, const struct sgx_twod_surf *src,
+		  int sx, int sy, int w, int h)
+{
+	uint32_t doff, soff, order;
+	int ret;
+
+	if (!t || !dst || !src || w <= 0 || h <= 0 || dx < 0 || dy < 0 ||
+	    sx < 0 || sy < 0)
+		return -EINVAL;
+	if (dst->format != src->format)
+		return -EINVAL;
+	if (dx + w > (int)SGX_2D_COORD_MAX + 1 ||
+	    dy + h > (int)SGX_2D_COORD_MAX + 1 ||
+	    sx + w > (int)SGX_2D_COORD_MAX + 1 ||
+	    sy + h > (int)SGX_2D_COORD_MAX + 1)
+		return -EINVAL;
+	ret = twod_surf_offset(t->ws, dst, (unsigned)(dy + h), &doff);
+	if (ret)
+		return ret;
+	ret = twod_surf_offset(t->ws, src, (unsigned)(sy + h), &soff);
+	if (ret)
+		return ret;
+	ret = twod_make_room(t, 2 + 2 + 1 + 4);
+	if (ret)
+		return ret;
+	/* Within one surface the walk has to start at the far corner when the
+	 * destination is below or to the right of the source, or the copy
+	 * reads what it has already written - psbAccelCopyDirection() at
+	 * psb_accel.c:396 and the overlap fix at :990-1006. */
+	order = SGX_2D_COPYORDER_TL2BR;
+	if (twod_same_surf(dst, src) && dx < sx + w && sx < dx + w &&
+	    dy < sy + h && sy < dy + h) {
+		int xback = dx > sx, yback = dy > sy;
+
+		order = xback ? (yback ? SGX_2D_COPYORDER_BR2TL :
+					 SGX_2D_COPYORDER_TR2BL)
+			      : (yback ? SGX_2D_COPYORDER_BL2TR :
+					 SGX_2D_COPYORDER_TL2BR);
+		if (xback) {
+			sx += w - 1;
+			dx += w - 1;
+		}
+		if (yback) {
+			sy += h - 1;
+			dy += h - 1;
+		}
+	}
+	ret = twod_fence(t);
+	if (!ret)
+		ret = twod_bind(t, SGX_2D_DST_SURF_BH, dst, doff);
+	if (!ret)
+		ret = twod_bind(t, SGX_2D_SRC_SURF_BH, src, soff);
+	if (!ret)
+		ret = twod_room(t, 5);
+	if (ret)
+		return ret;
+	t->w[t->n++] = SGX_2D_SRC_OFF_BH | SGX_2D_XY(sx, sy);
+	t->w[t->n++] = SGX_2D_BLIT_BH | SGX_2D_ROT_NONE | order |
+		       SGX_2D_USE_FILL | SGX_2D_ROP3(SGX_2D_ROP_SRCCOPY);
+	t->w[t->n++] = 0;		/* the fill word USE_FILL asks for */
+	t->w[t->n++] = SGX_2D_XY(dx, dy);
+	t->w[t->n++] = SGX_2D_XY(w, h);
+	t->blits++;
+	return 0;
+}
+
+int sgx_twod_fill(struct sgx_twod *t, const struct sgx_twod_surf *dst,
+		  int x, int y, int w, int h, uint32_t argb)
+{
+	uint32_t doff;
+	int ret;
+
+	if (!t || !dst || w <= 0 || h <= 0 || x < 0 || y < 0)
+		return -EINVAL;
+	if (x + w > (int)SGX_2D_COORD_MAX + 1 || y + h > (int)SGX_2D_COORD_MAX + 1)
+		return -EINVAL;
+	ret = twod_surf_offset(t->ws, dst, (unsigned)(y + h), &doff);
+	if (ret)
+		return ret;
+	ret = twod_make_room(t, 2 + 4);
+	if (ret)
+		return ret;
+	ret = twod_fence(t);
+	if (!ret)
+		ret = twod_bind(t, SGX_2D_DST_SURF_BH, dst, doff);
+	if (!ret)
+		ret = twod_room(t, 4);
+	if (ret)
+		return ret;
+	t->w[t->n++] = SGX_2D_BLIT_BH | SGX_2D_ROT_NONE |
+		       SGX_2D_COPYORDER_TL2BR | SGX_2D_USE_FILL |
+		       SGX_2D_ROP3(SGX_2D_ROP_PATCOPY);
+	t->w[t->n++] = argb;
+	t->w[t->n++] = SGX_2D_XY(x, y);
+	t->w[t->n++] = SGX_2D_XY(w, h);
+	t->blits++;
+	return 0;
+}
+
+unsigned sgx_twod_count(const struct sgx_twod *t)
+{
+	return t ? t->blits : 0u;
+}
+
+/* Hand the stream to the kernel and start the job over. */
+static int twod_submit(struct sgx_twod *t)
+{
+	struct drm_sgx_blit a;
+	struct sgx_winsys *ws = t->ws;
+	int ret;
+
+	if (!t->blits)
+		return 0;
+	memset(&a, 0, sizeof a);
+	a.stream = (uint64_t)(uintptr_t)t->w;
+	a.stream_count = t->n;
+	a.bo_handles = (uint64_t)(uintptr_t)t->handles;
+	a.bo_count = t->nh;
+	a.in_sync_fd = -1;
+	a.out_sync_fd = -1;
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_BLIT, &a);
+	if (sgx_ws_debug())
+		fprintf(stderr, "sgx: 2D job: %u blit(s), %u dword(s), %u "
+			"object(s) -> %d\n", t->blits, t->n, t->nh, ret);
+	/* The kernel drained the deferred render before the job, whether or
+	 * not the job itself was accepted, so what was outstanding is done. */
+	if (ws->busy) {
+		if (getenv("SGX_ASYNC_STATS"))
+			wait_count(ws, "sgx_twod");
+		ws->busy = 0;
+		ws->completed++;
+	}
+	if (!ret) {
+		ws->twod_jobs++;
+		ws->twod_blits += t->blits;
+	}
+	t->n = 0;
+	t->nh = 0;
+	t->blits = 0;
+	t->dst_set = t->src_set = 0;
+	return ret;
+}
+
+int sgx_twod_end(struct sgx_twod *t)
+{
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	ret = twod_submit(t);
+	sgx_twod_abort(t);
+	return ret;
+}
+
+void sgx_twod_abort(struct sgx_twod *t)
+{
+	if (!t)
+		return;
+	free(t->w);
+	free(t->handles);
+	free(t);
 }
 
 unsigned sgx_winsys_lost_gen(const struct sgx_winsys *ws)

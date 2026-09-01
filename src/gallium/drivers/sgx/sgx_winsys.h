@@ -175,4 +175,52 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where);
  * can supply their own without this file ever opening anything. */
 struct sgx_winsys *sgx_winsys_create_drm(int fd);
 
+/*
+ * The 2D block: copies and solid fills without a scene, a shader or the
+ * tiler. A job is built here in the engine's own block-header format
+ * (kernel/sgx_twod.h) and handed to DRM_IOCTL_SGX_BLIT, which checks every
+ * block, appends its own completion and returns once the engine has finished
+ * - so a job is complete when sgx_twod_end() comes back, and the kernel has
+ * drained any deferred render before running it.
+ *
+ * A surface is a bound object in the surface window, an offset into it, a
+ * byte stride and a 2D format code. The engine reaches the first 256 MiB of
+ * that window: the offset field is 28 bits from BIF_TWOD_REQ_BASE.
+ */
+struct sgx_twod_surf {
+	const struct sgx_bo *bo;
+	uint32_t offset;		/* bytes into the object */
+	uint32_t stride;		/* bytes per row, a multiple of 4 */
+	uint32_t format;		/* SGX_2D_FMT_* */
+};
+
+struct sgx_twod;
+
+/* Nonzero if the kernel has the 2D path. Asked once. */
+int sgx_twod_available(struct sgx_winsys *ws);
+
+/* A job to add copies and fills to. NULL if the kernel has no 2D path. */
+struct sgx_twod *sgx_twod_begin(struct sgx_winsys *ws);
+
+/* A w by h copy from (sx, sy) of src to (dx, dy) of dst, both in pixels of
+ * the surfaces' formats, which must match. Overlap within one surface is
+ * handled by walking the rectangle in the safe order. -ERANGE if a surface
+ * is not one the engine can reach, -EINVAL if the rectangle does not fit. */
+int sgx_twod_copy(struct sgx_twod *t, const struct sgx_twod_surf *dst,
+		  int dx, int dy, const struct sgx_twod_surf *src,
+		  int sx, int sy, int w, int h);
+
+/* Fill w by h at (x, y) with a colour in ARGB8888, which the engine converts
+ * to the destination's format. */
+int sgx_twod_fill(struct sgx_twod *t, const struct sgx_twod_surf *dst,
+		  int x, int y, int w, int h, uint32_t argb);
+
+/* Submit what was added and free the job. Zero once the engine has done all
+ * of it; a job with nothing in it costs no ioctl. */
+int sgx_twod_end(struct sgx_twod *t);
+void sgx_twod_abort(struct sgx_twod *t);
+
+/* Blits added so far, and the dwords they take. */
+unsigned sgx_twod_count(const struct sgx_twod *t);
+
 #endif
