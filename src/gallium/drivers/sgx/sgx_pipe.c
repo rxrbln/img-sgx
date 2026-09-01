@@ -146,6 +146,10 @@ struct sgx_pipe_context {
 	 * different one of any of them starts a new frame; these are what the
 	 * pending frame was begun with. */
 	void *cur_fs, *cur_blend, *frame_fs, *frame_blend;
+	/* The ISP words are the record's own, so a change of depth/stencil
+	 * state, rasterizer state or stencil reference opens a new one. */
+	void *frame_dsa, *frame_rast;
+	struct pipe_stencil_ref frame_sref;
 	/* Bumped whenever the fragment constant buffer is set, so a draw can
 	 * tell that the uniforms it will render with are not the ones the
 	 * open record was built for. */
@@ -1426,6 +1430,11 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 	r->hw.front_ccw = in->front_ccw;
 	r->hw.flatshade = in->flatshade;
 	r->hw.flatshade_first = in->flatshade_first;
+	/* The ISP's depth bias, applied only under the part's transform: on
+	 * the draw module's path the module adds it to the vertices itself. */
+	r->hw.offset_tri = in->offset_tri;
+	r->hw.offset_units = in->offset_units;
+	r->hw.offset_scale = in->offset_scale;
 	r->scissor = in->scissor;
 	/* The flip predicate, which decides which device-space winding the
 	 * part throws away. gl-re/state-model.md:852 ties it to whether the
@@ -1583,6 +1592,8 @@ static void sgx_unsupported(const char *what)
  * part of it - so this is the colour they write rather than a separate pass.
  * Depth and stencil are cleared by the same frame whenever depth is on, which
  * is why only the colour is taken here. */
+static void sgx_blitter_save(struct sgx_pipe_context *c);
+
 static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 			   uint32_t color_mask, uint8_t stencil_mask,
 			   const struct pipe_scissor_state *scissor,
@@ -1612,17 +1623,33 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 	/* The stencil shares the depth surface and is cleared with it: a
 	 * frame that does not load its depth starts every tile from the
 	 * background object, whose stencil this sets. Clearing the stencil
-	 * while keeping the depth needs a clearing record with a stencil
-	 * REPLACE - ISP word C - which the block does not carry yet. */
+	 * while keeping the depth is a clearing object, as the vendor draws
+	 * it (opengles1/clear.c:884-895): a full-target quad that writes no
+	 * colour and no depth, with SREF and a word C of ALWAYS/REPLACE.
+	 * The blitter's stencil-only clear binds exactly that state - a
+	 * zero colour mask, which is TAGWRITEDIS here, and a keep-depth,
+	 * write-stencil DSA - so the clear is a draw through the ordinary
+	 * path. When a clear is already pending and nothing has been drawn
+	 * since, the background object does it and only the value is set. */
 	if (buffers & PIPE_CLEAR_STENCIL) {
-		if (!(buffers & PIPE_CLEAR_DEPTH))
-			sgx_unsupported("a stencil clear that keeps the depth "
-					"is not performed");
-		else if ((stencil_mask & 0xffu) != 0xffu)
+		if ((stencil_mask & 0xffu) != 0xffu)
 			sgx_unsupported("a stencil clear with a write mask "
 					"clears every bit");
-		else
+		if ((buffers & PIPE_CLEAR_DEPTH) ||
+		    (c->ctx.clear_pending && !c->ctx.draws)) {
 			sgx_set_clear_stencil(&c->ctx, stencil);
+		} else if (c->blitter && c->fb.zsbuf.texture) {
+			sgx_dbg("clear: stencil %u by a clearing object, the "
+				"depth kept\n", stencil);
+			sgx_blitter_save(c);
+			util_blitter_clear(c->blitter, c->fb.width,
+					   c->fb.height, 1, PIPE_CLEAR_STENCIL,
+					   NULL, 0.0, stencil, false);
+			buffers &= ~PIPE_CLEAR_STENCIL;
+		} else {
+			sgx_unsupported("a stencil clear that keeps the depth "
+					"is not performed without a blitter");
+		}
 	}
 	if (!(buffers & PIPE_CLEAR_COLOR) || !color) {
 		if (buffers & PIPE_CLEAR_DEPTH)
@@ -1832,10 +1859,18 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 	 * The named ones stay as the fallback for anything the encoder cannot
 	 * express - the constant-colour factors, which take a different
 	 * instruction form. */
+	/* No channel at all is no pixel: the ISP word gets TAGWRITEDIS and
+	 * the program never runs, the vendor's rule for a colour mask of
+	 * zero (validate.c:3624-3631). The stencil-only clear is one. */
+	if (!s->colormask)
+		return s;
 	/* A partial write mask needs the SOPWM form, which carries one; SOP2
 	 * has no mask. Either way the draw has to go through the blend path,
 	 * because the channels that are masked off keep what the destination
-	 * already held - and only a read-modify-write draw is handed that. */
+	 * already held - and only a read-modify-write draw is handed that.
+	 * ISP word B carries the same mask as its pass key (UPASSCTL), which
+	 * is what keeps a masked object in a pass of its own; the vendor
+	 * masks in the program too (use.c:784, CreateColorMaskUSECode). */
 	if (s->colormask != 0xfu) {
 		unsigned src = b->rt[0].blend_enable ?
 			       b->rt[0].rgb_src_factor : 0x1u;   /* ONE */
@@ -5309,23 +5344,25 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 		return 0;
 	/* State the draw module applies in its own pipeline
 	 * (draw_need_pipeline()) and the part's transform has no path for:
-	 * an unfilled polygon mode, a depth bias, two-sided lighting and the
-	 * user clip planes. The ISP has a bias (word B [24:20] and [19:15])
-	 * and the MTE has clip planes, but the state block carries neither
-	 * yet, so the draw that needs them goes where it is rendered right. */
+	 * an unfilled polygon mode, two-sided lighting and the user clip
+	 * planes. The MTE has clip planes, but the state block carries no
+	 * cull-plane group yet, so the draw that needs them goes where it is
+	 * rendered right. A filled polygon's depth bias is ISP word B's
+	 * (sgx_isp_word1()); a line's or a point's is still widened on the
+	 * CPU with the primitive. */
 	if (c->cur_rast) {
 		const struct pipe_rasterizer_state *r =
 			&((const struct sgx_pipe_rast *)c->cur_rast)->pipe;
 
 		if (r->fill_front != PIPE_POLYGON_MODE_FILL ||
 		    r->fill_back != PIPE_POLYGON_MODE_FILL ||
-		    r->offset_tri || r->offset_line || r->offset_point ||
+		    r->offset_line || r->offset_point ||
 		    r->light_twoside || r->clip_plane_enable) {
-			sgx_dbg("hwtcl: refused - polygon mode %u/%u, offset "
-				"%u, two-sided %u, clip planes 0x%x are the "
-				"draw module's\n", r->fill_front, r->fill_back,
-				r->offset_tri, r->light_twoside,
-				r->clip_plane_enable);
+			sgx_dbg("hwtcl: refused - polygon mode %u/%u, line/"
+				"point offset %u/%u, two-sided %u, clip planes "
+				"0x%x are the draw module's\n", r->fill_front,
+				r->fill_back, r->offset_line, r->offset_point,
+				r->light_twoside, r->clip_plane_enable);
 			return 0;
 		}
 	}
@@ -5799,7 +5836,9 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	if (c->ctx.draws &&
 	    (c->cur_fs != c->frame_fs || c->cur_blend != c->frame_blend ||
 	     c->cur_tex != c->frame_tex ||
-	     c->fs_const_serial != c->frame_fs_const_serial)) {
+	     c->fs_const_serial != c->frame_fs_const_serial ||
+	     c->cur_dsa != c->frame_dsa || c->cur_rast != c->frame_rast ||
+	     memcmp(&c->stencil_ref, &c->frame_sref, sizeof c->frame_sref))) {
 		sgx_dbg("draw: the state changed, so this draw gets its own "
 			"record\n");
 		sgx_next_draw_record(&c->ctx);
@@ -5808,6 +5847,9 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	c->frame_fs_const_serial = c->fs_const_serial;
 	c->frame_blend = c->cur_blend;
 	c->frame_tex = c->cur_tex;
+	c->frame_dsa = c->cur_dsa;
+	c->frame_rast = c->cur_rast;
+	c->frame_sref = c->stencil_ref;
 
 	/* An indirect draw takes its count from a buffer the hardware would
 	 * have to read. Dropping it is better than drawing something else. */

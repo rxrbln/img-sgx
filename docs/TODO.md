@@ -15,7 +15,7 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 |------|-------|
 | `REVERSE_SUBTRACT` mis-encoded (selects not mirrored under the bank swap, register in SRC1) - black on the part, now `bf8040`/`400040` | `253420c`, cases `blendrsub`, `blendrsubfac` |
 | Provoking vertex: `flatshade_first` ignored, flat quads two-coloured | `5a5481c`, `e67e552` |
-| Stencil reference never carried (word A [7:0] was 0); face a cull leaves | `4fb9422`, case `stencilref` (red until word C, below) |
+| Stencil reference never carried (word A [7:0] was 0); face a cull leaves | `4fb9422`, case `stencilref` (green once word C is carried, below - not yet run on hardware) |
 | `glClearDepth`/`glClearStencil` values ignored | `3475177`, case `cleardepth` |
 | `glCullFace(GL_FRONT_AND_BACK)` culled the back only | `e043545`, case `cullboth` |
 | Polygon offset, polygon mode, two-sided lighting, clip planes dropped under hardware transform | `e043545` - kept on the draw module until the block carries word B |
@@ -27,29 +27,32 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 Suite: 103 cases, 97 pass; the six that fail (`tricol`, `lumswz`, `linestrip`,
 `compvary`, `itersmp`, `compa8v`) fail on the pre-audit driver as well.
 
-## Owed: the MTE state block layout
+## Done: the MTE state block layout
 
-The single change most of section A waits on. The block at heap `0x1147` is
-a `EURASIA_TACTLPRES_*` presence mask followed by the groups it names, and
-the driver hard-codes every offset (`xpsb_frame.h:142-169`, `SGX_HEAP_STATE_G8`
-in `sgx_context.c`, the per-record copies at `sgx_context.c` ~4853). The
-vendor puts ISP word B (bit 1) and word C (bit 2) right after word A, and a
-back-face A/B/C set (bits 3-5) after those (`opengles2/validate.c:2644-2660`),
-so every later group and the DMA count move - the change `xpsb_heap_set_cull()`
-makes for group 12, done for the whole block. It unlocks:
+The block at heap `0x1147` is now laid out from its `EURASIA_TACTLPRES_*`
+presence mask (`xpsb_heap_state_off()`, `xpsb_heap_state_set()`,
+`xpsb_heap_set_isp()` in `tools/xpsb-open/xpsb_frame.c`); nothing indexes it
+by a literal dword any more, and a block that outgrows the seventeen dwords
+before its descriptor moves past it. On top of it, per draw record
+(`work/feat-stateblock/`):
 
-- **the stencil test** (word C: `sgx_isp_word2()` already matches
-  `EURASIA_ISPC_*`; today `ctx_update_state()` strips CPRES and says so once),
-  two-sided stencil, and a stencil clear that keeps the depth;
-- **depth bias** on the hardware path (`ISPB_DBIASFACTOR` [24:20],
+- **the stencil test** (ISP word C under CPRES), **two-sided stencil** (the
+  back-face A/B/C set under 2SIDED, oriented by the vendor's winding rule),
+  and **a stencil clear that keeps the depth** (a clearing object through the
+  blitter: TAGWRITEDIS + DWRITEDIS + SREF + word C ALWAYS/REPLACE);
+- **the depth bias** on the hardware path (word B `DBIASFACTOR` [24:20],
   `DBIASUNITS` [19:15], clamped -16..15 as `validate.c:3588-3601`);
-- **the hardware colour write mask** (`ISPB_UPASSCTL` [7:4]), which retires
-  the SOPWM blend path and its dropped alpha factors;
-- **the visibility test** (`ISPB` bit 3 + register [2:0]) for occlusion
-  queries.
+  `sgx_hwtcl_can()` no longer refuses `offset_tri`;
+- **the colour write mask's pass key** (word B `UPASSCTL` [7:4]). It is a
+  pass-spawn key, not a mask: the vendor still masks in the program
+  (`use.c:784`), so the SOPWM path stays as the mask. A mask of zero is
+  TAGWRITEDIS.
 
-The MTE cull planes (`CULLPLANE0-7`, `CLIPMODE` [14:13]) for user clip planes
-under hardware transform are the same kind of work one group over.
+Still owed in the same block: **the visibility test** (`ISPB` bit 3 + register
+[2:0]) for occlusion queries, and the MTE cull planes (`CULLPLANE0-7`,
+`CLIPMODE` [14:13]) for user clip planes under hardware transform, one group
+over. None of it has run on hardware yet: `work/feat-stateblock/TESTPLAN.md`
+names the first case to run.
 
 ## A. GL features missing, where the hardware can do them
 
@@ -109,8 +112,9 @@ under hardware transform are the same kind of work one group over.
   dwords; `EUR_CR_ISP_VISTEST_CTRL` at 0x494; per-object `ISPA_VISTEST`,
   `VISBOOL`, `VISREGHI`). The driver implements no query entry points at all,
   which `sgx_pipe.c:595` already says in as many words.
-- **Stencil, two-sided stencil, depth bias, colour mask** - the state-block
-  layout above.
+- **Stencil, two-sided stencil, depth bias, colour mask** - implemented on
+  the state-block layout above; awaiting the hardware run in
+  `work/feat-stateblock/TESTPLAN.md`.
 - **Blend gaps** - `set_blend_color` is a stub, so constant-colour factors
   are refused (logged, drawn unblended); `blend_equation_separate` is claimed
   but MIN/MAX on one equation with ADD/SUB on the other, and SUB with
@@ -207,8 +211,10 @@ under hardware transform are the same kind of work one group over.
 
 ## Priorities, one take
 
-**The state-block layout** is the one change behind stencil, depth bias, the
-colour mask and occlusion queries, and it is mechanical. **Mipmapping in
+**The state-block layout** is done and carries stencil, depth bias and the
+colour mask's pass key; what it still owes is the visibility test for
+occlusion queries, and the whole of it wants its first hardware run.
+**Mipmapping in
 practice** stays the texturing conformance path; native points are blocked on
 a hardware question rather than on effort. **Occlusion queries and MSAA** remain the capabilities nobody expects a
 Poulsbo to have, and the occlusion counter is sitting there unused. **The 2D
