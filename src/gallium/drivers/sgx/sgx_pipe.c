@@ -264,6 +264,10 @@ struct sgx_pipe_rast {
 	struct pipe_rasterizer_state pipe;
 	struct sgx_rasterizer_state hw;
 	int scissor;		/* pipe_rasterizer_state::scissor */
+	/* The sprite state the draw module is not shown: the vbuf widens
+	 * points and writes the coordinates itself. */
+	unsigned sprite_enable;
+	int sprite_upper_left;
 };
 
 /* Whether a program reading gl_FrontFacing has to invert the ISP's bit: the
@@ -1453,10 +1457,17 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 	r->pipe = *in;
 	/* Except this: the wide-point stage reads the fragment shader out of
 	 * the draw module to find a sprite coordinate, and this driver never
-	 * registers one, so it asserted. Nothing here draws point sprites -
-	 * glamor's points are single pixels - so the plain expansion is what
-	 * is wanted anyway. */
+	 * registers one, so it asserted. Sprites are handled where points are
+	 * widened, in sgx_vbuf_widen_points(): the vbuf is told which
+	 * coordinates to write and the draw module is shown none, so its own
+	 * stage - which would take every point away from the vbuf - stays
+	 * out of the pipeline (draw_pipe_validate.c: sprite_coord_enable and
+	 * point_quad_rasterization both put it in). */
+	r->sprite_enable = in->sprite_coord_enable;
+	r->sprite_upper_left =
+		in->sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT;
 	r->pipe.point_quad_rasterization = 0;
+	r->pipe.sprite_coord_enable = 0;
 	/* And this: a per-vertex size puts the draw module's wide-point stage
 	 * in the pipeline whatever the threshold says, and that stage sizes
 	 * its quad against the viewport - which this driver's epilogue has
@@ -1510,6 +1521,8 @@ static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 	 * its own rasterizer state and would undo this. */
 	c->ctx.line_width = r ? r->pipe.line_width : 1.0f;
 	c->ctx.point_size = r ? r->pipe.point_size : 1.0f;
+	sgx_vbuf_set_sprite(c->vbuf, r ? r->sprite_enable : 0u,
+			    r ? r->sprite_upper_left : 1);
 	draw_set_rasterizer_state(c->draw, r ? &r->pipe : NULL, state);
 	/* Both, or neither. Mesa unbinds by binding NULL - cso_unbind_context()
 	 * does it for every state object when a context is destroyed - so the
@@ -6590,6 +6603,9 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * instead, in the space they are already in. */
 	draw_wide_point_threshold(c->draw, 1e30f);
 	draw_wide_line_threshold(c->draw, 0.0f);
+	/* And not for sprites either: the coordinates are written by the same
+	 * widening, see sgx_pipe_create_rast(). */
+	draw_enable_point_sprites(c->draw, false);
 	c->vbuf = sgx_vbuf_create(&c->ctx, c->draw);
 	if (!c->vbuf) {
 		draw_destroy(c->draw);

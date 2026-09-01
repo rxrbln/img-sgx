@@ -135,6 +135,10 @@ struct sgx_vbuf {
 	/* Which dword of the record carries gl_PointSize, or -1. The widening
 	 * reads it per vertex; the ISP reads it for a native point. */
 	int psize_dw;
+	/* Point sprites, from the rasterizer state: the TEXCOORD indices
+	 * GL_COORD_REPLACE rewrites and whether t runs from the top. */
+	unsigned sprite_enable;
+	int sprite_upper_left;
 };
 
 static int sgx_vbuf_env_native_prim(void);
@@ -904,15 +908,68 @@ static unsigned sgx_vbuf_widen_lines(struct sgx_vbuf *v, const float *in,
 	return m;
 }
 
+/* Whether coordinate set s is a point sprite's: gl_PointCoord's, or a
+ * TEXCOORD GL_COORD_REPLACE names. Found by the fragment input the set feeds,
+ * the same way sgx_vbuf_layout() laid the record out. */
+static int sgx_vbuf_set_is_sprite(const struct sgx_vbuf *v, unsigned s)
+{
+	const unsigned char *fsem = NULL, *fidx = NULL;
+	unsigned nin = sgx_fs_inputs(v->ctx, &fsem, &fidx);
+	int fv = sgx_fs_set_varying(v->ctx, s);
+
+	if (fv < 0 || (unsigned)fv >= nin)
+		return 0;
+	return fsem[fv] == TGSI_SEMANTIC_PCOORD ||
+	       (fsem[fv] == TGSI_SEMANTIC_TEXCOORD && fidx[fv] < 32 &&
+		((v->sprite_enable >> fidx[fv]) & 1u));
+}
+
+/* The coordinate sets a point sprite writes, each with its offset in floats -
+ * the sets' widths summed behind the eight fixed dwords - and how many floats
+ * of it to write. Returns how many sets. */
+static unsigned sgx_vbuf_sprite_sets(const struct sgx_vbuf *v,
+				     unsigned *off, unsigned char *wide)
+{
+	const struct xpsb_attribs *at = sgx_fs_attribs(v->ctx);
+	unsigned s, o = 8, n = 0;
+
+	if (!at)
+		return 0;
+	for (s = 0; s < at->nset && s < XPSB_NSET_MAX; s++) {
+		unsigned w = at->set[s].width & 7u;
+
+		if (sgx_vbuf_set_is_sprite(v, s) &&
+		    o + w <= v->vertex_size / 4u) {
+			off[n] = o;
+			/* A sampled set's third float is its divisor and is
+			 * left alone; an iterated four-float one takes GL's
+			 * (s, t, 0, 1). */
+			wide[n] = (unsigned char)(at->set[s].sampled ? 2u : w);
+			n++;
+		}
+		o += w;
+	}
+	return n;
+}
+
 /* Widen points into triangles, the way lines are widened just above and for
  * the same reason: the part has no point rasteriser, and the position has
  * already been through the viewport, so the square is built here in window
- * coordinates. One vertex in, six out. */
+ * coordinates. One vertex in, six out.
+ *
+ * A sprite's coordinate is written per corner: s left to right, t top to
+ * bottom in window space under PIPE_SPRITE_COORD_UPPER_LEFT and the other
+ * way under LOWER_LEFT - the mapping draw_pipe_wide_point.c set_texcoords()
+ * uses, in the same post-viewport space. Mesa's state tracker has already
+ * folded the framebuffer's orientation into the mode
+ * (st_atom_rasterizer.c). */
 static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 				      unsigned nverts, float **out)
 {
 	unsigned floats = v->vertex_size / 4;
 	unsigned pt, m = 0;
+	unsigned soff[XPSB_NSET_MAX], nspr, q;
+	unsigned char swide[XPSB_NSET_MAX];
 	/* The size the shader gave this point, if it gave one. gl_PointSize is
 	 * per vertex and the rasterizer's constant is only the fallback: the
 	 * draw module's own wide-point stage is refused here because it sizes
@@ -947,6 +1004,7 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 	}
 	if (hw < 0.5f)
 		hw = 0.5f;
+	nspr = sgx_vbuf_sprite_sets(v, soff, swide);
 	for (pt = 0; pt < nverts; pt++) {
 		const float *a = in + (size_t)pt * floats;
 		/* The rasterizer's constant, not the record's dword. A
@@ -986,15 +1044,34 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 
 		for (k = 0; k < 6; k++) {
 			float *o = v->line + (size_t)m * floats;
+			float t = v->sprite_upper_left ? (float)cy[k] :
+				  1.0f - (float)cy[k];
 
 			memcpy(o, a, v->vertex_size);
 			o[0] = x0 + w * (float)cx[k];
 			o[1] = y0 + w * (float)cy[k];
+			for (q = 0; q < nspr; q++) {
+				o[soff[q]] = (float)cx[k];
+				o[soff[q] + 1] = t;
+				if (swide[q] >= 3)
+					o[soff[q] + 2] = 0.0f;
+				if (swide[q] >= 4)
+					o[soff[q] + 3] = 1.0f;
+			}
 			m++;
 		}
 	}
 	*out = v->line;
 	return m;
+}
+
+void sgx_vbuf_set_sprite(struct vbuf_render *r, unsigned coord_enable,
+			 int upper_left)
+{
+	struct sgx_vbuf *v = (struct sgx_vbuf *)r;
+
+	v->sprite_enable = coord_enable;
+	v->sprite_upper_left = upper_left;
 }
 
 /* Emit, clipping to the scissor rectangle first when one is in force. The
@@ -1245,8 +1322,12 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		     s++) {
 			unsigned w = v->attribs->set[s].width;
 
+			/* A sprite's set has no vertex output behind it;
+			 * the widening wrote it and it has to go over. */
 			if (((int)s < v->nfound && v->found[s] >= 0) ||
-			    (int)s == sgx_fs_fragcoord_set(v->ctx)) {
+			    (int)s == sgx_fs_fragcoord_set(v->ctx) ||
+			    (v->prim == MESA_PRIM_POINTS &&
+			     sgx_vbuf_set_is_sprite(v, s))) {
 				ve[n].src_offset = off * 4;
 				ve[n].vb_index = 0;
 				ve[n].ncomp = (unsigned char)
@@ -1583,6 +1664,7 @@ struct vbuf_render *sgx_vbuf_create(struct sgx_context *ctx,
 	v->ctx = ctx;
 	v->draw = draw;
 	v->prim = MESA_PRIM_TRIANGLES;
+	v->sprite_upper_left = 1;
 	/* The vertex buffer holds one frame's worth; the frame's own limit is
 	 * what actually bounds a draw, and sgx_draw() reports going past it. */
 	v->base.max_indices = 16384;
