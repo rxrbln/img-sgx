@@ -520,14 +520,27 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			 * than losing the frame. SGX_NO_DUMMY_TAIL turns it
 			 * off.
 			 *
-			 * Not for a frame that already carries two issues:
-			 * that needs a third, and where the part expects the
-			 * texel register between two live sets is the still
-			 * unestablished question - converting one of them
-			 * instead rendered ioquake3's whole world flat. The
-			 * convert form stays behind SGX_DUMMY_ANY as the
-			 * recorded experiment. */
-			if (n + 1u < XPSB_PDS_MAX_ISSUE &&
+			 * A frame carrying two live sets gets one too, as a
+			 * third issue. That used to be refused because where
+			 * the part expects the texel register between two
+			 * live sets was unestablished - but a tail issue does
+			 * not sit between them, it follows both, and it is
+			 * the convert form that moved a register and rendered
+			 * ioquake3's world flat. The convert form stays
+			 * behind SGX_DUMMY_ANY as the recorded experiment.
+			 *
+			 * Costly to refuse: glmark2's phong and cel iterate
+			 * two sets and sample nothing, so they were the one
+			 * shape that never got a texture issue, and a
+			 * textureless pixel task without one dribbles - the
+			 * same scene with the dummy taken away by
+			 * SGX_NO_DUMMY_TAIL goes from 7 fps to 1.
+			 *
+			 * Safe by construction: if the third issue makes the
+			 * PDS program outgrow the room before the vertex
+			 * descriptor, the shed below drops the dummy first
+			 * and the frame is exactly what it was. */
+			if (n + 1u <= XPSB_PDS_MAX_ISSUE &&
 			    !getenv("SGX_NO_DUMMY_TAIL")) {
 				memset(&out[n], 0, sizeof out[n]);
 				out[n].texissue = 0;
@@ -1077,6 +1090,13 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	 * only; a tail issue comes off the list. */
 	if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF) {
 		unsigned kept = 0;
+
+		if (getenv("SGX_PDS_ROOM"))
+			fprintf(stderr, "xpsb: pds: %u issue(s) want data %u + "
+				"code %u = %u byte(s) at 0x%x, and the vertex "
+				"descriptor is at 0x%x\n", n, off, nc * 4,
+				off + nc * 4, XPSB_PRI_PDS_OFF,
+				XPSB_PDS_VTXDESC_OFF);
 
 		for (i = 0; i < n; i++) {
 			if (!issue[i].dummy) {
