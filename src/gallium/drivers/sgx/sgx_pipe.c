@@ -1166,15 +1166,9 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 		u_upload_destroy(c->base.stream_uploader);
 	if (c->draw)
 		draw_destroy(c->draw);
-	/* After the draw module, which holds it as its render stage's backend
-	 * and reads it while its own stages are torn down. Only the failed
-	 * create path released this, so every context that reached teardown
-	 * the ordinary way leaked the render and its vertex, clip and line
-	 * buffers. */
-	if (c->vbuf) {
-		c->vbuf->destroy(c->vbuf);
-		c->vbuf = NULL;
-	}
+	/* c->vbuf is not released here: draw_set_render() hands it to the draw
+	 * module, and draw_destroy() above destroys it. Freeing it again is a
+	 * double free that aborts every glmark2-drm run at teardown. */
 	if (c->blitter) {
 		util_blitter_destroy(c->blitter);
 		c->blitter = NULL;
