@@ -117,13 +117,20 @@ unsigned sgx_hwtcl_max_insns(void)
 		const char *e = HWTCL_ENV("SGX_HWTCL_MAX_INSNS");
 		int cap = (int)(SGX_HWTCL_PROG_STRIDE / 8u);
 
-		/* Under the 87 that stalled and above a fixed-function
-		 * transform with a texture matrix, whose uniforms cost a
-		 * materialising instruction each. The temporary count is the
-		 * discriminator that has a measurement on both sides; this is
-		 * the second guard, for a program that is long without being
-		 * register-hungry. */
-		n = e && *e ? (int)strtol(e, NULL, 0) : 80;
+		/* The program slot's own capacity, which is the only limit
+		 * here with a reason behind it. The 80 this used to be was a
+		 * guess placed under the 87-to-95 instruction program that
+		 * stalled - but that one also had 28 temporaries, and
+		 * sgx_hwtcl_max_temps() already refuses anything past 24, so
+		 * the case it was guarding against cannot reach here.
+		 *
+		 * Measured over glmark2 with each scene run on its own, since
+		 * the suite in one process contaminates later scenes: gouraud
+		 * goes from 3 fps to 6 and texture:mipmap from 29 to 31, with
+		 * no scene slower and none newly losing frames. glmark2's
+		 * shading vertex program is 86 instructions with 12
+		 * temporaries, so the old cap refused it by six. */
+		n = e && *e ? (int)strtol(e, NULL, 0) : cap;
 		if (n < 1)
 			n = 1;
 		if (n > cap)
