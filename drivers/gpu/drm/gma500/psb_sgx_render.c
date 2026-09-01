@@ -2685,7 +2685,9 @@ static int sgx_ioctl_get_param(struct drm_device *dev, void *data,
 
 	switch (args->param) {
 	case SGX_PARAM_CORE_ID:
-		args->value = 0x01130000;	/* SGX535 revision 1.2.1 */
+		/* The register, not a constant: the old 0x01130000 did not
+		 * match its layout and would have read as revision 1.19.0. */
+		args->value = psb_sgx_of(dev)->core_rev;
 		return 0;
 	case SGX_PARAM_CORE_CLOCK:
 		args->value = 200000000;	/* measured on the message bus */
@@ -3121,9 +3123,10 @@ int psb_sgx_init(struct drm_device *dev)
 		sgx->use_ctrl = sgx_hw_init(&e, sgx->vopt);
 		sgx->alloc_mode0 = sgx->scene.alloc_mode;
 		sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
+		sgx->core_rev = readl(sgx->regs + SGX_I_CORE_REVISION);
 		sgx->hw_up = true;
-		drm_info(sgx->ddev, "core up, USE_CTRL 0x%08x\n",
-			 sgx->use_ctrl);
+		drm_info(sgx->ddev, "core up, revision 0x%08x, USE_CTRL 0x%08x\n",
+			 sgx->core_rev, sgx->use_ctrl);
 	}
 
 	return 0;

@@ -46,6 +46,7 @@ struct sgx_device {
 
 	u8 vopt[SGX_VOPT_N];	/* the core's errata workarounds */
 	u32 use_ctrl;		/* what sgx_hw_init() settled on */
+	u32 core_rev;		/* EUR_CR_CORE_REVISION, read at probe */
 	bool hw_up;
 
 	spinlock_t fence_lock;
