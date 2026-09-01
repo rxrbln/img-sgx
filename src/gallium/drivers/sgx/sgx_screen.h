@@ -25,6 +25,10 @@
 enum sgx_format {
 	SGX_FMT_NONE     = -1,
 	SGX_FMT_A8       = 0x00,
+	/* EURASIA_PDS_DOUTT1_TEXFORMAT_A4R4G4B4, sgxdefs.h:4579 - the vendor's
+	 * GLES2 TexFormatARGB4444. Sampled only; the render-target word for it
+	 * has not been seen on hardware. */
+	SGX_FMT_A4R4G4B4 = 0x02,
 	/* Two interleaved 8-bit channels, gl-re/textures.md's al88. It is
 	 * here for GL_EXT_texture_rg, which mesa gives a GLES 2 context only
 	 * when both the one- and the two-channel format are renderable - and

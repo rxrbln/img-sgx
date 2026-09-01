@@ -1246,6 +1246,7 @@ unsigned xpsb_format_bpp(uint32_t format)
 	switch (format) {
 	case XPSB_FMT_A8:      return 1;
 	case XPSB_FMT_AL88:
+	case XPSB_FMT_4444:
 	case XPSB_FMT_1555:
 	case XPSB_FMT_565:
 	case XPSB_FMT_YUY2:

@@ -298,7 +298,14 @@ static enum sgx_format sgx_format_of(enum pipe_format f)
 	 * GLES 2 context takes a red one as a colour attachment where it
 	 * refuses an alpha one. */
 	case PIPE_FORMAT_R8_UNORM:		return SGX_FMT_A8;
+	/* The same byte again for luminance and intensity: the fetch hands
+	 * it back in alpha and sgx_set_unit_swizzle() points every channel
+	 * the view names at that byte. Without these rows mesa/st stored a
+	 * GL_LUMINANCE texture as B8G8R8X8, four times the memory. */
+	case PIPE_FORMAT_L8_UNORM:		return SGX_FMT_A8;
+	case PIPE_FORMAT_I8_UNORM:		return SGX_FMT_A8;
 	case PIPE_FORMAT_R8G8_UNORM:		return SGX_FMT_AL88;
+	case PIPE_FORMAT_B4G4R4A4_UNORM:	return SGX_FMT_A4R4G4B4;
 	case PIPE_FORMAT_B5G5R5A1_UNORM:	return SGX_FMT_A1R5G5B5;
 	case PIPE_FORMAT_B5G6R5_UNORM:		return SGX_FMT_R5G6B5;
 	case PIPE_FORMAT_B8G8R8A8_UNORM:	return SGX_FMT_A8R8G8B8;

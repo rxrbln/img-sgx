@@ -289,6 +289,7 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 /* Hardware surface formats, from disasm/emit-pixel-shader.md section 3.1. The
  * same five-bit code selects the render target and the sampled texture. */
 #define XPSB_FMT_A8       0x00
+#define XPSB_FMT_4444     0x02
 /* Two interleaved 8-bit channels - gl-re/textures.md's al88. */
 #define XPSB_FMT_AL88     0x07
 #define XPSB_FMT_1555     0x04
