@@ -2561,6 +2561,16 @@ static void sgx_pipe_bind_sampler_states(struct pipe_context *pc,
 
 static void sgx_pipe_submit_pending(struct sgx_pipe_context *c);
 
+/* A texture transfer. The level's own mapping is kept so the unmap can walk
+ * exactly the level - the staging copy of a twiddled one, the padded rows of
+ * a linear one - rather than the whole object. */
+struct sgx_transfer {
+	struct pipe_transfer base;
+	unsigned face;
+	void *level_base;
+	uint32_t level_stride, level_rows;
+};
+
 static void *sgx_pipe_texture_map(struct pipe_context *pc,
 				  struct pipe_resource *pres, unsigned level,
 				  unsigned usage, const struct pipe_box *box,
@@ -2569,12 +2579,22 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	sgx_xfer_texmap++;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
-	struct pipe_transfer *t;
+	struct sgx_transfer *t;
 	uint32_t lstride = 0;
+	unsigned face = r && r->r.nfaces ? (unsigned)box->z : 0u;
 	void *p = NULL;
 
-	if (!r || sgx_resource_map_level(&r->r, c->ctx.ws, level, &p,
-					 &lstride) != SGX_RESOURCE_OK)
+	/* One face of a cube at a time: its faces are separate chains, and a
+	 * twiddled face has one staging copy. mesa/st maps a cube a face at a
+	 * time (st_texture_image_map, depth 1), so refusing more is refusing
+	 * nothing it does. */
+	if (r && r->r.nfaces && (box->depth > 1 || face >= r->r.nfaces)) {
+		sgx_dbg("texmap: cube face %u depth %d refused\n", face,
+			box->depth);
+		return NULL;
+	}
+	if (!r || sgx_resource_map_face_level(&r->r, c->ctx.ws, face, level,
+					      &p, &lstride) != SGX_RESOURCE_OK)
 		return NULL;
 	/* Reading a surface must see the draws that were meant to be in it.
 	 * Without this a glReadPixels returned whatever the buffer held from
@@ -2598,39 +2618,49 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 		sgx_pipe_submit_pending(c);
 		sgx_wait_idle(c->ctx.ws);
 	}
-	sgx_dbg("texmap: %ux%u bind 0x%x level %u of %u, stride %u, tw %u, "
-		"box %dx%d at %d,%d, usage 0x%x\n",
-		r->r.width, r->r.height, r->r.bind, level,
+	sgx_dbg("texmap: %ux%u bind 0x%x face %u level %u of %u, stride %u, "
+		"tw %u, box %dx%d at %d,%d, usage 0x%x\n",
+		r->r.width, r->r.height, r->r.bind, face, level,
 		r->r.nlevels, lstride, r->r.twiddled,
 		box->width, box->height, box->x, box->y, usage);
-	t = CALLOC_STRUCT(pipe_transfer);
+	t = CALLOC_STRUCT(sgx_transfer);
 	if (!t) {
 		sgx_resource_unmap_level(&r->r);
 		return NULL;
 	}
-	t->resource = NULL;
-	pipe_resource_reference(&t->resource, pres);
-	t->level = level;
-	t->usage = usage;
-	t->box = *box;
+	t->base.resource = NULL;
+	pipe_resource_reference(&t->base.resource, pres);
+	t->base.level = level;
+	t->base.usage = usage;
+	t->base.box = *box;
 	if (!lstride)
 		lstride = r->r.stride ? r->r.stride : pres->width0;
-	t->stride = lstride;
-	t->layer_stride = t->stride * pres->height0;
-	*out = t;
+	t->base.stride = lstride;
+	/* A cube's faces are a face stride apart in the object, but the
+	 * pointer handed back is one face's level, so the caller cannot step
+	 * to the next; the depth check above makes sure it does not try. */
+	t->base.layer_stride = r->r.nfaces ? r->r.face_stride :
+			       t->base.stride * pres->height0;
+	t->face = face;
+	t->level_base = p;
+	t->level_stride = lstride;
+	t->level_rows = r->r.nlevels ? r->r.level[level].height :
+			r->r.height;
+	*out = &t->base;
 	{
 		unsigned bpp = r->r.format != SGX_FMT_NONE ?
 			       xpsb_format_bpp((uint32_t)r->r.format) : 1;
 
-		return (char *)p + (size_t)box->y * t->stride +
+		return (char *)p + (size_t)box->y * t->base.stride +
 		       (size_t)box->x * (bpp ? bpp : 1);
 	}
 }
 
 static void sgx_pipe_texture_unmap(struct pipe_context *pc,
-				   struct pipe_transfer *t)
+				   struct pipe_transfer *pt)
 {
-	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)t->resource;
+	struct sgx_transfer *t = (struct sgx_transfer *)pt;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pt->resource;
 
 	(void)pc;
 	/* Whether anything was actually written into a big surface: a display
@@ -2656,28 +2686,30 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 	if (SGX_ENVS("SGX_DEBUG") && r && r->no_alpha)
 		fprintf(sgx_log(), "sgx: unmap: no-alpha resource, map %p bpp %u "
 			"usage 0x%x box %dx%d\n", r->r.map,
-			xpsb_format_bpp((uint32_t)r->r.format), t->usage,
-			t->box.width, t->box.height);
-	if (r && r->no_alpha && r->r.map &&
+			xpsb_format_bpp((uint32_t)r->r.format), pt->usage,
+			pt->box.width, pt->box.height);
+	if (r && r->no_alpha && t->level_base &&
 	    xpsb_format_bpp((uint32_t)r->r.format) == 4 &&
-	    (t->usage & PIPE_MAP_WRITE)) {
-		/* Every fourth byte of the level, not the rows of the box:
-		 * the surface may be twiddled, so where a texel sits is not
-		 * a row-and-column away from the base - but whatever the
-		 * order, each texel's alpha is its own fourth byte. */
-		unsigned char *px = r->r.map;
-		size_t i, n = r->r.size;
+	    (pt->usage & PIPE_MAP_WRITE)) {
+		/* Every fourth byte of the level that was mapped, before it
+		 * goes back: for a twiddled level that is the staging copy,
+		 * which the unmap below swizzles into the object - filling
+		 * the object first, as this used to, was undone by that
+		 * swizzle and left the level with whatever alpha the state
+		 * tracker wrote for a format that has none. */
+		unsigned char *px = t->level_base;
+		size_t i, n = (size_t)t->level_stride * t->level_rows;
 
 		for (i = 3; i < n; i += 4)
 			px[i] = 0xff;
 		if (SGX_ENVS("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: unmap: filled alpha over %u "
-				"bytes, first texel now %08x\n",
-				(unsigned)n, ((const uint32_t *)r->r.map)[0]);
+				"bytes of face %u level %u\n", (unsigned)n,
+				t->face, pt->level);
 	}
 	if (r)
 		sgx_resource_unmap_level(&r->r);
-	pipe_resource_reference(&t->resource, NULL);
+	pipe_resource_reference(&pt->resource, NULL);
 	FREE(t);
 }
 
@@ -2710,39 +2742,57 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
 	unsigned bpp = sgx_format_bytes(r ? r->r.format : SGX_FMT_NONE);
-	uint32_t dstride = 0;
-	void *p = NULL;
+	unsigned nfaces = r ? (r->r.nfaces ? r->r.nfaces : 1u) : 0u;
+	unsigned z, faces;
 	int y;
 
-	(void)usage; (void)layer_stride;
-	if (!r || !bpp ||
-	    sgx_resource_map_level(&r->r, c->ctx.ws, level, &p,
-				   &dstride) != SGX_RESOURCE_OK)
+	(void)usage;
+	if (!r || !bpp)
 		return;
-	if (!dstride)
-		dstride = r->r.stride;
-	sgx_dbg("subdata: level %u box %d,%d %dx%d stride %u -> off %u\n",
-		level, box->x, box->y, box->width, box->height, dstride,
-		r->r.nlevels > level ? r->r.level[level].offset : 0);
-	for (y = 0; y < (int)box->depth * (int)box->height; y++) {
-		char *row = (char *)p + (size_t)(box->y + y) * dstride +
-			    (size_t)box->x * bpp;
+	/* box->z and depth walk a cube's faces; anything else is one layer
+	 * deep. A face is mapped on its own because a twiddled one has a
+	 * single staging copy. */
+	faces = r->r.nfaces ? (unsigned)box->depth : 1u;
+	if ((unsigned)box->z + faces > nfaces)
+		return;
+	for (z = 0; z < faces; z++) {
+		uint32_t dstride = 0;
+		void *p = NULL;
+		const char *src = (const char *)data + (size_t)z * layer_stride;
 
-		memcpy(row, (const char *)data + (size_t)y * stride,
-		       (size_t)box->width * bpp);
-		/* A format without alpha is stored in one that has it, and
-		 * the caller's rows carry nothing useful in that byte. GL
-		 * says the texture samples alpha as one, so it is written
-		 * here rather than left as whatever arrived - an RGB texture
-		 * blended by its source alpha vanishes otherwise. */
-		if (r->no_alpha && bpp == 4) {
-			int x;
+		if (sgx_resource_map_face_level(&r->r, c->ctx.ws,
+						(uint32_t)box->z + z, level,
+						&p, &dstride) !=
+		    SGX_RESOURCE_OK)
+			return;
+		if (!dstride)
+			dstride = r->r.stride;
+		sgx_dbg("subdata: face %u level %u box %d,%d %dx%d stride %u "
+			"-> off %u\n", (unsigned)box->z + z, level, box->x,
+			box->y, box->width, box->height, dstride,
+			sgx_resource_face_offset(&r->r, (uint32_t)box->z + z,
+						 level));
+		for (y = 0; y < (int)box->height; y++) {
+			char *row = (char *)p + (size_t)(box->y + y) * dstride +
+				    (size_t)box->x * bpp;
 
-			for (x = 0; x < (int)box->width; x++)
-				row[x * 4 + 3] = (char)0xff;
+			memcpy(row, src + (size_t)y * stride,
+			       (size_t)box->width * bpp);
+			/* A format without alpha is stored in one that has
+			 * it, and the caller's rows carry nothing useful in
+			 * that byte. GL says the texture samples alpha as
+			 * one, so it is written here rather than left as
+			 * whatever arrived - an RGB texture blended by its
+			 * source alpha vanishes otherwise. */
+			if (r->no_alpha && bpp == 4) {
+				int x;
+
+				for (x = 0; x < (int)box->width; x++)
+					row[x * 4 + 3] = (char)0xff;
+			}
 		}
+		sgx_resource_unmap_level(&r->r);
 	}
-	sgx_resource_unmap_level(&r->r);
 }
 
 /* Called on every draw whether the state means anything to the hardware or
@@ -3265,10 +3315,106 @@ out:
 		sgx_resource_unmap_level(&((struct sgx_pipe_resource *)info->dst.resource)->r);
 }
 
+/* The channels of a texel, for the reduction below: where each sits in the
+ * little-endian texel and how wide it is. Every channel is averaged on its
+ * own, which is what a box filter is; the eight-bit formats are one byte a
+ * channel and the sixteen-bit ones are unpacked from their fields. Zero
+ * channels is a format the filter does not know, which the caller refuses. */
+struct sgx_channel { unsigned char shift, bits; };
+
+static unsigned sgx_texel_channels(enum sgx_format fmt,
+				   struct sgx_channel ch[4])
+{
+	static const struct sgx_channel c8[4] = {
+		{ 0, 8 }, { 8, 8 }, { 16, 8 }, { 24, 8 } };
+	static const struct sgx_channel c565[3] = {
+		{ 0, 5 }, { 5, 6 }, { 11, 5 } };
+	static const struct sgx_channel c1555[4] = {
+		{ 0, 5 }, { 5, 5 }, { 10, 5 }, { 15, 1 } };
+	static const struct sgx_channel c4444[4] = {
+		{ 0, 4 }, { 4, 4 }, { 8, 4 }, { 12, 4 } };
+	unsigned n;
+
+	switch (fmt) {
+	case SGX_FMT_A8:	n = 1; memcpy(ch, c8, sizeof *ch * n); return n;
+	case SGX_FMT_AL88:	n = 2; memcpy(ch, c8, sizeof *ch * n); return n;
+	case SGX_FMT_A8R8G8B8:
+	case SGX_FMT_A8B8G8R8:	n = 4; memcpy(ch, c8, sizeof *ch * n); return n;
+	case SGX_FMT_R5G6B5:	n = 3; memcpy(ch, c565, sizeof c565); return n;
+	case SGX_FMT_A1R5G5B5:	n = 4; memcpy(ch, c1555, sizeof c1555); return n;
+	case SGX_FMT_A4R4G4B4:	n = 4; memcpy(ch, c4444, sizeof c4444); return n;
+	default:		return 0;
+	}
+}
+
+static uint32_t sgx_texel_load(const unsigned char *p, unsigned bpp)
+{
+	uint32_t v = 0;
+	unsigned i;
+
+	for (i = 0; i < bpp; i++)
+		v |= (uint32_t)p[i] << (8u * i);
+	return v;
+}
+
+static void sgx_texel_store(unsigned char *p, unsigned bpp, uint32_t v)
+{
+	unsigned i;
+
+	for (i = 0; i < bpp; i++)
+		p[i] = (unsigned char)(v >> (8u * i));
+}
+
+/* One level from the one above it: each texel the rounded mean of the 2x2
+ * block it covers, which is the box filter glGenerateMipmap is specified to
+ * produce and the vendor's own CPU path (opengles2/makemips.c:244-250,
+ * (sum + 2) >> 2). A source side that is not twice the destination's -
+ * an odd size, or a side already at one - clamps the block to what exists. */
+static void sgx_reduce_level(unsigned char *dst, uint32_t dstride,
+			     unsigned dw, unsigned dh,
+			     const unsigned char *src, uint32_t sstride,
+			     unsigned sw, unsigned sh, unsigned bpp,
+			     const struct sgx_channel *ch, unsigned nch)
+{
+	unsigned x, y, k;
+
+	for (y = 0; y < dh; y++) {
+		for (x = 0; x < dw; x++) {
+			unsigned x0 = x * 2 < sw ? x * 2 : sw - 1;
+			unsigned y0 = y * 2 < sh ? y * 2 : sh - 1;
+			unsigned x1 = x0 + 1 < sw ? x0 + 1 : x0;
+			unsigned y1 = y0 + 1 < sh ? y0 + 1 : y0;
+			uint32_t t[4], o = 0;
+
+			t[0] = sgx_texel_load(src + (size_t)y0 * sstride +
+					      (size_t)x0 * bpp, bpp);
+			t[1] = sgx_texel_load(src + (size_t)y0 * sstride +
+					      (size_t)x1 * bpp, bpp);
+			t[2] = sgx_texel_load(src + (size_t)y1 * sstride +
+					      (size_t)x0 * bpp, bpp);
+			t[3] = sgx_texel_load(src + (size_t)y1 * sstride +
+					      (size_t)x1 * bpp, bpp);
+			for (k = 0; k < nch; k++) {
+				uint32_t m = (1u << ch[k].bits) - 1u, v = 0;
+				unsigned i;
+
+				for (i = 0; i < 4; i++)
+					v += (t[i] >> ch[k].shift) & m;
+				o |= ((v + 2u) / 4u) << ch[k].shift;
+			}
+			sgx_texel_store(dst + (size_t)y * dstride +
+					(size_t)x * bpp, bpp, o);
+		}
+	}
+}
+
 /* Mesa asks the driver first and only falls back to its own path if this
  * returns false - and its fallback wants to render into each level, which this
- * driver cannot do for a twiddled surface. A box filter on the CPU is both
- * simpler and what glGenerateMipmap is specified to produce. */
+ * driver cannot do for a twiddled surface. The vendor reduces on the transfer
+ * queue where it can and on the CPU where it cannot (opengles2/makemips.c:
+ * HardwareMakeTextureMipmapLevels, MakeMapLevel8/16/32bpp); this driver has no
+ * transfer queue, and the CPU path is what glGenerateMipmap is specified to
+ * produce. Every face of a cube, since each is a chain of its own. */
 static bool sgx_pipe_generate_mipmap(struct pipe_context *pc,
 				     struct pipe_resource *pres,
 				     enum pipe_format format,
@@ -3278,81 +3424,66 @@ static bool sgx_pipe_generate_mipmap(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
 	unsigned bpp = sgx_format_bytes(r ? r->r.format : SGX_FMT_NONE);
-	unsigned l;
+	struct sgx_channel ch[4];
+	unsigned nch, l, f, faces;
 
-	(void)format; (void)first_layer; (void)last_layer;
-	/* Four eight-bit channels is the only arrangement this averages
-	 * correctly; anything else has to be refused so Mesa can do it. */
-	if (!r || bpp != 4 || !r->r.nlevels || last_level >= r->r.nlevels)
+	(void)format;
+	if (!r || !bpp || !r->r.nlevels || last_level >= r->r.nlevels)
+		return false;
+	/* A format the filter cannot take apart is refused so Mesa does it. */
+	nch = sgx_texel_channels(r->r.format, ch);
+	if (!nch)
+		return false;
+	faces = r->r.nfaces ? r->r.nfaces : 1u;
+	if (first_layer >= faces || last_layer >= faces ||
+	    last_layer < first_layer)
 		return false;
 
-	for (l = base_level + 1; l <= last_level; l++) {
-		unsigned char *src = NULL, *dst = NULL;
-		uint32_t sstride = 0, dstride = 0;
-		unsigned x, y, dw, dh, sw, sh;
+	for (f = first_layer; f <= last_layer; f++) {
+		for (l = base_level + 1; l <= last_level; l++) {
+			unsigned char *src = NULL, *dst = NULL, *keep;
+			uint32_t sstride = 0, dstride = 0;
+			unsigned sw, sh;
 
-		/* One level at a time, and the source unmapped before the
-		 * destination is mapped: a twiddled resource has one staging
-		 * buffer, so holding both at once would alias them. */
-		if (sgx_resource_map_level(&r->r, c->ctx.ws, l - 1u,
-					   (void **)&src, &sstride) !=
-		    SGX_RESOURCE_OK)
-			return false;
-		sw = r->r.level[l - 1u].width;
-		sh = r->r.level[l - 1u].height;
-		if (!sstride)
-			sstride = bpp * sw;
-		{
-			unsigned char *keep = malloc((size_t)sstride * sh);
-
+			/* One level at a time, and the source unmapped
+			 * before the destination is mapped: a twiddled
+			 * resource has one staging buffer, so holding both
+			 * at once would alias them. */
+			if (sgx_resource_map_face_level(&r->r, c->ctx.ws, f,
+							l - 1u, (void **)&src,
+							&sstride) !=
+			    SGX_RESOURCE_OK)
+				return false;
+			sw = r->r.level[l - 1u].width;
+			sh = r->r.level[l - 1u].height;
+			if (!sstride)
+				sstride = bpp * sw;
+			keep = malloc((size_t)sstride * sh);
 			if (!keep) {
 				sgx_resource_unmap_level(&r->r);
 				return false;
 			}
 			memcpy(keep, src, (size_t)sstride * sh);
 			sgx_resource_unmap_level(&r->r);
-			src = keep;
-		}
-		if (sgx_resource_map_level(&r->r, c->ctx.ws, l,
-					   (void **)&dst, &dstride) !=
-		    SGX_RESOURCE_OK) {
-			free(src);
-			return false;
-		}
-		dw = r->r.level[l].width;
-		dh = r->r.level[l].height;
-		if (!dstride)
-			dstride = bpp * dw;
-		for (y = 0; y < dh; y++) {
-			for (x = 0; x < dw; x++) {
-				unsigned x0 = x * 2 < sw ? x * 2 : sw - 1;
-				unsigned y0 = y * 2 < sh ? y * 2 : sh - 1;
-				unsigned x1 = x0 + 1 < sw ? x0 + 1 : x0;
-				unsigned y1 = y0 + 1 < sh ? y0 + 1 : y0;
-				unsigned char *o = dst + (size_t)y * dstride +
-						   (size_t)x * 4;
-				unsigned k;
-
-				for (k = 0; k < 4; k++) {
-					unsigned v =
-					  src[(size_t)y0 * sstride + x0 * 4 + k] +
-					  src[(size_t)y0 * sstride + x1 * 4 + k] +
-					  src[(size_t)y1 * sstride + x0 * 4 + k] +
-					  src[(size_t)y1 * sstride + x1 * 4 + k];
-
-					/* The 2x2 box average GL specifies,
-					 * rounded to nearest. Truncating
-					 * instead loses a level of brightness
-					 * at every step of the chain. */
-					o[k] = (unsigned char)((v + 2u) / 4u);
-				}
+			if (sgx_resource_map_face_level(&r->r, c->ctx.ws, f, l,
+							(void **)&dst,
+							&dstride) !=
+			    SGX_RESOURCE_OK) {
+				free(keep);
+				return false;
 			}
+			if (!dstride)
+				dstride = bpp * r->r.level[l].width;
+			sgx_reduce_level(dst, dstride, r->r.level[l].width,
+					 r->r.level[l].height, keep, sstride,
+					 sw, sh, bpp, ch, nch);
+			sgx_resource_unmap_level(&r->r);
+			free(keep);
 		}
-		sgx_resource_unmap_level(&r->r);
-		free(src);
 	}
-	sgx_dbg("genmip: levels %u..%u of %ux%u\n", base_level + 1u,
-		last_level, r->r.width, r->r.height);
+	sgx_dbg("genmip: levels %u..%u of %ux%u, faces %u..%u\n",
+		base_level + 1u, last_level, r->r.width, r->r.height,
+		first_layer, last_layer);
 	return true;
 }
 
