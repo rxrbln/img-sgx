@@ -54,6 +54,7 @@ static int ends(const uint64_t *code, unsigned n)
  * without a Mesa tree, which is what lets the compiler be tested on its own. */
 #define SGX_SEM_POSITION	0
 #define SGX_SEM_GENERIC		5
+#define SGX_SEM_FACE		TGSI_SEM_FACE
 #define SGX_SEM_TEXCOORD	19
 
 /* Where the frame puts a varying of this semantic, or -1 when no pairing has
@@ -493,6 +494,71 @@ void sgx_shader_srgb_units(unsigned mask)
 unsigned sgx_shader_srgb_units_get(void)
 {
 	return sgx_srgb_mask;
+}
+
+static int sgx_face_swap;
+
+void sgx_shader_face_swap(int swap)
+{
+	sgx_face_swap = swap != 0;
+}
+
+/* gl_FrontFacing without a varying: the ISP sets bit 0 of the USE's global
+ * register BFCONTROL for a triangle wound clockwise in device space, and the
+ * vendor's compiler reads it with a bitwise test (usc2/icvt_core.c
+ * CheckFaceType; icvt_f32.c UF_MISC_FACETYPE gives +1.0/-1.0), then negates
+ * the answer under a "swap front face" uniform the GLES driver sets from
+ * glFrontFace and the surface's Y inversion (opengles2/uniform.c
+ * GLSLBV_PMXSWAPFRONTFACE). Here that uniform is a compile-time sign, since
+ * the program is rebuilt when it changes: UIR_FACE is +1.0 counter-clockwise,
+ * and the front winding in device space is front_ccw XOR the target's flip -
+ * the same three booleans sgx_raster_word() culls by.
+ *
+ * The input is read from a fresh register the face is computed into ahead
+ * of everything, and it takes no coordinate set, so it works on both vertex
+ * paths: the ISP produces the bit whichever stage transformed the vertex. */
+static int sgx_face_apply(struct uir_shader *s, unsigned in, int swap)
+{
+	uint32_t v = uir_alloc_virt(s);
+	size_t k, old = s->ninsns, add = swap ? 2u : 1u;
+	struct uir_insn *o;
+
+	if (!uir_emit(s, UIR_FACE))
+		return -1;
+	if (swap && !uir_emit(s, UIR_MUL))
+		return -1;
+	/* Ahead of the program: the value is read anywhere in it. */
+	memmove(s->insns + add, s->insns, old * sizeof *s->insns);
+	o = &s->insns[0];
+	memset(o, 0, sizeof *o);
+	o->op = UIR_FACE;
+	o->type = UIR_F32;
+	o->writemask = 0xf;
+	o->dst = uir_reg(UIR_REG_VIRT, v);
+	if (swap) {
+		o = &s->insns[1];
+		memset(o, 0, sizeof *o);
+		o->op = UIR_MUL;
+		o->type = UIR_F32;
+		o->writemask = 0xf;
+		o->dst = uir_reg(UIR_REG_VIRT, v);
+		o->src[0] = uir_reg(UIR_REG_VIRT, v);
+		o->src[1] = uir_imm1(-1.0f);
+		o->nsrc = 2;
+	}
+	for (k = add; k < s->ninsns; k++) {
+		unsigned j;
+
+		for (j = 0; j < s->insns[k].nsrc; j++) {
+			struct uir_ref *r = &s->insns[k].src[j];
+
+			if (r->cls == UIR_REG_IN && r->index == in) {
+				r->cls = UIR_REG_VIRT;
+				r->index = v;
+			}
+		}
+	}
+	return 0;
 }
 
 /* Whether a vertex program compiled now should pack its colour output into
@@ -984,6 +1050,21 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		return SGX_SHADER_TRANSLATE_FAILED;
 
 	xs = tgsi_to_uir(s, insns, n, &at);
+	sh->face_in = -1;
+	sh->face_key = (unsigned)sgx_face_swap;
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT && io) {
+		unsigned q;
+
+		for (q = 0; q < io->nin && q < 16; q++)
+			if (io->in_semantic[q] == SGX_SEM_FACE) {
+				if (sgx_face_apply(s, q, sgx_face_swap)) {
+					uir_shader_free(s);
+					return SGX_SHADER_TRANSLATE_FAILED;
+				}
+				sh->face_in = (int)q;
+				break;
+			}
+	}
 	/* Before the sRGB conversion, so that decoding sees the channel the
 	 * texture actually holds rather than a constant the swizzle put there. */
 	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
@@ -1318,9 +1399,12 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * the whole screen instead of its banner. */
 		int has_sampled = sh->tex_inputs != 0;
 		int nunsampled = 0, ncolour = 0, last_sampled = -1, uq;
+		int nface = 0;
 
 		for (uq = 0; uq < nvarying; uq++)
-			if (!((sh->tex_inputs >> uq) & 1)) {
+			if (io->in_semantic[uq] == SGX_SEM_FACE) {
+				nface++;
+			} else if (!((sh->tex_inputs >> uq) & 1)) {
 				nunsampled++;
 				if (io->in_semantic[uq] == SGX_SEM_COLOR)
 					ncolour++;
@@ -1343,7 +1427,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			     !getenv("SGX_NO_SMP_PACK");
 		int unpack_in = !in_packed &&
 				(getenv("SGX_IN_UNPACK") != NULL ||
-				 ((nvarying > XPSB_NSET_MAX || beside) &&
+				 ((nvarying - nface > XPSB_NSET_MAX || beside) &&
 				  !getenv("SGX_NO_AUTO_UNPACK")));
 
 		{
@@ -1377,6 +1461,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		for (pass = 0; pass < 2; pass++)
 		for (i = 0; i < io->nin && i < 16; i++) {
 			if (!((sh->tex_inputs >> i) & 1) != !!pass)
+				continue;
+			/* gl_FrontFacing is computed, not iterated. */
+			if (io->in_semantic[i] == SGX_SEM_FACE)
 				continue;
 			/* By register number, which is what the loop counts
 			 * and what tex_inputs and tex_units are keyed by.

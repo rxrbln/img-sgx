@@ -266,6 +266,15 @@ struct sgx_pipe_rast {
 	int scissor;		/* pipe_rasterizer_state::scissor */
 };
 
+/* Whether a program reading gl_FrontFacing has to invert the ISP's bit: the
+ * bit is set for a clockwise device-space triangle, and which winding is front
+ * there is front_ccw XOR the target's flip - the same three booleans the cull
+ * word is built from (sgx_raster_word()). */
+static unsigned sgx_face_swap_of(const struct sgx_rasterizer_state *r)
+{
+	return !((r->front_ccw ^ r->target_y_flipped) & 1u);
+}
+
 struct sgx_pipe_velems {
 	struct pipe_vertex_element el[PIPE_MAX_ATTRIBS];
 	unsigned n;
@@ -4455,8 +4464,11 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		 * shape choose the path, which accelerates more of them but
 		 * draws the X server's text as solid boxes. */
 		int iter_first = SGX_ENVS("SGX_NO_ITER_FIRST") == NULL;
+		struct sgx_pipe_context *fc = (struct sgx_pipe_context *)pc;
 
 		sgx_shader_compile_lock();
+		sgx_shader_face_swap(fc->cur_rast ? (int)sgx_face_swap_of(
+			&((const struct sgx_pipe_rast *)fc->cur_rast)->hw) : 0);
 		sgx_shader_prefer_preiterated(iter_first ? 1 : -1);
 		st = sgx_shader_from_tgsi_io(sh, stage, insns, n, NULL, 0,
 					     &io, cerr, sizeof cerr);
@@ -4502,6 +4514,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 						     0, &io, cerr, sizeof cerr);
 		}
 		sgx_shader_prefer_preiterated(-1);
+		sgx_shader_face_swap(0);
 		sgx_shader_compile_unlock();
 
 		if (st != SGX_SHADER_OK) {
@@ -4659,11 +4672,13 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 	sgx_shader_compile_lock();
 	sgx_shader_swz_units(swz, n);
 	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_face_swap((int)sh->face_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_compile_unlock();
@@ -4696,11 +4711,13 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	 * without this the swizzle came back out of the program and the two
 	 * rebuilds took turns undoing each other. */
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
+	sgx_shader_face_swap((int)sh->face_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_compile_unlock();
@@ -4713,6 +4730,47 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
 		fprintf(sgx_log(), "sgx: rebuilding for sRGB units %x no longer "
 			"fits: %s - the draw is skipped\n", mask, cerr);
+		return -1;
+	}
+	return 0;
+}
+
+/* Rebuild a program reading gl_FrontFacing for the other winding: which
+ * device-space winding is front is baked in, the way the vendor's driver
+ * carries it as a uniform (opengles2/uniform.c GLSLBV_PMXSWAPFRONTFACE), and
+ * glFrontFace changes it. */
+int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT || sh->face_in < 0 ||
+	    sh->face_key == swap)
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_compile_lock();
+	sgx_shader_face_swap((int)swap);
+	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_face_swap(0);
+	sgx_shader_srgb_units(0);
+	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: rebuilding for the front face failed: "
+			"%s%s%s\n", sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
+		fprintf(sgx_log(), "sgx: rebuilding for the front face no longer "
+			"fits: %s - the draw is skipped\n", cerr);
 		return -1;
 	}
 	return 0;
@@ -6222,6 +6280,31 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		 * counts and the secondary layout among it - so the rebuilt
 		 * program has to be installed again. */
 		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
+	}
+	/* And for the winding a program reading gl_FrontFacing was built
+	 * for: glFrontFace changes it, and the answer is compiled in. */
+	if (c->cur_fs && c->cur_rast &&
+	    ((struct sgx_shader *)c->cur_fs)->face_in >= 0) {
+		struct sgx_shader *fs = c->cur_fs;
+		unsigned want = sgx_face_swap_of(
+			&((const struct sgx_pipe_rast *)c->cur_rast)->hw);
+
+		if (fs->face_key != want) {
+			if (c->ctx.draws) {
+				unsigned nd = c->ctx.draws;
+
+				sgx_flush(&c->ctx);
+				sgx_set_clear_enable(&c->ctx, 0);
+				sgx_dbg("draw_vbo: sent %u draw(s) before "
+					"rebuilding for the front face\n", nd);
+			}
+			if (sgx_shader_retarget_face(fs, want)) {
+				sgx_dbg("draw_vbo: no program for the front "
+					"face\n");
+				return;
+			}
+			sgx_bind_fs(&c->ctx, fs);
+		}
 	}
 	/* The vertex data has to be where the draw module can read it, which
 	 * is the CPU when it is the one running the vertex shader. */

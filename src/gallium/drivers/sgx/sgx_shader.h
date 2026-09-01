@@ -94,6 +94,12 @@ struct sgx_shader {
 	 * the record carries, how wide they are, and which are sampled. */
 	struct xpsb_attribs attribs;
 	int fragcoord_set;	/* which set carries gl_FragCoord, or -1 */
+	/* The input carrying gl_FrontFacing, or -1. It takes no set: the
+	 * program reads the ISP's backface bit itself, and which winding is
+	 * front is baked in as face_key (sgx_shader_face_swap()), so a
+	 * change of glFrontFace rebuilds it the way an sRGB view does. */
+	int face_in;
+	unsigned face_key;
 	/* How many texture units sample each input, indexed by TGSI input. */
 	unsigned char tex_units[16];
 	/* Each input's own semantic and semantic index, as TGSI names them.
@@ -203,7 +209,12 @@ void sgx_shader_compile_unlock(void);
  * because the part has no sRGB texture format. */
 void sgx_shader_srgb_units(unsigned mask);
 int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
+/* Rebuild a program that reads gl_FrontFacing for the other winding. */
+int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap);
 unsigned sgx_shader_srgb_units_get(void);
+/* Whether a program compiled now reads the face bit inverted: set from the
+ * rasterizer's winding and the target's flip, sgx_face_swap_of(). */
+void sgx_shader_face_swap(int swap);
 
 /* What a sampled value means is the view's business, not the texture's:
  * GL_ALPHA reads (0,0,0,a) out of the one byte the part fetched and
