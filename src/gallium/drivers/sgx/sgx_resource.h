@@ -95,6 +95,7 @@ struct sgx_resource {
 	void *stage;
 	uint32_t stage_size;
 	uint32_t stage_level;
+	uint32_t stage_face;
 	int stage_dirty;
 	unsigned bind;
 	int bound;			/* it has a GPU address */
@@ -128,9 +129,9 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 		    enum sgx_format fmt, uint32_t w, uint32_t h, unsigned bind);
 
 /* A texture with a mip chain, and optionally in the twiddled layout. The
- * hardware derives every level's address from the base address and the level
- * count alone, so the layout here is not a free choice - see
- * gl-re/textures.md section 3.2. nlevels 0 or 1 is a single level. */
+ * hardware derives every level's address from the base address and the top
+ * level's size alone, so the layout here is not a free choice - it is the
+ * vendor's, sgx_resource_level_texels(). nlevels 0 or 1 is a single level. */
 enum sgx_resource_status
 sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 			enum sgx_format fmt, uint32_t w, uint32_t h,
@@ -148,13 +149,26 @@ sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
 uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
 				  uint32_t face, uint32_t level);
 
-/* Map one level. For a twiddled resource this hands back linear staging that
- * sgx_resource_unmap_level() swizzles into place. */
+/* Map one level of one face. For a twiddled resource this hands back linear
+ * staging that sgx_resource_unmap_level() swizzles into place - one level at
+ * a time, so a second map before the unmap would alias the first. Face is 0
+ * for anything but a cube. */
+enum sgx_resource_status
+sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
+			    uint32_t face, uint32_t level, void **out,
+			    uint32_t *stride);
 enum sgx_resource_status
 sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
 		       uint32_t level, void **out, uint32_t *stride);
 enum sgx_resource_status
 sgx_resource_unmap_level(struct sgx_resource *r);
+
+/* The texel offset of a level from the start of its face, by the vendor's
+ * rule for the layout - GetMipMapOffset for a twiddled chain,
+ * GetNPOTMipMapOffset's STRIDE case for a linear one. Level nlevels is the
+ * texel count of the whole chain. */
+uint32_t sgx_resource_level_texels(uint32_t w0, uint32_t h0, int twiddled,
+				   uint32_t level);
 
 /* Whether a size can be twiddled at all: both dimensions a power of two. */
 /* Diagnostic over-allocation for sampled textures, in rows of the top

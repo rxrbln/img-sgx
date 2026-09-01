@@ -69,41 +69,67 @@ static uint32_t next_pow2(uint32_t v)
 	return n;
 }
 
-/* The twiddled chain is gl-re/textures.md section 3.2 and is packed tight.
+/* The texel offset of a level from the start of its face; asked for level
+ * nlevels it is the texel count of the whole chain. Both rules are the
+ * vendor's, and the hardware derives every level's address from the base and
+ * the top level's size alone, so neither is a choice.
  *
- * The linear chain is the blob's layout and it does not fully work. Section
- * 3.2 asks for a settling test; it has now been run, and the answer is no. A
- * 48-wide chain reads correctly to level 2 and a 100-wide one to level 3, and
- * the level after that is not where either the aligned sum or the unaligned
- * one puts it. The hardware does walk a linear chain - three or four levels of
- * one land exactly where the blob's stride predicts, which is more than
- * chance - but not by a rule that has been found. So the levels are laid out
- * the blob's way and the sampler is told there is only one of them; see
- * sgx_pipe.c. */
+ * Twiddled: GetMipMapOffset, gfx_linux_ddk opengles2/texdata.c:1740-1768.
+ * Levels are packed largest first with no padding, w*h texels each, both
+ * sides halved to a floor of one. The chain always runs to 1x1
+ * (texmgmt.c:1741-1748) and level 0 sits at the base the descriptor names.
+ *
+ * Linear, the STRIDE texture type the descriptor's 0x60000000 selects:
+ * GetNPOTMipMapOffset, texdata.c:1857-2015, the vendor's own layout for a
+ * non-power-of-two chain (texmgmt.c:1773-1779). The top width is aligned to
+ * the 32-texel stride grain first (EURASIA_TAG_STRIDE_ALIGN1, sgxdefs.h:5039
+ * for SGX_FEATURE_TEXTURE_STRIDE_GRANULARITY_32) and both sides are raised to
+ * a power of two; then every level's sides are aligned to 32 again before
+ * they are multiplied. The last step is what the blob's layout - the one this
+ * driver had - left out: it padded only the width, so a level whose height
+ * fell below 32 was placed too early and everything after it read garbage.
+ * Each level is still read at the pitch of its own width, ALIGN(w,32)
+ * (TranslateLevel, texdata.c:2210 and 2244-2251). */
+uint32_t sgx_resource_level_texels(uint32_t w0, uint32_t h0, int twiddled,
+				   uint32_t level)
+{
+	uint32_t u = w0, v = h0, off = 0, i;
+
+	if (!twiddled) {
+		u = next_pow2((w0 + 31u) & ~31u);
+		v = next_pow2(h0);
+	}
+	for (i = 0; i < level; i++) {
+		if (twiddled)
+			off += u * v;
+		else
+			off += ((u + 31u) & ~31u) * ((v + 31u) & ~31u);
+		u = u > 1u ? u >> 1 : 1u;
+		v = v > 1u ? v >> 1 : 1u;
+	}
+	return off;
+}
+
 static void layout_levels(struct sgx_resource *r, unsigned bpp)
 {
-	uint32_t w = r->width, h = r->height, off = 0, i;
+	uint32_t w = r->width, h = r->height, off, i;
 
 	for (i = 0; i < r->nlevels; i++) {
 		r->level[i].width = w;
 		r->level[i].height = h;
-		r->level[i].offset = off;
-		if (r->twiddled) {
-			r->level[i].stride = 0;
-			off += bpp * w * h;
-		} else {
-			/* The pitch is never a choice: the descriptor has no
-			 * pitch field, so the hardware reads a level at
-			 * ALIGN(width,32) whatever is allocated. The level
-			 * stride is the blob's, which leaves room for that
-			 * pitch at every level. */
-			r->level[i].stride = bpp * ((w + 31u) & ~31u);
-			off += bpp * ((next_pow2(w) + 31u) & ~31u) *
-			       next_pow2(h);
-		}
+		r->level[i].offset = bpp *
+			sgx_resource_level_texels(r->width, r->height,
+						  (int)r->twiddled, i);
+		/* The pitch is never a choice: the descriptor has no pitch
+		 * field, so the hardware reads a level at ALIGN(width,32)
+		 * whatever is allocated. A twiddled level has none. */
+		r->level[i].stride = r->twiddled ? 0u :
+				     bpp * ((w + 31u) & ~31u);
 		w = w > 1u ? w >> 1 : 1u;
 		h = h > 1u ? h >> 1 : 1u;
 	}
+	off = bpp * sgx_resource_level_texels(r->width, r->height,
+					      (int)r->twiddled, r->nlevels);
 	/* A cube map is six of that chain in one object, and the hardware
 	 * finds a face by multiplying the index by a stride it is never told -
 	 * so the stride has to be the one the unit assumes. The DDK aligns it
@@ -268,14 +294,18 @@ uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
 }
 
 enum sgx_resource_status
-sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
-		       uint32_t level, void **out, uint32_t *stride)
+sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
+			    uint32_t face, uint32_t level, void **out,
+			    uint32_t *stride)
 {
 	enum sgx_resource_status st;
 	unsigned bpp;
+	uint32_t at;
 	void *p = NULL;
 
 	if (!r || !out || level >= (r->nlevels ? r->nlevels : 1u))
+		return SGX_RESOURCE_NOT_MAPPED;
+	if (face >= (r->nfaces ? r->nfaces : 1u))
 		return SGX_RESOURCE_NOT_MAPPED;
 	st = sgx_resource_map(r, ws, &p);
 	if (st != SGX_RESOURCE_OK)
@@ -285,9 +315,10 @@ sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
 		*out = p;
 		return SGX_RESOURCE_OK;
 	}
+	at = sgx_resource_face_offset(r, face, level);
 	if (!r->twiddled) {
 		if (stride) *stride = r->level[level].stride;
-		*out = (char *)p + r->level[level].offset;
+		*out = (char *)p + at;
 		return SGX_RESOURCE_OK;
 	}
 
@@ -305,15 +336,22 @@ sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
 	/* The staging copy starts out as what is already there. Without this a
 	 * caller that writes part of a level would twiddle undefined bytes
 	 * over the rest of it, and one that only reads would see nothing. */
-	xpsb_untwiddle_level(r->stage,
-			     (char *)p + r->level[level].offset,
+	xpsb_untwiddle_level(r->stage, (char *)p + at,
 			     r->level[level].width, r->level[level].height,
 			     bpp * r->level[level].width, bpp);
 	r->stage_level = level;
+	r->stage_face = face;
 	r->stage_dirty = 1;
 	if (stride) *stride = bpp * r->level[level].width;
 	*out = r->stage;
 	return SGX_RESOURCE_OK;
+}
+
+enum sgx_resource_status
+sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
+		       uint32_t level, void **out, uint32_t *stride)
+{
+	return sgx_resource_map_face_level(r, ws, 0u, level, out, stride);
 }
 
 enum sgx_resource_status sgx_resource_unmap_level(struct sgx_resource *r)
@@ -324,7 +362,8 @@ enum sgx_resource_status sgx_resource_unmap_level(struct sgx_resource *r)
 		unsigned bpp = xpsb_format_bpp((uint32_t)r->format);
 		uint32_t l = r->stage_level;
 
-		xpsb_twiddle_level((char *)r->map + r->level[l].offset,
+		xpsb_twiddle_level((char *)r->map +
+				   sgx_resource_face_offset(r, r->stage_face, l),
 				   r->stage, r->level[l].width,
 				   r->level[l].height,
 				   bpp * r->level[l].width, bpp);
