@@ -46,7 +46,10 @@
 
 #include "sgx_pipe_vbuf.h"
 #include "util/u_blitter.h"
+#include "util/u_surface.h"
 #include "sgx_hwtcl.h"
+#include "sgx_twod.h"
+#include "sgx_drm.h"
 
 #include "sgx_context.h"
 #include "sgx_screen.h"
@@ -2773,6 +2776,216 @@ static void *sgx_pipe_map_res(struct sgx_pipe_context *c,
 	return sgx_pipe_map_res_level(c, pres, 0, stride, fmt);
 }
 
+/* --- the 2D block --------------------------------------------------------
+ *
+ * Copies and solid fills of linear surfaces go to the SGX535's 2D engine: no
+ * scene, no shader, no tiler, and nothing read through the write-combining
+ * mapping. It handles the layouts a display server keeps its pixmaps in;
+ * what it cannot take is refused here and takes the path it always took.
+ *
+ * Linear only: the engine walks rows at a byte stride and has no notion of
+ * the twiddled layout. Same format only: with SRCCOPY the engine moves bits
+ * and never converts, which is also why a surface the engine has no code for
+ * can be copied as one with the same pixel size - the code only matters when
+ * the two ends differ, and here they never do. A fill is the exception: the
+ * engine converts the ARGB8888 colour word into the destination's code, so a
+ * fill is only offered for the formats the code really describes.
+ */
+static uint32_t sgx_twod_code_of(enum sgx_format f, int fill)
+{
+	switch (f) {
+	case SGX_FMT_A8R8G8B8:	return SGX_2D_FMT_8888ARGB;
+	case SGX_FMT_R5G6B5:	return SGX_2D_FMT_565RGB;
+	case SGX_FMT_A1R5G5B5:	return SGX_2D_FMT_1555ARGB;
+	case SGX_FMT_A4R4G4B4:	return SGX_2D_FMT_4444ARGB;
+	/* Byte-order and channel-count differences the engine never sees on
+	 * a copy: four bytes are four bytes, two are two, one is one. */
+	case SGX_FMT_A8B8G8R8:	return fill ? 0 : SGX_2D_FMT_8888ARGB;
+	case SGX_FMT_AL88:
+	case SGX_FMT_YUY2:
+	case SGX_FMT_UYVY:	return fill ? 0 : SGX_2D_FMT_565RGB;
+	case SGX_FMT_A8:	return fill ? 0 : SGX_2D_FMT_332RGB;
+	default:		return 0;
+	}
+}
+
+/* A level of a resource as the engine sees it, or 0 for one it cannot. */
+static int sgx_twod_surf_of(struct pipe_resource *pres, unsigned level,
+			    int fill, struct sgx_twod_surf *out,
+			    unsigned *w, unsigned *h)
+{
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	uint32_t code;
+
+	if (!r || pres->target == PIPE_BUFFER || r->r.twiddled ||
+	    !r->r.bound || !r->r.bo.gpu_va || r->r.bo.window != SGX_VM_SURFACE)
+		return 0;
+	code = sgx_twod_code_of(r->r.format, fill);
+	if (!code)
+		return 0;
+	if (r->r.nlevels) {
+		if (level >= r->r.nlevels)
+			return 0;
+		out->offset = r->r.level[level].offset;
+		out->stride = r->r.level[level].stride;
+		*w = r->r.level[level].width;
+		*h = r->r.level[level].height;
+	} else {
+		if (level)
+			return 0;
+		out->offset = 0;
+		out->stride = r->r.stride;
+		*w = r->r.width;
+		*h = r->r.height;
+	}
+	if (!out->stride || (out->stride & 3u) || (out->offset & 3u))
+		return 0;
+	out->bo = &r->r.bo;
+	out->format = code;
+	return 1;
+}
+
+/* Nonzero once the copy is done on the engine. Zero means the caller takes
+ * its usual path; a job the kernel refused or lost also lands there, since
+ * the CPU copy that follows writes the whole rectangle again. */
+static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
+			      struct pipe_resource *dst, unsigned dst_level,
+			      unsigned dstx, unsigned dsty,
+			      struct pipe_resource *src, unsigned src_level,
+			      const struct pipe_box *box)
+{
+	struct sgx_twod_surf d, s;
+	struct sgx_twod *t;
+	unsigned dw, dh, sw, sh;
+	int ret;
+
+	if (SGX_ENVS("SGX_NO_2D") || !sgx_twod_available(c->ctx.ws))
+		return 0;
+	if (dst->format != src->format || box->depth != 1 || box->z ||
+	    box->width <= 0 || box->height <= 0 || box->x < 0 || box->y < 0)
+		return 0;
+	if (!sgx_twod_surf_of(dst, dst_level, 0, &d, &dw, &dh) ||
+	    !sgx_twod_surf_of(src, src_level, 0, &s, &sw, &sh))
+		return 0;
+	if (dstx + box->width > dw || dsty + box->height > dh ||
+	    (unsigned)box->x + box->width > sw ||
+	    (unsigned)box->y + box->height > sh)
+		return 0;
+	/* The draws accumulated so far are meant to have happened before this
+	 * copy, and the kernel drains the render they become before it runs
+	 * the job - so nothing here waits on its own. */
+	sgx_pipe_submit_pending(c);
+	t = sgx_twod_begin(c->ctx.ws);
+	if (!t)
+		return 0;
+	ret = sgx_twod_copy(t, &d, (int)dstx, (int)dsty, &s, box->x, box->y,
+			    box->width, box->height);
+	if (ret) {
+		sgx_twod_abort(t);
+		sgx_dbg("2D copy not offered: %d\n", ret);
+		return 0;
+	}
+	ret = sgx_twod_end(t);
+	sgx_dbg("2D copy: %dx%d from %d,%d to %u,%u, level %u->%u -> %d\n",
+		box->width, box->height, box->x, box->y, dstx, dsty, src_level,
+		dst_level, ret);
+	return ret == 0;
+}
+
+/* The engine takes its colour as ARGB8888 and converts to the destination's
+ * code; a surface stored the other way round has to be told so. */
+static uint32_t sgx_twod_colour(enum sgx_format f,
+				const union pipe_color_union *color)
+{
+	uint32_t r = (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+	uint32_t g = (uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f);
+	uint32_t b = (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+	uint32_t a = (uint32_t)(CLAMP(color->f[3], 0.0f, 1.0f) * 255.0f + 0.5f);
+
+	(void)f;
+	return a << 24 | r << 16 | g << 8 | b;
+}
+
+static int sgx_pipe_twod_fill(struct sgx_pipe_context *c,
+			      struct pipe_surface *dst,
+			      const union pipe_color_union *color,
+			      unsigned x, unsigned y, unsigned w, unsigned h)
+{
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)dst->texture;
+	struct sgx_twod_surf d;
+	struct sgx_twod *t;
+	unsigned dw, dh;
+	int ret;
+
+	if (SGX_ENVS("SGX_NO_2D") || !sgx_twod_available(c->ctx.ws) || !w || !h)
+		return 0;
+	if (!sgx_twod_surf_of(dst->texture, dst->level, 1, &d, &dw, &dh))
+		return 0;
+	if (x + w > dw || y + h > dh || dst->first_layer)
+		return 0;
+	sgx_pipe_submit_pending(c);
+	t = sgx_twod_begin(c->ctx.ws);
+	if (!t)
+		return 0;
+	ret = sgx_twod_fill(t, &d, (int)x, (int)y, (int)w, (int)h,
+			    sgx_twod_colour(r->r.format, color));
+	if (ret) {
+		sgx_twod_abort(t);
+		return 0;
+	}
+	ret = sgx_twod_end(t);
+	sgx_dbg("2D fill: %ux%u at %u,%u -> %d\n", w, h, x, y, ret);
+	return ret == 0;
+}
+
+/* pipe_context::clear_render_target. The engine when it can; otherwise the
+ * CPU through the level's mapping, the way the copy below does it. Mesa's
+ * util_clear_render_target() would do the same map-and-fill, but through a
+ * transfer of the whole surface. */
+static void sgx_pipe_clear_render_target(struct pipe_context *pc,
+					 struct pipe_surface *dst,
+					 const union pipe_color_union *color,
+					 unsigned dstx, unsigned dsty,
+					 unsigned width, unsigned height,
+					 bool render_condition_enabled)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)dst->texture;
+	unsigned stride = 0;
+	enum pipe_format fmt = PIPE_FORMAT_NONE;
+	void *p;
+
+	(void)render_condition_enabled;
+	if (!r || !width || !height)
+		return;
+	if (sgx_pipe_twod_fill(c, dst, color, dstx, dsty, width, height))
+		return;
+	sgx_pipe_submit_pending(c);
+	sgx_wait_idle(c->ctx.ws);
+	p = sgx_pipe_map_res_level(c, dst->texture, dst->level, &stride, &fmt);
+	if (!p) {
+		sgx_dbg("clear_render_target: the surface would not map\n");
+		return;
+	}
+	if (dst->level < (r->r.nlevels ? r->r.nlevels : 1u)) {
+		unsigned lw = r->r.nlevels ? r->r.level[dst->level].width : r->r.width;
+		unsigned lh = r->r.nlevels ? r->r.level[dst->level].height : r->r.height;
+
+		if (dstx < lw && dsty < lh) {
+			union util_color uc;
+
+			if (width > lw - dstx)
+				width = lw - dstx;
+			if (height > lh - dsty)
+				height = lh - dsty;
+			util_pack_color(color->f, dst->format, &uc);
+			util_fill_rect(p, dst->format, stride, dstx, dsty, width,
+				       height, &uc);
+		}
+	}
+	sgx_resource_unmap_level(&r->r);
+}
+
 /* What the caller had bound, handed to the blitter so it can put it back
  * after binding its own. The blitter restores from these; the driver keeps
  * them for no other reason. */
@@ -2816,6 +3029,11 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	void *dp, *sp;
 
 	(void)dstz;
+	/* The 2D block first: a copy it can take costs no scene, no shader
+	 * and no tiler, and it never disturbs the frame the caller has open. */
+	if (!dstz && sgx_pipe_twod_copy(c, dst, dst_level, dstx, dsty, src,
+					src_level, box))
+		return;
 	/* On the part, as a textured draw, whenever it can be. The path below
 	 * is a CPU copy, and the CPU reads this memory through a
 	 * write-combining mapping - which is an order of magnitude slower than
@@ -5865,6 +6083,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.buffer_subdata = sgx_pipe_buffer_subdata;
 	c->base.texture_subdata = sgx_pipe_texture_subdata;
 	c->base.texture_barrier = sgx_pipe_texture_barrier;
+	c->base.clear_render_target = sgx_pipe_clear_render_target;
 	c->base.memory_barrier = sgx_pipe_memory_barrier;
 	c->base.set_polygon_stipple = sgx_pipe_set_polygon_stipple;
 	c->base.set_clip_state = sgx_pipe_set_clip_state;
