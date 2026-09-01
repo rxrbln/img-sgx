@@ -1380,6 +1380,7 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 			  (in->cull_face == PIPE_FACE_NONE) ? 0u : 2u;
 	r->hw.front_ccw = in->front_ccw;
 	r->hw.flatshade = in->flatshade;
+	r->hw.flatshade_first = in->flatshade_first;
 	r->scissor = in->scissor;
 	/* The flip predicate, which decides which device-space winding the
 	 * part throws away. gl-re/state-model.md:852 ties it to whether the

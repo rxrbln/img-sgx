@@ -54,6 +54,7 @@ struct sgx_rasterizer_state {
 	unsigned cull_face;		/* 0 none, 1 front, 2 back */
 	unsigned front_ccw;
 	unsigned flatshade;
+	unsigned flatshade_first;	/* provoking vertex first, else last */
 	unsigned target_y_flipped;
 	/* Whether the part ran the vertex transform. Clear on the ordinary
 	 * path, where the draw module transformed on the CPU - which is what

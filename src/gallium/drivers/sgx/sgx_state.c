@@ -89,7 +89,7 @@ uint32_t sgx_isp_word2(const struct sgx_stencil_face *f)
  * hardware discards by device-space signed area, so which value culls which
  * face depends on the winding and on whether the target is y-flipped. Getting
  * this from three booleans rather than a lookup is why it is written out.
- * [18:17] shade model: 0 smooth, 3 flat. */
+ * [18:17] shade model, EURASIA_MTE_SHADE_*: 0 GOURAUD, 1 VERTEX0, 3 VERTEX2. */
 uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 {
 	uint32_t w = 0;
@@ -101,7 +101,7 @@ uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 		w |= v & 3u;
 	}
 	if (r->flatshade)
-		w |= 3u << 17;
+		w |= (r->flatshade_first ? 1u : 3u) << 17;
 	/* Bit 16 says the vertices arrived already transformed, which on this
 	 * driver's ordinary path they did: the draw module transforms on the
 	 * CPU and the frame's vertex program is a pass-through. The only
