@@ -416,6 +416,17 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 	if (popcount4(mask) > 1 && !c->in_war_fix) {
 		unsigned hazard = 0, w = mask_width(mask);
 
+		/* SGX_WAR_TRACE reports every vector emission this looks at,
+		 * which is how a destination that had already been moved away
+		 * from its source was told from one that had not. */
+		if (getenv("SGX_WAR_TRACE"))
+			fprintf(stderr, "war: op %u dst bank %u base %u mask "
+				"%x slots %x | s0 bank %u base %u swz %x | "
+				"s1 %u/%u/%x | s2 %u/%u/%x\n", uop, d->bank,
+				d->base, mask, slots, s[0].bank, s[0].base,
+				s[0].swz, s[1].bank, s[1].base, s[1].swz,
+				s[2].bank, s[2].base, s[2].swz);
+
 		for (i = 0; i < 3; i++) {
 			if (!((slots >> i) & 1))
 				continue;
