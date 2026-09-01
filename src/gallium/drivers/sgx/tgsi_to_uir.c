@@ -402,6 +402,9 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 			if (map_src(s, &in->src[j], &out->src[j]))
 				return TGSI_XLAT_UNSUPPORTED_FILE;
 		out->nsrc = in->nsrc;
+		if (out->op == UIR_TEX || out->op == UIR_TEXPROJ ||
+		    out->op == UIR_TEXLOD)
+			out->tex_dim = (uint8_t)tgsi_tex_coord_dim(in->tex_target);
 		return TGSI_XLAT_OK;
 	}
 

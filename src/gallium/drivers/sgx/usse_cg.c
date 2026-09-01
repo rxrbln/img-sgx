@@ -2989,7 +2989,11 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			set_moe(c, reset);
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_SMP;
-			proto.smp_dim = 2;
+			/* CDIM: a volume or cube reads a third float, the
+			 * next register on from the pair - USE1 [11:10],
+			 * EURASIA_USE1_SMP_CDIM_UVS. The set was iterated
+			 * three wide for it (sgx_shader.c, volume). */
+			proto.smp_dim = n->tex_dim == 3 ? 3 : 2;
 			proto.smp_drc = 0;
 			proto.smp_f16 = 0;
 			proto.mask = 1;
@@ -3016,6 +3020,14 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				emit(c, &proto);
 			}
 			goto smp_unpack;
+		}
+		/* The packed-f16 coordinate below is one register holding two
+		 * components; a third has nowhere to go, and the part reads
+		 * its coordinate from the iterator anyway. */
+		if (n->tex_dim == 3) {
+			fail(c, "a volume or cube sample needs its coordinate "
+				"iterated, not computed");
+			return;
 		}
 		if (n->op == UIR_TEXPROJ) {
 			struct usse_insn p2;

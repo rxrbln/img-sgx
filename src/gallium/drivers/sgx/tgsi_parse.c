@@ -183,6 +183,7 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 			unsigned nrtok = INS_NRTOK(t);
 			unsigned ndst = INS_NDST(t), nsrc = INS_NSRC(t);
 			unsigned k, at = i + 1;
+			unsigned char tex_target = 0;
 			struct tgsi_insn *o;
 
 			/* An instruction's NrTokens counts the tokens that
@@ -199,11 +200,15 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 				return TGSI_PARSE_TOO_MANY;
 			/* A label or texture token sits between the
 			 * instruction and its registers. Skipping it would
-			 * decode the label as a destination register. */
+			 * decode the label as a destination register. The
+			 * texture token's target is kept: a volume or cube
+			 * sample reads three coordinate components. */
 			if (INS_LABEL(t))
 				at++;
-			if (INS_TEXTURE(t))
+			if (INS_TEXTURE(t)) {
+				tex_target = (unsigned char)(tokens[at] & 0xffu);
 				at++;
+			}
 			if (ndst > 1 || nsrc > 4)
 				return BAD("more than one destination or four sources");
 			/* Each source may carry a dimension token of its own,
@@ -216,6 +221,7 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 			memset(o, 0, sizeof(*o));
 			o->opcode = INS_OPCODE(t);
 			o->saturate = (unsigned char)INS_SAT(t);
+			o->tex_target = tex_target;
 			if (ndst) {
 				uint32_t d = tokens[at++];
 

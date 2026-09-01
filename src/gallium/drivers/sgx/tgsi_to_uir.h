@@ -49,13 +49,32 @@ struct tgsi_dst {
 	unsigned char writemask;	/* bit0 = x .. bit3 = w */
 };
 
+/* The texture token's target, Mesa's enum tgsi_texture_type: the ones a
+ * sample's coordinate width depends on. */
+#define TGSI_TEX_3D		3
+#define TGSI_TEX_CUBE		4
+#define TGSI_TEX_SHADOWCUBE	13
+#define TGSI_TEX_CUBE_ARRAY	16
+
 struct tgsi_insn {
 	unsigned opcode;		/* TGSI_OPCODE_*, Mesa's numbering */
 	unsigned char saturate;
+	/* TGSI_TEXTURE_* from the texture token of a TEX/TXP/TXL; zero
+	 * (BUFFER) on anything else. */
+	unsigned char tex_target;
 	struct tgsi_dst dst;
 	struct tgsi_src src[4];
 	unsigned nsrc;
 };
+
+/* Coordinate components a sample of the target reads: three for a volume
+ * or a cube, two otherwise. */
+static inline unsigned tgsi_tex_coord_dim(unsigned char target)
+{
+	return target == TGSI_TEX_3D || target == TGSI_TEX_CUBE ||
+	       target == TGSI_TEX_SHADOWCUBE || target == TGSI_TEX_CUBE_ARRAY
+	       ? 3u : 2u;
+}
 
 /* Why a TGSI instruction could not be translated. */
 enum tgsi_xlat_status {

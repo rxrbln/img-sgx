@@ -327,6 +327,24 @@ static unsigned frag_coord_pairs(const struct tgsi_insn *insns, unsigned n,
 	return np;
 }
 
+/* Whether a sample of this input reads three coordinate components - a
+ * volume or a cube. The set then carries the third float as a coordinate
+ * (UVS) rather than as a divisor (UVT), and the sample is CDIM 3. */
+static int frag_input_volume(const struct tgsi_insn *insns, unsigned n,
+			     unsigned in)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if ((insns[i].opcode == 52 || insns[i].opcode == 54 ||
+		     insns[i].opcode == 72) && insns[i].nsrc &&
+		    insns[i].src[0].file == TGSI_F_INPUT &&
+		    insns[i].src[0].index == in &&
+		    tgsi_tex_coord_dim(insns[i].tex_target) == 3)
+			return 1;
+	return 0;
+}
+
 /* Whether a sample of this input is projected. The divide cannot be done in
  * the shader: SMP reads its coordinate from the iterator and never from the
  * register file, so a coordinate computed into a temporary leaves the sampler
@@ -404,8 +422,11 @@ static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
 		    !tex_coord_is_input(insns, i, c))
 			return 0;
 		/* Only the two channels a 2D sample reads have to be in
-		 * place; TGSI pads the rest. */
+		 * place - three for a volume; TGSI pads the rest. */
 		if ((c->swizzle & 0x0f) != (0xe4u & 0x0f))
+			return 0;
+		if (tgsi_tex_coord_dim(insns[i].tex_target) == 3 &&
+		    (c->swizzle & 0x3f) != (0xe4u & 0x3f))
 			return 0;
 	}
 	return 1;
@@ -1586,6 +1607,16 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				    getenv("SGX_ITER_PROJ")) {
 					sh->attribs.set[set].projected = 1;
 					sh->attribs.set[set].width = 4;
+				}
+				/* A volume's coordinate is three floats and
+				 * all three are the coordinate: the unit is
+				 * told UVS rather than UVT, and a program
+				 * sampling for itself reads them as three
+				 * consecutive registers. */
+				if (frag_input_volume(insns, n, i) &&
+				    !sh->attribs.set[set].projected) {
+					sh->attribs.set[set].width = 3;
+					sh->attribs.set[set].volume = 1;
 				}
 			}
 			}

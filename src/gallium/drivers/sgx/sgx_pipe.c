@@ -3986,15 +3986,19 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 			    unsigned char *c0, unsigned char *c1)
 {
 	const struct tgsi_src *c = &insns[at].src[0];
-	unsigned char s0, s1;
+	unsigned char s0, s1, s2;
 	unsigned i;
 	int in = -1;
 	unsigned writes = 0;
+	/* A volume or cube sample reads a third component, which the move
+	 * has to define too and the fold has to carry. */
+	int three = tgsi_tex_coord_dim(insns[at].tex_target) == 3;
 
 	if (c->negate || c->absolute)
 		return -1;
 	s0 = (unsigned char)(c->swizzle & 3u);
 	s1 = (unsigned char)((c->swizzle >> 2) & 3u);
+	s2 = (unsigned char)((c->swizzle >> 4) & 3u);
 	if (c->file == TGSI_F_INPUT) {
 		*c0 = s0;
 		*c1 = s1;
@@ -4026,6 +4030,8 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 		if ((w->dst.writemask & ((1u << s0) | (1u << s1))) !=
 		    ((1u << s0) | (1u << s1)))
 			return -1;
+		if (three && !(w->dst.writemask & (1u << s2)))
+			return -1;
 		if (w->opcode != 1 || w->nsrc != 1 ||
 		    w->src[0].file != TGSI_F_INPUT ||
 		    w->src[0].negate || w->src[0].absolute)
@@ -4035,6 +4041,12 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 		 * component each of those holds. */
 		*c0 = (unsigned char)((w->src[0].swizzle >> (2u * s0)) & 3u);
 		*c1 = (unsigned char)((w->src[0].swizzle >> (2u * s1)) & 3u);
+		/* The third has to follow the second in the varying: the set
+		 * carries the coordinate as three consecutive floats and the
+		 * record moves only a pair to the front. */
+		if (three &&
+		    ((w->src[0].swizzle >> (2u * s2)) & 3u) != *c1 + 1u)
+			return -1;
 		return (int)w->src[0].index;
 	}
 	(void)in;
@@ -4245,9 +4257,15 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 		/* The components the coordinate is in, kept: the shader-issued
 		 * path samples with them, and the iterated path reads them off
 		 * this operand to know which two of the varying the unit's own
-		 * set has to carry. */
-		insns[i].src[0].swizzle = (unsigned char)(c0 | (c1 << 2) |
-							  (c1 << 4) | (c1 << 6));
+		 * set has to carry - three for a volume, the third one on
+		 * from the second, which sgx_fs_coord_src() required. */
+		if (tgsi_tex_coord_dim(insns[i].tex_target) == 3)
+			insns[i].src[0].swizzle = (unsigned char)
+				(c0 | (c1 << 2) | ((c1 + 1u) << 4) |
+				 ((c1 + 1u) << 6));
+		else
+			insns[i].src[0].swizzle = (unsigned char)
+				(c0 | (c1 << 2) | (c1 << 4) | (c1 << 6));
 		sgx_dbg("coord: sample %u reads varying %d.%u%u directly\n", i,
 			in, c0, c1);
 	}

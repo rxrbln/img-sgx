@@ -100,6 +100,9 @@ struct uir_insn {
 	unsigned nsrc;
 	uint32_t branch_target;	/* label id for UIR_BR / UIR_BRC         */
 	uint32_t label_id;	/* for UIR_LABEL                         */
+	/* Coordinate components a UIR_TEX* reads: 3 for a volume or a
+	 * cube, else two (zero is two, so an emitted sample need not say). */
+	uint8_t tex_dim;
 	const char *comment;	/* optional, carried into asm output     */
 };
 
