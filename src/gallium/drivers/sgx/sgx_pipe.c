@@ -379,9 +379,12 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	if (sample_count > 1 || storage_sample_count > 1)
 		return false;		/* no multisample path on this part */
 	/* A cube is a texture type of its own in the descriptor, so it is
-	 * described rather than refused; a volume still is not. */
+	 * described rather than refused; a volume still is not. A 1D texture
+	 * is a 2D one a row high - the unit has no 1D type, and the sample is
+	 * lowered to a 2D one in sgx_pipe_create_shader(). */
 	if (target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_RECT &&
-	    target != PIPE_BUFFER && target != PIPE_TEXTURE_CUBE)
+	    target != PIPE_BUFFER && target != PIPE_TEXTURE_CUBE &&
+	    target != PIPE_TEXTURE_1D)
 		return false;		/* no 3D descriptor */
 	/* The depth buffer is the frame's own, four bytes a pixel and never
 	 * described by a surface descriptor, so it has no code in the format
@@ -3576,6 +3579,14 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		void *sh;
 
 		conv.type = PIPE_SHADER_IR_TGSI;
+		/* A 1D sample becomes a 2D one at t = 0.5 - row zero of the
+		 * one-row surface under every wrap mode - because the unit
+		 * has no 1D type and the frontend reads every TEX as 2D. */
+		{
+			nir_lower_tex_options lo = { .lower_1d = true };
+
+			NIR_PASS(_, st->ir.nir, nir_lower_tex, &lo);
+		}
 		sgx_nir_flatten_cf(st->ir.nir);
 		conv.tokens = nir_to_tgsi(st->ir.nir, pc->screen);
 		if (!conv.tokens) {
