@@ -3543,6 +3543,10 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 		 * ctx_check_record_fits() counted that and nothing acted on
 		 * it. Sizing to the longest costs a larger transfer for the
 		 * frame and makes every record's constants arrive. */
+		if (SGX_ENV("SGX_SEC_TRACE"))
+			fprintf(sgx_log(), "sgx: sec pds: frame program wants "
+				"%u dword(s), %u range(s) to consider\n", n,
+				ctx->nrange);
 		if (ctx->range && !SGX_ENV("SGX_NO_SEC_MAX")) {
 			unsigned q;
 
@@ -3553,8 +3557,13 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 				if (!rfs)
 					continue;
 				want = rfs->pool_base + rfs->pool_dwords;
-				if (want > n)
+				if (want > n) {
 					n = want;
+					if (SGX_ENV("SGX_SEC_TRACE"))
+						fprintf(sgx_log(), "sgx: sec "
+							"pds: record %u wants "
+							"%u\n", q, want);
+				}
 			}
 		}
 		/* Rounded to a quad so the descriptor's block count has a
