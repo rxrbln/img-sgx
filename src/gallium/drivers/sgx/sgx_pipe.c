@@ -207,6 +207,7 @@ struct sgx_pipe_resource {
  * otherwise report on: a shader that did not compile and a draw that was
  * refused are both silent from above, and both show as an empty frame. */
 static int sgx_aniso_enabled(void);
+static int sgx_linear_mips(void);
 
 static int sgx_debug(void)
 {
@@ -843,17 +844,23 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		uint32_t nl = templ->last_level + 1u;
 		int tw = 0;
 
-		/* The twiddled layout is not chosen for a chain: measured, a
-		 * ten-level twiddled 512x512 stalls the render outright -
-		 * "did not finish" with BIF_INT_STAT 0, an address wrong but
-		 * still inside the buffer, so the MMU has nothing to report
-		 * and the core never retires. The same scene with the linear
-		 * layout validates and does not stall. SGX_TWIDDLE_MIPS is
-		 * for the work that fixes the layout. */
+		/* A power-of-two chain is twiddled, which is the only layout the
+		 * vendor gives a mipmapped texture on this core - opengles2/
+		 * texmgmt.c:1823-1827 selects the USIZE/VSIZE encoding for any
+		 * MIPMAP texture, and the level offsets are GetMipMapOffset's.
+		 * SGX_TWIDDLE_MIPS=0 keeps the linear chain, on purpose and only
+		 * to compare: a ten-level twiddled 512x512 was measured to stall
+		 * the render in glmark2's texture-filter=mipmap scene, and the
+		 * vendor's layout is byte for byte the one this driver had, so
+		 * the stall is not the layout and is still open - see
+		 * work/feat-mipmap/README.md. A linear chain is only described
+		 * to the unit under SGX_LINEAR_MIPS, sgx_pipe_set_sampler_views(). */
 		if (nl > 1 && templ->target != PIPE_BUFFER &&
-		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
-		    SGX_ENVS("SGX_TWIDDLE_MIPS"))
-			tw = 1;
+		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h)) {
+			const char *e = SGX_ENVS("SGX_TWIDDLE_MIPS");
+
+			tw = !(e && *e && strtoul(e, NULL, 0) == 0);
+		}
 		/* A single level was never twiddled either, so every sample of
 		 * an ordinary texture reads a linear surface - which is the
 		 * layout this part is worst at. The chain case stalls for a
@@ -2302,19 +2309,22 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			v.height = r->r.height;
 			v.stride = r->r.stride;
 			v.twiddled = r->r.twiddled;
-			/* Only a twiddled chain is described to the hardware.
-			 * A linear one is walked correctly for the first few
-			 * levels and then diverges - see sgx_resource.c - and
-			 * a chain that is right for three levels and garbage
-			 * for the rest is worse than none, so a non-power-of-
-			 * two texture samples its base level. The levels are
-			 * still allocated and still uploaded, so nothing else
+			/* A twiddled chain is described to the hardware. A
+			 * linear one is laid out the vendor's way now - the
+			 * STRIDE rule in sgx_resource_level_texels() - which
+			 * accounts for two of the four level divergences that
+			 * were measured against the blob's layout and not for
+			 * the other two, so it is opt-in under SGX_LINEAR_MIPS
+			 * until the part has been asked; a non-power-of-two
+			 * texture otherwise samples its base level. The levels
+			 * are still allocated and uploaded, so nothing else
 			 * has to know.
 			 *
 			 * The hardware has no first-level field, so a view
 			 * that starts above level 0 is described by pointing
 			 * at that level and shortening the chain. */
-			if (r->r.nlevels > 1 && r->r.twiddled &&
+			if (r->r.nlevels > 1 &&
+			    (r->r.twiddled || sgx_linear_mips()) &&
 			    pv->u.tex.first_level < r->r.nlevels) {
 				unsigned f = pv->u.tex.first_level;
 				unsigned l = pv->u.tex.last_level < r->r.nlevels
@@ -2425,6 +2435,23 @@ static int sgx_aniso_enabled(void)
 
 	if (on < 0) {
 		const char *e = SGX_ENVS("SGX_ANISO");
+
+		on = e && *e && *e != '0';
+	}
+	return on;
+}
+
+/* Whether a linear (non-power-of-two) chain is described to the unit at all.
+ * The layout is the vendor's STRIDE rule now, but two of the four level
+ * divergences measured against the old layout are not explained by it, so the
+ * chain stays unannounced - level 0 only, as before - until the part has been
+ * asked with SGX_LINEAR_MIPS=1 (work/feat-mipmap/TESTPLAN.md). */
+static int sgx_linear_mips(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = SGX_ENVS("SGX_LINEAR_MIPS");
 
 		on = e && *e && *e != '0';
 	}

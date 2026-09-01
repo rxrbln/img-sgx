@@ -166,7 +166,13 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 		d.max_level_set = 1u;
 		d.mipfilter = 0u;
 	}
-	d.lod_bias = xpsb_lod_bias_code(st->lod_bias);
+	/* A linear chain - the STRIDE type, which is every non-power-of-two
+	 * texture - samples half a level nearer than asked: the vendor adds
+	 * a -0.5 LOD adjust to any NPOT texture whose minification filter
+	 * mipmaps (opengles2/texmgmt.c:3420-3426, (-0.5 - DADJUST_MIN) * 8),
+	 * on top of the sampler's own bias. A twiddled chain gets none. */
+	d.lod_bias = xpsb_lod_bias_code(d.nlevels > 1 && !d.twiddled ?
+					st->lod_bias - 0.5f : st->lod_bias);
 	d.aniso = sgx_aniso_code(st->max_anisotropy);
 
 	/* The captured mode, not the blob's: it is the word the working stream
