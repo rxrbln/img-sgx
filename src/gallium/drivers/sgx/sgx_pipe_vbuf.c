@@ -192,7 +192,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	int found[SGX_VBUF_MAX_VARY], nfound = 0, colour = -1, tex = -1;
 	unsigned si;
 	int fcset = sgx_fs_fragcoord_set(v->ctx);
-	int pos, i;
+	int pos, i, sprite_uv;
 
 	v->ctx->point_size_in_record = 0;
 	v->psize_dw = -1;
@@ -305,6 +305,11 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 						TGSI_SEMANTIC_PSIZE, 0));
 		v->ctx->point_size_in_record = 1;
 	}
+	sprite_uv = v->ctx->prim_objtype != SGX_ISP_OBJ_TRI &&
+		    v->ctx->prim_objtype != SGX_ISP_OBJ_LINE &&
+		    !SGX_ENVS("SGX_NO_SPRITE_UV");
+	if (sprite_uv)
+		draw_emit_vertex_attr(vi, EMIT_2F, pos < 0 ? 0 : pos);
 	if (at) {
 		/* One coordinate set per fragment input, in declaration order,
 		 * each at the width the program's issue list claims. A shader
@@ -348,7 +353,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 			draw_emit_vertex_attr(vi, emit[at->set[s].width & 7u],
 					      src < 0 ? 0 : src);
 		}
-	} else {
+	} else if (!sprite_uv) {
 		draw_emit_vertex_attr(vi, EMIT_3F, tex < 0 ? 0 : tex);
 	}
 	/* A native point takes its size from the record. The ISP has no point
@@ -375,6 +380,20 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 
 		sgx_dbg("layout: point size output %d\n", psz);
 		if (psz >= 0) {
+			/* SGX_PT_SIZE_DW pads the record so the size lands at
+			 * a chosen dword. The MTE reads it from somewhere the
+			 * record has to match, and with a sprite that now
+			 * rasterises the offset can be searched for rather
+			 * than argued about. */
+			const char *at_dw = SGX_ENVS("SGX_PT_SIZE_DW");
+			unsigned want = at_dw && *at_dw ?
+					(unsigned)strtoul(at_dw, NULL, 0) : 0u;
+
+			while (want &&
+			       sgx_vbuf_emit_off(v, vi->num_attribs) / 4u <
+			       want)
+				draw_emit_vertex_attr(vi, EMIT_1F,
+						      pos < 0 ? 0 : pos);
 			v->psize_dw = (int)(sgx_vbuf_emit_off(v,
 						vi->num_attribs) / 4u);
 			draw_emit_vertex_attr(vi, EMIT_1F, psz);

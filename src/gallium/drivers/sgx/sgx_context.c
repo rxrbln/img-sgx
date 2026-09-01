@@ -1618,7 +1618,34 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	ctx->pri_pds_dwords = 0;
 	{
 	struct xpsb_attribs hw;
+	struct xpsb_attribs spr;
 	const struct xpsb_attribs *a = fs ? &fs->attribs : NULL;
+
+	/* The sprite's own coordinate, which the ISP produces and the shader
+	 * never writes. Every point object type this part has is a "UV" form,
+	 * so the coordinate is produced whether or not anything reads it, and
+	 * the set has to be there for it. SGX_NO_SPRITE_UV drops it. */
+	if (ctx->prim_objtype != SGX_ISP_OBJ_TRI &&
+	    ctx->prim_objtype != SGX_ISP_OBJ_LINE &&
+	    !SGX_ENVS("SGX_NO_SPRITE_UV")) {
+		unsigned q, n = a ? a->nset : 0u;
+
+		memset(&spr, 0, sizeof spr);
+		if (n + 1u > XPSB_NSET_MAX)
+			n = XPSB_NSET_MAX - 1u;
+		spr.set[0].width = 2;
+		/* Sampled, not iterated: a texture unit reads it, which is
+		 * the issue the vendor points at TC0. Declared as an iterated
+		 * varying instead - the program reading it as floats - the
+		 * point rasterises nothing at all. That one bit is the
+		 * difference between a native point and no native point. */
+		spr.set[0].sampled = 1;
+		spr.set[0].iterated = 0;
+		for (q = 0; q < n; q++)
+			spr.set[q + 1u] = a->set[q];
+		spr.nset = n + 1u;
+		a = &spr;
+	}
 
 	/* Under the part's transform the varyings are the vertex program's
 	 * outputs past the position, four dwords each, whatever coordinate
