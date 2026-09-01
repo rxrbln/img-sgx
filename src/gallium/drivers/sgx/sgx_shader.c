@@ -652,6 +652,177 @@ static int sgx_srgb_decode(struct uir_shader *s, unsigned mask)
 	return 0;
 }
 
+/* The view's swizzle, applied to what the part fetched. Held while a program
+ * is compiled, the same way the sRGB mask is. */
+static uint16_t *sgx_swz_units_arr;
+static unsigned sgx_swz_units_n;
+
+void sgx_shader_swz_units(const uint16_t *swz, unsigned n)
+{
+	unsigned i;
+
+	if (n > sgx_swz_units_n) {
+		uint16_t *p = realloc(sgx_swz_units_arr, n * sizeof *p);
+
+		if (!p)
+			return;
+		sgx_swz_units_arr = p;
+	}
+	sgx_swz_units_n = n;
+	for (i = 0; i < n; i++)
+		sgx_swz_units_arr[i] = swz ? swz[i] : SGX_SWZ_IDENTITY;
+}
+
+static unsigned swz_of_unit(const uint16_t *k, unsigned n, unsigned u)
+{
+	return u < n ? k[u] : (unsigned)SGX_SWZ_IDENTITY;
+}
+
+/* The sampler a texture instruction reads, and whether its view asks for
+ * anything other than the four channels in order. */
+static int swz_site(const struct uir_insn *n, const uint16_t *k, unsigned nk,
+		    unsigned *key)
+{
+	unsigned j;
+
+	if (n->op != UIR_TEX && n->op != UIR_TEXPROJ && n->op != UIR_TEXLOD)
+		return 0;
+	for (j = 0; j < n->nsrc; j++)
+		if (n->src[j].cls == UIR_REG_SAMPLER) {
+			*key = swz_of_unit(k, nk, n->src[j].index);
+			return *key != SGX_SWZ_IDENTITY;
+		}
+	return 0;
+}
+
+/* Which destination channels come from the sample, which are constant, and
+ * the swizzle that gathers the sampled ones. */
+static void swz_masks(unsigned key, unsigned *tex, unsigned *zero,
+		      unsigned *one, uint8_t *perm)
+{
+	unsigned i;
+
+	*tex = *zero = *one = 0;
+	*perm = 0;
+	for (i = 0; i < 4; i++) {
+		unsigned c = SGX_SWZ_CHAN(key, i);
+
+		if (c == SGX_SWZ_ZERO) {
+			*zero |= 1u << i;
+		} else if (c == SGX_SWZ_ONE) {
+			*one |= 1u << i;
+		} else {
+			*tex |= 1u << i;
+			*perm |= (uint8_t)(c << (i * 2));
+		}
+	}
+}
+
+static void swz_insn(struct uir_insn *o, struct uir_ref dst, unsigned mask)
+{
+	memset(o, 0, sizeof *o);
+	o->op = UIR_MOV;
+	o->type = UIR_F32;
+	o->dst = dst;
+	o->writemask = (uint8_t)mask;
+	o->nsrc = 1;
+}
+
+/* Returns 0, or -1 if a swizzled sample writes somewhere this cannot rewrite.
+ *
+ * The gather goes through a fresh register rather than permuting the sample
+ * in place: reading and writing one register under a swizzle is the
+ * write-after-read the backend has to break up, and there is no reason to
+ * hand it that when a move costs the same. */
+static int sgx_swz_apply(struct uir_shader *s, const uint16_t *k, unsigned nk)
+{
+	size_t r, w, add = 0;
+	unsigned key;
+
+	/* Rebuild but insert nothing, to tell the two apart when a swizzle
+	 * makes something render wrongly. */
+	if (!s || !k || !nk || getenv("SGX_SWZ_NOCODE"))
+		return 0;
+	for (r = 0; r < s->ninsns; r++)
+		if (swz_site(&s->insns[r], k, nk, &key)) {
+			unsigned tex, zero, one;
+			uint8_t perm;
+
+			swz_masks(key, &tex, &zero, &one, &perm);
+			add += (tex ? 1u : 0u) + (zero ? 1u : 0u) +
+			       (one ? 1u : 0u);
+		}
+	if (!add)
+		return 0;
+
+	/* Reserve the room through the shader's own growth, then fill from the
+	 * back so nothing is overwritten before it has been moved. */
+	w = s->ninsns;
+	for (r = 0; r < add; r++)
+		if (!uir_emit(s, UIR_MOV))
+			return -1;
+	r = w;
+	w = s->ninsns;
+	while (r > 0) {
+		struct uir_insn n = s->insns[--r];
+
+		if (swz_site(&n, k, nk, &key)) {
+			unsigned tex, zero, one, cnt;
+			struct uir_ref dst = n.dst, t;
+			struct uir_insn *o;
+			uint8_t perm;
+
+			swz_masks(key, &tex, &zero, &one, &perm);
+			cnt = (tex ? 1u : 0u) + (zero ? 1u : 0u) +
+			      (one ? 1u : 0u);
+			/* The sample is redirected into a register of its own
+			 * and the moves write where it was going. That is what
+			 * lets this rewrite a sample straight into the colour
+			 * output - "gl_FragColor = texture2D(...)" - which is
+			 * the commonest shape of all and cannot be permuted in
+			 * place. */
+			t = uir_reg(UIR_REG_VIRT, uir_alloc_virt(s));
+			n.dst = t;
+			n.writemask = 0xf;
+			w -= cnt;
+			o = &s->insns[w];
+			if (tex) {
+				swz_insn(&o[0], dst, tex);
+				o[0].src[0] = uir_swz(t, perm);
+				o++;
+			}
+			if (zero) {
+				swz_insn(&o[0], dst, zero);
+				o[0].src[0] = uir_imm1(0.0f);
+				o++;
+			}
+			if (one) {
+				swz_insn(&o[0], dst, one);
+				o[0].src[0] = uir_imm1(1.0f);
+			}
+		}
+		s->insns[--w] = n;
+	}
+	return 0;
+}
+
+int sgx_shader_swz_differs(const struct sgx_shader *sh, const uint16_t *swz,
+			   unsigned n)
+{
+	unsigned i;
+
+	if (!sh || !sh->sampler_mask)
+		return 0;
+	for (i = 0; i < n || i < sh->nswz_key; i++) {
+		if (i >= 32 || !((sh->sampler_mask >> i) & 1u))
+			continue;
+		if (swz_of_unit(swz, n, i) !=
+		    swz_of_unit(sh->swz_key, sh->nswz_key, i))
+			return 1;
+	}
+	return 0;
+}
+
 /* The record's colour slot goes out blue first.
  *
  * The frame's iterator packs the colour slot's four floats into one 8888
@@ -744,14 +915,35 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		struct tgsi_insn *keep_insns = sh->src_insns;
 		struct tgsi_io *keep_io = sh->src_io;
 		unsigned keep_n = sh->src_n;
+		uint16_t *keep_swz = sh->swz_key;
+		unsigned keep_nswz = sh->nswz_key;
 
 		sgx_shader_fini(sh);
 		memset(sh, 0, sizeof(*sh));
 		sh->src_insns = keep_insns;
 		sh->src_io = keep_io;
 		sh->src_n = keep_n;
+		sh->swz_key = keep_swz;
+		sh->nswz_key = keep_nswz;
 	}
 	sh->srgb_key = sgx_srgb_mask;
+	/* Record the swizzles this form was built for, so a later change of
+	 * view is noticed. */
+	if (sgx_swz_units_n > sh->nswz_key) {
+		uint16_t *p = realloc(sh->swz_key,
+				      sgx_swz_units_n * sizeof *p);
+
+		if (!p)
+			return SGX_SHADER_TRANSLATE_FAILED;
+		sh->swz_key = p;
+	}
+	if (sgx_swz_units_n) {
+		memcpy(sh->swz_key, sgx_swz_units_arr,
+		       sgx_swz_units_n * sizeof *sh->swz_key);
+		sh->nswz_key = sgx_swz_units_n;
+	} else {
+		sh->nswz_key = 0;
+	}
 	sh->stage = stage;
 	sh->coord_split_in = -1;
 	sh->coord_split_set = -1;
@@ -761,6 +953,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		return SGX_SHADER_TRANSLATE_FAILED;
 
 	xs = tgsi_to_uir(s, insns, n, &at);
+	/* Before the sRGB conversion, so that decoding sees the channel the
+	 * texture actually holds rather than a constant the swizzle put there. */
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
+	    sgx_swz_units_n &&
+	    sgx_swz_apply(s, sgx_swz_units_arr, sgx_swz_units_n)) {
+		if (err)
+			snprintf(err, errn, "a swizzled sample does not write "
+				 "a register the swizzle can rewrite");
+		uir_shader_free(s);
+		return SGX_SHADER_TRANSLATE_FAILED;
+	}
 	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
 	    sgx_srgb_mask && sgx_srgb_decode(s, sgx_srgb_mask)) {
 		if (err)
@@ -776,6 +979,16 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 tgsi_xlat_status_name(xs));
 		uir_shader_free(s);
 		return SGX_SHADER_TRANSLATE_FAILED;
+	}
+	{
+		size_t i, j;
+
+		for (i = 0; i < s->ninsns; i++)
+			for (j = 0; j < s->insns[i].nsrc; j++)
+				if (s->insns[i].src[j].cls == UIR_REG_SAMPLER &&
+				    s->insns[i].src[j].index < 32)
+					sh->sampler_mask |= 1u <<
+						s->insns[i].src[j].index;
 	}
 
 	for (i = 0; i < nbindings; i++)

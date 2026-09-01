@@ -59,6 +59,15 @@ struct sgx_shader {
 	unsigned src_n;
 	struct tgsi_io *src_io;
 	unsigned srgb_key;		/* the mask this form was built for */
+	/* The per-unit texture swizzles this form was built for, one entry
+	 * per unit, grown to whatever the context binds. Kept beside the
+	 * source for the same reason: a change of swizzle rebuilds. */
+	uint16_t *swz_key;
+	unsigned nswz_key;
+	/* Which sampler units the program actually reads. A swizzle on a unit
+	 * it never samples changes nothing about it, and comparing those too
+	 * rebuilt every program on every draw. */
+	unsigned sampler_mask;
 	uint64_t *code;			/* code_cap entries, grown on demand */
 	unsigned code_cap;
 	unsigned ninsns;
@@ -189,6 +198,28 @@ void sgx_shader_compile_unlock(void);
 void sgx_shader_srgb_units(unsigned mask);
 int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
 unsigned sgx_shader_srgb_units_get(void);
+
+/* What a sampled value means is the view's business, not the texture's:
+ * GL_ALPHA reads (0,0,0,a) out of the one byte the part fetched and
+ * GL_LUMINANCE reads (l,l,l,1). This core has no texture swizzle -
+ * SGX_FEATURE_TAG_SWIZZLE is 543 and later - so it belongs in the program,
+ * which makes the program depend on the views bound under it.
+ *
+ * One entry per unit: four channels, three bits each, 0-3 selecting a
+ * sampled channel and 4 and 5 the constants zero and one. That is Gallium's
+ * own PIPE_SWIZZLE numbering, mapped explicitly rather than assumed. */
+#define SGX_SWZ_ZERO		4u
+#define SGX_SWZ_ONE		5u
+#define SGX_SWZ_CHAN(k, i)	(((k) >> ((i) * 3)) & 7u)
+#define SGX_SWZ_MAKE(r, g, b, a) \
+	((uint16_t)((r) | ((g) << 3) | ((b) << 6) | ((a) << 9)))
+#define SGX_SWZ_IDENTITY	SGX_SWZ_MAKE(0u, 1u, 2u, 3u)
+
+void sgx_shader_swz_units(const uint16_t *swz, unsigned n);
+int sgx_shader_swz_differs(const struct sgx_shader *sh, const uint16_t *swz,
+			   unsigned n);
+int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
+			    unsigned n);
 void sgx_shader_vtx_layout(const unsigned char *sem, const unsigned char *idx,
 			   const unsigned char *slot, unsigned n);
 

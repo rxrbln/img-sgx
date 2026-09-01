@@ -105,6 +105,10 @@ struct sgx_pipe_context {
 	 * on such a sample is compiled into the fragment program, so a change
 	 * here means the program is built again. */
 	unsigned srgb_mask;
+	/* And what each unit's view makes of the channels it fetched, for the
+	 * same reason - grown to the highest unit the context has bound. */
+	uint16_t *swz;
+	unsigned nswz;
 	void *vs;			/* struct sgx_pipe_vs * */
 	int hwtcl_ok;			/* both programs suit the part */
 
@@ -1128,6 +1132,9 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 	if (c->draw)
 		draw_destroy(c->draw);
 	util_unreference_framebuffer_state(&c->fb);
+	free(c->swz);
+	c->swz = NULL;
+	c->nswz = 0;
 	sgx_dbg("context destroy\n");
 	/* releases the objects the context owns */
 	sgx_context_fini(&c->ctx);
@@ -1268,6 +1275,7 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 	 * sgx_shader_fini() carries it, so it is released here. */
 	free(((struct sgx_shader *)state)->src_insns);
 	free(((struct sgx_shader *)state)->src_io);
+	free(((struct sgx_shader *)state)->swz_key);
 	free(state);
 }
 
@@ -1864,6 +1872,75 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 		draw_set_mapped_constant_buffer(c->draw, stage, index, p, size);
 }
 
+/* Gallium's swizzle terms in the program's own encoding. Mapped rather than
+ * cast: the two happen to agree today, and a silent disagreement would show
+ * up as a wrong colour channel rather than as a build error. */
+static unsigned sgx_swz_chan(unsigned char s)
+{
+	switch (s) {
+	case PIPE_SWIZZLE_X:	return 0u;
+	case PIPE_SWIZZLE_Y:	return 1u;
+	case PIPE_SWIZZLE_Z:	return 2u;
+	case PIPE_SWIZZLE_W:	return 3u;
+	case PIPE_SWIZZLE_0:	return SGX_SWZ_ZERO;
+	case PIPE_SWIZZLE_1:	return SGX_SWZ_ONE;
+	default:		return SGX_SWZ_ZERO;
+	}
+}
+
+static void sgx_set_unit_swizzle(struct sgx_pipe_context *c, unsigned unit,
+				 const struct pipe_sampler_view *pv)
+{
+	unsigned ch[4];
+	uint16_t k;
+
+	if (!pv || SGX_ENVS("SGX_NO_TEX_SWIZZLE")) {
+		k = SGX_SWZ_IDENTITY;
+	} else {
+		unsigned i;
+
+		ch[0] = sgx_swz_chan(pv->swizzle_r);
+		ch[1] = sgx_swz_chan(pv->swizzle_g);
+		ch[2] = sgx_swz_chan(pv->swizzle_b);
+		ch[3] = sgx_swz_chan(pv->swizzle_a);
+		/* The part's one-byte format hands the fetched byte back in
+		 * alpha. A luminance or red-only view names that byte as red,
+		 * which is a channel the fetch never wrote - so every such
+		 * texture sampled black. Whatever channel such a view names,
+		 * there is only the one byte to name. */
+		if (sgx_format_of(pv->format) == SGX_FMT_A8)
+			for (i = 0; i < 4; i++)
+				if (ch[i] < 4u)
+					ch[i] = 3u;
+		k = SGX_SWZ_MAKE(ch[0], ch[1], ch[2], ch[3]);
+	}
+
+	if (SGX_ENVS("SGX_DEBUG") && pv)
+		sgx_dbg("unit %u view %s (hw %d) swizzle %u%u%u%u -> key %03x\n",
+			unit, util_format_short_name(pv->format),
+			(int)sgx_format_of(pv->format), pv->swizzle_r,
+			pv->swizzle_g, pv->swizzle_b, pv->swizzle_a, k);
+	/* Only grow for a unit that asks for something: an unbound unit and an
+	 * ordinary view are both the identity, which the lookup supplies for
+	 * anything past the end. */
+	if (unit >= c->nswz) {
+		unsigned n, i;
+		uint16_t *p;
+
+		if (k == SGX_SWZ_IDENTITY)
+			return;
+		n = unit + 1u;
+		p = realloc(c->swz, n * sizeof *p);
+		if (!p)
+			return;
+		for (i = c->nswz; i < n; i++)
+			p[i] = SGX_SWZ_IDENTITY;
+		c->swz = p;
+		c->nswz = n;
+	}
+	c->swz[unit] = k;
+}
+
 static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				       mesa_shader_stage stage,
 				       unsigned start, unsigned n,
@@ -1903,6 +1980,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			else
 				c->srgb_mask &= ~bit;
 		}
+		sgx_set_unit_swizzle(c, start + i, pv);
 
 		if (!pv || !pv->texture) {
 			/* Not just the view: the caller's buffer is still
@@ -3583,6 +3661,47 @@ static int sgx_fs_fits(const struct sgx_shader *sh, char *why, size_t n)
 	return 1;
 }
 
+/* Rebuild a fragment program for the swizzles the bound views ask for. The
+ * same shape as the sRGB rebuild, and for the same reason: the part has no
+ * texture swizzle, so what GL_ALPHA and GL_LUMINANCE mean is baked into the
+ * program and changes with the view. */
+int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
+			    unsigned n)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT)
+		return 0;
+	if (!sgx_shader_swz_differs(sh, swz, n))
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_compile_lock();
+	sgx_shader_swz_units(swz, n);
+	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_srgb_units(0);
+	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: rebuilding for texture swizzles "
+			"failed: %s%s%s\n", sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
+		fprintf(sgx_log(), "sgx: rebuilding for texture swizzles no "
+			"longer fits: %s - the draw is skipped\n", cerr);
+		return -1;
+	}
+	return 0;
+}
+
 int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 {
 	char cerr[256] = "";
@@ -3594,12 +3713,17 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 		return -1;
 	sgx_shader_compile_lock();
 	sgx_shader_srgb_units(mask);
+	/* Rebuilding for one piece of baked-in state must not drop the other:
+	 * without this the swizzle came back out of the program and the two
+	 * rebuilds took turns undoing each other. */
+	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_srgb_units(0);
+	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for sRGB units %x failed: "
@@ -4141,8 +4265,8 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 	    !SGX_ENVS("SGX_NO_ATTRIB_SPLIT")) {
 		const struct sgx_shader *ns = state, *os = c->cur_fs;
 
-		/* SGX_FS_SPLIT_ALL ends the frame on any program change, not
-		 * only on a layout change. A frame also carries one fragment
+		/* The frame ends on any program change, not only on a layout
+		 * change. A frame also carries one fragment
 		 * literal pool - ctx_upload_pools() writes the bound program's
 		 * into the single constant block - and one iterator
 		 * configuration, which ctx_emit_samplers() builds from the
@@ -4153,7 +4277,8 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		 * measurement is: on ioquake3's ammo counter it looked like
 		 * the fix - 6 of 8 frames correct against 0 of 32 for four
 		 * other configurations - and two fresh runs with the same
-		 * rule made default were 0 of 24. Off. */
+		 * rule made default were 0 of 24. That stays a caution about
+		 * the measurement, not a verdict on the rule. */
 		/* Any change of program, not only a change of attribute
 		 * layout. The reasoning above is the whole argument for it:
 		 * the frame carries one fragment literal pool and one
@@ -4170,8 +4295,15 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		 * sgx_vs_variant() keys on, changed nothing. So the programs
 		 * that collide need not differ in their layout at all.
 		 *
+		 * The ideas logo settled the rest of it: its own program's
+		 * output had no effect on the pixels at all - a literal, a
+		 * different literal and a uniform all rendered pure white -
+		 * because the record ran the program the frame had installed.
+		 * Splitting on every program change is what makes a draw run
+		 * its own program, so it is the default.
+		 *
 		 * SGX_NO_FS_SPLIT keeps the old layout-only comparison. */
-		if (SGX_ENVS("SGX_FS_SPLIT_ALL") ||
+		if (!SGX_ENVS("SGX_NO_FS_SPLIT") ||
 		    ns->attribs.nset != os->attribs.nset ||
 		    ns->packed_in != os->packed_in ||
 		    memcmp(ns->attribs.set, os->attribs.set,
@@ -4892,6 +5024,36 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		sgx_dbg("draw_vbo: no program for sRGB units %x\n",
 			c->srgb_mask);
 		return;
+	}
+	/* And the same for what the views make of the channels they fetched.
+	 * An alpha-only view reads (0,0,0,a), which this part cannot do in the
+	 * texture unit, so the program carries it.
+	 *
+	 * Rebuilding replaces the code the frame's records were built from, so
+	 * the frame ends first - the records already in it name the old
+	 * program, and leaving them to run against the new one stalled the
+	 * render on every frame of the ideas scene. */
+	if (c->cur_fs &&
+	    sgx_shader_swz_differs((struct sgx_shader *)c->cur_fs,
+				   c->swz, c->nswz)) {
+		if (c->ctx.draws) {
+			unsigned nd = c->ctx.draws;
+
+			sgx_flush(&c->ctx);
+			sgx_set_clear_enable(&c->ctx, 0);
+			sgx_dbg("draw_vbo: sent %u draw(s) before rebuilding "
+				"for the texture swizzles\n", nd);
+		}
+		if (sgx_shader_retarget_swz((struct sgx_shader *)c->cur_fs,
+					    c->swz, c->nswz)) {
+			sgx_dbg("draw_vbo: no program for the bound texture "
+				"swizzles\n");
+			return;
+		}
+		/* The context holds what the old form declared - register
+		 * counts and the secondary layout among it - so the rebuilt
+		 * program has to be installed again. */
+		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
 	}
 	/* The vertex data has to be where the draw module can read it, which
 	 * is the CPU when it is the one running the vertex shader. */
