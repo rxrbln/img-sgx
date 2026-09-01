@@ -5307,6 +5307,18 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * hardware applies, and this is the same rule sgx_vbuf_native_prim()
 	 * already follows for the same reason. SGX_HWTCL_SCISSOR keeps the
 	 * transform on, which is what this did before. */
+	/* gl_FragCoord is fed from the record's position slot
+	 * (sgx_vbuf_layout: the set is emitted from the position), which
+	 * holds window coordinates only when the draw module put them there.
+	 * Under the part's transform the slot is the program's clip-space
+	 * output and the MTE's viewport never reaches the iterated set, so
+	 * such a program stays on the draw module. */
+	if (on && fs && fs->fragcoord_set >= 0) {
+		sgx_dbg("settle hwtcl: the program reads gl_FragCoord, which "
+			"only the draw module's record carries\n");
+		on = 0;
+	}
+
 	if (on && c->ctx.scissor_on && c->ctx.scissor_enable &&
 	    !SGX_ENVS("SGX_HWTCL_SCISSOR")) {
 		sgx_dbg("settle hwtcl: a scissor is in force and only the "

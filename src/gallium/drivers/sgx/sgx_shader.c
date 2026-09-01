@@ -53,6 +53,9 @@ static int ends(const uint64_t *code, unsigned n)
 /* TGSI semantic names, transcribed rather than included: this file compiles
  * without a Mesa tree, which is what lets the compiler be tested on its own. */
 #define SGX_SEM_POSITION	0
+#define SGX_SEM_BCOLOR		2
+#define SGX_SEM_FOG		3
+#define SGX_SEM_PSIZE		4
 #define SGX_SEM_GENERIC		5
 #define SGX_SEM_FACE		TGSI_SEM_FACE
 #define SGX_SEM_TEXCOORD	19
@@ -60,6 +63,44 @@ static int ends(const uint64_t *code, unsigned n)
 /* Where the frame puts a varying of this semantic, or -1 when no pairing has
  * been settled; see sgx_shader_vtx_layout(). */
 static int sgx_vtx_slot_of(unsigned sem, unsigned idx);
+static unsigned sgx_vtx_nmap;
+
+/* Whether a vertex output has nowhere to go and its writes are dropped. */
+static int sgx_vs_out_dropped(const struct tgsi_io *io, unsigned i)
+{
+	switch (io->out_semantic[i]) {
+	case SGX_SEM_PSIZE:
+	case SGX_SEM_BCOLOR:
+		return 1;
+	case SGX_SEM_FOG:
+		return sgx_vtx_nmap &&
+		       sgx_vtx_slot_of(SGX_SEM_FOG, io->out_index[i]) < 0;
+	default:
+		return 0;
+	}
+}
+
+/* Redirect every write of a dropped output into a virtual register nothing
+ * reads, so the program neither emits it nor widens the record for it. */
+static int sgx_vs_drop_outputs(struct uir_shader *s, const struct tgsi_io *io)
+{
+	size_t k;
+	unsigned i;
+	uint32_t dead[TGSI_PARSE_MAX_IO];
+
+	for (i = 0; i < io->nout && i < TGSI_PARSE_MAX_IO; i++)
+		dead[i] = sgx_vs_out_dropped(io, i) ? uir_alloc_virt(s) : ~0u;
+	for (k = 0; k < s->ninsns; k++) {
+		struct uir_ref *d = &s->insns[k].dst;
+
+		if (d->cls == UIR_REG_OUT && d->index < io->nout &&
+		    d->index < TGSI_PARSE_MAX_IO && dead[d->index] != ~0u) {
+			d->cls = UIR_REG_VIRT;
+			d->index = dead[d->index];
+		}
+	}
+	return 0;
+}
 
 /* Which record slot each vertex output belongs in: position, colour, then the
  * coordinate sets. Returns 0 if an output has nowhere to go. */
@@ -98,6 +139,24 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 			}
 			slot[i] = 1;
 			break;
+		/* Dropped: a point never takes the part's transform
+		 * (sgx_hwtcl_prim_ok), and two-sided lighting is the draw
+		 * module's (sgx_hwtcl_can), so nothing reads these. The
+		 * writes go to a dead register, sgx_vs_drop_outputs(). */
+		case SGX_SEM_PSIZE:
+		case SGX_SEM_BCOLOR:
+			slot[i] = 0;
+			break;
+		case SGX_SEM_FOG:
+			/* gl_FogFragCoord: an ordinary varying where the pair
+			 * reads it, dropped where the pairing is settled and
+			 * does not. */
+			if (sgx_vtx_nmap &&
+			    sgx_vtx_slot_of(SGX_SEM_FOG, io->out_index[i]) < 0) {
+				slot[i] = 0;
+				break;
+			}
+			/* fall through */
 		case SGX_SEM_GENERIC:
 		case SGX_SEM_TEXCOORD:
 			{
@@ -587,7 +646,6 @@ void sgx_shader_vtx_pack_colour(int on)
 static unsigned char sgx_vtx_sem[16], sgx_vtx_idx[16], sgx_vtx_slot[16];
 static unsigned char sgx_vtx_dw[16];
 static int sgx_vtx_have_dw;
-static unsigned sgx_vtx_nmap;
 
 void sgx_shader_vtx_layout(const unsigned char *sem, const unsigned char *idx,
 			   const unsigned char *slot, unsigned n)
@@ -1064,6 +1122,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				sh->face_in = (int)q;
 				break;
 			}
+	}
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_VERTEX && io &&
+	    sgx_vs_drop_outputs(s, io)) {
+		uir_shader_free(s);
+		return SGX_SHADER_TRANSLATE_FAILED;
 	}
 	/* Before the sRGB conversion, so that decoding sees the channel the
 	 * texture actually holds rather than a constant the swizzle put there. */
