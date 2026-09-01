@@ -976,9 +976,13 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
 				 XPSB_DMS_OUT_PARTITIONS - \
 				 XPSB_DMS_UKERNEL_SA)
 /* The share of the store one pixel task's temporaries may use:
- * PVR_TEMPORARIES_SUBDIVISION of the unified store. */
+ * PVR_TEMPORARIES_SUBDIVISION of the temporary region, not of the unified
+ * store - dmscalc.c divides psSGXInfo->ui32NumUSETemporaryRegisters, which
+ * sgxinit.c reports as the 384 EUR_CR_USE_TMPREG was programmed from. Taken
+ * from the unified store this was 1024, and a task was let hold four blocks
+ * of a 24-temporary program where the vendor allows two. */
 #define XPSB_DMS_TEMP_SUBDIV	2u	/* PVR_TEMPORARIES_SUBDIVISION     */
-#define XPSB_DMS_TEMP_REGS	(XPSB_DMS_UNIFIED_REGS / XPSB_DMS_TEMP_SUBDIV)
+#define XPSB_DMS_TEMP_REGS	(XPSB_DMS_TEMP_TOTAL / XPSB_DMS_TEMP_SUBDIV)
 
 static unsigned align_up(unsigned v, unsigned a)
 {

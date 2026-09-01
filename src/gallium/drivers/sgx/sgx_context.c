@@ -3883,9 +3883,13 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 		const char *e = SGX_ENVS("SGX_PART_COUNT");
 		unsigned pixel = heap[XPSB_HEAP_PDS_CTL] & XPSB_DMS_PIXELSIZE_MASK;
 
+		/* n is a dword count and the calculation wants one: the
+		 * vendor hands CalculatePixelDMSInfo() its
+		 * ui32USESecAttribDataSizeInDwords. Bytes here counted four
+		 * secondary chunks for every real one. */
 		heap[XPSB_HEAP_PDS_CTL] =
 			xpsb_pds_dms_word(heap[XPSB_HEAP_PDS_CTL], pixel,
-					  fs ? fs->ntemps : 0u, n * 4u);
+					  fs ? fs->ntemps : 0u, n);
 		if (e && *e)
 			heap[XPSB_HEAP_PDS_CTL] =
 				(heap[XPSB_HEAP_PDS_CTL] & ~0x3e000000u) |
