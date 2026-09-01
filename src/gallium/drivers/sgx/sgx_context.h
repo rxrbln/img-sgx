@@ -427,6 +427,9 @@ int sgx_use_scanout(struct sgx_context *ctx);
  * before; only the bound framebuffer's colour buffer is at it. Call before the
  * framebuffer is set, which is what allocates around it. */
 int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo);
+/* Drop the caller's colour target, so the next framebuffer gets one of the
+ * context's own at the size it asks for. */
+int sgx_release_target(struct sgx_context *ctx);
 
 /* Sample from an object the caller owns. The frame relocates the texture
  * address out of its own object, so a caller's texture has to be at that

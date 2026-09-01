@@ -1479,6 +1479,22 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 				"the target address: %d\n", ret);
 			return;
 		}
+	} else {
+		/* No colour attachment: the caller's last colour buffer must
+		 * not stay the target. The part writes colour whatever the
+		 * framebuffer declares, and a depth-only pass is routinely
+		 * larger than the window that preceded it - glmark2's shadow
+		 * map is 2048x1151 over a 1280x720 window - so the pixel back
+		 * end wrote past the end of it and faulted. Released here, the
+		 * frame is given one of the context's own at the size it
+		 * renders. */
+		/* Only for a framebuffer that will be set up. Gallium also
+		 * unbinds by setting a 0x0 one, and sgx_set_framebuffer()
+		 * refuses that before it reallocates - so releasing there left
+		 * the target address mapped by nothing and the next render
+		 * faulted at 0x80000000. */
+		if (fb->width && fb->height)
+			sgx_release_target(&c->ctx);
 	}
 	{
 		int ret = sgx_set_framebuffer(&c->ctx, &f);

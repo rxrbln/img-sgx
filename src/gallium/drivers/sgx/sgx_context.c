@@ -2073,6 +2073,51 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	return 0;
 }
 
+/* Give the target address back, so the next framebuffer is rendered into an
+ * allocation sized for it.
+ *
+ * sgx_set_framebuffer() allocates the context's own colour target only when no
+ * caller buffer holds the address, so a framebuffer with no colour attachment
+ * kept whatever was bound last. glmark2's shadow scene binds a 2048x1151
+ * depth-only target over a 1280x720 window and the pixel back end then wrote
+ * colour past the end of it: an MMU fault named at the PBE, the frame lost and
+ * the core recovered, forty times in a five second run. */
+int sgx_release_target(struct sgx_context *ctx)
+{
+	struct sgx_bo *prev;
+	uint64_t prev_va;
+
+	if (!ctx)
+		return -EINVAL;
+	if (ctx->target_is_scanout || !ctx->target_bo)
+		return 0;
+	prev = ctx->target_bo;
+	prev_va = ctx->target_prev_va;
+	if (ctx->bound[SGX_CTX_BO_TARGET]) {
+		sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET]);
+	} else if (prev->gpu_va == sgx_ctx_va[SGX_CTX_BO_TARGET]) {
+		/* A deferred render may still be writing it, so it cannot be
+		 * moved out from under the core - the same rule sgx_use_target()
+		 * follows when it swaps one target for another. */
+		if (sgx_bo_is_busy(ctx->ws, prev))
+			sgx_wait_idle(ctx->ws);
+		sgx_bo_unbind(ctx->ws, prev);
+		/* Back where it was, because a buffer that was a render target
+		 * is usually about to be sampled. */
+		if (prev_va &&
+		    sgx_bo_bind_at(ctx->ws, prev,
+				   sgx_ctx_window[SGX_CTX_BO_TARGET], prev_va))
+			sgx_bo_bind(ctx->ws, prev,
+				    sgx_ctx_window[SGX_CTX_BO_TARGET]);
+	}
+	ctx->bound[SGX_CTX_BO_TARGET] = 0;
+	memset(&ctx->bo[SGX_CTX_BO_TARGET], 0,
+	       sizeof ctx->bo[SGX_CTX_BO_TARGET]);
+	ctx->target_bo = NULL;
+	ctx->target_prev_va = 0;
+	return 0;
+}
+
 int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 {
 	int ret;
