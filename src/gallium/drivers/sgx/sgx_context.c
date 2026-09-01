@@ -3535,6 +3535,28 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 					  fs->smp_base ? fs->smp_base :
 					  fs->pool_base);
 		n = fs->pool_base + fs->pool_dwords;
+		/* And every other record's, not only the frame's. The
+		 * transfer size is one per frame while each record writes its
+		 * own literal pool at its own base, so a record whose pool
+		 * reaches further than record 0's had the tail of it never
+		 * loaded - it read whatever the bank last held.
+		 * ctx_check_record_fits() counted that and nothing acted on
+		 * it. Sizing to the longest costs a larger transfer for the
+		 * frame and makes every record's constants arrive. */
+		if (ctx->range && !SGX_ENV("SGX_NO_SEC_MAX")) {
+			unsigned q;
+
+			for (q = 0; q < ctx->nrange; q++) {
+				const struct sgx_shader *rfs = ctx->range[q].fs;
+				unsigned want;
+
+				if (!rfs)
+					continue;
+				want = rfs->pool_base + rfs->pool_dwords;
+				if (want > n)
+					n = want;
+			}
+		}
 		/* Rounded to a quad so the descriptor's block count has a
 		 * divisor - a prime dword count has none. */
 		n = (n + 3u) & ~3u;

@@ -715,6 +715,7 @@ struct xpsb_attribs {
 int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			  unsigned *pri_dwords);
 
+
 /* Where each quantity lands in the primary attribute bank, in issue order:
  * the packed colour first, then each set's iterated floats and each sampled
  * unit's texel. Any of the out pointers may be NULL. set_base is XPSB_NSET_MAX

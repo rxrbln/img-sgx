@@ -1061,6 +1061,35 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 	return cur;
 }
 
+/* The task control words an issue list implies: what the task must wait for,
+ * and whether it is punch-through. Shared by the frame's own primary program
+ * and by the per-record ones, which have to agree with their own issue lists
+ * rather than inherit the frame's. */
+static void pds_use_for_issues(uint32_t use[3], unsigned n,
+			       const struct xpsb_pds_issue *issue,
+			       const struct xpsb_attribs *a)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if (issue[i].texissue != XPSB_DOUTI_NONE)
+			break;
+	if (i == n)
+		use[0] &= ~XPSB_DOUTU_TEXDEP;
+	else
+		use[0] |= XPSB_DOUTU_TEXDEP;
+	use[1] &= ~XPSB_DOUTU1_PUNCHTHROUGH;
+	if (a->uses_kill && !XPSB_ENVS("SGX_NO_PUNCHTHROUGH"))
+		use[1] |= XPSB_DOUTU1_PUNCHTHROUGH_PHASE1;
+	for (i = 0; i < n; i++)
+		if (issue[i].useissue != XPSB_DOUTI_NONE)
+			break;
+	if (i == n)
+		use[0] &= ~XPSB_DOUTU_ITERDEP;
+	else
+		use[0] |= XPSB_DOUTU_ITERDEP;
+}
+
 int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			  unsigned *pri_dwords)
 {
@@ -1084,35 +1113,9 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	use[1] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 1)];
 	use[2] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(1, 0)];
 	/* The task's dependency bits have to match the issues it is actually
-	 * given. A program whose shader samples for itself gets no DOUTT, and
-	 * leaving the texture dependency set left the task waiting for a
-	 * texture issue that never came - a render that stalled with the
-	 * progress signature frozen. */
-	for (i = 0; i < n; i++)
-		if (issue[i].texissue != XPSB_DOUTI_NONE)
-			break;
-	if (i == n)
-		use[0] &= ~XPSB_DOUTU_TEXDEP;
-	else
-		use[0] |= XPSB_DOUTU_TEXDEP;
-	/* A discarding program is a punch-through object and the task has to
-	 * say so, or it runs as if it were opaque. The vendor sets this in
-	 * validate.c from the same alpha-test flags that pick the ISP pass
-	 * type. SGX_NO_PUNCHTHROUGH leaves it alone. */
-	use[1] &= ~XPSB_DOUTU1_PUNCHTHROUGH;
-	if (a->uses_kill && !XPSB_ENVS("SGX_NO_PUNCHTHROUGH"))
-		use[1] |= XPSB_DOUTU1_PUNCHTHROUGH_PHASE1;
-	/* And the same for the iterator, which was never managed at all: the
-	 * bit was left at whatever the captured template carried. A frame that
-	 * iterates a set the template did not has to say so, or the task runs
-	 * against attributes the iterator has not delivered. */
-	for (i = 0; i < n; i++)
-		if (issue[i].useissue != XPSB_DOUTI_NONE)
-			break;
-	if (i == n)
-		use[0] &= ~XPSB_DOUTU_ITERDEP;
-	else
-		use[0] |= XPSB_DOUTU_ITERDEP;
+	 * given, and a discarding program is punch-through - the same rules a
+	 * per-record program follows, so they live in one place. */
+	pds_use_for_issues(use, n, issue, a);
 	for (i = 0; i < n; i++) {
 		unsigned s;
 
