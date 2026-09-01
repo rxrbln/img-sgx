@@ -404,6 +404,24 @@ static int use_covers(uint32_t base, uint64_t va, uint32_t size)
 	       size < SGX_USE_CACHE_WINDOW - (uint32_t)(va - base);
 }
 
+unsigned sgx_winsys_completed(const struct sgx_winsys *ws)
+{
+	return ws ? ws->completed : 0u;
+}
+
+/* Named by the frame being submitted: it is idle again once one more wait has
+ * completed. */
+void sgx_bo_mark_busy(struct sgx_winsys *ws, struct sgx_bo *bo)
+{
+	if (ws && bo)
+		bo->busy_gen = ws->completed + 1u;
+}
+
+int sgx_bo_is_busy(const struct sgx_winsys *ws, const struct sgx_bo *bo)
+{
+	return ws && bo && ws->busy && bo->busy_gen > ws->completed;
+}
+
 int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 		 uint32_t data_master, uint32_t *reg, uint32_t *offset)
 {

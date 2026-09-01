@@ -1923,13 +1923,22 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	 * server moves a window and copies the old pixels out of what was the
 	 * target a moment ago - without this the copy came back black.
 	 *
-	 * Unconditional, and it costs: ioquake3 goes from about 13 fps to 10.
+	 * It used to be unconditional, and it cost: ioquake3 went from about
+	 * 13 fps to 10, and a display server pays it on every pixmap it draws
+	 * into - one twm menu switches target dozens of times, and each switch
+	 * drained the core.
+	 *
 	 * Narrowing it to targets a texture unit already names does not work,
 	 * because the view that will sample it is not bound until after the
-	 * switch. The cheap form is a per-buffer busy flag rather than a
-	 * whole-core wait; there is none yet. Correctness first.
+	 * switch. So it is narrowed by buffer instead, which is the per-buffer
+	 * busy flag this asked for: a frame marks what it names when it is
+	 * submitted, and only a buffer that a fired render may still be using
+	 * makes this wait. Everything else moves without one.
 	 */
-	sgx_wait_idle(ctx->ws);
+	if (sgx_bo_is_busy(ctx->ws, bo) ||
+	    sgx_bo_is_busy(ctx->ws, ctx->target_bo) ||
+	    sgx_bo_is_busy(ctx->ws, prev))
+		sgx_wait_idle(ctx->ws);
 	if (bo->gpu_va)
 		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
@@ -6074,6 +6083,16 @@ int sgx_flush(struct sgx_context *ctx)
 	/* The kernel's "raster" stream is the TA-raster one: it programs the
 	 * ISP and the pixel back end for the render the tiler feeds. */
 	sgx_perf_submits++;
+	/* What this frame names, so a later move of any of them knows to wait
+	 * for it and everything else does not. */
+	{
+		unsigned u;
+
+		sgx_bo_mark_busy(ctx->ws, ctx->target_bo);
+		sgx_bo_mark_busy(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET]);
+		for (u = 0; u < SGX_MAX_TEX_UNITS; u++)
+			sgx_bo_mark_busy(ctx->ws, ctx->tex_bo[u]);
+	}
 	ret = sgx_submit_oom(ctx->ws, cmd + XPSB_TA_TA_OFF / 4, nta,
 			     cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 			     cmd + XPSB_TA_OOM_OFF / 4, noom, bos, nh,

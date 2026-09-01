@@ -25,6 +25,12 @@ struct sgx_bo {
 	uint64_t gpu_va;	/* 0 until bound */
 	uint32_t window;
 	void *map;
+	/* The completion count this buffer is idle after. A render already
+	 * fired may still be reading or writing it, and moving its mapping
+	 * out from under the core loses what has not been written yet - so
+	 * whoever wants to move it waits, but only for a buffer the core can
+	 * still be using rather than for the core as a whole. */
+	unsigned busy_gen;
 };
 
 /* Every ioctl the winsys makes, so a test can supply its own. */
@@ -44,6 +50,12 @@ int sgx_winsys_lost(const struct sgx_winsys *ws);
  * compares this with what it last saw; the sticky flag above cannot tell a new
  * loss from an old one. */
 unsigned sgx_winsys_lost_gen(const struct sgx_winsys *ws);
+
+/* Waits that have completed, and a note that this buffer is in the frame
+ * about to be submitted. Together they say whether moving it has to wait. */
+unsigned sgx_winsys_completed(const struct sgx_winsys *ws);
+void sgx_bo_mark_busy(struct sgx_winsys *ws, struct sgx_bo *bo);
+int sgx_bo_is_busy(const struct sgx_winsys *ws, const struct sgx_bo *bo);
 
 /* The device the winsys was made from, for the callers that have to hand it
  * back - a pipe_screen is asked for its file descriptor. Negative if the
