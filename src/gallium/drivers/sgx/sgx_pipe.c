@@ -653,7 +653,12 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	 * and sgx_pipe_get_device_reset_status() is never called, so a lost
 	 * render stays invisible to the application. */
 	c->device_reset_status_query = true;
-	c->texture_swizzle = false;
+	/* The view's swizzle is already carried in the fragment program -
+	 * sgx_set_unit_swizzle() and sgx_shader_retarget_swz() - because the
+	 * one-byte formats need it. A GL_TEXTURE_SWIZZLE_* is composed into
+	 * the same view swizzle by mesa/st, so it costs nothing new except a
+	 * program variant per distinct swizzle. */
+	c->texture_swizzle = true;
 	/* Without this Mesa never calls the driver's own reduction and falls
 	 * back to rendering into each level, which a twiddled surface cannot
 	 * be a render target for. */
