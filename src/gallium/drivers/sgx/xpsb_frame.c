@@ -1127,9 +1127,7 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		issue[i].addr = pds_tex_addr[t < XPSB_NTEX_MAX ? t : 0];
 		t++;
 	}
-	if (xpsb_pds_gen_primary_issues(n, issue, use, data, &nd, code, &nc,
-					&off))
-		return -1;
+	nd = nc = off = 0;
 	/* The code segment must stay clear of the vertex PDS program's data
 	 * at heap+0x3a0, which is what caps the issue list. Bounded against
 	 * that offset and not against XPSB_VTXDMA_DW * 4, which is one dword
@@ -1138,8 +1136,11 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	 * A program that does not fit sheds its dummy texture issue first: the
 	 * dummy is a speed lever, not a correctness one, and failing here
 	 * loses the whole frame. A converted issue goes back to iterating
-	 * only; a tail issue comes off the list. */
-	if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF) {
+	 * only; a tail issue comes off the list. A list the generator refuses
+	 * outright - four issues overrun its data array - is the same case. */
+	if (xpsb_pds_gen_primary_issues(n, issue, use, data, &nd, code, &nc,
+					&off) ||
+	    XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF) {
 		unsigned kept = 0;
 
 		if (XPSB_ENVS("SGX_PDS_ROOM"))

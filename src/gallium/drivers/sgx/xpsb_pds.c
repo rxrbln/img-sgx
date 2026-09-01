@@ -99,7 +99,7 @@ int xpsb_pds_gen_primary_issues(unsigned nissue,
 				uint32_t *code, unsigned *ncode,
 				unsigned *code_off)
 {
-	unsigned n = 0, c = 0, i, t = 0;
+	unsigned n = 0, c = 0, i, t = 0, ntex = 0;
 	int lastuse = -1, lasttex = -1;
 
 	if (!nissue || nissue > XPSB_PDS_MAX_ISSUE || !issue || !use) {
@@ -109,8 +109,19 @@ int xpsb_pds_gen_primary_issues(unsigned nissue,
 	for (i = 0; i < nissue; i++) {
 		if (issue[i].useissue != XPSB_DOUTI_NONE)
 			lastuse = (int)i;
-		if (issue[i].texissue != XPSB_DOUTI_NONE)
+		if (issue[i].texissue != XPSB_DOUTI_NONE) {
 			lasttex = (int)i;
+			ntex++;
+		}
+	}
+	/* Sized before anything is written: the last issue's address slot is
+	 * the highest data dword and the code is one word an issue, one a
+	 * sampled unit, the launch and the halt. Four issues reach ds1[8],
+	 * memory dword 24, past the caller's sixteen. */
+	if (xpsb_pds_ds_dword(1, 2 + 2 * (nissue - 1)) >= XPSB_PDS_MAX_DATA ||
+	    2 + nissue + ntex > XPSB_PDS_MAX_CODE) {
+		errno = ENOSPC;
+		return -1;
 	}
 
 	memset(data, 0, XPSB_PDS_MAX_DATA * sizeof *data);
