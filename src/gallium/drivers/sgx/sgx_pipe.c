@@ -4171,7 +4171,7 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		 * that collide need not differ in their layout at all.
 		 *
 		 * SGX_NO_FS_SPLIT keeps the old layout-only comparison. */
-		if (!SGX_ENVS("SGX_NO_FS_SPLIT") ||
+		if (SGX_ENVS("SGX_FS_SPLIT_ALL") ||
 		    ns->attribs.nset != os->attribs.nset ||
 		    ns->packed_in != os->packed_in ||
 		    memcmp(ns->attribs.set, os->attribs.set,
@@ -4248,6 +4248,22 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_vs *v = state;
 
+	/* A vertex program change ends the frame too, when one is open. The
+	 * record layout a frame is built for comes from the pairing, so two
+	 * vertex programs in one frame have the same hazard two fragment
+	 * programs do - and every rule guarding that was on the fragment side
+	 * only, so a scene that changes vertex program with the fragment one
+	 * held was never covered. SGX_NO_VS_SPLIT turns it off. */
+	if (c->ctx.draws && state && c->vs && state != c->vs &&
+	    !SGX_ENVS("SGX_NO_VS_SPLIT")) {
+		unsigned nd = c->ctx.draws;
+
+		sgx_flush(&c->ctx);
+		if (nd)
+			sgx_set_clear_enable(&c->ctx, 0);
+		sgx_dbg("bind vs: sent %u draw(s) first; the frame carries one "
+			"record layout\n", nd);
+	}
 	c->vs = state;
 	draw_bind_vertex_shader(c->draw, v ? v->draw_vs : NULL);
 	/* The frame is built for one record width, so whether the part runs
