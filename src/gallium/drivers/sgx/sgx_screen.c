@@ -6,6 +6,7 @@
  */
 #include "sgx_screen.h"
 #include "sgx_sampler.h"
+#include "usse_ir.h"
 
 /* The vertex primary-attribute bank is 32 dwords per instance, measured by
  * walking a DOUTD past the end until the frame changed. Four dwords per
@@ -93,6 +94,16 @@ static const struct {
 	 * targets is offering something the descriptor cannot express. */
 	{ SGX_FMT_YUY2,     SGX_FMT_BIND_SAMPLER, 2 },
 	{ SGX_FMT_UYVY,     SGX_FMT_BIND_SAMPLER, 2 },
+	/* One plane's texel: a wider format is several of these. */
+	{ SGX_FMT_U16,      SGX_FMT_BIND_SAMPLER, 2 },
+	{ SGX_FMT_S16,      SGX_FMT_BIND_SAMPLER, 2 },
+	{ SGX_FMT_F16,      SGX_FMT_BIND_SAMPLER, 2 },
+	{ SGX_FMT_U1616,    SGX_FMT_BIND_SAMPLER, 4 },
+	{ SGX_FMT_S1616,    SGX_FMT_BIND_SAMPLER, 4 },
+	{ SGX_FMT_F1616,    SGX_FMT_BIND_SAMPLER, 4 },
+	{ SGX_FMT_F32,      SGX_FMT_BIND_SAMPLER, 4 },
+	/* Eight bytes a 4x4 block; no fixed size a texel. */
+	{ SGX_FMT_ETC1,     SGX_FMT_BIND_SAMPLER, 0 },
 };
 
 static const unsigned sgx_format_n =
@@ -118,6 +129,31 @@ unsigned sgx_format_bytes(enum sgx_format fmt)
 		if (sgx_formats[i].fmt == fmt)
 			return sgx_formats[i].bytes;
 	return 0;
+}
+
+unsigned sgx_format_block(enum sgx_format fmt, unsigned *bw, unsigned *bh,
+			  unsigned *bytes)
+{
+	if (fmt != SGX_FMT_ETC1)
+		return 0;
+	if (bw) *bw = 4;
+	if (bh) *bh = 4;
+	if (bytes) *bytes = 8;
+	return 1;
+}
+
+unsigned sgx_format_texclass(enum sgx_format fmt)
+{
+	switch (fmt) {
+	case SGX_FMT_U16:	return UIR_TEXCLASS_U16;
+	case SGX_FMT_S16:	return UIR_TEXCLASS_S16;
+	case SGX_FMT_F16:	return UIR_TEXCLASS_F16;
+	case SGX_FMT_U1616:	return UIR_TEXCLASS_U1616;
+	case SGX_FMT_S1616:	return UIR_TEXCLASS_S1616;
+	case SGX_FMT_F1616:	return UIR_TEXCLASS_F1616;
+	case SGX_FMT_F32:	return UIR_TEXCLASS_F32;
+	default:		return UIR_TEXCLASS_U8888;
+	}
 }
 
 /* XPSB_SURF_FMT() in xpsb_frame.h: the format sits at [31:24] under a fixed

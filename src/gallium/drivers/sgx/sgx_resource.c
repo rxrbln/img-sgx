@@ -123,6 +123,52 @@ static uint32_t level_texels(const struct sgx_resource *r, uint32_t level)
 					 (int)r->twiddled, level);
 }
 
+/* One plane's texel, and one CPU texel across the planes. */
+static unsigned plane_bpp(const struct sgx_resource *r)
+{
+	return xpsb_format_bpp((uint32_t)r->format);
+}
+
+unsigned sgx_resource_texel_bytes(const struct sgx_resource *r)
+{
+	unsigned bb;
+
+	if (!r)
+		return 0;
+	if (sgx_format_block(r->format, NULL, NULL, &bb))
+		return bb;
+	return plane_bpp(r) * (r->nchunks ? r->nchunks : 1u);
+}
+
+/* Bytes of one plane ahead of a level: texels at the plane's size, or
+ * blocks for a block format - a level is never smaller than one block, the
+ * vendor's GetCompressedMipMapOffset (opengles2/texdata.c:1779). */
+static uint32_t level_bytes_before(const struct sgx_resource *r,
+				   unsigned bpp, uint32_t level)
+{
+	unsigned bw, bh, bb;
+	uint32_t w = r->width, h = r->height, off = 0, i;
+
+	if (!sgx_format_block(r->format, &bw, &bh, &bb))
+		return bpp * level_texels(r, level);
+	for (i = 0; i < level; i++) {
+		off += bb * ((w + bw - 1u) / bw) * ((h + bh - 1u) / bh);
+		w = w > 1u ? w >> 1 : 1u;
+		h = h > 1u ? h >> 1 : 1u;
+	}
+	return off;
+}
+
+static int exact_log2(uint32_t v)
+{
+	int n = 0;
+
+	if (!v || (v & (v - 1u)))
+		return -1;
+	while (v > 1u) { v >>= 1; n++; }
+	return n;
+}
+
 static void layout_levels(struct sgx_resource *r, unsigned bpp)
 {
 	uint32_t w = r->width, h = r->height, d = r->depth ? r->depth : 1u;
@@ -135,7 +181,7 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 		/* The border map, when there is one, sits ahead of level 0
 		 * and the chain follows it. */
 		r->level[i].offset = r->border_map +
-				     bpp * level_texels(r, i);
+				     level_bytes_before(r, bpp, i);
 		/* The pitch is never a choice: the descriptor has no pitch
 		 * field, so the hardware reads a level at ALIGN(width,32)
 		 * whatever is allocated. A twiddled level has none. */
@@ -145,7 +191,7 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 		h = h > 1u ? h >> 1 : 1u;
 		d = d > 1u ? d >> 1 : 1u;
 	}
-	off = r->border_map + bpp * level_texels(r, r->nlevels);
+	off = r->border_map + level_bytes_before(r, bpp, r->nlevels);
 	/* A cube map is six of that chain in one object, and the hardware
 	 * finds a face by multiplying the index by a stride it is never told -
 	 * so the stride has to be the one the unit assumes. The DDK aligns it
@@ -169,7 +215,14 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 	 * IOQUAKE3-PROFILE.md. Measuring how much slack stops the fault is
 	 * what says how far past it reaches. */
 	off += sgx_resource_slack_rows() * r->level[0].stride;
-	r->size = off;
+	/* Each plane is a whole texture of its own, the next starting on a
+	 * texture address boundary (EURASIA_PDS_DOUTT2_TEXADDR_ALIGNSHIFT
+	 * is 2; the vendor's chunks follow one another at the chain's size,
+	 * texmgmt.c:1231). */
+	if (r->nchunks > 1)
+		off = (off + 63u) & ~63u;
+	r->chunk_size = off;
+	r->size = off * (r->nchunks ? r->nchunks : 1u);
 }
 
 /* Rows of top-level stride to over-allocate a sampled texture by. Zero unless
@@ -217,17 +270,24 @@ static enum sgx_resource_status
 create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 		 enum sgx_format fmt, uint32_t w, uint32_t h,
 		 unsigned bind, uint32_t nlevels, int twiddled,
-		 uint32_t faces, uint32_t depth)
+		 uint32_t faces, uint32_t depth, uint32_t nchunks)
 {
 	int window;
-	unsigned bpp, need = 0;
+	unsigned bpp, need = 0, block = sgx_format_block(fmt, NULL, NULL, NULL);
 	uint32_t max;
 
 	if (!nlevels)
 		nlevels = 1;
+	if (!nchunks)
+		nchunks = 1;
 	if (!r || !ws || !w || !h)
 		return SGX_RESOURCE_BAD_SIZE;
-	if (nlevels == 1 && !twiddled && !faces && !depth)
+	/* A block format is twiddled at block granularity and nothing else:
+	 * the descriptor has no pitch for it and the vendor never lays one
+	 * out linearly (texdata.c DeTwiddleAddressETC1). */
+	if (block)
+		twiddled = 1;
+	if (nlevels == 1 && !twiddled && !faces && !depth && nchunks == 1)
 		return sgx_resource_create(r, ws, fmt, w, h, bind);
 	if (twiddled && !sgx_resource_can_twiddle(w, h))
 		return SGX_RESOURCE_BAD_SIZE;
@@ -246,7 +306,7 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 	if (!need || !sgx_format_supported(fmt, need))
 		return SGX_RESOURCE_BAD_BIND;
 	bpp = xpsb_format_bpp((uint32_t)fmt);
-	if (!bpp)
+	if (!bpp && !block)
 		return SGX_RESOURCE_BAD_FORMAT;
 	if (w > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE) ||
 	    h > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE))
@@ -268,12 +328,13 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 	r->twiddled = twiddled ? 1u : 0u;
 	r->nfaces = faces;
 	r->depth = depth;
+	r->nchunks = nchunks;
 	r->twiddle3 = (uint32_t)sgx_resource_twiddle3_order();
 	/* The border map is the DDK's square table, in the texture's own
 	 * format, ahead of the texels; a shape it has no entry for gets none
 	 * and the border modes are refused on it. */
 	if (sgx_resource_border_maps() && twiddled && !faces && !depth &&
-	    w == h && (bind & SGX_BIND_SAMPLER_VIEW))
+	    !block && nchunks == 1 && w == h && (bind & SGX_BIND_SAMPLER_VIEW))
 		r->border_map = bpp * xpsb_border_map_texels(w);
 	/* Laid out before anything is allocated, so the chain is allocated
 	 * once at its real extent rather than allocated flat and grown. */
@@ -305,7 +366,17 @@ sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 			unsigned bind, uint32_t nlevels, int twiddled)
 {
 	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, twiddled, 0u,
-				0u);
+				0u, 1u);
+}
+
+enum sgx_resource_status
+sgx_resource_create_planes(struct sgx_resource *r, struct sgx_winsys *ws,
+			   enum sgx_format fmt, uint32_t w, uint32_t h,
+			   unsigned bind, uint32_t nlevels, int twiddled,
+			   uint32_t nchunks)
+{
+	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, twiddled, 0u,
+				0u, nchunks);
 }
 
 enum sgx_resource_status
@@ -315,7 +386,7 @@ sgx_resource_create_3d(struct sgx_resource *r, struct sgx_winsys *ws,
 {
 	if (!r || !d)
 		return SGX_RESOURCE_BAD_SIZE;
-	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, 1, 0u, d);
+	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, 1, 0u, d, 1u);
 }
 
 enum sgx_resource_status
@@ -366,7 +437,7 @@ sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
 	if (!size || (size & (size - 1u)))
 		return SGX_RESOURCE_BAD_SIZE;
 	return create_tex_faces(r, ws, fmt, size, size, bind, nlevels, 1,
-				SGX_CUBE_FACES, 0u);
+				SGX_CUBE_FACES, 0u, 1u);
 }
 
 uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
@@ -380,6 +451,108 @@ uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
 	if (r->nfaces && face < r->nfaces)
 		at += face * r->face_stride;
 	return at;
+}
+
+/* Whether the CPU sees a level through a linear staging copy: a twiddled
+ * level cannot be written a row at a time, a plane-stored texel is not
+ * contiguous, and a block format is both. */
+static int needs_stage(const struct sgx_resource *r)
+{
+	return r->twiddled || r->nchunks > 1 ||
+	       sgx_format_block(r->format, NULL, NULL, NULL);
+}
+
+/* The planes and blocks take the copy below; a volume, and a plain
+ * twiddled 2D level, keep the twiddle helpers. */
+static int stage_by_copy(const struct sgx_resource *r)
+{
+	return !r->depth && (r->nchunks > 1 ||
+			     sgx_format_block(r->format, NULL, NULL, NULL));
+}
+
+/* The staging copy's row, in bytes: texels interleaved across the planes,
+ * or a row of blocks. */
+static uint32_t stage_stride(const struct sgx_resource *r, uint32_t w)
+{
+	unsigned bw, bb;
+
+	if (sgx_format_block(r->format, &bw, NULL, &bb))
+		return bb * ((w + bw - 1u) / bw);
+	return sgx_resource_texel_bytes(r) * w;
+}
+
+static uint32_t stage_bytes(const struct sgx_resource *r, uint32_t w,
+			    uint32_t h)
+{
+	unsigned bh;
+
+	if (sgx_format_block(r->format, NULL, &bh, NULL))
+		h = (h + bh - 1u) / bh;
+	return stage_stride(r, w) * h;
+}
+
+/* Move one face's level between the object and the staging copy: plane by
+ * plane, texel by texel, through the twiddle when the level is twiddled. A
+ * block format moves blocks over the block grid, and each block's two dwords
+ * go out byte-reversed - the vendor's CopyTextureETC1 (opengles2/tex.c:558,
+ * "HW byte ordering is other-endian"). */
+static void stage_copy(struct sgx_resource *r, void *obj, uint32_t face,
+		       uint32_t level, int to_object)
+{
+	const struct sgx_resource_level *lv = &r->level[level];
+	unsigned bw, bh, bb, bpp = plane_bpp(r);
+	unsigned nch = r->nchunks ? r->nchunks : 1u, unit;
+	uint32_t w = lv->width, h = lv->height, x, y, k, sstride;
+	int lw, lh, block = sgx_format_block(r->format, &bw, &bh, &bb) != 0;
+	unsigned char *plane = (unsigned char *)obj +
+			       sgx_resource_face_offset(r, face, level);
+	unsigned char *st = r->stage;
+
+	sstride = stage_stride(r, w);
+	if (block) {
+		w = (w + bw - 1u) / bw;
+		h = (h + bh - 1u) / bh;
+		unit = bb;
+		nch = 1;
+	} else {
+		unit = bpp;
+	}
+	lw = exact_log2(w);
+	lh = exact_log2(h);
+	for (k = 0; k < nch; k++, plane += r->chunk_size) {
+		for (y = 0; y < h; y++) {
+			for (x = 0; x < w; x++) {
+				unsigned char *a, *b = st + (size_t)y * sstride +
+					(size_t)x * (block ? unit : bpp * nch) +
+					(block ? 0u : k * bpp);
+
+				if (r->twiddled && lw >= 0 && lh >= 0)
+					a = plane + (size_t)unit *
+					    xpsb_twiddle_index(x, y, (uint32_t)lw,
+							       (uint32_t)lh);
+				else
+					a = plane + (size_t)y * lv->stride +
+					    (size_t)x * unit;
+				if (block) {
+					unsigned i;
+
+					for (i = 0; i < unit; i++) {
+						unsigned j = (i & ~3u) |
+							     (3u - (i & 3u));
+
+						if (to_object)
+							a[j] = b[i];
+						else
+							b[i] = a[j];
+					}
+				} else if (to_object) {
+					memcpy(a, b, unit);
+				} else {
+					memcpy(b, a, unit);
+				}
+			}
+		}
+	}
 }
 
 enum sgx_resource_status
@@ -405,16 +578,26 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 		return SGX_RESOURCE_OK;
 	}
 	at = sgx_resource_face_offset(r, face, level);
-	if (!r->twiddled) {
+	if (!needs_stage(r)) {
 		if (stride) *stride = r->level[level].stride;
 		*out = (char *)p + at;
 		return SGX_RESOURCE_OK;
 	}
 
 	bpp = xpsb_format_bpp((uint32_t)r->format);
-	if (r->stage_size < bpp * r->width * r->height * r->level[0].depth) {
-		free(r->stage);
-		r->stage_size = bpp * r->width * r->height * r->level[0].depth;
+	{
+		uint32_t need = bpp * r->width * r->height * r->level[0].depth;
+		uint32_t need2 = stage_bytes(r, r->width, r->height);
+
+		if (need2 > need)
+			need = need2;
+		if (r->stage_size < need) {
+			free(r->stage);
+			r->stage_size = need;
+			r->stage = NULL;
+		}
+	}
+	if (!r->stage) {
 		r->stage = malloc(r->stage_size);
 		if (!r->stage) {
 			r->stage_size = 0;
@@ -425,7 +608,9 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 	/* The staging copy starts out as what is already there. Without this a
 	 * caller that writes part of a level would twiddle undefined bytes
 	 * over the rest of it, and one that only reads would see nothing. */
-	if (r->depth)
+	if (stage_by_copy(r))
+		stage_copy(r, p, face, level, 0);
+	else if (r->depth)
 		xpsb_untwiddle3_level(r->stage, (char *)p + at,
 				      r->level[level].width,
 				      r->level[level].height,
@@ -442,7 +627,9 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 	r->stage_level = level;
 	r->stage_face = face;
 	r->stage_dirty = 1;
-	if (stride) *stride = bpp * r->level[level].width;
+	if (stride) *stride = stage_by_copy(r) ?
+			      stage_stride(r, r->level[level].width) :
+			      bpp * r->level[level].width;
 	*out = r->stage;
 	return SGX_RESOURCE_OK;
 }
@@ -458,14 +645,16 @@ enum sgx_resource_status sgx_resource_unmap_level(struct sgx_resource *r)
 {
 	if (!r)
 		return SGX_RESOURCE_NOT_MAPPED;
-	if (r->twiddled && r->stage_dirty && r->map) {
+	if (needs_stage(r) && r->stage_dirty && r->map) {
 		unsigned bpp = xpsb_format_bpp((uint32_t)r->format);
 		uint32_t l = r->stage_level;
 
 		char *at = (char *)r->map +
 			   sgx_resource_face_offset(r, r->stage_face, l);
 
-		if (r->depth)
+		if (stage_by_copy(r))
+			stage_copy(r, r->map, r->stage_face, l, 1);
+		else if (r->depth)
 			xpsb_twiddle3_level(at, r->stage, r->level[l].width,
 					    r->level[l].height,
 					    r->level[l].depth,

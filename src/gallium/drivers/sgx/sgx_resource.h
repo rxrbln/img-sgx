@@ -88,6 +88,14 @@ struct sgx_resource {
 	uint32_t border_map;
 	float border_rgba[4];
 	int border_filled;
+	/* A format wider than the unit fetches in one go is stored as
+	 * several planes - the DDK's chunks - each a whole texture of the
+	 * plane's own format at chunk_size bytes from the last, and sampled
+	 * separately (sgx535pixfmts.h: RGBA32F is four F32 chunks). One for
+	 * everything else. format names the plane's format; the CPU sees
+	 * the texel interleaved, through the staging copy. */
+	uint32_t nchunks;
+	uint32_t chunk_size;
 	struct sgx_resource_level level[SGX_MAX_LEVELS];
 	/* A twiddled level cannot be written a row at a time, so the CPU gets
 	 * a linear staging copy and the swizzle happens on unmap. */
@@ -147,6 +155,18 @@ enum sgx_resource_status
 sgx_resource_create_tex(struct sgx_resource *r, struct sgx_winsys *ws,
 			enum sgx_format fmt, uint32_t w, uint32_t h,
 			unsigned bind, uint32_t nlevels, int twiddled);
+
+/* The same, stored as nchunks planes of fmt. A block-compressed format
+ * (ETC1) is twiddled whatever is asked: it has no linear form. */
+enum sgx_resource_status
+sgx_resource_create_planes(struct sgx_resource *r, struct sgx_winsys *ws,
+			   enum sgx_format fmt, uint32_t w, uint32_t h,
+			   unsigned bind, uint32_t nlevels, int twiddled,
+			   uint32_t nchunks);
+
+/* Bytes a texel of the whole resource takes as the CPU sees it: every
+ * plane's, or a block's for a block format. */
+unsigned sgx_resource_texel_bytes(const struct sgx_resource *r);
 
 /* The same, for a cube map: six faces of the given chain in one object, laid
  * out face-major at the stride the texture unit assumes. Square and power of

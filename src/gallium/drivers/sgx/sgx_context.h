@@ -247,6 +247,9 @@ struct sgx_context {
 			uint32_t w0, w1, va;
 			struct sgx_bo *obj;
 			int bound;
+			/* The planes behind va, for a program that samples
+			 * them one state block at a time. */
+			uint32_t nchunks, chunk_size;
 		} tex[SGX_MAX_TEX_UNITS];
 		/* The program this group runs, and whether it is the blend
 		 * operator's rather than the caller's. */

@@ -357,8 +357,20 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 #define XPSB_FMT_AL88     0x07
 #define XPSB_FMT_1555     0x04
 #define XPSB_FMT_565      0x05
+/* The 16-bit and float texel codes, EURASIA_PDS_DOUTT1_TEXFORMAT_*
+ * (sgxdefs.h:4586-4598), one or two channels a plane; sampled only. */
+#define XPSB_FMT_U16      0x09
+#define XPSB_FMT_S16      0x0a
+#define XPSB_FMT_F16      0x0b
 #define XPSB_FMT_8888     0x0c
 #define XPSB_FMT_BGR8888  0x0d
+#define XPSB_FMT_U1616    0x0f
+#define XPSB_FMT_S1616    0x10
+#define XPSB_FMT_F1616    0x11
+#define XPSB_FMT_F32      0x12
+/* ETC1: EURASIA_PDS_DOUTT1_TEXFORMAT_PVRTIII (sgxdefs.h:4639), eight bytes a
+ * 4x4 block in the twiddled layout only, so it has no bytes-per-pixel. */
+#define XPSB_FMT_ETC1     0x1b
 #define XPSB_FMT_YUY2     0x1c
 #define XPSB_FMT_UYVY     0x1d
 

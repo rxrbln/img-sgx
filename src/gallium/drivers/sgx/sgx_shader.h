@@ -64,6 +64,21 @@ struct sgx_shader {
 	 * source for the same reason: a change of swizzle rebuilds. */
 	uint16_t *swz_key;
 	unsigned nswz_key;
+	/* And what each unit's fetch delivers - the texel class and the
+	 * plane count, SGX_TEXKEY() - which decides how the sample is
+	 * unpacked and how many state blocks the unit takes. */
+	unsigned char *cls_key;
+	unsigned ncls_key;
+	/* Per shadow sampler, the comparison the program was lowered with:
+	 * 0 for none, else the pipe function plus one, the view swizzle
+	 * above it (SGX_CMPKEY). The lowering is in NIR, ahead of the TGSI
+	 * kept here, so a change rebuilds from the NIR the pipe keeps. */
+	uint32_t *cmp_key;
+	unsigned ncmp_key;
+	/* The fragment program's NIR when it has a shadow sampler, owned
+	 * here so the comparison can be lowered again for another sampler
+	 * state; NULL otherwise. */
+	void *src_nir;
 	/* Which sampler units the program actually reads. A swizzle on a unit
 	 * it never samples changes nothing about it, and comparing those too
 	 * rebuilt every program on every draw. */
@@ -157,6 +172,10 @@ struct sgx_shader {
 	 * a descriptor placed from it landed on a uniform the shader samples
 	 * with while the sample read zeros from the block the code names. */
 	unsigned smp_base;
+	/* Each sampler's first state block and the total the code reads,
+	 * from the backend: a unit stored in planes takes one a plane. */
+	unsigned char *smp_slot;
+	unsigned nsamp, nsmp_slots;
 
 	/* Which of the program's inputs are texture coordinates - a bitmask of
 	 * TGSI input indices used as the coordinate of a sample. The frame's
@@ -237,6 +256,27 @@ int sgx_shader_swz_differs(const struct sgx_shader *sh, const uint16_t *swz,
 			   unsigned n);
 int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 			    unsigned n);
+
+/* What a unit's fetch returns, one byte per unit: the compiler's
+ * UIR_TEXCLASS_* in the low nibble and the plane count less one above it.
+ * Zero is a packed 8888 texel in one plane, the identity the lookup
+ * supplies past the end of an array. */
+#define SGX_TEXKEY(cls, chunks)	((unsigned char)((cls) | (((chunks) - 1u) << 4)))
+#define SGX_TEXKEY_CLASS(k)	((k) & 0xfu)
+#define SGX_TEXKEY_CHUNKS(k)	((((k) >> 4) & 0xfu) + 1u)
+void sgx_shader_cls_units(const unsigned char *cls, unsigned n);
+int sgx_shader_cls_differs(const struct sgx_shader *sh,
+			   const unsigned char *cls, unsigned n);
+int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
+			    unsigned n);
+
+/* A shadow sampler's key: the comparison plus one in the low byte, the
+ * view swizzle above it; zero for a unit with no comparison. */
+#define SGX_CMPKEY(func, swz)	((uint32_t)(((func) + 1u) | ((uint32_t)(swz) << 8)))
+#define SGX_CMPKEY_FUNC(k)	(((k) & 0xffu) - 1u)
+#define SGX_CMPKEY_SWZ(k)	((uint16_t)((k) >> 8))
+int sgx_shader_cmp_differs(const struct sgx_shader *sh, const uint32_t *cmp,
+			   unsigned n);
 void sgx_shader_vtx_layout(const unsigned char *sem, const unsigned char *idx,
 			   const unsigned char *slot, unsigned n);
 

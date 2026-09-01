@@ -102,8 +102,13 @@ enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v)
 	 * not. xpsb_surface_check() is the same rule, applied here so the
 	 * reason is reportable. */
 	bpp = xpsb_format_bpp((uint32_t)v->format);
-	if (!bpp)
+	/* A block format has no texel size and only the twiddled form. */
+	if (sgx_format_block(v->format, NULL, NULL, NULL)) {
+		if (!v->twiddled)
+			return SGX_SAMPLER_BAD_STRIDE;
+	} else if (!bpp) {
 		return SGX_SAMPLER_BAD_FORMAT;
+	}
 	/* A twiddled surface is addressed by log2 of its size and carries no
 	 * pitch, so the rule above is not merely satisfied differently, it
 	 * does not exist. Power of two is required instead. */

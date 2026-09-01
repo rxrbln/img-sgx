@@ -120,6 +120,13 @@ struct sgx_pipe_context {
 	 * same reason - grown to the highest unit the context has bound. */
 	uint16_t *swz;
 	unsigned nswz;
+	/* And what each unit's fetch returns (SGX_TEXKEY), and the shadow
+	 * comparison bound on it (SGX_CMPKEY) - both baked into the
+	 * program as well, the comparison ahead of the TGSI. */
+	unsigned char *cls;
+	unsigned ncls;
+	uint32_t *cmp;
+	unsigned ncmp;
 	void *vs;			/* struct sgx_pipe_vs * */
 	int hwtcl_ok;			/* both programs suit the part */
 
@@ -206,6 +213,15 @@ struct sgx_pipe_resource {
 	 * as one, and the byte behind it is whatever the upload left, so it
 	 * is filled in on the way past. */
 	unsigned no_alpha;
+	/* A depth resource's own format, for the CPU's view of it. The
+	 * surface holds one float a pixel whatever the caller named, and
+	 * a map converts through this staging copy: OES_depth_texture data
+	 * arrives as Z24 or Z16 and glReadPixels wants it back that way. */
+	enum pipe_format zfmt;
+	void *zstage;
+	unsigned zstage_size;
+	struct pipe_box zbox;
+	unsigned zlevel;
 };
 
 /* The kernel's submit does not return until the render has ended, so by the
@@ -357,8 +373,62 @@ static enum sgx_format sgx_format_of(enum pipe_format f)
 	case PIPE_FORMAT_R8G8B8A8_SRGB:		return SGX_FMT_A8B8G8R8;
 	case PIPE_FORMAT_YUYV:			return SGX_FMT_YUY2;
 	case PIPE_FORMAT_UYVY:			return SGX_FMT_UYVY;
+	/* The float and 16-bit family, sampled only. Each is the code of
+	 * one plane; sgx_format_chunks() says how many planes a texel is
+	 * spread over, as sgx535pixfmts.h lays them out. The one-channel
+	 * ones come back in red, the view swizzle mesa/st composes for
+	 * luminance, alpha and intensity does the rest. */
+	case PIPE_FORMAT_R32_FLOAT:
+	case PIPE_FORMAT_L32_FLOAT:
+	case PIPE_FORMAT_A32_FLOAT:
+	case PIPE_FORMAT_I32_FLOAT:
+	case PIPE_FORMAT_R32G32_FLOAT:
+	case PIPE_FORMAT_R32G32B32A32_FLOAT:	return SGX_FMT_F32;
+	case PIPE_FORMAT_R16_FLOAT:
+	case PIPE_FORMAT_L16_FLOAT:
+	case PIPE_FORMAT_A16_FLOAT:
+	case PIPE_FORMAT_I16_FLOAT:		return SGX_FMT_F16;
+	case PIPE_FORMAT_R16G16_FLOAT:
+	case PIPE_FORMAT_R16G16B16A16_FLOAT:	return SGX_FMT_F1616;
+	case PIPE_FORMAT_R16_UNORM:
+	case PIPE_FORMAT_L16_UNORM:
+	case PIPE_FORMAT_A16_UNORM:
+	case PIPE_FORMAT_I16_UNORM:		return SGX_FMT_U16;
+	case PIPE_FORMAT_R16_SNORM:		return SGX_FMT_S16;
+	case PIPE_FORMAT_R16G16_UNORM:
+	case PIPE_FORMAT_R16G16B16A16_UNORM:	return SGX_FMT_U1616;
+	case PIPE_FORMAT_R16G16_SNORM:
+	case PIPE_FORMAT_R16G16B16A16_SNORM:	return SGX_FMT_S1616;
+	/* ETC1: the TAG decodes it to a packed 8888 texel. */
+	case PIPE_FORMAT_ETC1_RGB8:		return SGX_FMT_ETC1;
 	default:				return SGX_FMT_NONE;
 	}
+}
+
+/* How many planes a texel of this format is stored in, each a texture of
+ * sgx_format_of()'s code: the vendor's ui32NumChunks. */
+static unsigned sgx_format_chunks(enum pipe_format f)
+{
+	switch (f) {
+	case PIPE_FORMAT_R32G32_FLOAT:
+	case PIPE_FORMAT_R16G16B16A16_FLOAT:
+	case PIPE_FORMAT_R16G16B16A16_UNORM:
+	case PIPE_FORMAT_R16G16B16A16_SNORM:	return 2;
+	case PIPE_FORMAT_R32G32B32A32_FLOAT:	return 4;
+	default:				return 1;
+	}
+}
+
+/* The code a sampler view of the format is described with. A depth
+ * resource has no code of its own - the frame owns the surface - but the
+ * surface it is holds one float a pixel, and the unit fetches that as
+ * raw F32 (code 18): the vendor's DF32 over PVRSRV_PIXEL_FORMAT_D32F
+ * (opengles2/texformat.c:491, sgx535pixfmts.h:1478). */
+static enum sgx_format sgx_view_format_of(enum pipe_format f)
+{
+	if (util_format_is_depth_or_stencil(f))
+		return SGX_FMT_F32;
+	return sgx_format_of(f);
 }
 
 static unsigned sgx_bind_of(unsigned pipe_bind)
@@ -936,10 +1006,24 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 				FREE(r);
 				return NULL;
 			}
-		} else if (nl > 1 || tw) {
-			if (sgx_resource_create_tex(&r->r, s->ws, fmt, w, h,
-						    bind, nl, tw) !=
-			    SGX_RESOURCE_OK) {
+		} else if (nl > 1 || tw ||
+			   sgx_format_chunks(templ->format) > 1 ||
+			   sgx_format_block(fmt, NULL, NULL, NULL)) {
+			/* A texel in planes, or a block format - which has
+			 * only the twiddled form, so it is refused when it
+			 * is not a power of two rather than laid out in a
+			 * way the unit cannot read. */
+			enum sgx_resource_status st =
+				sgx_resource_create_planes(&r->r, s->ws, fmt,
+					w, h, bind, nl, tw,
+					sgx_format_chunks(templ->format));
+
+			if (st != SGX_RESOURCE_OK) {
+				sgx_dbg("resource: %ux%u fmt %d in %u "
+					"plane(s) refused: %s\n", w, h,
+					(int)fmt,
+					sgx_format_chunks(templ->format),
+					sgx_resource_status_name(st));
 				FREE(r);
 				return NULL;
 			}
@@ -963,6 +1047,8 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 	 * wherever it is blended by source alpha, which is how ioquake3 draws
 	 * its cinematics - the video played as a black rectangle. */
 	r->no_alpha = !util_format_has_alpha(templ->format);
+	r->zfmt = util_format_is_depth_or_stencil(templ->format) ?
+		  templ->format : PIPE_FORMAT_NONE;
 	if (SGX_ENVS("SGX_DEBUG"))
 		fprintf(sgx_log(), "sgx: resource: pipe format %u (%s), alpha %d, "
 			"%ux%u bind 0x%x\n", templ->format,
@@ -1162,6 +1248,7 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 		}
 	}
 	sgx_resource_destroy(&r->r, r->ws);
+	free(r->zstage);
 	FREE(r);
 }
 
@@ -1443,6 +1530,9 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 	free(((struct sgx_shader *)state)->src_insns);
 	free(((struct sgx_shader *)state)->src_io);
 	free(((struct sgx_shader *)state)->swz_key);
+	free(((struct sgx_shader *)state)->cls_key);
+	free(((struct sgx_shader *)state)->cmp_key);
+	ralloc_free(((struct sgx_shader *)state)->src_nir);
 	free(state);
 }
 
@@ -2314,6 +2404,64 @@ static void sgx_set_unit_swizzle(struct sgx_pipe_context *c, unsigned unit,
 	c->swz[unit] = k;
 }
 
+/* Grow a per-unit key array to hold unit; the entries below it read as
+ * zero, the identity of every key. Returns 0 when there is no room. */
+static int sgx_unit_key_room(void **arr, unsigned *n, unsigned unit,
+			     size_t size)
+{
+	void *p;
+	unsigned want = unit + 1u;
+
+	if (unit < *n)
+		return 1;
+	p = realloc(*arr, (size_t)want * size);
+	if (!p)
+		return 0;
+	memset((char *)p + (size_t)*n * size, 0, (size_t)(want - *n) * size);
+	*arr = p;
+	*n = want;
+	return 1;
+}
+
+/* What the unit's fetch delivers, from the view's format: the texel class
+ * and the plane count, baked into the fragment program. */
+static void sgx_set_unit_cls(struct sgx_pipe_context *c, unsigned unit,
+			     const struct pipe_sampler_view *pv)
+{
+	unsigned char k = 0;
+
+	if (pv) {
+		enum sgx_format f = sgx_view_format_of(pv->format);
+
+		k = SGX_TEXKEY(sgx_format_texclass(f),
+			       sgx_format_chunks(pv->format));
+	}
+	if (!k && unit >= c->ncls)
+		return;
+	if (!sgx_unit_key_room((void **)&c->cls, &c->ncls, unit, sizeof *c->cls))
+		return;
+	c->cls[unit] = k;
+}
+
+/* The comparison a shadow sampler on this unit performs, with the view
+ * swizzle it is read through: what nir_lower_tex_shadow is given, so a
+ * change of either rebuilds the program from its NIR. */
+static void sgx_set_unit_cmp(struct sgx_pipe_context *c, unsigned unit)
+{
+	const struct sgx_sampler_state *st = unit < SGX_MAX_TEX_UNITS ?
+		c->cur_samplers[unit] : NULL;
+	uint32_t k = 0;
+
+	if (st && st->compare)
+		k = SGX_CMPKEY(st->compare - 1u,
+			       unit < c->nswz ? c->swz[unit] : SGX_SWZ_IDENTITY);
+	if (!k && unit >= c->ncmp)
+		return;
+	if (!sgx_unit_key_room((void **)&c->cmp, &c->ncmp, unit, sizeof *c->cmp))
+		return;
+	c->cmp[unit] = k;
+}
+
 static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				       mesa_shader_stage stage,
 				       unsigned start, unsigned n,
@@ -2356,6 +2504,8 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				c->srgb_mask &= ~bit;
 		}
 		sgx_set_unit_swizzle(c, start + i, pv);
+		sgx_set_unit_cls(c, start + i, pv);
+		sgx_set_unit_cmp(c, start + i);
 		if (start + i < SGX_MAX_TEX_UNITS) {
 			c->cur_views[start + i] = pv;
 			if (start + i + 1u > c->ncur_views)
@@ -2480,12 +2630,18 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			memset(&v, 0, sizeof(v));
 			/* The texels, behind the border map if there is one. */
 			v.gpu_va = (uint32_t)r->r.bo.gpu_va + r->r.border_map;
-			v.format = r->r.format;
+			/* The depth surface is sampled as the float a pixel
+			 * it holds; its stride is already the four-byte
+			 * rule's (sgx_resource_create). */
+			v.format = (r->r.bind & SGX_BIND_DEPTH_STENCIL) ?
+				   SGX_FMT_F32 : r->r.format;
 			v.width = r->r.width;
 			v.height = r->r.height;
 			v.stride = r->r.stride;
 			v.twiddled = r->r.twiddled;
 			v.depth = r->r.depth;
+			v.nchunks = r->r.nchunks;
+			v.chunk_size = r->r.chunk_size;
 			v.border_map = r->r.border_map;
 			v.border_base = sgx_border_mode() == 2;
 			v.srgb = util_format_is_srgb(pv->format) && sgx_srgb_hw();
@@ -2724,10 +2880,10 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 		sgx_unsupported("mirror-clamp-to-border has no address mode "
 				"on this part and is sampled as mirror clamp "
 				"to edge");
-	/* Neither the descriptor nor the TGSI frontend carries a shadow compare. */
-	if (st->compare_mode != PIPE_TEX_COMPARE_NONE)
-		sgx_unsupported("a shadow sampler's comparison is not performed "
-				"and the depth is sampled as a colour");
+	/* The comparison is not in the unit on this core: it is lowered into
+	 * the fragment program from this, keyed per unit. */
+	s->compare = st->compare_mode != PIPE_TEX_COMPARE_NONE ?
+		     (unsigned)st->compare_func + 1u : 0u;
 	/* The unit has a LOD adjust and a maximum-level clamp, so both are
 	 * carried rather than dropped. There is no minimum-LOD field on this
 	 * part, so st->min_lod cannot be honoured; GL asks for a clamp the
@@ -2763,6 +2919,7 @@ static void sgx_pipe_bind_sampler_states(struct pipe_context *pc,
 			if (start + i + 1u > c->ncur_samplers)
 				c->ncur_samplers = start + i + 1u;
 		}
+		sgx_set_unit_cmp(c, start + i);
 		sgx_bind_sampler_state(&c->ctx, start + i,
 				       states ? states[i] : NULL);
 	}
@@ -2918,10 +3075,58 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	if (r->r.depth && level < r->r.nlevels)
 		t->level_rows *= r->r.level[level].depth;
 	*out = &t->base;
+	/* A depth resource is one float a pixel however the caller named
+	 * it, so the CPU sees it through a copy in its own format: what a
+	 * glTexImage2D of GL_DEPTH_COMPONENT writes and glReadPixels reads.
+	 * Depth only; the stencil byte of a packed format reads as zero. */
+	if (r->zfmt != PIPE_FORMAT_NONE) {
+		unsigned bs = util_format_get_blocksize(r->zfmt);
+		size_t need = (size_t)bs * box->width * box->height;
+
+		if (r->zstage_size < need) {
+			void *z = realloc(r->zstage, need);
+
+			if (!z) {
+				sgx_resource_unmap_level(&r->r);
+				pipe_resource_reference(&t->base.resource, NULL);
+				FREE(t);
+				return NULL;
+			}
+			r->zstage = z;
+			r->zstage_size = (unsigned)need;
+		}
+		if (usage & PIPE_MAP_READ) {
+			int y;
+
+			for (y = 0; y < box->height; y++)
+				util_format_pack_z_float(r->zfmt,
+					(char *)r->zstage +
+					(size_t)y * bs * box->width,
+					(const float *)((const char *)p +
+					(size_t)(box->y + y) * lstride +
+					(size_t)box->x * 4u), box->width);
+		} else if (!(usage & PIPE_MAP_WRITE)) {
+			memset(r->zstage, 0, need);
+		}
+		r->zbox = *box;
+		r->zlevel = level;
+		t->base.stride = bs * box->width;
+		t->base.layer_stride = t->base.stride * box->height;
+		t->level_base = NULL;
+		return r->zstage;
+	}
 	{
-		unsigned bpp = r->r.format != SGX_FMT_NONE ?
+		unsigned bw, bh, bb, bpp = r->r.format != SGX_FMT_NONE ?
 			       xpsb_format_bpp((uint32_t)r->r.format) : 1;
 
+		/* A block format's box is in texels; its rows are blocks. */
+		if (sgx_format_block(r->r.format, &bw, &bh, &bb))
+			return (char *)p +
+			       (size_t)(box->y / bh) * t->base.stride +
+			       (size_t)(box->x / bw) * bb;
+		/* The staging copy interleaves the planes. */
+		if (r->r.nchunks > 1)
+			bpp = sgx_resource_texel_bytes(&r->r);
 		return (char *)p + (size_t)slice * t->base.layer_stride +
 		       (size_t)box->y * t->base.stride +
 		       (size_t)box->x * (bpp ? bpp : 1);
@@ -2979,6 +3184,21 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 				"bytes of face %u level %u\n", (unsigned)n,
 				t->face, pt->level);
 	}
+	/* The depth copy goes back as floats, where the map took it from. */
+	if (r && r->zfmt != PIPE_FORMAT_NONE && r->zstage && r->r.map &&
+	    (pt->usage & PIPE_MAP_WRITE)) {
+		unsigned bs = util_format_get_blocksize(r->zfmt);
+		uint32_t stride = r->r.stride ? r->r.stride : r->r.width * 4u;
+		int y;
+
+		for (y = 0; y < r->zbox.height; y++)
+			util_format_unpack_z_float(r->zfmt,
+				(float *)((char *)r->r.map +
+				(size_t)(r->zbox.y + y) * stride +
+				(size_t)r->zbox.x * 4u),
+				(const char *)r->zstage +
+				(size_t)y * bs * r->zbox.width, r->zbox.width);
+	}
 	if (r)
 		sgx_resource_unmap_level(&r->r);
 	pipe_resource_reference(&pt->resource, NULL);
@@ -3013,14 +3233,16 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 	sgx_xfer_texsub++;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
-	unsigned bpp = sgx_format_bytes(r ? r->r.format : SGX_FMT_NONE);
+	/* The CPU's texel: every plane's, or a block's. */
+	unsigned bpp = r ? sgx_resource_texel_bytes(&r->r) : 0;
 	unsigned nfaces = r ? (r->r.nfaces ? r->r.nfaces : 1u) : 0u;
-	unsigned z, faces;
+	unsigned bw = 1, bh = 1, z, faces;
 	int y;
 
 	(void)usage;
-	if (!r || !bpp)
+	if (!r || !bpp || r->zfmt != PIPE_FORMAT_NONE)
 		return;
+	sgx_format_block(r->r.format, &bw, &bh, NULL);
 	/* box->z and depth walk a cube's faces; anything else is one layer
 	 * deep. A face is mapped on its own because a twiddled one has a
 	 * single staging copy. */
@@ -3056,15 +3278,18 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 			sgx_resource_unmap_level(&r->r);
 			return;
 		}
-		for (y = 0; y < slices * (int)box->height; y++) {
-			int sl = y / (int)box->height, yy = y % (int)box->height;
+		int rows = (int)((box->height + bh - 1u) / bh);
+
+		for (y = 0; y < slices * rows; y++) {
+			int sl = y / rows, yy = y % rows;
 			char *row = (char *)p +
 				    (size_t)(r->r.depth ? box->z + sl : 0) * dslice +
-				    (size_t)(box->y + yy) * dstride +
-				    (size_t)box->x * bpp;
+				    (size_t)(box->y / bh + yy) * dstride +
+				    (size_t)(box->x / bw) * bpp;
 
 			memcpy(row, src + (size_t)sl * layer_stride +
-			       (size_t)yy * stride, (size_t)box->width * bpp);
+			       (size_t)yy * stride,
+			       (size_t)((box->width + bw - 1u) / bw) * bpp);
 			/* A format without alpha is stored in one that has
 			 * it, and the caller's rows carry nothing useful in
 			 * that byte. GL says the texture samples alpha as
@@ -4296,6 +4521,117 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 	}
 }
 
+/* Which sampler units the program reads through a shadow sampler. */
+static unsigned sgx_nir_shadow_samplers(nir_shader *s)
+{
+	unsigned m = 0;
+
+	nir_foreach_function_impl(impl, s) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				nir_tex_instr *tex;
+
+				if (instr->type != nir_instr_type_tex)
+					continue;
+				tex = nir_instr_as_tex(instr);
+				if (tex->is_shadow)
+					m |= 1u << (tex->sampler_index & 31u);
+			}
+		}
+	}
+	return m;
+}
+
+/* Lower every shadow sample to a plain one and the comparison the bound
+ * sampler asks for, read through the view's swizzle - what GL's
+ * sampler2DShadow means on a part whose unit compares nothing. A unit
+ * with no comparison bound compares ALWAYS, which is what GL leaves
+ * undefined. The reference is clamped to [0, 1] first, as it is for a
+ * fixed-point depth texture, which is what the caller declared. */
+static void sgx_nir_lower_shadow(struct sgx_pipe_context *c, nir_shader *s)
+{
+	unsigned n = c->ncmp ? c->ncmp : 1u, i;
+	enum compare_func *func = malloc(n * sizeof *func);
+	nir_lower_tex_shadow_swizzle *swz = malloc(n * sizeof *swz);
+
+	if (!func || !swz) {
+		free(func);
+		free(swz);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		uint32_t k = i < c->ncmp ? c->cmp[i] : 0u;
+		uint16_t sw = k ? SGX_CMPKEY_SWZ(k) : SGX_SWZ_IDENTITY;
+
+		func[i] = k ? (enum compare_func)SGX_CMPKEY_FUNC(k) :
+			      COMPARE_FUNC_ALWAYS;
+		swz[i].swizzle_r = SGX_SWZ_CHAN(sw, 0);
+		swz[i].swizzle_g = SGX_SWZ_CHAN(sw, 1);
+		swz[i].swizzle_b = SGX_SWZ_CHAN(sw, 2);
+		swz[i].swizzle_a = SGX_SWZ_CHAN(sw, 3);
+	}
+	NIR_PASS(_, s, nir_lower_tex_shadow, n, func, swz, true);
+	free(func);
+	free(swz);
+}
+
+/* Build a fragment program again from its NIR for the comparison now bound
+ * on its shadow samplers, in place: the object's address is what the
+ * context and the caller hold. */
+static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
+				   struct sgx_shader *sh)
+{
+	struct pipe_shader_state conv;
+	struct sgx_shader *fresh;
+	nir_shader *nir;
+	void *keep_nir = sh->src_nir;
+	uint32_t *key;
+	unsigned n = c->ncmp;
+
+	if (!keep_nir)
+		return -1;
+	nir = nir_shader_clone(NULL, keep_nir);
+	if (!nir)
+		return -1;
+	key = n ? malloc(n * sizeof *key) : NULL;
+	if (n && !key) {
+		ralloc_free(nir);
+		return -1;
+	}
+	if (n)
+		memcpy(key, c->cmp, n * sizeof *key);
+	sgx_nir_lower_shadow(c, nir);
+	memset(&conv, 0, sizeof conv);
+	conv.type = PIPE_SHADER_IR_TGSI;
+	conv.tokens = nir_to_tgsi(nir, c->base.screen);
+	if (!conv.tokens) {
+		free(key);
+		return -1;
+	}
+	/* Compiled as a fresh object, and its contents moved over. */
+	sh->src_nir = NULL;
+	fresh = sgx_pipe_create_shader(&c->base, &conv, UIR_STAGE_FRAGMENT);
+	FREE((void *)conv.tokens);
+	free(conv.error_message);
+	if (!fresh) {
+		sh->src_nir = keep_nir;
+		free(key);
+		return -1;
+	}
+	sgx_shader_fini(sh);
+	free(sh->src_insns);
+	free(sh->src_io);
+	free(sh->swz_key);
+	free(sh->cls_key);
+	free(sh->cmp_key);
+	*sh = *fresh;
+	free(fresh);
+	sh->src_nir = keep_nir;
+	sh->cmp_key = key;
+	sh->ncmp_key = n;
+	return 0;
+}
+
 static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				    const struct pipe_shader_state *st,
 				    int stage)
@@ -4321,6 +4657,8 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	 * are freed below: they exist only to be compiled. */
 	if (st->type == PIPE_SHADER_IR_NIR && st->ir.nir) {
 		struct pipe_shader_state conv = *st;
+		struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+		nir_shader *keep = NULL;
 		void *sh;
 
 		/* The stipple stage's variant of a program samples its
@@ -4353,6 +4691,16 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			}
 		}
 		conv.type = PIPE_SHADER_IR_TGSI;
+		/* A shadow sampler's comparison is not in the unit. It is
+		 * lowered here, for the comparison bound now, and the NIR is
+		 * kept so another can be lowered later - ARB_shadow, which
+		 * Mesa advertises whatever the driver says, and the ES2
+		 * depth texture with it. */
+		if (stage == UIR_STAGE_FRAGMENT &&
+		    sgx_nir_shadow_samplers(st->ir.nir)) {
+			keep = nir_shader_clone(NULL, st->ir.nir);
+			sgx_nir_lower_shadow(c, st->ir.nir);
+		}
 		/* A 1D sample becomes a 2D one at t = 0.5 - row zero of the
 		 * one-row surface under every wrap mode - because the unit
 		 * has no 1D type and the frontend reads every TEX as 2D. */
@@ -4365,6 +4713,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		conv.tokens = nir_to_tgsi(st->ir.nir, pc->screen);
 		if (!conv.tokens) {
 			sgx_dbg("stage %d: nir_to_tgsi produced nothing\n", stage);
+			ralloc_free(keep);
 			return NULL;
 		}
 		if (sgx_debug()) {
@@ -4383,6 +4732,21 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		if (!sh && conv.error_message)
 			((struct pipe_shader_state *)st)->error_message =
 				conv.error_message;
+		if (sh && keep) {
+			struct sgx_shader *fs = sh;
+
+			fs->src_nir = keep;
+			fs->cmp_key = c->ncmp ?
+				      malloc(c->ncmp * sizeof *fs->cmp_key) :
+				      NULL;
+			if (fs->cmp_key) {
+				memcpy(fs->cmp_key, c->cmp,
+				       c->ncmp * sizeof *fs->cmp_key);
+				fs->ncmp_key = c->ncmp;
+			}
+		} else {
+			ralloc_free(keep);
+		}
 		return sh;
 	}
 	if (st->type != PIPE_SHADER_IR_TGSI || !st->tokens) {
@@ -4702,11 +5066,29 @@ static int sgx_fs_fits(const struct sgx_shader *sh, char *why, size_t n)
  * same shape as the sRGB rebuild, and for the same reason: the part has no
  * texture swizzle, so what GL_ALPHA and GL_LUMINANCE mean is baked into the
  * program and changes with the view. */
+/* The swizzles a program is compiled with: the views' own, except on a
+ * shadow sampler, whose swizzle its comparison's lowering already applied.
+ * buf holds n entries. */
+static const uint16_t *swz_less_cmp(const struct sgx_shader *sh,
+				    const uint16_t *swz, unsigned n,
+				    uint16_t *buf)
+{
+	unsigned i;
+
+	if (!sh->ncmp_key || !swz)
+		return swz;
+	for (i = 0; i < n; i++)
+		buf[i] = i < sh->ncmp_key && sh->cmp_key[i] ?
+			 SGX_SWZ_IDENTITY : swz[i];
+	return buf;
+}
+
 int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 			    unsigned n)
 {
 	char cerr[256] = "";
 	enum sgx_shader_status st;
+	uint16_t *buf;
 
 	if (!sh || sh->stage != UIR_STAGE_FRAGMENT)
 		return 0;
@@ -4714,10 +5096,14 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 		return 0;
 	if (!sh->src_insns || !sh->src_io)
 		return -1;
+	buf = n ? malloc(n * sizeof *buf) : NULL;
+	if (n && !buf)
+		return -1;
 	sgx_shader_compile_lock();
-	sgx_shader_swz_units(swz, n);
+	sgx_shader_swz_units(swz_less_cmp(sh, swz, n, buf), n);
 	sgx_shader_srgb_units(sh->srgb_key);
 	sgx_shader_face_swap((int)sh->face_key);
+	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
@@ -4726,7 +5112,9 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
 	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_cls_units(NULL, 0);
 	sgx_shader_compile_unlock();
+	free(buf);
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for texture swizzles "
 			"failed: %s%s%s\n", sgx_shader_status_name(st),
@@ -4757,6 +5145,7 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	 * rebuilds took turns undoing each other. */
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_face_swap((int)sh->face_key);
+	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
@@ -4765,6 +5154,7 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
 	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_cls_units(NULL, 0);
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for sRGB units %x failed: "
@@ -4798,6 +5188,7 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	sgx_shader_face_swap((int)swap);
 	sgx_shader_srgb_units(sh->srgb_key);
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
+	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
@@ -4806,6 +5197,7 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
 	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_cls_units(NULL, 0);
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for the front face failed: "
@@ -4816,6 +5208,60 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
 		fprintf(sgx_log(), "sgx: rebuilding for the front face no longer "
 			"fits: %s - the draw is skipped\n", cerr);
+		return -1;
+	}
+	return 0;
+}
+
+/* Rebuild a fragment program for what the bound views' fetches return. The
+ * same shape again: a float or 16-bit texel is unpacked differently from
+ * a packed one and takes as many state blocks as it has planes, and both
+ * are laid down by the compiler. */
+int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
+			    unsigned n)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT)
+		return 0;
+	if (!sgx_shader_cls_differs(sh, cls, n))
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_compile_lock();
+	sgx_shader_cls_units(cls, n);
+	sgx_shader_face_swap((int)sh->face_key);
+	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	/* A program the iterator served cannot deliver a float texel; it
+	 * samples for itself from here on, as the create path would have
+	 * had the view been bound then. */
+	if (st != SGX_SHADER_OK && sh->tex_preiterated) {
+		sgx_shader_prefer_preiterated(0);
+		st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT,
+					     sh->src_insns, sh->src_n, NULL,
+					     0, sh->src_io, cerr, sizeof cerr);
+	}
+	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_face_swap(0);
+	sgx_shader_srgb_units(0);
+	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_cls_units(NULL, 0);
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: rebuilding for the texel formats "
+			"failed: %s%s%s\n", sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
+		fprintf(sgx_log(), "sgx: rebuilding for the texel formats no "
+			"longer fits: %s - the draw is skipped\n", cerr);
 		return -1;
 	}
 	return 0;
@@ -6298,6 +6744,28 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			"back on\n");
 	}
 	sgx_pipe_settle_borders(c);
+	/* A shadow sampler's comparison is lowered into the program ahead of
+	 * everything else, from the NIR the program keeps, so a change of
+	 * the bound comparison rebuilds it from there first - the keys
+	 * below are then checked against the fresh build. */
+	if (c->cur_fs && ((struct sgx_shader *)c->cur_fs)->src_nir &&
+	    sgx_shader_cmp_differs((struct sgx_shader *)c->cur_fs,
+				   c->cmp, c->ncmp)) {
+		if (c->ctx.draws) {
+			unsigned nd = c->ctx.draws;
+
+			sgx_flush(&c->ctx);
+			sgx_set_clear_enable(&c->ctx, 0);
+			sgx_dbg("draw_vbo: sent %u draw(s) before rebuilding "
+				"for the shadow comparison\n", nd);
+		}
+		if (sgx_pipe_fs_rebuild_cmp(c, (struct sgx_shader *)c->cur_fs)) {
+			sgx_dbg("draw_vbo: no program for the bound shadow "
+				"comparison\n");
+			return;
+		}
+		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
+	}
 	/* An sRGB view has to be converted to linear as it is sampled. The
 	 * texture unit does that itself under DOUTT0 GAMMA; with the program
 	 * decoding instead (SGX_SRGB_SHADER) the program depends on which
@@ -6364,6 +6832,29 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			}
 			sgx_bind_fs(&c->ctx, fs);
 		}
+	}
+	/* And for what the views' fetches return: a float texel is unpacked
+	 * differently and a texel in planes takes a state block a plane, so
+	 * the sampler layout changes with it - the frame ends first for the
+	 * same reason as above. */
+	if (c->cur_fs &&
+	    sgx_shader_cls_differs((struct sgx_shader *)c->cur_fs,
+				   c->cls, c->ncls)) {
+		if (c->ctx.draws) {
+			unsigned nd = c->ctx.draws;
+
+			sgx_flush(&c->ctx);
+			sgx_set_clear_enable(&c->ctx, 0);
+			sgx_dbg("draw_vbo: sent %u draw(s) before rebuilding "
+				"for the texel formats\n", nd);
+		}
+		if (sgx_shader_retarget_cls((struct sgx_shader *)c->cur_fs,
+					    c->cls, c->ncls)) {
+			sgx_dbg("draw_vbo: no program for the bound texel "
+				"formats\n");
+			return;
+		}
+		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
 	}
 	/* The vertex data has to be where the draw module can read it, which
 	 * is the CPU when it is the one running the vertex shader. */

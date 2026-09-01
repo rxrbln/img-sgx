@@ -115,6 +115,10 @@ struct sgx_sampler_state {
 	 * the view's border map is filled with when a border mode is bound -
 	 * sgx_resource_fill_border() - so it is carried here for that. */
 	float border_color[4];
+	/* GL_TEXTURE_COMPARE_MODE: zero for none, else the pipe comparison
+	 * plus one. The unit has no comparison on this core, so the pipe
+	 * bakes it into the fragment program from this. */
+	unsigned compare;
 };
 
 /* The anisotropic ratio field's encoding: 0 none, 1 2x, 2 4x, 3 8x, 4 16x.
@@ -153,6 +157,9 @@ struct sgx_sampler_view {
 	/* DOUTT0 CHANREPLICATE on a format the one-byte rule leaves it off
 	 * for - the AL88 experiment, sgx_pipe.c. */
 	uint32_t chanrep;
+	/* Planes the texel is stored in and the bytes between them - the
+	 * resource's chunks. One and zero for a texel stored whole. */
+	uint32_t nchunks, chunk_size;
 };
 
 enum sgx_sampler_status {

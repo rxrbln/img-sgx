@@ -711,7 +711,8 @@ static int srgb_site(const struct uir_insn *n, unsigned mask)
 {
 	unsigned j;
 
-	if (n->op != UIR_TEX && n->op != UIR_TEXPROJ && n->op != UIR_TEXLOD)
+	if (n->op != UIR_TEX && n->op != UIR_TEXPROJ && n->op != UIR_TEXLOD &&
+	    n->op != UIR_TEXBIAS)
 		return 0;
 	for (j = 0; j < n->nsrc; j++)
 		if (n->src[j].cls == UIR_REG_SAMPLER)
@@ -833,6 +834,67 @@ static unsigned swz_of_unit(const uint16_t *k, unsigned n, unsigned u)
 	return u < n ? k[u] : (unsigned)SGX_SWZ_IDENTITY;
 }
 
+/* The texel class of each unit's view, held for the compile the same way. */
+static unsigned char *sgx_cls_units_arr;
+static unsigned sgx_cls_units_n;
+
+void sgx_shader_cls_units(const unsigned char *cls, unsigned n)
+{
+	unsigned i;
+
+	if (n > sgx_cls_units_n) {
+		unsigned char *p = realloc(sgx_cls_units_arr, n);
+
+		if (!p)
+			return;
+		sgx_cls_units_arr = p;
+	}
+	sgx_cls_units_n = n;
+	for (i = 0; i < n; i++)
+		sgx_cls_units_arr[i] = cls ? cls[i] : 0;
+}
+
+static unsigned cls_of_unit(const unsigned char *k, unsigned n, unsigned u)
+{
+	return u < n ? k[u] : 0u;
+}
+
+int sgx_shader_cls_differs(const struct sgx_shader *sh,
+			   const unsigned char *cls, unsigned n)
+{
+	unsigned i;
+
+	if (!sh || !sh->sampler_mask)
+		return 0;
+	for (i = 0; i < n || i < sh->ncls_key; i++) {
+		if (i >= 32 || !((sh->sampler_mask >> i) & 1u))
+			continue;
+		if (cls_of_unit(cls, n, i) !=
+		    cls_of_unit(sh->cls_key, sh->ncls_key, i))
+			return 1;
+	}
+	return 0;
+}
+
+int sgx_shader_cmp_differs(const struct sgx_shader *sh, const uint32_t *cmp,
+			   unsigned n)
+{
+	unsigned i;
+
+	if (!sh || !sh->src_nir)
+		return 0;
+	for (i = 0; i < n || i < sh->ncmp_key; i++) {
+		uint32_t a = i < n ? cmp[i] : 0u;
+		uint32_t b = i < sh->ncmp_key ? sh->cmp_key[i] : 0u;
+
+		if (i >= 32 || !((sh->sampler_mask >> i) & 1u))
+			continue;
+		if (a != b)
+			return 1;
+	}
+	return 0;
+}
+
 /* The sampler a texture instruction reads, and whether its view asks for
  * anything other than the four channels in order. */
 static int swz_site(const struct uir_insn *n, const uint16_t *k, unsigned nk,
@@ -840,7 +902,8 @@ static int swz_site(const struct uir_insn *n, const uint16_t *k, unsigned nk,
 {
 	unsigned j;
 
-	if (n->op != UIR_TEX && n->op != UIR_TEXPROJ && n->op != UIR_TEXLOD)
+	if (n->op != UIR_TEX && n->op != UIR_TEXPROJ && n->op != UIR_TEXLOD &&
+	    n->op != UIR_TEXBIAS)
 		return 0;
 	for (j = 0; j < n->nsrc; j++)
 		if (n->src[j].cls == UIR_REG_SAMPLER) {
@@ -971,6 +1034,10 @@ int sgx_shader_swz_differs(const struct sgx_shader *sh, const uint16_t *swz,
 	for (i = 0; i < n || i < sh->nswz_key; i++) {
 		if (i >= 32 || !((sh->sampler_mask >> i) & 1u))
 			continue;
+		/* A shadow sampler's swizzle went into its comparison's
+		 * lowering, ahead of this; here it reads as the identity. */
+		if (i < sh->ncmp_key && sh->cmp_key[i])
+			continue;
 		if (swz_of_unit(swz, n, i) !=
 		    swz_of_unit(sh->swz_key, sh->nswz_key, i))
 			return 1;
@@ -1059,6 +1126,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	char cgerr[256] = "";
 	unsigned at = 0, i, d = 0, has_tex = 0, ntemp = 0;
 	unsigned *temp_in;
+	unsigned char *tex_class = NULL, *tex_chunks = NULL;
+	int wide_texel = 0;
 	enum tgsi_xlat_status xs;
 	int rc = -1;
 
@@ -1072,6 +1141,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned keep_n = sh->src_n;
 		uint16_t *keep_swz = sh->swz_key;
 		unsigned keep_nswz = sh->nswz_key;
+		unsigned char *keep_cls = sh->cls_key;
+		unsigned keep_ncls = sh->ncls_key;
+		uint32_t *keep_cmp = sh->cmp_key;
+		unsigned keep_ncmp = sh->ncmp_key;
+		void *keep_nir = sh->src_nir;
 
 		sgx_shader_fini(sh);
 		memset(sh, 0, sizeof(*sh));
@@ -1080,8 +1154,40 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		sh->src_n = keep_n;
 		sh->swz_key = keep_swz;
 		sh->nswz_key = keep_nswz;
+		sh->cls_key = keep_cls;
+		sh->ncls_key = keep_ncls;
+		sh->cmp_key = keep_cmp;
+		sh->ncmp_key = keep_ncmp;
+		sh->src_nir = keep_nir;
 	}
 	sh->srgb_key = sgx_srgb_mask;
+	/* And the texel classes, split into what the backend takes. */
+	if (sgx_cls_units_n > sh->ncls_key) {
+		unsigned char *p = realloc(sh->cls_key, sgx_cls_units_n);
+
+		if (!p)
+			return SGX_SHADER_TRANSLATE_FAILED;
+		sh->cls_key = p;
+	}
+	sh->ncls_key = sgx_cls_units_n;
+	if (sgx_cls_units_n) {
+		memcpy(sh->cls_key, sgx_cls_units_arr, sgx_cls_units_n);
+		tex_class = malloc(sgx_cls_units_n);
+		tex_chunks = malloc(sgx_cls_units_n);
+		if (!tex_class || !tex_chunks) {
+			free(tex_class);
+			free(tex_chunks);
+			return SGX_SHADER_TRANSLATE_FAILED;
+		}
+		for (i = 0; i < sgx_cls_units_n; i++) {
+			tex_class[i] = (unsigned char)
+				SGX_TEXKEY_CLASS(sgx_cls_units_arr[i]);
+			tex_chunks[i] = (unsigned char)
+				SGX_TEXKEY_CHUNKS(sgx_cls_units_arr[i]);
+			if (sgx_cls_units_arr[i])
+				wide_texel = 1;
+		}
+	}
 	/* Record the swizzles this form was built for, so a later change of
 	 * view is noticed. */
 	if (sgx_swz_units_n > sh->nswz_key) {
@@ -1153,6 +1259,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 at < n ? insns[at].opcode : 0u,
 				 tgsi_xlat_status_name(xs));
 		uir_shader_free(s);
+		free(tex_class);
+		free(tex_chunks);
 		return SGX_SHADER_TRANSLATE_FAILED;
 	}
 	{
@@ -1172,6 +1280,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	memset(&opts, 0, sizeof(opts));
 	/* Unset. Zero is a legal texel base - see uir_codegen_opts. */
 	opts.frag_tex_pa_base = -1;
+	opts.tex_class = tex_class;
+	opts.tex_chunks = tex_chunks;
+	opts.ntex_units = sgx_cls_units_n;
 	/* The frame delivers the interpolated colour as a packed 8888 dword in
 	 * a primary attribute, and the pixel back end reads o0 as that same
 	 * dword, so ending a fragment program is a move. Packing it as four
@@ -1373,10 +1484,12 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * temporary and then does arithmetic holds floats, and claiming those
 	 * were already packed sends a float's bit pattern to the pixel. */
 	/* A view swizzle is applied after the TGSI was read: its moves permute
-	 * float channels, so the texel cannot go out as the dword it arrived in. */
+	 * float channels, so the texel cannot go out as the dword it arrived in.
+	 * Nor can a float or 16-bit texel, which is unpacked and packed again. */
 	opts.frag_out_packed = frag_is_passthrough(insns, n) &&
 			       !frag_computes_with_tex(insns, n) &&
-			       !swz_any_nonidentity();
+			       !swz_any_nonidentity() &&
+			       !(wide_texel && sh->sampler_mask);
 
 	/* Where the fragment stage's inputs land. A program that samples, or
 	 * that does nothing but move an input to the output, reads the packed
@@ -2050,6 +2163,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			break;
 	}
 	uir_shader_free(s);
+	free(tex_class);
+	free(tex_chunks);
 	if (rc < 0) {
 		if (err)
 			snprintf(err, errn, "%s", cgerr);
@@ -2104,6 +2219,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->pool_dwords = d;
 	sh->pool_base = res.pool_base;
 	sh->smp_base = res.smp_base;
+	free(sh->smp_slot);
+	sh->smp_slot = NULL;
+	sh->nsamp = res.nsamp;
+	sh->nsmp_slots = res.nsmp_slots;
+	if (res.nsamp && res.smp_slot) {
+		sh->smp_slot = malloc(res.nsamp);
+		if (!sh->smp_slot) {
+			uir_codegen_result_fini(&res);
+			return SGX_SHADER_TOO_BIG;
+		}
+		memcpy(sh->smp_slot, res.smp_slot, res.nsamp);
+	}
 	sh->nuniform = res.nuniform;
 	free(sh->uni_base);
 	free(sh->uni_width);
@@ -2145,9 +2272,12 @@ void sgx_shader_fini(struct sgx_shader *sh)
 	free(sh->code);
 	free(sh->uni_base);
 	free(sh->uni_width);
+	free(sh->smp_slot);
 	sh->code = NULL;
 	sh->uni_base = NULL;
 	sh->uni_width = NULL;
+	sh->smp_slot = NULL;
+	sh->nsamp = sh->nsmp_slots = 0;
 	sh->nuniform = 0;
 	sh->code_cap = 0;
 	sh->ninsns = 0;

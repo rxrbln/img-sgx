@@ -1439,6 +1439,13 @@ unsigned xpsb_format_bpp(uint32_t format)
 	case XPSB_FMT_UYVY:    return 2;
 	case XPSB_FMT_8888:
 	case XPSB_FMT_BGR8888: return 4;
+	case XPSB_FMT_U16:
+	case XPSB_FMT_S16:
+	case XPSB_FMT_F16:     return 2;
+	case XPSB_FMT_U1616:
+	case XPSB_FMT_S1616:
+	case XPSB_FMT_F1616:
+	case XPSB_FMT_F32:     return 4;
 	default:               return 0;
 	}
 }
@@ -1461,7 +1468,14 @@ int xpsb_surface_check(const struct xpsb_surface_desc *s)
 	unsigned bpp = xpsb_format_bpp(s->format);
 	int lw, lh;
 
-	if (!bpp || !s->w || !s->h || s->w > 4096 || s->h > 4096) {
+	/* A block format has no pitch and no texel size; it is described by
+	 * its log2 sizes alone, which is the twiddled form. */
+	if (s->format == XPSB_FMT_ETC1 && !s->twiddled) {
+		errno = EINVAL;
+		return -1;
+	}
+	if ((!bpp && s->format != XPSB_FMT_ETC1) || !s->w || !s->h ||
+	    s->w > 4096 || s->h > 4096) {
 		errno = EINVAL;
 		return -1;
 	}

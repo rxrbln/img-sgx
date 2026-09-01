@@ -2478,6 +2478,31 @@ void sgx_request_clear(struct sgx_context *ctx)
  * data segment, which a program sampling for itself never reads. */
 /* Into a given block, laid out for a given program: which program decides
  * where the slots sit, so a record running its own reads its own offsets. */
+/* Which state block a unit's sample reads first, and how many planes the
+ * program was built to sample there. The backend reports the map for the
+ * units the program names; a unit past them - a bound view the program
+ * never reads - gets a block of its own behind the last, so that writing
+ * its descriptor lands nowhere the code reads from. */
+static unsigned fs_unit_slot(const struct sgx_shader *fs, unsigned u,
+			     unsigned *nchunks)
+{
+	unsigned n = 1, slot;
+
+	if (fs && fs->smp_slot && u < fs->nsamp) {
+		slot = fs->smp_slot[u];
+		n = (u + 1u < fs->nsamp ? fs->smp_slot[u + 1] :
+					   fs->nsmp_slots) - slot;
+		if (!n)
+			n = 1;
+	} else {
+		slot = (fs ? fs->nsmp_slots : 0u) +
+		       (u - (fs ? fs->nsamp : 0u));
+	}
+	if (nchunks)
+		*nchunks = n;
+	return slot;
+}
+
 /* How many sampler slots the backend laid out for a program: every unit it
  * samples, and every view the caller bound, whichever is more. */
 static unsigned ctx_smp_units(const struct sgx_context *ctx,
@@ -2501,12 +2526,20 @@ static unsigned ctx_smp_units(const struct sgx_context *ctx,
 	/* Never hand back more units than the program reserved registers for.
 	 * The literal pool starts right after the descriptors, so a unit the
 	 * shader never samples - a fallback with the default address - is
-	 * written straight over the constants. */
+	 * written straight over the constants. In blocks, since a unit whose
+	 * texel is stored in planes takes one block a plane. */
 	if (fs->pool_base > fs->smp_base) {
 		unsigned room = (fs->pool_base - fs->smp_base) / SGX_SMP_SLOT;
+		unsigned u;
 
-		if (nu > room)
-			nu = room;
+		for (u = 0; u < nu; u++) {
+			unsigned n;
+
+			if (fs_unit_slot(fs, u, &n) + n > room) {
+				nu = u;
+				break;
+			}
+		}
 	}
 	if (nu > SGX_MAX_SAMPLERS)
 		nu = SGX_MAX_SAMPLERS;
@@ -2563,14 +2596,15 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 	 * the slot as zero and faulted at address zero. */
 	nu = ctx_smp_units(ctx, fs);
 	for (u = 0; u < nu; u++) {
-		unsigned base = fs_smp_base(fs, nu) + SGX_SMP_SLOT * u;
+		unsigned nch, base = fs_smp_base(fs, nu) +
+				     SGX_SMP_SLOT * fs_unit_slot(fs, u, &nch);
 		const struct sgx_sampler_view *v = &ctx->views[u];
 		const struct sgx_sampler_state *st = &ctx->samplers[u];
 		struct sgx_sampler_view dv;
 		struct sgx_sampler_state dst;
-		uint32_t w0 = 0, w1 = 0;
+		uint32_t w0 = 0, w1 = 0, vch = 1, vcs = 0;
 
-		if (blk_off + (base + 3u) * 4u >
+		if (blk_off + (base + SGX_SMP_SLOT * nch) * 4u >
 		    ctx->bo[SGX_CTX_BO_HEAP].size)
 			return;
 		/* Skipping an undescribed unit left the slot holding zero and
@@ -2603,18 +2637,23 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 			st = &dst;
 		}
 		{
-			uint32_t rva = 0;
+			uint32_t rva = 0, k;
 
-			if (r && u == 0 && r->tex[0].bound && r->tex[0].va) {
-				w0 = r->tex[0].w0; w1 = r->tex[0].w1;
-				rva = r->tex[0].va;
-			} else if (r && u == 1 && r->tex[1].bound && r->tex[1].va) {
-				w0 = r->tex[1].w0; w1 = r->tex[1].w1;
-				rva = r->tex[1].va;
+			if (r && u < SGX_MAX_TEX_UNITS && r->tex[u].bound &&
+			    r->tex[u].va) {
+				w0 = r->tex[u].w0; w1 = r->tex[u].w1;
+				rva = r->tex[u].va;
+				vch = r->tex[u].nchunks;
+				vcs = r->tex[u].chunk_size;
 			} else if (sgx_sampler_words(v, st, &w0, &w1) !=
 				   SGX_SAMPLER_OK) {
 				continue;
+			} else {
+				vch = v->nchunks;
+				vcs = v->chunk_size;
 			}
+			if (!vch)
+				vch = 1;
 			if (SGX_ENV("SGX_DEBUG"))
 				fprintf(sgx_log(),
 					"sgx: smp unit %u: %s va 0x%x (nviews %u, bound 0x%x, nu %u, base %u)\n",
@@ -2622,10 +2661,23 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 					    v == &dv ? "FALLBACK" : "caller",
 					rva ? rva : (uint32_t)v->gpu_va,
 					ctx->nviews, ctx->view_bound, nu, base);
-			blk[base + 0] = w0;
-			blk[base + 1] = w1;
-			/* The map's base for a border mode, the texels else. */
-			blk[base + 2] = rva ? rva : sgx_sampler_view_base(v, st);
+			/* One block a plane, the planes chunk_size apart -
+			 * the vendor's aui32StateWord2[i] (texmgmt.c:1231) -
+			 * from the map's base for a border mode, the texels
+			 * else. A view with fewer planes than the program
+			 * samples repeats its last, and a program built for
+			 * fewer than the view holds reads only those: the
+			 * class key rebuilds the program before either
+			 * matters. */
+			for (k = 0; k < nch; k++) {
+				uint32_t va = rva ? rva :
+					      sgx_sampler_view_base(v, st);
+				uint32_t p = k < vch ? k : vch - 1u;
+
+				blk[base + SGX_SMP_SLOT * k + 0] = w0;
+				blk[base + SGX_SMP_SLOT * k + 1] = w1;
+				blk[base + SGX_SMP_SLOT * k + 2] = va + p * vcs;
+			}
 		}
 	}
 }
@@ -3298,6 +3350,10 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			ctx->range[ctx->nrange].tex[u].va =
 				sgx_sampler_view_base(&ctx->views[u],
 						      &ctx->samplers[u]);
+			ctx->range[ctx->nrange].tex[u].nchunks =
+				ctx->views[u].nchunks;
+			ctx->range[ctx->nrange].tex[u].chunk_size =
+				ctx->views[u].chunk_size;
 			ctx->range[ctx->nrange].tex[u].obj = tbo;
 			ctx->range[ctx->nrange].tex[u].bound = 1;
 			/* Its own cue to end the frame, which was dropped

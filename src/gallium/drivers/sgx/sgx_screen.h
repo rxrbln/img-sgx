@@ -37,8 +37,31 @@ enum sgx_format {
 	SGX_FMT_AL88     = 0x07,
 	SGX_FMT_A1R5G5B5 = 0x04,
 	SGX_FMT_R5G6B5   = 0x05,
+	/* The 16-bit and float texel codes, EURASIA_PDS_DOUTT1_TEXFORMAT_*
+	 * (sgxdefs.h:4586-4598): one channel a plane, or two for the 1616
+	 * forms. The vendor's R16F, R16_UNORM, R16_SNORM, G16R16F, G16R16
+	 * and R32F rows (sgx535pixfmts.h:1766-1830, 1670-1734, 1510) are
+	 * one chunk each; RGBA16F, RGBA16 and RGBA32F are two, two and four
+	 * chunks of the same codes (:1574, :1638, :1302), sampled a plane
+	 * at a time. D32F, the vendor's depth texture, is the F32 code over
+	 * the depth surface (:1478, TexFormatFloatDepth). Sampled only: the
+	 * pixel back end's word for them is the pass-through PT1, which
+	 * this driver's output packing does not produce. */
+	SGX_FMT_U16      = 0x09,
+	SGX_FMT_S16      = 0x0a,
+	SGX_FMT_F16      = 0x0b,
 	SGX_FMT_A8R8G8B8 = 0x0c,
 	SGX_FMT_A8B8G8R8 = 0x0d,
+	SGX_FMT_U1616    = 0x0f,
+	SGX_FMT_S1616    = 0x10,
+	SGX_FMT_F1616    = 0x11,
+	SGX_FMT_F32      = 0x12,
+	/* ETC1, the DDK's PVRTIII (sgxdefs.h:4639, the non-543 branch);
+	 * the vendor's TexFormatETC1RGB over PVRSRV_PIXEL_FORMAT_PVRTCIII
+	 * (opengles2/texformat.c:255). Eight bytes a 4x4 block, twiddled at
+	 * block granularity, and the TAG expands it to a packed 8888 texel
+	 * (usp_sample.c:4736 unpacks it as B8G8R8A8). */
+	SGX_FMT_ETC1     = 0x1b,
 	SGX_FMT_YUY2     = 0x1c,
 	SGX_FMT_UYVY     = 0x1d,
 };
@@ -73,6 +96,14 @@ int sgx_format_supported(enum sgx_format fmt, unsigned bind_mask);
 
 /* Bytes per pixel, or 0 for a format that has no fixed size. */
 unsigned sgx_format_bytes(enum sgx_format fmt);
+
+/* A block-compressed format's block: texels a side and bytes a block.
+ * Returns 0 for a format stored a texel at a time. */
+unsigned sgx_format_block(enum sgx_format fmt, unsigned *bw, unsigned *bh,
+			  unsigned *bytes);
+
+/* What the fetch returns for a format, as the compiler's UIR_TEXCLASS_*. */
+unsigned sgx_format_texclass(enum sgx_format fmt);
 
 /* The surface-descriptor word a render target of this format needs. */
 uint32_t sgx_surface_format_word(enum sgx_format fmt);
