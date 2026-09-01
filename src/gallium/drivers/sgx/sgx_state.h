@@ -126,6 +126,10 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
 		   unsigned alpha_dst, unsigned rgb_func, unsigned alpha_func,
 		   uint32_t *hi, uint32_t *lo);
 
+/* The low word with S1BANK [31:30] output and S2BANK [29:28] temporary - the
+ * REVERSE_SUBTRACT swap; the colour register is then SRC2 [6:0], o0 operand 1. */
+#define SGX_BLEND_LO_SWAPPED(lo)	(((lo) & 0xc0000000u) == 0x40000000u)
+
 /* The same, as a SOPWM carrying a per-channel write mask. SOP2 has no mask, so
  * anything short of all four channels has to be this form instead. `mask` is
  * Mesa's PIPE_MASK_* set. */

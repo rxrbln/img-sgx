@@ -4144,6 +4144,14 @@ static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *ou
 #define SGX_SRC_REG(w0)		(((w0) >> 7) & 0xffu)
 #define SGX_SRC_FIELD(r)	(((uint32_t)(r) & 0xffu) << 7)
 
+/* The colour register goes with the temporary bank: SRC1 [13:7], or SRC2 [6:0]
+ * once the banks are swapped for REVERSE_SUBTRACT (else it read o[reg], r0). */
+static uint32_t sgx_blend_lo_src(uint32_t lo, unsigned reg)
+{
+	return lo | (SGX_BLEND_LO_SWAPPED(lo) ? (reg & 0x7fu) :
+					       SGX_SRC_FIELD(reg));
+}
+
 /* Replace the program's closing move with the blend instruction.
  *
  * hi/lo come from the factors when sgx_blend_insn() could build them, and from
@@ -4284,7 +4292,7 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 					return -ENOTSUP;
 			} else {
 				ins[0] = ((uint64_t)hi << 32) |
-					 (lo | SGX_SRC_FIELD(reg));
+					 sgx_blend_lo_src(lo, reg);
 			}
 			if (fs->ninsns + ln > cap)
 				return -ENOSPC;
@@ -4355,6 +4363,10 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 
 		if (pred > 2u || !inv[pred])
 			return -ENOTSUP;	/* no inverse for p2 and p3 */
+		/* The zeroed source is operand 1 below; under the swap it
+		 * is operand 2 and the factor test is the other field's. */
+		if (SGX_BLEND_LO_SWAPPED(lo))
+			return -ENOTSUP;
 		if (!(hi & (1u << 15)) ||	/* CMOD2, the invert */
 		    (csel2 != 0u && csel2 != 1u && csel2 != 3u) ||
 		    !(hi & (1u << 2)) ||	/* AMOD2 */
@@ -4379,14 +4391,14 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		/* and the blend, in the move's place, writing o0 */
 		out[(unsigned)pm + 1u] =
 			sgx_insn_take_pred(((uint64_t)hi << 32) |
-					   (lo | SGX_SRC_FIELD(reg)),
+					   sgx_blend_lo_src(lo, reg),
 					   fs->code[pm], 1u);
 		*n = fs->ninsns + 1u;
 		*ntemps = fs->ntemps;
 		return 0;
 	}
 	out[pm] = sgx_insn_take_pred(((uint64_t)hi << 32) |
-				     (lo | SGX_SRC_FIELD(reg)),
+				     sgx_blend_lo_src(lo, reg),
 				     fs->code[pm], tail);
 	*n = fs->ninsns;
 	/* The blend replaced the move and reads the register it already read,

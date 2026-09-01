@@ -208,6 +208,28 @@ static int sgx_blend_afactor(unsigned f, unsigned *sel, unsigned *inv)
 	}
 }
 
+/* Under the bank swap operand 1 is the destination, so a select names the other
+ * operand (SRC1<->SRC2); code 5, min(op1.a, 1 - op2.a), has no mirrored form. */
+static int sgx_blend_factor_swapped(unsigned f, unsigned *sel, unsigned *inv)
+{
+	static const unsigned char mirror[5] = { 0, 2, 1, 4, 3 };
+
+	if (sgx_blend_factor(f, sel, inv) || *sel > 4u)
+		return -1;
+	*sel = mirror[*sel];
+	return 0;
+}
+
+static int sgx_blend_afactor_swapped(unsigned f, unsigned *sel, unsigned *inv)
+{
+	static const unsigned char mirror[3] = { 0, 2, 1 };
+
+	if (sgx_blend_afactor(f, sel, inv))
+		return -1;
+	*sel = mirror[*sel];
+	return 0;
+}
+
 /* PIPE_BLEND_*, onto the two-bit equation field. REVERSE_SUBTRACT is SUB with
  * the operands swapped, which the low word does. */
 static int sgx_blend_op_code(unsigned func, unsigned *op, int *swap)
@@ -265,11 +287,15 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
 		return -1;
 	/* MIN and MAX force the factors to ONE/ONE whatever glBlendFunc said,
 	 * which the captures show the hardware doing regardless. */
+	/* Under the swap operand 1 is the destination, so its factor is the
+	 * destination's and the selects are mirrored; see the swapped forms. */
 	if (cop >= 2 || aop >= 2) {
 		s1 = 0; i1 = 1;
 		s2 = 0; i2 = 1;
-	} else if (sgx_blend_factor(rgb_src, &s1, &i1) ||
-		   sgx_blend_factor(rgb_dst, &s2, &i2)) {
+	} else if (swap ? (sgx_blend_factor_swapped(rgb_dst, &s1, &i1) ||
+			   sgx_blend_factor_swapped(rgb_src, &s2, &i2))
+			: (sgx_blend_factor(rgb_src, &s1, &i1) ||
+			   sgx_blend_factor(rgb_dst, &s2, &i2))) {
 		return -1;
 	}
 
@@ -279,8 +305,10 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
 	if (cop >= 2 || aop >= 2) {
 		a1 = 0; ai1 = 1;
 		a2 = 0; ai2 = 1;
-	} else if (sgx_blend_afactor(alpha_src, &a1, &ai1) ||
-		   sgx_blend_afactor(alpha_dst, &a2, &ai2)) {
+	} else if (swap ? (sgx_blend_afactor_swapped(alpha_dst, &a1, &ai1) ||
+			   sgx_blend_afactor_swapped(alpha_src, &a2, &ai2))
+			: (sgx_blend_afactor(alpha_src, &a1, &ai1) ||
+			   sgx_blend_afactor(alpha_dst, &a2, &ai2))) {
 		return -1;
 	}
 	*lo = (swap ? SGX_BLEND_LO_REVSUB : SGX_BLEND_LO_NORMAL) |
