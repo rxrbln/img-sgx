@@ -1019,6 +1019,10 @@ int sgx_bind_vs(struct sgx_context *ctx, const struct sgx_shader *vs)
 		return -EINVAL;
 	if (vs && vs->stage != UIR_STAGE_VERTEX)
 		return -EINVAL;
+	if (SGX_ENV("SGX_DEBUG"))
+		fprintf(sgx_log(), "sgx: bind vs %p nlimm %u ninsns %u\n",
+			(const void *)vs, vs ? vs->nlimm : 0u,
+			vs ? vs->ninsns : 0u);
 	ctx->vs = vs;
 	ctx_update_sa(ctx);
 	return 0;
