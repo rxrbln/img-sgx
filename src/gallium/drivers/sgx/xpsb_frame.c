@@ -958,10 +958,20 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
  * third is the microkernel's, and one chunk is the smallest it can be, so
  * this is the largest budget the arithmetic may assume. */
 #define XPSB_DMS_UNIFIED_REGS	2048u	/* EURASIA_USE_NUM_UNIFIED_REGISTERS */
+/* The whole temporary region, EURASIA_USE_GLOBAL_TEMP_REG_LIMIT: sgxinit.c
+ * programs EUR_CR_USE_TMPREG from it and the part reads back 0x44, which is
+ * that arithmetic exactly - granularity 4, 24 initialised, 384 registers. */
+#define XPSB_DMS_TEMP_TOTAL	384u	/* EURASIA_USE_GLOBAL_TEMP_REG_LIMIT */
 #define XPSB_DMS_OUT_PARTITION	64u	/* EURASIA_OUTPUT_PARTITION_SIZE   */
 #define XPSB_DMS_OUT_PARTITIONS	6u	/* EURASIA_USSE_NUM_OUTPUT_PARTITIONS */
 #define XPSB_DMS_UKERNEL_SA	XPSB_DMS_CHUNK
+/* The temporaries come out of the same store and sit below the attributes:
+ * sgxinit.c derives ui32AttribRegStart from ui32NumUSETemporaryRegisters, so
+ * the attribute budget starts above the whole temporary region. Leaving that
+ * out made this budget 384 registers too generous, which is the input the
+ * note below suspected. */
 #define XPSB_DMS_ATTR_REGS	(XPSB_DMS_UNIFIED_REGS - \
+				 XPSB_DMS_TEMP_TOTAL - \
 				 XPSB_DMS_OUT_PARTITION * \
 				 XPSB_DMS_OUT_PARTITIONS - \
 				 XPSB_DMS_UKERNEL_SA)
