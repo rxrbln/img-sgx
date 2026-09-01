@@ -1770,6 +1770,11 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	if (ctx->point_size_in_record) {
 		heap[XPSB_HEAP_STATE_G10] |= XPSB_STATE_G10_SIZE;
 		xpsb_heap_set_record_width(heap, ctx->vtx_floats);
+		if (SGX_ENV("SGX_DEBUG"))
+			fprintf(sgx_log(), "sgx: point size in record: g10 "
+				"%08x, width %u, objtype %u\n",
+				heap[XPSB_HEAP_STATE_G10], ctx->vtx_floats,
+				ctx->prim_objtype);
 	} else {
 		heap[XPSB_HEAP_STATE_G10] &= ~XPSB_STATE_G10_SIZE;
 	}
