@@ -1562,7 +1562,7 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	uint32_t packed;
 
-	(void)scissor; (void)depth; (void)stencil;
+	(void)scissor;
 	/* color_mask is a per-channel write mask, so all four channels is 0xf;
 	 * stencil_mask is the bits of the stencil buffer to clear. Neither is
 	 * honoured here - the frame clears as it begins, with one colour and
@@ -1570,15 +1570,30 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 	if ((buffers & PIPE_CLEAR_COLOR) && (color_mask & 0xfu) != 0xfu)
 		sgx_unsupported("a colour clear with a write mask clears "
 				"every channel");
-	if (buffers & PIPE_CLEAR_STENCIL)
-		sgx_unsupported("a stencil clear is not performed");
-	sgx_dbg("clear: buffers 0x%x, colour %s\n", buffers,
-		color ? "given" : "none");
+	sgx_dbg("clear: buffers 0x%x, colour %s, depth %g, stencil %u\n",
+		buffers, color ? "given" : "none", depth, stencil);
 	/* Depth is its own request: the two used to share one flag, so a
 	 * glClear(GL_DEPTH_BUFFER_BIT) with no colour returned here and the
 	 * depth buffer kept the previous frame's values. */
-	if (buffers & PIPE_CLEAR_DEPTH)
+	if (buffers & PIPE_CLEAR_DEPTH) {
+		sgx_set_clear_depth(&c->ctx, (float)depth);
 		sgx_set_zclear_enable(&c->ctx, 1);
+	}
+	/* The stencil shares the depth surface and is cleared with it: a
+	 * frame that does not load its depth starts every tile from the
+	 * background object, whose stencil this sets. Clearing the stencil
+	 * while keeping the depth needs a clearing record with a stencil
+	 * REPLACE - ISP word C - which the block does not carry yet. */
+	if (buffers & PIPE_CLEAR_STENCIL) {
+		if (!(buffers & PIPE_CLEAR_DEPTH))
+			sgx_unsupported("a stencil clear that keeps the depth "
+					"is not performed");
+		else if ((stencil_mask & 0xffu) != 0xffu)
+			sgx_unsupported("a stencil clear with a write mask "
+					"clears every bit");
+		else
+			sgx_set_clear_stencil(&c->ctx, stencil);
+	}
 	if (!(buffers & PIPE_CLEAR_COLOR) || !color) {
 		if (buffers & PIPE_CLEAR_DEPTH)
 			sgx_request_clear(&c->ctx);

@@ -191,6 +191,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 		sgx_winsys_set_async(ws, !e || *e != '0');
 	}
 	ctx->clear_color = XPSB_CLEAR_DEFAULT;
+	ctx->clear_depth = 0x3f800000u;
 	ctx->blend_op = SGX_BLEND_NONE;
 	/* Off until a caller asks. Every frame used to begin by clearing the
 	 * target, which is right for something that redraws the whole picture
@@ -471,6 +472,8 @@ static int ctx_build_frame(struct sgx_context *ctx)
 		xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
 				       (int)ctx->fb.width, (int)ctx->fb.height,
 				       first);
+		xpsb_rastgeom_set_z(ctx->bo[SGX_CTX_BO_RASTGEOM].map, first,
+				    ctx->clear_depth);
 		/* Record 1 is the background object for a frame that does not
 		 * clear, so its geometry has to stay. Blanking it was what
 		 * left the load-back with nothing to paint. */
@@ -2705,6 +2708,29 @@ int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
 	/* The colour is an immediate inside the frame's USSE programs, so the
 	 * frame has to be built again to carry it. */
 	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
+}
+
+int sgx_set_clear_depth(struct sgx_context *ctx, float depth)
+{
+	union { float f; uint32_t u; } v;
+
+	if (!ctx)
+		return -EINVAL;
+	v.f = depth < 0.0f ? 0.0f : depth > 1.0f ? 1.0f : depth;
+	if (ctx->clear_depth == v.u)
+		return 0;
+	ctx->clear_depth = v.u;
+	/* In the clearing records' vertices, so the frame is rebuilt. */
+	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
+}
+
+int sgx_set_clear_stencil(struct sgx_context *ctx, unsigned stencil)
+{
+	if (!ctx)
+		return -EINVAL;
+	/* A register in the submit, so nothing to rebuild. */
+	ctx->clear_stencil = stencil & 0xffu;
+	return 0;
 }
 
 int sgx_use_scanout(struct sgx_context *ctx)
@@ -5736,6 +5762,8 @@ int sgx_flush(struct sgx_context *ctx)
 	nta_ras = xpsb_gen_ta_raster_stream(cmd + XPSB_TA_CMD_OFF / 4,
 					    (int)ctx->fb.width,
 					    (int)ctx->fb.height);
+	xpsb_ta_raster_set_bg(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
+			      ctx->clear_depth, ctx->clear_stencil);
 	/* Goes with the background object the RC_BG relocation names: a frame
 	 * that draws over an existing picture loads each tile back instead of
 	 * clearing it. */
@@ -5760,6 +5788,8 @@ int sgx_flush(struct sgx_context *ctx)
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
 					 (int)ctx->fb.width,
 					 (int)ctx->fb.height);
+	xpsb_ta_raster_set_bg(cmd + XPSB_RAS_CMD_OFF / 4, nras,
+			      ctx->clear_depth, ctx->clear_stencil);
 	/* A frame that only touches part of an existing picture is built for
 	 * that rectangle rather than for the whole surface: the scene, the
 	 * extent and the tile range all come from it, and the target and depth
@@ -5801,6 +5831,8 @@ int sgx_flush(struct sgx_context *ctx)
 				ctx->dmg_y0, ctx->fb.width, ctx->fb.height);
 	}
 	noom = xpsb_gen_oom_stream(cmd + XPSB_TA_OOM_OFF / 4);
+	xpsb_ta_raster_set_bg(cmd + XPSB_TA_OOM_OFF / 4, noom,
+			      ctx->clear_depth, ctx->clear_stencil);
 	if (!nta || !nta_ras || !nras)
 		{ step = "generating the TA streams"; ret = -EINVAL; goto drop; }
 

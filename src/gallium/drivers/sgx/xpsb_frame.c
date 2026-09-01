@@ -2348,6 +2348,34 @@ unsigned xpsb_gen_oom_stream(uint32_t *p)
 	return sizeof s / 4;
 }
 
+void xpsb_ta_raster_set_bg(uint32_t *p, unsigned n, uint32_t depth,
+			   unsigned stencil)
+{
+	unsigned i;
+
+	if (!p)
+		return;
+	for (i = 0; i + 1 < n; i += 2) {
+		if (p[i] == 0x04b8)
+			p[i + 1] = depth;
+		else if (p[i] == 0x04bc)
+			p[i + 1] = (p[i + 1] & ~0xffu) | (stencil & 0xffu);
+	}
+}
+
+void xpsb_rastgeom_set_z(uint32_t *b, unsigned first, uint32_t z)
+{
+	unsigned r;
+
+	if (!b)
+		return;
+	for (r = first; r < 2; r++) {
+		uint32_t *p = b + rast_rec[r].vtx;
+
+		p[1] = z; p[3] = z; p[5] = z;
+	}
+}
+
 /* The present blit's destination is a rectangle of 16-pixel screen tiles,
  * carried by raster registers 0x40c (first tile) and 0x410 (last tile) - not
  * by anything in the heap. Confirmed by capturing the binary stack at two

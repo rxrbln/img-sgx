@@ -338,6 +338,8 @@ struct sgx_context {
 	int blend_translucent;
 	int clear_on;		/* the frame begins by clearing colour and depth */
 	int zclear_on;		/* ... or depth alone, for a depth-only clear */
+	uint32_t clear_depth;	/* glClearDepth, as float bits */
+	unsigned clear_stencil;	/* glClearStencil, eight bits */
 	/* Whether the depth buffer holds every tile of the picture, which is
 	 * what lets a continuation pass load it back (ZLS). Only a clearing pass
 	 * establishes it: its background object covers every region, so every
@@ -456,6 +458,12 @@ int sgx_context_frame_uses(const struct sgx_context *ctx,
  * is that wide, so the red channel keeps five of its eight bits. Black, and
  * anything dark, is exact. */
 int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed);
+/* The depth the clearing records write and the background object's depth
+ * (EUR_CR_ISP_BGOBJDEPTH), and the stencil the background object carries
+ * (EUR_CR_ISP_BGOBJ [7:0]) - the values a frame without a depth load
+ * begins from. */
+int sgx_set_clear_depth(struct sgx_context *ctx, float depth);
+int sgx_set_clear_stencil(struct sgx_context *ctx, unsigned stencil);
 /* The five-bit temporary-register field's value for a program of this size,
  * or zero if it does not fit. */
 unsigned sgx_temp_field(unsigned ntemps);

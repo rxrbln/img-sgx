@@ -618,6 +618,16 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
 #define XPSB_BGOBJ_MASK		0x00000100u
 void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on);
 
+/* The values a frame begins from where nothing is loaded: the background
+ * object's depth (EUR_CR_ISP_BGOBJDEPTH, 0x04b8, a float) and its stencil
+ * (EUR_CR_ISP_BGOBJ 0x04bc bits [7:0]; bits 8 and 9 are left as the stream
+ * carries them). */
+void xpsb_ta_raster_set_bg(uint32_t *p, unsigned n, uint32_t depth,
+			   unsigned stencil);
+/* The depth the clearing records' vertices carry, as float bits: records
+ * first..1 are the ones that clear, and the present blit's is left alone. */
+void xpsb_rastgeom_set_z(uint32_t *b, unsigned first, uint32_t z);
+
 /* The pixel extent the ISP iterates is SGX_S_TA_PIXEL_EXTENT (0x0248), which
  * the kernel programs from the scene cookie - it is not in this stream, so
  * there is nothing here to patch. It follows the width and height the submit
