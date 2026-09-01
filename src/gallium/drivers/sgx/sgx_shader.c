@@ -673,6 +673,16 @@ void sgx_shader_swz_units(const uint16_t *swz, unsigned n)
 		sgx_swz_units_arr[i] = swz ? swz[i] : SGX_SWZ_IDENTITY;
 }
 
+static int swz_any_nonidentity(void)
+{
+	unsigned i;
+
+	for (i = 0; i < sgx_swz_units_n; i++)
+		if (sgx_swz_units_arr[i] != SGX_SWZ_IDENTITY)
+			return 1;
+	return 0;
+}
+
 static unsigned swz_of_unit(const uint16_t *k, unsigned n, unsigned u)
 {
 	return u < n ? k[u] : (unsigned)SGX_SWZ_IDENTITY;
@@ -1197,8 +1207,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	/* Packed only when nothing computes: a program that samples into a
 	 * temporary and then does arithmetic holds floats, and claiming those
 	 * were already packed sends a float's bit pattern to the pixel. */
+	/* A view swizzle is applied after the TGSI was read: its moves permute
+	 * float channels, so the texel cannot go out as the dword it arrived in. */
 	opts.frag_out_packed = frag_is_passthrough(insns, n) &&
-			       !frag_computes_with_tex(insns, n);
+			       !frag_computes_with_tex(insns, n) &&
+			       !swz_any_nonidentity();
 
 	/* Where the fragment stage's inputs land. A program that samples, or
 	 * that does nothing but move an input to the output, reads the packed
