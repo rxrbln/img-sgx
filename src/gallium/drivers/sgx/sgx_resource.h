@@ -80,6 +80,18 @@ struct sgx_resource {
 	struct sgx_resource_level level[SGX_MAX_LEVELS];
 	/* A twiddled level cannot be written a row at a time, so the CPU gets
 	 * a linear staging copy and the swizzle happens on unmap. */
+	/* A cached copy of a buffer's contents, for the CPU to read.
+	 *
+	 * The object itself is mapped write-combining, and a CPU read from
+	 * write-combining memory is an order of magnitude slower than a cached
+	 * one. The hardware transform path reads the caller's vertex data once
+	 * per triangle corner per attribute - tens of thousands of small
+	 * scattered reads a frame - and that was over half the process's CPU
+	 * time on a scene bound by it. One bulk sequential read into this
+	 * serves them all. Refreshed when the object is written. */
+	void *shadow;
+	uint32_t shadow_size;
+	int shadow_stale;
 	void *stage;
 	uint32_t stage_size;
 	uint32_t stage_level;

@@ -748,6 +748,8 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 
 static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
 					 struct pipe_resource *pres);
+/* Mark a buffer's cached copy out of date; see sgx_pipe_resource_cpu_cached(). */
+static void sgx_pipe_shadow_dirty(struct pipe_resource *pres);
 
 /* --- resources ---------------------------------------------------------- */
 
@@ -2620,6 +2622,7 @@ static void sgx_pipe_buffer_subdata(struct pipe_context *pc,
 		return;
 	if ((uint64_t)offset + size <= r->r.size)
 		memcpy((char *)p + offset, data, size);
+	sgx_pipe_shadow_dirty(pres);
 	sgx_resource_unmap(&r->r);
 }
 
@@ -2803,6 +2806,9 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 					  unsigned src_level,
 					  const struct pipe_box *box)
 {
+	/* The copy writes the object behind dst, so any cached copy of it is
+	 * out of date. */
+	sgx_pipe_shadow_dirty(dst);
 	sgx_xfer_copy++;
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	unsigned ds = 0, ss = 0;
@@ -4834,6 +4840,66 @@ static const void *sgx_pipe_resource_cpu(struct pipe_context *pc,
 	return p;
 }
 
+/* The same contents, in cached memory.
+ *
+ * The object is mapped write-combining and a CPU read from that is an order of
+ * magnitude slower than a cached one. sgx_hwtcl_draw() reads the caller's
+ * vertex data once per triangle corner per attribute, which for a seven
+ * thousand triangle model is tens of thousands of small scattered reads a
+ * frame - fifty-six per cent of the process's CPU time on glmark2's shading
+ * scene, which spends eight milliseconds of its seventy on the part. One bulk
+ * sequential read, which write-combining memory is good at, serves them all.
+ *
+ * Only for buffers: a texture is twiddled and has sgx_resource_map_level() for
+ * this. Falls back to the mapping itself if the copy cannot be made, so a
+ * failure here costs speed and not correctness. */
+static const void *sgx_pipe_resource_cpu_cached(struct pipe_context *pc,
+						struct pipe_resource *pres)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+	const void *p = sgx_pipe_resource_cpu(pc, pres);
+
+	if (!p || !r)
+		return p;
+	if (pres->target != PIPE_BUFFER || SGX_ENVS("SGX_NO_VTX_SHADOW"))
+		return p;
+	{
+		/* What the object holds, not what the resource declares: a
+		 * copy of width0 out of a smaller mapping reads past its end. */
+		uint32_t n = pres->width0 < r->r.size ? pres->width0 :
+						       (uint32_t)r->r.size;
+
+		if (!n)
+			return p;
+		if (!r->r.shadow || r->r.shadow_size < n) {
+			void *b = realloc(r->r.shadow, n);
+
+			if (!b)
+				return p;
+			r->r.shadow = b;
+			r->r.shadow_size = n;
+			r->r.shadow_stale = 1;
+		}
+		if (r->r.shadow_stale) {
+			memcpy(r->r.shadow, p, n);
+			r->r.shadow_stale = 0;
+		}
+	}
+	(void)c;
+	return r->r.shadow;
+}
+
+/* Anything that writes a buffer has to say so, or the next draw reads the copy
+ * taken before the write. */
+static void sgx_pipe_shadow_dirty(struct pipe_resource *pres)
+{
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+
+	if (r)
+		r->r.shadow_stale = 1;
+}
+
 
 /* ---- hardware transform ------------------------------------------------
  *
@@ -5129,7 +5195,8 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 		return 0;
 	if (info->index_size) {
 		ib = info->has_user_indices ? info->index.user :
-		     sgx_pipe_resource_cpu(&c->base, info->index.resource);
+		     sgx_pipe_resource_cpu_cached(&c->base,
+						  info->index.resource);
 		if (!ib)
 			return -EINVAL;
 	}
@@ -5218,8 +5285,9 @@ attribs:
 				unsigned stride = el->src_stride;
 				const char *p = vb->is_user_buffer ?
 					vb->buffer.user :
-					sgx_pipe_resource_cpu(&c->base,
-							      vb->buffer.resource);
+					sgx_pipe_resource_cpu_cached(
+						&c->base,
+						vb->buffer.resource);
 
 				size_t at, end;
 
@@ -5637,8 +5705,13 @@ static void sgx_pipe_buffer_unmap(struct pipe_context *pc,
 	if (!t)
 		return;
 	r = (struct sgx_pipe_resource *)t->resource;
-	if (r)
+	if (r) {
+		/* Whether or not the map said write: a read-only one costs a
+		 * bulk copy to re-take and a missed write costs a wrong
+		 * frame. */
+		sgx_pipe_shadow_dirty(t->resource);
 		sgx_resource_unmap(&r->r);
+	}
 	pipe_resource_reference(&t->resource, NULL);
 	FREE(t);
 }

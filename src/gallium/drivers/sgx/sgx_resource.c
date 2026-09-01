@@ -453,6 +453,7 @@ void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
 			sgx_bo_free(ws, &r->bo);
 	}
 	free(r->stage);
+	free(r->shadow);
 	memset(r, 0, sizeof(*r));
 }
 
