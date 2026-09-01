@@ -48,6 +48,7 @@ extern "C" {
 #define DRM_SGX_USE_BASE		0x06
 #define DRM_SGX_SCANOUT			0x07
 #define DRM_SGX_WAIT			0x08
+#define DRM_SGX_BLIT			0x09
 
 /*
  * A buffer object. Nothing here is SGX specific except the flags: the display
@@ -225,14 +226,50 @@ struct drm_sgx_wait {
 };
 
 /*
+ * A 2D job: copies and solid fills on the SGX535's 2D block, which is a
+ * separate engine from the 3D pipeline - no scene, no shaders, no tiler.
+ *
+ * The stream is the engine's own command format, block headers as __u32
+ * dwords (driver/gma500/sgx_twod.h), and the kernel checks every block before
+ * it writes one to the slave port: only surfaces, a source offset, blits,
+ * fences and flushes are accepted, and every surface address - an offset from
+ * BIF_TWOD_REQ_BASE, which is the surface window's start - has to fall inside
+ * a binding this file made. A stream is not a register write: nothing in it
+ * can reach a register, so the whitelist in sgx_check.h does not grow.
+ *
+ * Synchronous. The engine runs behind the same lock as the 3D core and shares
+ * its page-directory register, so a blit drains any render still on the core
+ * first and has finished when the ioctl returns; the next submit therefore
+ * sees what it wrote, and it saw what the render before it wrote. A fence is
+ * handed out already signalled, like the submit's.
+ */
+struct drm_sgx_blit {
+	__u64 stream;				/* __u32 dwords */
+	__u32 stream_count;			/* in dwords */
+	__u32 flags;
+#define SGX_BLIT_FENCE_OUT	(1 << 0)
+	__u64 bo_handles;			/* every object the stream touches */
+	__u32 bo_count;
+	__u32 pad;
+	__s32 in_sync_fd;			/* must be -1 */
+	__s32 out_sync_fd;			/* out, with SGX_BLIT_FENCE_OUT */
+};
+
+/*
  * Parameters. Kept small on purpose: anything userspace can derive, it should.
  */
 struct drm_sgx_get_param {
 	__u32 param;
-#define SGX_PARAM_CORE_ID	0	/* 0x01130000 on this silicon */
+/* EUR_CR_CORE_REVISION as the hardware reports it: designer in bits 31:24,
+ * major 23:16, minor 15:8, maintenance 7:0. SGX535 rev 1.2.1 is 0x00010201. */
+#define SGX_PARAM_CORE_ID	0
 #define SGX_PARAM_CORE_CLOCK	1	/* 200 MHz, from the message bus */
 #define SGX_PARAM_VM_START	2	/* per-window, index in value */
 #define SGX_PARAM_VM_SIZE	3
+/* The GPU address BIF_TWOD_REQ_BASE holds; a 2D surface word carries an
+ * offset from it, 28 bits wide. Refused by a kernel without the 2D path,
+ * which is how userspace learns it has none. */
+#define SGX_PARAM_TWOD_BASE	4
 	__u32 index;
 	__u64 value;				/* in for index, out for value */
 };
@@ -246,6 +283,7 @@ struct drm_sgx_get_param {
 #define DRM_IOCTL_SGX_USE_BASE	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_USE_BASE,  struct drm_sgx_use_base)
 #define DRM_IOCTL_SGX_SCANOUT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_SCANOUT,   struct drm_sgx_scanout)
 #define DRM_IOCTL_SGX_WAIT	 DRM_IOW (DRM_COMMAND_BASE + DRM_SGX_WAIT,      struct drm_sgx_wait)
+#define DRM_IOCTL_SGX_BLIT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_BLIT,      struct drm_sgx_blit)
 
 #if defined(__cplusplus)
 }

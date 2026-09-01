@@ -153,6 +153,10 @@ struct sgx_device {
 	 * never holds one that has been freed. */
 	u32 *null_pd;
 	unsigned long null_pd_phys;
+
+	/* The 2D block: the sequence number its last job wrote, and counts. */
+	u32 twod_seq;
+	u64 twod_jobs, twod_dwords, twod_us, twod_stalls;
 };
 
 int psb_sgx_init(struct drm_device *dev);
@@ -169,7 +173,7 @@ extern const struct drm_ioctl_desc psb_sgx_ioctls[];
 
 /* drm_driver is const, so the count has to be a constant too. The definition
  * carries a BUILD_BUG_ON against ARRAY_SIZE, so the two cannot drift. */
-#define PSB_SGX_NUM_IOCTLS	9
+#define PSB_SGX_NUM_IOCTLS	10
 int psb_sgx_open(struct drm_device *dev, struct drm_file *file);
 void psb_sgx_postclose(struct drm_device *dev, struct drm_file *file);
 

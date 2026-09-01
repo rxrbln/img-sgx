@@ -61,6 +61,7 @@
 #include "sgx_heap.h"
 #include "sgx_init.h"
 #include "sgx_use.h"
+#include "sgx_twod.h"
 #include "gem.h"
 
 /* Where the driver's own structures live inside the scene window. These are
@@ -322,6 +323,12 @@ struct sgx_file {
 	u64 oom_pt_va;
 	void *oom_pt_cpu;
 
+	/* The page the 2D block writes its sequence number into, one per file
+	 * because it is reached through the file's own page tables. */
+	struct drm_gem_object *twod_fence_obj;
+	u64 twod_fence_va;
+	void *twod_fence_cpu;
+
 	struct sgx_use_regs use;
 };
 
@@ -331,6 +338,7 @@ static void sgx_dpm_reset(struct sgx_device *sgx);
 static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 			      const char *what);
 static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx);
+static u64 sgx_twod_fence_va(void);
 
 static bool sgx_recover = true;
 module_param_named(sgx_recover, sgx_recover, bool, 0644);
@@ -361,6 +369,28 @@ static bool sgx_async = true;
 module_param_named(sgx_async, sgx_async, bool, 0644);
 MODULE_PARM_DESC(sgx_async,
 	"let a submit return once the render is fired, with the wait deferred");
+
+/* The 2D block. Off refuses the blit ioctl and the parameter that advertises
+ * it, so userspace falls back to the paths it has today. */
+static bool sgx_twod = true;
+module_param_named(sgx_twod, sgx_twod, bool, 0644);
+MODULE_PARM_DESC(sgx_twod, "accept 2D blits (default on)");
+
+/* work/twod-cursor/README.md: the engine touches offset 0 of its request
+ * window as well as the surfaces, and faults if nothing is mapped there.
+ * Unless a client bound something at the window's start, the sequence page
+ * is mapped there too. Off, to measure whether the touch is real. */
+static bool sgx_twod_anchor = true;
+module_param_named(sgx_twod_anchor, sgx_twod_anchor, bool, 0644);
+MODULE_PARM_DESC(sgx_twod_anchor,
+		 "map a page at the 2D request base when nothing is bound there");
+
+/* A 2D job has no progress signature - BLIT_STATUS counts fences, not
+ * pixels - so this is a plain bound. A 2048x2048 copy is 16 MiB. */
+static unsigned int sgx_twod_timeout_ms = 1000;
+module_param_named(sgx_twod_timeout_ms, sgx_twod_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(sgx_twod_timeout_ms,
+		 "milliseconds a 2D job may take (default 1000)");
 
 static bool sgx_reset = true;
 module_param_named(sgx_reset, sgx_reset, bool, 0644);
@@ -1198,6 +1228,8 @@ static int sgx_vm_reserve_fixed(struct sgx_file *sf)
 						      (u32)(SGX_PARAM_BYTES >> 12)));
 	if (!ret)
 		ret = sgx_vm_reserve(sf, SGX_OOM_PT_VA, PAGE_SIZE);
+	if (!ret)
+		ret = sgx_vm_reserve(sf, sgx_twod_fence_va(), PAGE_SIZE);
 	for (i = 0; !ret && i < SGX_SCENES_PER_FILE; i++)
 		ret = sgx_vm_reserve(sf, SGX_SCENE_VA + i * SGX_SCENE_SLOT_SPAN,
 				     SGX_SCENE_SLOT_SPAN);
@@ -1284,6 +1316,10 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 	}
 	sgx_oom_pt_unmap(sf);
 	sgx_drop_object(sf, &sf->oom_pt_obj, sf->oom_pt_va, PAGE_SIZE);
+	if (sf->twod_fence_cpu && sf->twod_fence_obj)
+		sgx_obj_vunmap(sf->twod_fence_obj, sf->twod_fence_cpu);
+	sf->twod_fence_cpu = NULL;
+	sgx_drop_object(sf, &sf->twod_fence_obj, sf->twod_fence_va, PAGE_SIZE);
 	sgx_mmu_fini(&sf->mmu);
 	mutex_destroy(&sf->vm_lock);
 	kfree(sf);
@@ -1544,7 +1580,7 @@ MODULE_PARM_DESC(sgx_irq_recheck_us,
  * because gma_sgx_interrupt() acknowledges it out of EVENT_STATUS before any
  * poll can see it. TA_FINISHED, TA_TERMINATE, the DPM handshakes and the two
  * out-of-memory bits stay polled and stay visible. */
-#define SGX_IRQ_EVENTS		SGX_F_EV_END_RENDER
+#define SGX_IRQ_EVENTS		(SGX_F_EV_END_RENDER | SGX_2D_EV_COMPLETE)
 
 /* Line the hardware enable mask up with the parameter. Called under fire_lock
  * from the arm, so it cannot race a wait of its own.
@@ -1830,13 +1866,13 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 /* Hand back a fence for the frame just fired. It is created signalled, which
  * is only true because asking for one makes the submit wait in line for the
  * render however SGX_SUBMIT_DEFER_WAIT was set - see the fire path. */
-static int sgx_submit_fence(struct sgx_device *sgx, struct drm_sgx_submit *args)
+static int sgx_signalled_fence_fd(struct sgx_device *sgx, __s32 *out)
 {
 	struct dma_fence *f;
 	struct sync_file *sf;
 	int fd;
 
-	args->out_sync_fd = -1;
+	*out = -1;
 	f = kzalloc(sizeof(*f), GFP_KERNEL);
 	if (!f)
 		return -ENOMEM;
@@ -1856,7 +1892,7 @@ static int sgx_submit_fence(struct sgx_device *sgx, struct drm_sgx_submit *args)
 		return -ENOMEM;
 	}
 	fd_install(fd, sf->file);
-	args->out_sync_fd = fd;
+	*out = fd;
 	return 0;
 }
 
@@ -2108,6 +2144,32 @@ done:
 	return ret;
 }
 
+/* Every handle the caller names has to be one it holds. */
+static int sgx_check_handles(struct drm_file *file, u64 uptr, u32 count)
+{
+	u32 *handles;
+	u32 k;
+
+	if (!count)
+		return 0;
+	if (count > 64)
+		return -EINVAL;
+	handles = memdup_user(u64_to_user_ptr(uptr), count * sizeof(u32));
+	if (IS_ERR(handles))
+		return PTR_ERR(handles);
+	for (k = 0; k < count; k++) {
+		struct drm_gem_object *o = drm_gem_object_lookup(file, handles[k]);
+
+		if (!o) {
+			kfree(handles);
+			return -ENOENT;
+		}
+		drm_gem_object_put(o);
+	}
+	kfree(handles);
+	return 0;
+}
+
 static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			    struct drm_file *file)
 {
@@ -2151,28 +2213,9 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * Checking it is cheap and it is the difference between a submit that
 	 * references an object this client bound and one that references a
 	 * handle it made up. */
-	if (args->bo_count) {
-		u32 *handles;
-		u32 k;
-
-		if (args->bo_count > 64)
-			return -EINVAL;
-		handles = memdup_user(u64_to_user_ptr(args->bo_handles),
-				      args->bo_count * sizeof(u32));
-		if (IS_ERR(handles))
-			return PTR_ERR(handles);
-		for (k = 0; k < args->bo_count; k++) {
-			struct drm_gem_object *o =
-				drm_gem_object_lookup(file, handles[k]);
-
-			if (!o) {
-				kfree(handles);
-				return -ENOENT;
-			}
-			drm_gem_object_put(o);
-		}
-		kfree(handles);
-	}
+	ret = sgx_check_handles(file, args->bo_handles, args->bo_count);
+	if (ret)
+		return ret;
 
 	ta = memdup_user(u64_to_user_ptr(args->ta_stream),
 			 args->ta_stream_count * sizeof(u32));
@@ -2685,7 +2728,7 @@ unlock_early:
 		args->out_sync_fd = -1;
 		goto out;
 	}
-	ret = sgx_submit_fence(sgx, args);
+	ret = sgx_signalled_fence_fd(sgx, &args->out_sync_fd);
 out:
 	kfree(ta);
 	kfree(ras);
@@ -2743,6 +2786,352 @@ static int sgx_ioctl_wait(struct drm_device *dev, void *data,
 	return ret;
 }
 
+/* ---- the 2D block ----
+ *
+ * A separate engine from the 3D pipeline: no scene, no PDS, no shaders. It
+ * takes block-header commands through a slave port in the register window and
+ * addresses memory through the BIF as offsets from BIF_TWOD_REQ_BASE, which
+ * sgx_cold_init() points at the surface window's start. The BIF translates
+ * those through whatever directory DIR_LIST_BASE0 holds, so a 2D job runs on
+ * the same page tables as a render, and it runs behind the same lock.
+ *
+ * Ordering is by construction rather than by fence: a job drains the render
+ * the last submit left on the core before it touches the page-directory
+ * register - the render may be another file's, and re-arming under it faults
+ * - and it does not return until its own sequence number has landed in
+ * memory. A blit into a target a deferred render writes therefore waits for
+ * it, and a render sampling a blit's destination is submitted after the blit
+ * has ended. The DDK's ukernel keeps the same rule under
+ * USE_SUPPORT_NO_TA2D_OVERLAP, 2d.asm:449-458: no 2D while a tiler runs.
+ *
+ * Completion is memory-visible, the way psb_blit_sequence() made it: the
+ * kernel appends a 1x1 fill of the sequence number into a page of its own,
+ * then FENCE and FLUSH. The FLUSH raises EVENT_STATUS bit 27 - "flush 2d
+ * blits and generate interrupt", sgxdefs.h:8865 - which ends the sleep; the
+ * word in the page is what says the job is done, because BLIT_STATUS[23:0]
+ * counts FENCE and FLUSH blocks and says nothing about the blits between
+ * them (work/twod-cursor/README.md).
+ */
+
+/* The sequence page sits on the last page the 28-bit offset field reaches,
+ * reserved at open like the scene slots so no client can bind over it; the
+ * winsys keeps the same page out of its allocator. The pixel is well inside
+ * the page, away from offset 0: with sgx_twod_anchor the same page also
+ * backs the request base, and the engine touches offset 0 there. */
+#define SGX_TWOD_FENCE_PIXEL	0x800u
+
+static u64 sgx_twod_fence_va(void)
+{
+	return sgx_windows[SGX_VM_SURFACE].start + SGX_2D_REACH - PAGE_SIZE;
+}
+
+static int sgx_twod_fence_ensure(struct drm_device *dev, struct sgx_file *sf)
+{
+	struct iosys_map map;
+	int ret;
+
+	if (sf->twod_fence_cpu)
+		return 0;
+	ret = sgx_own_object(dev, sf, sgx_twod_fence_va(), PAGE_SIZE,
+			     &sf->twod_fence_obj, &sf->twod_fence_va);
+	if (ret)
+		return ret;
+	ret = sgx_obj_vmap(sf->twod_fence_obj, &map);
+	if (ret) {
+		drm_err(dev, "cannot map the 2D sequence page: %d\n", ret);
+		return ret;
+	}
+	sf->twod_fence_cpu = map.vaddr;
+	memset(sf->twod_fence_cpu, 0, PAGE_SIZE);
+	drm_clflush_virt_range(sf->twod_fence_cpu, PAGE_SIZE);
+	return 0;
+}
+
+/* The engine writes the page and the CPU reads it: through the cache would
+ * read what was there before. */
+static u32 sgx_twod_fence_read(struct sgx_file *sf)
+{
+	u32 *p = (u32 *)((char *)sf->twod_fence_cpu + SGX_TWOD_FENCE_PIXEL);
+
+	drm_clflush_virt_range(p, sizeof(*p));
+	return READ_ONCE(*p);
+}
+
+/* Back the request base with the sequence page when no binding does. The
+ * entry lives outside the binding tree, so a later bind at the base replaces
+ * it and an unbind clears it; the next job puts it back. */
+static void sgx_twod_anchor_base(struct sgx_file *sf)
+{
+	u64 base = sgx_windows[SGX_VM_SURFACE].start;
+	u32 *pt = sgx_mmu_table(&sf->mmu, base);
+	unsigned int idx = sgx_mmu_pte_of(base);
+	struct page **pages;
+
+	if (!pt || (pt[idx] & SGX_PTE_VALID))
+		return;
+	pages = sgx_obj_pages(sf->twod_fence_obj);
+	if (!pages)
+		return;
+	pt[idx] = sgx_mmu_pte(page_to_pfn(pages[0]), 0);
+	sgx_mmu_flush_range(&pt[idx], sizeof(pt[idx]));
+}
+
+/* What the checker asks: does this file have [va, va + size) bound in the
+ * surface window, whole and inside one binding? The sequence page is the
+ * kernel's and is refused whatever the tree says. */
+struct sgx_twod_ranges {
+	struct sgx_file *sf;
+	u64 fence_va;
+};
+
+static int sgx_twod_range_ok(void *priv, unsigned long long va,
+			     unsigned long long size)
+{
+	struct sgx_twod_ranges *r = priv;
+	struct sgx_binding *b;
+
+	if (!size || va + size < va)
+		return 0;
+	if (sgx_overlaps(va, size, r->fence_va, PAGE_SIZE))
+		return 0;
+	b = sgx_vm_find(&r->sf->vm[SGX_VM_SURFACE], va, size);
+	return b && b->gpu_va <= va && va + size <= b->gpu_va + b->size;
+}
+
+/* psb_sgx.c:130-191: wait for the input FIFO to have room for a chunk, write
+ * it a dword per slave-port address, and read the last one back to push the
+ * writes out of the posting buffer. The DDK's ukernel writes with no space
+ * check at all (2d.asm:829-848); the vendor kernel checked, and so does this. */
+static int sgx_twod_push(struct sgx_device *sgx, const u32 *w, unsigned int n)
+{
+	u64 start = ktime_to_us(ktime_get());
+
+	while (n) {
+		unsigned int chunk = min(n, SGX_2D_FIFO_CHUNK), i;
+
+		while ((readl(sgx->regs + SGX_2D_SOCIF) &
+			SGX_2D_SOCIF_FREE_MASK) < chunk) {
+			if (ktime_to_us(ktime_get()) - start >
+			    (u64)sgx_twod_timeout_ms * 1000u)
+				return -EBUSY;
+			usleep_range(20, 50);
+		}
+		for (i = 0; i < chunk; i++)
+			writel(w[i], sgx->regs + SGX_2D_SLAVE_PORT + i * 4);
+		(void)readl(sgx->regs + SGX_2D_SLAVE_PORT + (chunk - 1) * 4);
+		w += chunk;
+		n -= chunk;
+	}
+	return 0;
+}
+
+static bool sgx_twod_idle(struct sgx_device *sgx)
+{
+	return !(readl(sgx->regs + SGX_2D_BLIT_STATUS) & SGX_2D_STATUS_BUSY) &&
+	       (readl(sgx->regs + SGX_2D_SOCIF) & SGX_2D_SOCIF_FREE_MASK) ==
+	       SGX_2D_SOCIF_EMPTY;
+}
+
+static void sgx_twod_report(struct sgx_device *sgx, const char *what)
+{
+	drm_err(sgx->ddev,
+		"2D %s: BLIT_STATUS 0x%08x, SOCIF 0x%08x, events 0x%08x, BIF_CTRL 0x%08x, TWOD_REQ_BASE 0x%08x\n",
+		what, readl(sgx->regs + SGX_2D_BLIT_STATUS),
+		readl(sgx->regs + SGX_2D_SOCIF),
+		readl(sgx->regs + SGX_K_EVENT_STATUS),
+		readl(sgx->regs + SGX_CR_BIF_CTRL),
+		readl(sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE));
+	sgx_report_faults(sgx, what);
+}
+
+/* One wait for the completion event, sleeping when it is on the interrupt
+ * line and spinning when it is not - the same choice sgx_wait_render() makes. */
+static int sgx_twod_wait_event(struct sgx_device *sgx, unsigned int timeout_us)
+{
+	if ((READ_ONCE(sgx->event_irq_mask) & SGX_2D_EV_COMPLETE) ==
+	    SGX_2D_EV_COMPLETE)
+		return sgx_wait_event_sleep(sgx, SGX_2D_EV_COMPLETE, timeout_us,
+					    false);
+	return sgx_wait_event(&sgx->scene.k, SGX_2D_EV_COMPLETE, timeout_us);
+}
+
+/* Until the sequence number is in the page. An engine that has gone idle
+ * without writing it consumed the stream and did nothing - the shape a
+ * mis-sized block has - and is reported as that rather than as a timeout. */
+static int sgx_twod_wait(struct drm_device *dev, struct sgx_device *sgx,
+			 struct sgx_file *sf, u32 seq)
+{
+	unsigned int waited = 0, idle = 0;
+
+	for (;;) {
+		if (sgx_twod_fence_read(sf) == seq)
+			return 0;
+		(void)sgx_twod_wait_event(sgx, SGX_FIRE_SLICE_US);
+		if (sgx_twod_fence_read(sf) == seq)
+			return 0;
+		waited += SGX_FIRE_SLICE_US;
+		if (sgx_twod_idle(sgx)) {
+			if (++idle >= 2) {
+				drm_err(dev,
+					"2D job %u: engine idle after %u us, sequence never written (page holds %u)\n",
+					seq, waited, sgx_twod_fence_read(sf));
+				return -EIO;
+			}
+		} else {
+			idle = 0;
+		}
+		if (waited >= sgx_twod_timeout_ms * 1000u) {
+			drm_err(dev, "2D job %u did not finish in %u us\n", seq,
+				waited);
+			return -EBUSY;
+		}
+	}
+}
+
+static int sgx_ioctl_blit(struct drm_device *dev, void *data,
+			  struct drm_file *file)
+{
+	struct drm_sgx_blit *args = data;
+	struct sgx_device *sgx = psb_sgx_of(dev);
+	struct sgx_file *sf = file->driver_priv;
+	struct sgx_2d_report rep = { 0, NULL };
+	struct sgx_twod_ranges ranges;
+	u64 base = sgx_windows[SGX_VM_SURFACE].start;
+	ktime_t t0;
+	u32 *stream;
+	u32 seq, n = args->stream_count;
+	int ret, chk;
+
+	if (!sgx_twod)
+		return -ENODEV;
+	if (!sf)
+		return -EINVAL;
+	if (!sgx_flags_ok(args->flags, SGX_BLIT_FENCE_OUT) ||
+	    !sgx_pad_ok(args->pad))
+		return -EINVAL;
+	if (args->in_sync_fd >= 0)
+		return -EINVAL;
+	if (!n || n > SGX_2D_MAX_DWORDS)
+		return -EINVAL;
+	ret = sgx_check_handles(file, args->bo_handles, args->bo_count);
+	if (ret)
+		return ret;
+	stream = kmalloc_array(n + SGX_2D_TRAILER_DWORDS, sizeof(u32),
+			       GFP_KERNEL);
+	if (!stream)
+		return -ENOMEM;
+	if (copy_from_user(stream, u64_to_user_ptr(args->stream),
+			   n * sizeof(u32))) {
+		kfree(stream);
+		return -EFAULT;
+	}
+
+	/* Both locks in the submit's order. The bindings the stream is checked
+	 * against must not move until the engine has finished with them. */
+	mutex_lock(&sf->vm_lock);
+	mutex_lock(&sgx->fire_lock);
+	if (!sgx->regs) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	ret = sgx_render_wait(dev, sgx);
+	if (ret)
+		goto unlock;
+	ret = sgx_twod_fence_ensure(dev, sf);
+	if (ret)
+		goto unlock;
+	ranges.sf = sf;
+	ranges.fence_va = sf->twod_fence_va;
+	chk = sgx_2d_check(stream, n, base, sgx_twod_range_ok, &ranges, &rep);
+	if (chk) {
+		drm_err(dev, "2D stream refused at dword %u (0x%08x): %s\n",
+			rep.at, rep.at < n ? stream[rep.at] : 0, rep.why);
+		ret = chk < 0 ? -EINVAL : -EACCES;
+		goto unlock;
+	}
+	/* Zero is what a fresh page holds, so it is never a sequence. */
+	seq = ++sgx->twod_seq;
+	if (!seq)
+		seq = ++sgx->twod_seq;
+	sgx_2d_trailer(stream + n,
+		       (u32)(sf->twod_fence_va - base) + SGX_TWOD_FENCE_PIXEL,
+		       seq);
+
+	sgx_kick_env_init(&sgx->scene.k, sgx, sgx->use_ctrl);
+	if (sgx_twod_anchor)
+		sgx_twod_anchor_base(sf);
+	sgx_mmu_arm(sgx, &sf->mmu);
+	/* sgx535defs.h:2735 - BIF_CTRL bit 11 bypasses the MMU for the 2D
+	 * requestor, and an untranslated offset is a physical address: that
+	 * is how a bare-metal run wrote into kernel memory. Cleared at init;
+	 * confirmed here, because nothing else is worth a wrong answer. */
+	if (readl(sgx->regs + SGX_CR_BIF_CTRL) & SGX_MMU_ER_MASK) {
+		drm_warn(dev, "2D: BIF requestors were bypassing the MMU\n");
+		sgx_mmu_enable_requestors(sgx);
+	}
+	if (readl(sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE) != (u32)base) {
+		drm_warn(dev, "2D: request base was 0x%08x\n",
+			 readl(sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE));
+		writel((u32)base, sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE);
+		(void)readl(sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE);
+	}
+	/* A job is synchronous, so the engine is idle here unless a stall
+	 * left it otherwise - and the block does not recover on its own. */
+	if (!sgx_twod_idle(sgx)) {
+		sgx_twod_report(sgx, "block busy before a job");
+		sgx_stall_recover(sgx, sf, "a 2D block that was still busy");
+		if (!sgx_twod_idle(sgx)) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+	}
+
+	/* The stream and the surfaces were written through write-combining
+	 * mappings; the fault register latches; the event record must be
+	 * empty before the event that fills it can be raised. */
+	wmb();
+	sgx_fault_clear(sgx);
+	sgx_event_arm(sgx, SGX_2D_EV_COMPLETE);
+	t0 = ktime_get();
+	ret = sgx_twod_push(sgx, stream, n + SGX_2D_TRAILER_DWORDS);
+	if (ret)
+		drm_err(dev, "2D job %u: the input FIFO never drained\n", seq);
+	else
+		ret = sgx_twod_wait(dev, sgx, sf, seq);
+	if (ret) {
+		sgx_twod_report(sgx, "job failed");
+		sgx->twod_stalls++;
+		/* The vendor has no 2D-only recovery: SGXReset() resets every
+		 * block, TWOD included, and programs the request base inside
+		 * the reset (sgxreset.c:190-510). sgx_spank() is that. */
+		sgx_stall_recover(sgx, sf, "a 2D job that did not finish");
+		drm_err(dev, "2D block after recovery: %s\n",
+			sgx_twod_idle(sgx) ? "idle" : "still busy");
+		ret = -EIO;
+		goto unlock;
+	}
+	sgx->twod_jobs++;
+	sgx->twod_dwords += n;
+	if (sgx_timing) {
+		sgx->twod_us += ktime_us_delta(ktime_get(), t0);
+		if ((sgx->twod_jobs & 255) == 0)
+			drm_info(dev,
+				 "2D: %llu jobs, %llu dwords, %llu us on the engine\n",
+				 sgx->twod_jobs, sgx->twod_dwords, sgx->twod_us);
+	}
+unlock:
+	mutex_unlock(&sgx->fire_lock);
+	mutex_unlock(&sf->vm_lock);
+	kfree(stream);
+	if (ret)
+		return ret;
+	if (!(args->flags & SGX_BLIT_FENCE_OUT)) {
+		args->out_sync_fd = -1;
+		return 0;
+	}
+	return sgx_signalled_fence_fd(sgx, &args->out_sync_fd);
+}
+
 static int sgx_ioctl_get_param(struct drm_device *dev, void *data,
 			       struct drm_file *file)
 {
@@ -2766,6 +3155,11 @@ static int sgx_ioctl_get_param(struct drm_device *dev, void *data,
 		if (args->index >= ARRAY_SIZE(sgx_windows))
 			return -EINVAL;
 		args->value = sgx_windows[args->index].size;
+		return 0;
+	case SGX_PARAM_TWOD_BASE:
+		if (!sgx_twod)
+			return -EINVAL;
+		args->value = sgx_windows[SGX_VM_SURFACE].start;
 		return 0;
 	default:
 		return -EINVAL;
@@ -2831,6 +3225,7 @@ const struct drm_ioctl_desc psb_sgx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SGX_USE_BASE,  sgx_ioctl_use_base,  DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_SCANOUT,   sgx_ioctl_scanout,   DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_WAIT,      sgx_ioctl_wait,      DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_BLIT,      sgx_ioctl_blit,      DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(sgx_fops);
