@@ -1205,8 +1205,20 @@ static uint32_t sgx_ctx_draw_cmd(const struct sgx_context *ctx, uint32_t n)
 	uint32_t t = ctx->prim_objtype == SGX_ISP_OBJ_LINE ? XPSB_VDM_LINES :
 		     ctx->prim_objtype == SGX_ISP_OBJ_TRI ? XPSB_VDM_TRIS :
 							    XPSB_VDM_POINTS;
+	uint32_t cmd = XPSB_DRAW_CMD_TAG | XPSB_VDM_TYPE(t) | n;
+	const char *e = SGX_ENVS("SGX_VDM_IDXPRES");
 
-	return XPSB_DRAW_CMD_TAG | XPSB_VDM_TYPE(t) | n;
+	/* The index presence bits, [25:22], which the captured tag carries set
+	 * for the triangle it was capturing. They say how many indices the VDM
+	 * takes for a primitive, so a point - which takes one - has no business
+	 * asking for a third. SGX_VDM_IDXPRES replaces them to find out which
+	 * the part wants. */
+	if (e && *e) {
+		cmd &= ~XPSB_VDM_IDXPRES_MASK;
+		cmd |= ((uint32_t)strtoul(e, NULL, 0) << 22) &
+		       XPSB_VDM_IDXPRES_MASK;
+	}
+	return cmd;
 }
 
 /* What width the ISP should draw a line at, in pixels.
@@ -1686,6 +1698,14 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	    !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
 		ctx->vtx_floats = xpsb_attrib_stride(a) +
 				  sgx_record_extra_dwords(ctx);
+		/* xpsb_heap_set_attribs() programs the stride from the sets
+		 * alone, which know nothing about a point size riding at the
+		 * end. Without this the heap says eleven floats while the
+		 * records are twelve, and the fetch walks the buffer at the
+		 * wrong stride - the widened point came out in the corner of
+		 * the target rather than where it was drawn. */
+		if (sgx_record_extra_dwords(ctx))
+			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
 		/* The width the records were actually written at wins. This
 		 * is computed from whatever program is bound when the frame
 		 * is flushed, which is the last one the caller happened to
@@ -1717,14 +1737,6 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			ctx->vtx_floats = ctx->frame_vtx_floats;
 			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
 		}
-		/* And whether the MTE should look for a point size at the end
-		 * of it. Cleared as well as set: the bit outlives the frame
-		 * that wanted it otherwise, and every later record would be
-		 * read one dword longer than it is. */
-		if (ctx->point_size_in_record)
-			heap[XPSB_HEAP_STATE_G10] |= XPSB_STATE_G10_SIZE;
-		else
-			heap[XPSB_HEAP_STATE_G10] &= ~XPSB_STATE_G10_SIZE;
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: attribs: %u set(s), stride %u, "
 				"regs %u, g10 %08x, g14 %08x, itr %08x\n",
@@ -1748,6 +1760,18 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 					 (unsigned)sgx_hwtcl_ntex() :
 					 ctx->nviews);
 	}
+	}
+	/* Whether the MTE should look for a point size at the end of the
+	 * record. Out here rather than beside the sets: a program with no
+	 * varyings at all - a point drawn in one flat colour is exactly that -
+	 * never reaches that branch, so the bit was never set for the one kind
+	 * of draw that needs it. Cleared as well as set, or it outlives the
+	 * frame that wanted it and every later record is read a dword long. */
+	if (ctx->point_size_in_record) {
+		heap[XPSB_HEAP_STATE_G10] |= XPSB_STATE_G10_SIZE;
+		xpsb_heap_set_record_width(heap, ctx->vtx_floats);
+	} else {
+		heap[XPSB_HEAP_STATE_G10] &= ~XPSB_STATE_G10_SIZE;
 	}
 	/* The fetch, last, because both branches above sized it for what the
 	 * program emits rather than for what the record holds. */

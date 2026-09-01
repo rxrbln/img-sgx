@@ -368,7 +368,8 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * vertex program instead: a program that writes a size gets a dword
 	 * for it. A triangle ignores the size it is handed, and the record
 	 * still says how wide it is, so carrying it costs one dword. */
-	if (sgx_vbuf_env_native_prim() && !SGX_ENVS("SGX_POINT_SIZE_FIRST")) {
+	if (!SGX_ENVS("SGX_NO_PT_PER_VERTEX") &&
+	    !SGX_ENVS("SGX_POINT_SIZE_FIRST")) {
 		int psz = draw_find_shader_output(v->draw,
 						  TGSI_SEMANTIC_PSIZE, 0);
 
@@ -937,6 +938,17 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 		 * read whatever was left in it - the position, which drew a
 		 * one pixel point sixteen wide. */
 		float phw = hw;
+
+		/* Unless the draw module computed one, in which case the slot
+		 * holds the size the shader wrote. */
+		if (!SGX_ENVS("SGX_NO_PT_PER_VERTEX") && v->psize_dw >= 0 &&
+		    (unsigned)v->psize_dw < floats) {
+			phw = a[v->psize_dw] * 0.5f;
+			if (mn > phw)
+				phw = mn;
+			if (phw < 0.5f)
+				phw = 0.5f;
+		}
 		/* two triangles over the square's corners */
 		static const unsigned char cx[6] = { 0, 1, 1, 0, 1, 0 };
 		static const unsigned char cy[6] = { 0, 0, 1, 0, 1, 1 };
@@ -1055,7 +1067,8 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 		count = sgx_vbuf_widen_lines(v, data, count, &wide);
 		if (!count)
 			return;
-		data = wide;
+		if (wide)
+			data = wide;
 	} else if (v->prim == MESA_PRIM_POINTS && count) {
 		float *wide = NULL;
 
@@ -1113,8 +1126,17 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		const float *f = data;
 		unsigned k;
 
-		fprintf(sgx_log(), "sgx: verts %u x %u bytes:", count,
-			v->vertex_size);
+		fprintf(sgx_log(), "sgx: verts %u x %u bytes (psize dw %d):",
+			count, v->vertex_size, v->psize_dw);
+		{
+			unsigned d;
+
+			fprintf(sgx_log(), " raw[");
+			for (d = 0; d < v->vertex_size / 4u; d++)
+				fprintf(sgx_log(), "%s%.3f", d ? " " : "",
+					f[d]);
+			fprintf(sgx_log(), "]");
+		}
 		for (k = 0; k < count && k < 3; k++) {
 			const float *p = f + k * v->vertex_size / 4;
 

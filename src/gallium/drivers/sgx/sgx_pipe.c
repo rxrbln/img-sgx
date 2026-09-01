@@ -1309,7 +1309,16 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 	 * already applied, so a one-pixel point came out twenty-three wide.
 	 * Points are widened in sgx_vbuf_widen_points() instead, at the size
 	 * below, in the window coordinates the vertex is already in. */
-	r->pipe.point_size_per_vertex = 0;
+	/* The draw module is the only thing that computes gl_PointSize, and
+	 * with this clear that output is never written - so clearing it threw
+	 * every per-vertex point size away and drew them all at the
+	 * rasterizer's constant. It was cleared because the module's own
+	 * wide-point stage sizes against a viewport the vertex epilogue has
+	 * already applied; that stage does not run here, and the size is read
+	 * out of the record by sgx_vbuf_widen_points() instead.
+	 * SGX_NO_PT_PER_VERTEX goes back to the constant. */
+	r->pipe.point_size_per_vertex = SGX_ENVS("SGX_NO_PT_PER_VERTEX") ? 0 :
+					in->point_size_per_vertex;
 	/* Gallium's cull_face is a bitmask of faces; the hardware has one
 	 * three-valued field, so culling both is not expressible and is
 	 * reported as culling the back rather than silently culling one. */

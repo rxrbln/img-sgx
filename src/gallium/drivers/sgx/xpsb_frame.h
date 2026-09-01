@@ -63,6 +63,10 @@
  * one for a point, two for a line, three for a triangle - and that it works
  * out for itself. */
 #define XPSB_VDM_TYPE_SHIFT 26
+/* Index presence, [25:22]: the DDK's IDXPRES2, IDXPRES3, IDXPRES45 and
+ * IDXPRES67. The captured tag has 2 and 45 set, which is the triangle it
+ * was capturing. */
+#define XPSB_VDM_IDXPRES_MASK 0x03c00000u
 #define XPSB_VDM_TRIS       0u
 #define XPSB_VDM_LINES      1u
 #define XPSB_VDM_POINTS     2u
