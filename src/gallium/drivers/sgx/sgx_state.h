@@ -47,6 +47,7 @@ struct sgx_dsa_state {
 	unsigned depth_writemask;
 	unsigned depth_func;		/* enum sgx_func */
 	unsigned stencil_ref;
+	unsigned stencil_ref_back;	/* pipe_stencil_ref::ref_value[1] */
 	struct sgx_stencil_face stencil[2];
 };
 
@@ -150,6 +151,13 @@ int sgx_blend_wm_insn(unsigned rgb_src, unsigned rgb_dst, unsigned rgb_func,
 int sgx_logicop_insn(unsigned func, unsigned reg, uint64_t *out, unsigned *n);
 
 uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa);
+/* The same for one face of a two-sided state. The block carries a single ISP
+ * set, so the face that will be visible is the one described. */
+uint32_t sgx_isp_word0_face(const struct sgx_dsa_state *dsa, unsigned face);
+/* Which face that is, by the vendor's rule (opengles2/validate.c:3722): the
+ * one a cull leaves. Without a cull the front set has to stand for both. */
+unsigned sgx_isp_stencil_face(const struct sgx_dsa_state *dsa,
+			      const struct sgx_rasterizer_state *r);
 uint32_t sgx_isp_word2(const struct sgx_stencil_face *f);
 
 /* The object the ISP rasterises, ISP word A bits [18:15] - the DDK's

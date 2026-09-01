@@ -778,10 +778,13 @@ void sgx_bind_rasterizer(struct sgx_context *ctx,
  * the draw path. */
 static void ctx_update_state(struct sgx_context *ctx)
 {
+	unsigned face;
+
 	if (!ctx->isp_dirty)
 		return;
-	ctx->isp_word0 = sgx_isp_word0(&ctx->dsa);
-	ctx->isp_word2 = sgx_isp_word2(&ctx->dsa.stencil[0]);
+	face = sgx_isp_stencil_face(&ctx->dsa, &ctx->rast);
+	ctx->isp_word0 = sgx_isp_word0_face(&ctx->dsa, face);
+	ctx->isp_word2 = sgx_isp_word2(&ctx->dsa.stencil[face]);
 	/* The frame's state block has no ISP word C slot (TACTLPRES bit 2) nor a
 	 * back-face set, so CPRES/2SIDED would announce words that are not there. */
 	if (sgx_isp_has_stencil(&ctx->dsa)) {
@@ -792,6 +795,16 @@ static void ctx_update_state(struct sgx_context *ctx)
 				"by the frame (no ISP word C); drawn without it - "
 				"what is drawn will not match what was asked for\n");
 		ctx->isp_word0 &= ~((1u << 11) | (1u << 8) | 0xffu);
+	}
+	if (ctx->dsa.stencil[1].enabled && !ctx->rast.cull_face) {
+		static int said;
+
+		if (!said) {
+			said = 1;
+			fprintf(sgx_log(), "sgx: two-sided stencil with no cull "
+				"face: the state block carries one set, so the "
+				"front face's is applied to both\n");
+		}
 	}
 	ctx->raster_word = sgx_raster_word(&ctx->rast);
 	ctx->isp_dirty = 0;

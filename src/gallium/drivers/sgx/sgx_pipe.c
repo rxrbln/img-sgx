@@ -1280,13 +1280,28 @@ static void *sgx_pipe_create_dsa(struct pipe_context *pc,
 	return d;
 }
 
+/* The bound state with the reference values folded in. Gallium sets the
+ * references through set_stencil_ref rather than in the state object, and
+ * the ISP takes them from word A bits [7:0] - so a state bound with the
+ * object's own zero compared every fragment against a reference of 0. */
+static void sgx_pipe_apply_dsa(struct sgx_pipe_context *c)
+{
+	struct sgx_dsa_state d;
+
+	if (!c->cur_dsa)
+		return;
+	d = *(const struct sgx_dsa_state *)c->cur_dsa;
+	d.stencil_ref = c->stencil_ref.ref_value[0];
+	d.stencil_ref_back = c->stencil_ref.ref_value[1];
+	sgx_bind_dsa(&c->ctx, &d);
+}
+
 static void sgx_pipe_bind_dsa(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
 	c->cur_dsa = state;
-	if (state)
-		sgx_bind_dsa(&c->ctx, (const struct sgx_dsa_state *)state);
+	sgx_pipe_apply_dsa(c);
 }
 
 static void sgx_pipe_delete_state(struct pipe_context *pc, void *state)
@@ -1865,10 +1880,10 @@ static void sgx_pipe_set_blend_color(struct pipe_context *pc,
 static void sgx_pipe_set_stencil_ref(struct pipe_context *pc,
 				     const struct pipe_stencil_ref ref)
 {
-	/* Nothing reads it yet - the ISP takes its reference from the state
-	 * block - but it is kept so the blitter can put back what the caller
-	 * set after binding its own. */
-	((struct sgx_pipe_context *)pc)->stencil_ref = ref;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	c->stencil_ref = ref;
+	sgx_pipe_apply_dsa(c);
 }
 
 static void sgx_pipe_set_sample_mask(struct pipe_context *pc, unsigned mask)

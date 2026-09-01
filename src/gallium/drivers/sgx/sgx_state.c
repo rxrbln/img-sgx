@@ -11,7 +11,7 @@
  *   [8]     stencil test enable
  *   [7:0]   stencil reference
  */
-uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa)
+uint32_t sgx_isp_word0_face(const struct sgx_dsa_state *dsa, unsigned face)
 {
 	uint32_t w = 0;
 
@@ -23,12 +23,27 @@ uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa)
 		w |= 1u << 20;
 	if (sgx_isp_has_stencil(dsa)) {
 		w |= 1u << 8;
-		w |= dsa->stencil_ref & 0xff;
+		w |= (face ? dsa->stencil_ref_back : dsa->stencil_ref) & 0xff;
 	}
-	/* Two-sided stencil means a second ISP set follows. */
-	if (dsa->stencil[1].enabled)
-		w |= 1u << 11;
+	/* Bit 11 is EURASIA_ISPA_2SIDED: three back-face words follow the
+	 * front set in the state block. The block carries no such set, so the
+	 * bit stays clear - set without them, the ISP reads whatever comes
+	 * next as the back face's state. */
 	return w;
+}
+
+uint32_t sgx_isp_word0(const struct sgx_dsa_state *dsa)
+{
+	return sgx_isp_word0_face(dsa, 0);
+}
+
+unsigned sgx_isp_stencil_face(const struct sgx_dsa_state *dsa,
+			      const struct sgx_rasterizer_state *r)
+{
+	if (!dsa->stencil[1].enabled)
+		return 0;
+	/* The front faces are culled, so only the back set can matter. */
+	return (r && r->cull_face == 1) ? 1 : 0;
 }
 
 /* The object type and, for a point or a line, its width. Both live in ISP
