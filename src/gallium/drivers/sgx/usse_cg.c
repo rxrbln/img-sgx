@@ -3436,46 +3436,38 @@ smp_unpack:
 				proto.src[1].num = USSE_C_ZERO;
 				emit(c, &proto);
 			}
-			/* The colour slot as one 8888 dword, which is what a
-			 * frame carrying a packed colour reads from it. Two
-			 * packs, the same pair and byte masks the fragment
-			 * output uses, reading o[4..7] and writing o[4]:
-			 * each reads its sources before it writes, and the
-			 * second reads +2 and +3, which the first leaves
-			 * alone. Emitted straight, so the MOE is reset first
-			 * or a swizzle left by the last vector instruction
-			 * would move the operands. */
+			/* The record's colour slot is four floats whichever
+			 * stage fills it: the MTE reads the base colour as F32
+			 * x4 (sgxdefs.h EURASIA_MTE_OUTPUT_OFFSET_BASECOLOUR
+			 * to _OFFSETCOLOUR is sixteen bytes; fftnlgles.c adds
+			 * four to the vertex size for EURASIA_MTE_BASE) and it
+			 * is the iterator that packs them into the one 8888
+			 * dword a packed-colour issue delivers. The draw module
+			 * writes them blue first, and the fragment unpack reads
+			 * that order, so a transform run on the part has to
+			 * write the same: swap red and blue, and leave the four
+			 * floats. Packing them here put an 8888 dword where
+			 * the MTE reads the first float - a colour with alpha
+			 * one is a huge or NaN red - which is a draw that samples
+			 * and reads its colour rendering nothing on the part. */
 			if (c->opts.vtx_pack_colour &&
 			    (c->out_slot_written & (1u << 1))) {
-				/* Blue first, which is the order the draw
-				 * module reorders the record's colour slot
-				 * into - so a packed colour reads the same
-				 * whichever stage filled it and the unpack
-				 * needs to know only one. */
-				static const struct { unsigned bm, s1, s2; }
-				vpk[2] = { { 0x6, 1, 2 }, { 0x9, 0, 3 } };
-				static const uint16_t reset[4] = {
-					MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
-				};
-				unsigned k;
+				struct opnd t = scratch_qw(c, 0, 1), s[3], r, b;
 
-				set_moe(c, reset);
-				for (k = 0; k < 2; k++) {
-					memset(&proto, 0, sizeof proto);
-					proto.op = USSE_PCKU8F32;
-					proto.mask = 1;
-					proto.scale = 1;
-					proto.bytemask = (uint8_t)vpk[k].bm;
-					proto.dst.bank = USSE_OUT;
-					proto.dst.num = QUAD;
-					proto.src[1].bank = USSE_OUT;
-					proto.src[1].num =
-						(uint8_t)(QUAD + vpk[k].s1);
-					proto.src[2].bank = USSE_OUT;
-					proto.src[2].num =
-						(uint8_t)(QUAD + vpk[k].s2);
-					emit(c, &proto);
-				}
+				memset(s, 0, sizeof s);
+				memset(&r, 0, sizeof r);
+				r.bank = USSE_OUT;
+				r.base = QUAD;
+				r.swz = UIR_SWZ_XYZW;
+				b = r;
+				b.base = QUAD + 2;
+				memset(&proto, 0, sizeof proto);
+				s[1] = b;
+				emit_vec(c, USSE_MOV, &t, 1, s, 0x2, &proto);
+				s[1] = r;
+				emit_vec(c, USSE_MOV, &b, 1, s, 0x2, &proto);
+				s[1] = t;
+				emit_vec(c, USSE_MOV, &r, 1, s, 0x2, &proto);
 			}
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_EMIT;

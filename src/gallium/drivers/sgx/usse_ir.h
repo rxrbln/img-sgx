@@ -211,10 +211,11 @@ struct uir_codegen_opts {
 	 * draw module reorders into it, and in the shader's own order for one
 	 * the frame iterates onto its own DOUTI. The unpack has to follow. */
 	int frag_packed_rgba;
-	/* Pack the colour output into one 8888 dword before the vertex is
-	 * emitted. The frame's DOUTI for a packed colour claims one register;
-	 * the transform otherwise writes o[4..7] as four floats and nothing
-	 * packs them. Set only for a transform paired with a fragment program
+	/* Write the colour output in the order the record's colour slot is
+	 * packed from - blue first, the draw module's order. The slot stays
+	 * four floats: the MTE reads the base colour as F32 x4 and the
+	 * iterator packs it into the one dword a packed-colour issue
+	 * delivers. Set only for a transform paired with a fragment program
 	 * that takes a packed colour. */
 	int vtx_pack_colour;
 	/* Where each fragment input sits in the primary attribute bank. The
