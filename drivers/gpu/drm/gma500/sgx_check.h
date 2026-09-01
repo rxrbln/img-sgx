@@ -30,7 +30,12 @@
  */
 static const struct { unsigned int first, last; } sgx_reg_ok[] = {
 	{ 0x0204, 0x0250 },	/* TA: parameter base, vertex source, kick   */
-	{ 0x0400, 0x04dc },	/* ISP and 3D, including the background object */
+	/* ISP and 3D, including the background object. Split around 0x0428,
+	 * EUR_CR_ISP_START_RENDER: a stream that pulses it starts the render
+	 * itself, before the scene is bound, and no real frame writes it -
+	 * the kernel's kick sequence is the only place it belongs. */
+	{ 0x0400, 0x0424 },
+	{ 0x042c, 0x04dc },
 	{ 0x0800, 0x0800 },
 	{ 0x0a5c, 0x0a64 },
 	{ 0x0cb0, 0x0cb0 },	/* BIF 3D flush, which the raster stream emits */
