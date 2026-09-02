@@ -911,6 +911,10 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 /* Floats in the record an attribute configuration describes. */
 unsigned xpsb_attrib_stride(const struct xpsb_attribs *a);
 
+/* The DOUTI TEXPROJ code (EURASIA_PDS_DOUTI_TEXPROJ_*: 0 none, 1 RHW, 2 T,
+ * 3 S) the given sampled unit's issue carries. */
+unsigned xpsb_attrib_texproj(const struct xpsb_attribs *a, unsigned unit);
+
 /* Issues the primary program carries, and where each sampled unit's issue is.
  * Returns the number of sampled units; issue_of may be NULL. */
 unsigned xpsb_attrib_issues(const struct xpsb_attribs *a, unsigned *nissue,

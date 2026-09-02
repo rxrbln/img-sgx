@@ -539,6 +539,8 @@ static unsigned pri_pds_dwords(unsigned ntex)
 /* The issue list an attribute configuration produces. The colour rides on the
  * first issue and every set that is sampled or iterated gets one, in set
  * order - which is also the order they claim primary attribute registers in. */
+static unsigned volume_texproj(void);
+
 static unsigned attrib_issues(const struct xpsb_attribs *a,
 			      struct xpsb_pds_issue *out)
 {
@@ -597,6 +599,18 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			 * stalled because it waits on the RHW plane and the
 			 * frame at the time carried none. */
 			out[n].texdim = 3;
+			/* A volume's third float is its slice, not a divisor.
+			 * TEXPROJ_T divides the coordinate by it - measured:
+			 * every slice coordinate selected the last slice -
+			 * so a volume set takes the vendor's form for a set
+			 * it does not project, TEXPROJ_RHW
+			 * (opengles2/use.c:2271), perspective-correct against
+			 * the RHW plane the record's fourth position float
+			 * carries. TEXPROJ_S (3) is only on cores with
+			 * SGX_FEATURE_CEM_S_USES_PROJ and reserved here
+			 * (sgxdefs.h:3695-3698). */
+			if (a->set[i].volume)
+				out[n].texdim = volume_texproj();
 			out[n].useissue = XPSB_DOUTI_NONE;
 			out[n].usedim = 1;
 			if (!u) {
@@ -997,6 +1011,33 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex)
 	h[XPSB_VTXDMA_DW] = ctl;
 	h[XPSB_VTXSTRIDE_DW] = nfloat * 4u;
 	heap_set_pri_pds(h, ntex);
+}
+
+/* The TEXPROJ a volume set's issue carries, as texdim (the code plus one):
+ * RHW by default; SGX_3D_TEXPROJ=<0..3> puts any of the four codes in for
+ * the experiment. */
+static unsigned volume_texproj(void)
+{
+	const char *e = XPSB_ENVS("SGX_3D_TEXPROJ");
+
+	if (e && *e >= '0' && *e <= '3')
+		return (unsigned)(*e - '0') + 1u;
+	return 2u;
+}
+
+unsigned xpsb_attrib_texproj(const struct xpsb_attribs *a, unsigned unit)
+{
+	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
+	unsigned n = attrib_issues(a, issue), i, u = 0;
+
+	for (i = 0; i < n; i++) {
+		if (issue[i].texissue == XPSB_DOUTI_NONE)
+			continue;
+		if (u == unit)
+			return issue[i].texdim ? issue[i].texdim - 1u : 0u;
+		u++;
+	}
+	return 0;
 }
 
 /* Group 14 holds three bits per coordinate set: 1 for two floats, 3 for three,
