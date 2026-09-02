@@ -23,6 +23,7 @@ gma500_gfx-y += \
 	  intel_i2c.o \
 	  mid_bios.o \
 	  mmu.o \
+	  msvdx.o \
 	  oaktrail_device.o \
 	  oaktrail_crtc.o \
 	  oaktrail_hdmi.o \

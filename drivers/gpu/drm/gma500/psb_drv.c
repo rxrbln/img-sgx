@@ -33,6 +33,7 @@
 #include "gem.h"
 #include "intel_bios.h"
 #include "mid_bios.h"
+#include "msvdx.h"
 #include "power.h"
 #include "psb_drv.h"
 #include "psb_intel_reg.h"
@@ -171,6 +172,7 @@ static void psb_driver_unload(struct drm_device *dev)
 
 	/* Before the SGX mapping goes: the 3D core is still using it. */
 	psb_sgx_fini(dev);
+	msvdx_fini(dev);
 
 	/* TODO: Kill vblank etc here */
 
@@ -418,6 +420,11 @@ static int psb_driver_load(struct drm_device *dev, unsigned long flags)
 	ret = psb_sgx_init(dev);
 	if (ret)
 		dev_warn(dev->dev, "the 3D core did not come up: %d\n", ret);
+
+	/* And the video decoder, on its own window. Also not fatal. */
+	ret = msvdx_init(dev);
+	if (ret)
+		dev_warn(dev->dev, "the video decoder did not come up: %d\n", ret);
 
 	return devm_add_action_or_reset(dev->dev, psb_device_release, dev);
 

@@ -187,6 +187,7 @@
 
 struct drm_fb_helper;
 struct drm_fb_helper_surface_size;
+struct msvdx_device;
 
 struct opregion_header;
 struct opregion_acpi;
@@ -421,6 +422,11 @@ struct drm_psb_private {
 		u32 size;
 		bool valid;
 	} scanout;
+	/* The video decoder's window and state; see msvdx.h. The macros below
+	 * have named msvdx_reg since the driver was imported, but nothing had
+	 * mapped it. */
+	uint8_t __iomem *msvdx_reg;
+	struct msvdx_device *msvdx;
 	uint8_t __iomem *vdc_reg;
 	uint8_t __iomem *aux_reg; /* Auxillary vdc pipe regs */
 	uint16_t lpc_gpio_base;
