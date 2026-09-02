@@ -312,13 +312,6 @@ struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
 		ws->next[i] = win[i].dyn;
 	}
 	ws->twod = -1;
-	/* The kernel reserves the last page the 2D block can reach for its
-	 * own sequence number (psb_sgx_render.c, sgx_twod_fence_va()), so the
-	 * allocator must not hand it out: a bind there is refused. */
-	if (range_add(ws, SGX_VM_SURFACE,
-		      win[SGX_VM_SURFACE].start + SGX_2D_REACH - 0x1000u,
-		      0x1000u))
-		goto bad;
 	return ws;
 bad:
 	free(ws);
@@ -873,17 +866,16 @@ int sgx_twod_available(struct sgx_winsys *ws)
 		p.param = SGX_PARAM_TWOD_BASE;
 		ws->twod = !ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_GET_PARAM,
 					  &p) && !SGX_ENVS_WS("SGX_NO_2D");
+		/* Whatever the kernel says, rather than a copy of it: the base
+		 * is the kernel's own page, outside every window, and a
+		 * surface is reachable when it falls inside the 28-bit offset
+		 * field from there - which twod_surf_offset() is what tests. */
 		ws->twod_base = p.value;
-		if (ws->twod && ws->twod_base != win[SGX_VM_SURFACE].start) {
-			/* The allocator kept the sequence page at a place
-			 * derived from the window start; a base elsewhere
-			 * would put the kernel's page somewhere else. */
-			if (sgx_ws_debug())
-				fprintf(sgx_ws_log(), "sgx: 2D base 0x%llx is not "
-					"the surface window; 2D off\n",
-					(unsigned long long)ws->twod_base);
-			ws->twod = 0;
-		}
+		if (ws->twod && sgx_ws_debug())
+			fprintf(sgx_ws_log(), "sgx: 2D base 0x%llx, reach to "
+				"0x%llx\n", (unsigned long long)ws->twod_base,
+				(unsigned long long)(ws->twod_base +
+						     SGX_2D_REACH));
 	}
 	return ws->twod > 0;
 }
@@ -1143,9 +1135,19 @@ static int twod_submit(struct sgx_twod *t)
 	if (sgx_ws_debug())
 		fprintf(sgx_ws_log(), "sgx: 2D job: %u blit(s), %u dword(s), %u "
 			"object(s) -> %d\n", t->blits, t->n, t->nh, ret);
-	/* The kernel drained the deferred render before the job, whether or
-	 * not the job itself was accepted, so what was outstanding is done. */
-	if (ws->busy) {
+	/* A job the kernel ran drained the deferred render on the way in, so
+	 * what was outstanding is done and the next map or rebind need not
+	 * wait for it again.
+	 *
+	 * Only a job it ran. The argument checks at the head of the ioctl
+	 * come before that drain, so a refused job has drained nothing - and
+	 * recording it as drained is worse than doing nothing at all: it
+	 * takes ws->busy down, and with it every later sgx_wait_idle() and
+	 * every sgx_bo_is_busy(). The guard in sgx_use_target() that keeps a
+	 * render target from moving out from under a running render is one of
+	 * those, and what it prevents is a copy that comes back black. Left
+	 * set, the cost is one wait that finds nothing to do. */
+	if (!ret && ws->busy) {
 		if (getenv("SGX_ASYNC_STATS"))
 			wait_count(ws, "sgx_twod");
 		ws->busy = 0;

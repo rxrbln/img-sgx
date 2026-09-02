@@ -91,6 +91,24 @@
 #define SGX_OOM_PT_VA		0x40700000ull
 #define SGX_OOM_PT_BYTES	0x88u
 
+/* Where the 2D block's requests are based.
+ *
+ * A megabyte below the surface window, which is where a client's bindings
+ * start, so offset 0 of the 2D address space is a page no client can name and
+ * the driver owns. It used to be the surface window's own start - the address
+ * the Gallium context binds every render target at - and that was wrong in
+ * both directions: the engine touches offset 0 of its window, so the driver
+ * had to map something there, and the page it mapped aliased whatever the
+ * client had at 0x80000000. A render aimed at a target that was not bound
+ * then landed in the driver's page and was lost without a fault.
+ *
+ * BIF_TWOD_REQ_BASE takes an address in 1 MiB units (sgx535defs.h:3005) and
+ * is the 2D requestor's alone - the 3D data masters offset through
+ * BIF_3D_REQ_BASE and PDS_EXEC_BASE - so moving it cannot reach the 3D path.
+ * The 28-bit offset field still covers 0x80000000 to 0x8ff00000, which is
+ * every address the winsys allocates surfaces at. */
+#define SGX_TWOD_BASE_VA	0x7ff00000ull
+
 /* The DPM's page table is indexed by the heap page's index inside its 256 MiB
  * region, so it has to reach the last page the heap occupies - and not extend
  * past it. sgxtri sizes it exactly that way (frame_ta_mem_load): first index
@@ -338,7 +356,6 @@ static void sgx_dpm_reset(struct sgx_device *sgx);
 static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 			      const char *what);
 static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx);
-static u64 sgx_twod_fence_va(void);
 
 static bool sgx_recover = true;
 module_param_named(sgx_recover, sgx_recover, bool, 0644);
@@ -375,15 +392,6 @@ MODULE_PARM_DESC(sgx_async,
 static bool sgx_twod = true;
 module_param_named(sgx_twod, sgx_twod, bool, 0644);
 MODULE_PARM_DESC(sgx_twod, "accept 2D blits (default on)");
-
-/* work/twod-cursor/README.md: the engine touches offset 0 of its request
- * window as well as the surfaces, and faults if nothing is mapped there.
- * Unless a client bound something at the window's start, the sequence page
- * is mapped there too. Off, to measure whether the touch is real. */
-static bool sgx_twod_anchor = true;
-module_param_named(sgx_twod_anchor, sgx_twod_anchor, bool, 0644);
-MODULE_PARM_DESC(sgx_twod_anchor,
-		 "map a page at the 2D request base when nothing is bound there");
 
 /* A 2D job has no progress signature - BLIT_STATUS counts fences, not
  * pixels - so this is a plain bound. A 2048x2048 copy is 16 MiB. */
@@ -1228,8 +1236,6 @@ static int sgx_vm_reserve_fixed(struct sgx_file *sf)
 						      (u32)(SGX_PARAM_BYTES >> 12)));
 	if (!ret)
 		ret = sgx_vm_reserve(sf, SGX_OOM_PT_VA, PAGE_SIZE);
-	if (!ret)
-		ret = sgx_vm_reserve(sf, sgx_twod_fence_va(), PAGE_SIZE);
 	for (i = 0; !ret && i < SGX_SCENES_PER_FILE; i++)
 		ret = sgx_vm_reserve(sf, SGX_SCENE_VA + i * SGX_SCENE_SLOT_SPAN,
 				     SGX_SCENE_SLOT_SPAN);
@@ -1319,7 +1325,7 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 	if (sf->twod_fence_cpu && sf->twod_fence_obj)
 		sgx_obj_vunmap(sf->twod_fence_obj, sf->twod_fence_cpu);
 	sf->twod_fence_cpu = NULL;
-	sgx_drop_object(sf, &sf->twod_fence_obj, sf->twod_fence_va, PAGE_SIZE);
+	sgx_drop_object(sf, &sf->twod_fence_obj, SGX_TWOD_BASE_VA, PAGE_SIZE);
 	sgx_mmu_fini(&sf->mmu);
 	mutex_destroy(&sf->vm_lock);
 	kfree(sf);
@@ -2805,7 +2811,8 @@ static int sgx_ioctl_wait(struct drm_device *dev, void *data,
  * USE_SUPPORT_NO_TA2D_OVERLAP, 2d.asm:449-458: no 2D while a tiler runs.
  *
  * Completion is memory-visible, the way psb_blit_sequence() made it: the
- * kernel appends a 1x1 fill of the sequence number into a page of its own,
+ * kernel appends a 1x1 fill of the sequence number into the page at the
+ * request base - its own, and the one the engine's offset-0 touch lands on -
  * then FENCE and FLUSH. The FLUSH raises EVENT_STATUS bit 27 - "flush 2d
  * blits and generate interrupt", sgxdefs.h:8865 - which ends the sleep; the
  * word in the page is what says the job is done, because BLIT_STATUS[23:0]
@@ -2813,17 +2820,11 @@ static int sgx_ioctl_wait(struct drm_device *dev, void *data,
  * them (work/twod-cursor/README.md).
  */
 
-/* The sequence page sits on the last page the 28-bit offset field reaches,
- * reserved at open like the scene slots so no client can bind over it; the
- * winsys keeps the same page out of its allocator. The pixel is well inside
- * the page, away from offset 0: with sgx_twod_anchor the same page also
- * backs the request base, and the engine touches offset 0 there. */
+/* The sequence page is the page at the request base: outside every window, so
+ * no client can bind it and no user offset resolves to it - a surface word of
+ * zero names it and the binding lookup below refuses it. The pixel sits away
+ * from offset 0, which is what the engine touches of its own accord. */
 #define SGX_TWOD_FENCE_PIXEL	0x800u
-
-static u64 sgx_twod_fence_va(void)
-{
-	return sgx_windows[SGX_VM_SURFACE].start + SGX_2D_REACH - PAGE_SIZE;
-}
 
 static int sgx_twod_fence_ensure(struct drm_device *dev, struct sgx_file *sf)
 {
@@ -2832,7 +2833,7 @@ static int sgx_twod_fence_ensure(struct drm_device *dev, struct sgx_file *sf)
 
 	if (sf->twod_fence_cpu)
 		return 0;
-	ret = sgx_own_object(dev, sf, sgx_twod_fence_va(), PAGE_SIZE,
+	ret = sgx_own_object(dev, sf, SGX_TWOD_BASE_VA, PAGE_SIZE,
 			     &sf->twod_fence_obj, &sf->twod_fence_va);
 	if (ret)
 		return ret;
@@ -2855,25 +2856,6 @@ static u32 sgx_twod_fence_read(struct sgx_file *sf)
 
 	drm_clflush_virt_range(p, sizeof(*p));
 	return READ_ONCE(*p);
-}
-
-/* Back the request base with the sequence page when no binding does. The
- * entry lives outside the binding tree, so a later bind at the base replaces
- * it and an unbind clears it; the next job puts it back. */
-static void sgx_twod_anchor_base(struct sgx_file *sf)
-{
-	u64 base = sgx_windows[SGX_VM_SURFACE].start;
-	u32 *pt = sgx_mmu_table(&sf->mmu, base);
-	unsigned int idx = sgx_mmu_pte_of(base);
-	struct page **pages;
-
-	if (!pt || (pt[idx] & SGX_PTE_VALID))
-		return;
-	pages = sgx_obj_pages(sf->twod_fence_obj);
-	if (!pages)
-		return;
-	pt[idx] = sgx_mmu_pte(page_to_pfn(pages[0]), 0);
-	sgx_mmu_flush_range(&pt[idx], sizeof(pt[idx]));
 }
 
 /* What the checker asks: does this file have [va, va + size) bound in the
@@ -2996,7 +2978,7 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 	struct sgx_file *sf = file->driver_priv;
 	struct sgx_2d_report rep = { 0, NULL };
 	struct sgx_twod_ranges ranges;
-	u64 base = sgx_windows[SGX_VM_SURFACE].start;
+	u64 base = SGX_TWOD_BASE_VA;
 	ktime_t t0;
 	u32 *stream;
 	u32 seq, n = args->stream_count;
@@ -3058,8 +3040,6 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 		       seq);
 
 	sgx_kick_env_init(&sgx->scene.k, sgx, sgx->use_ctrl);
-	if (sgx_twod_anchor)
-		sgx_twod_anchor_base(sf);
 	sgx_mmu_arm(sgx, &sf->mmu);
 	/* sgx535defs.h:2735 - BIF_CTRL bit 11 bypasses the MMU for the 2D
 	 * requestor, and an untranslated offset is a physical address: that
@@ -3159,7 +3139,7 @@ static int sgx_ioctl_get_param(struct drm_device *dev, void *data,
 	case SGX_PARAM_TWOD_BASE:
 		if (!sgx_twod)
 			return -EINVAL;
-		args->value = sgx_windows[SGX_VM_SURFACE].start;
+		args->value = SGX_TWOD_BASE_VA;
 		return 0;
 	default:
 		return -EINVAL;
@@ -3338,8 +3318,7 @@ static void sgx_spank(struct sgx_device *sgx)
 	msleep(1);
 	writel(ctrl & ~SGX_CB_CTRL_CLEAR_FAULT, sgx->regs + SGX_CR_BIF_CTRL);
 	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
-	writel((u32)sgx_windows[SGX_VM_SURFACE].start,
-	       sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE);
+	writel((u32)SGX_TWOD_BASE_VA, sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE);
 }
 
 /* sgxtri's sgx_cold_init(). The module used to program only the vopt/USE side
@@ -3377,8 +3356,7 @@ static void sgx_cold_init(struct sgx_device *sgx)
 
 	/* psb_sgx.c:306-307, psb_drv.c:665-666 - the 2D, PDS and 3D data
 	 * masters each offset their requests by one of these. */
-	writel((u32)sgx_windows[SGX_VM_SURFACE].start,
-	       sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE);
+	writel((u32)SGX_TWOD_BASE_VA, sgx->regs + SGX_CR_BIF_TWOD_REQ_BASE);
 	writel(SGX_PDS_EXEC_VA, sgx->regs + SGX_CR_PDS_EXEC_BASE);
 	writel((u32)sgx_windows[SGX_VM_RASTGEOM].start,
 	       sgx->regs + SGX_CR_BIF_3D_REQ_BASE);
