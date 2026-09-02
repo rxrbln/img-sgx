@@ -456,6 +456,15 @@ module_param_named(sgx_twod_timeout_ms, sgx_twod_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(sgx_twod_timeout_ms,
 		 "milliseconds a 2D job may take (default 1000)");
 
+/* Refuse a frame that names an object with no address rather than firing it
+ * at one nothing backs. The winsys will not submit such a buffer, so this
+ * only fires when the two have drifted - and it turns a fault the log cannot
+ * attribute into a refusal that names the handle. */
+static bool sgx_bind_check = true;
+module_param_named(sgx_bind_check, sgx_bind_check, bool, 0644);
+MODULE_PARM_DESC(sgx_bind_check,
+	"refuse a submit naming an object that is not bound (default on)");
+
 static bool sgx_reset = true;
 module_param_named(sgx_reset, sgx_reset, bool, 0644);
 MODULE_PARM_DESC(reset,
@@ -2277,8 +2286,41 @@ done:
 	return ret;
 }
 
-/* Every handle the caller names has to be one it holds. */
-static int sgx_check_handles(struct drm_file *file, u64 uptr, u32 count)
+/* Is this object bound anywhere in the file's address space? */
+static bool sgx_obj_is_bound(struct sgx_file *sf, struct drm_gem_object *obj)
+{
+	unsigned int w;
+
+	for (w = 0; w < SGX_VM_COUNT; w++) {
+		struct rb_node *n;
+
+		for (n = rb_first(&sf->vm[w]); n; n = rb_next(n)) {
+			struct sgx_binding *b =
+				rb_entry(n, struct sgx_binding, node);
+
+			if (b->obj == obj)
+				return true;
+		}
+	}
+	return false;
+}
+
+/* Every handle the caller names has to be one it holds - and, for a frame,
+ * one it has an address for.
+ *
+ * A submit carries absolute addresses and no relocations, so userspace and
+ * the kernel have to agree about where each object is. When they do not, the
+ * frame fires at an address nothing backs and the part reports an MMU fault
+ * from whichever unit asked - which is a page number and a requestor, and
+ * says nothing about whose buffer it was or that a binding had gone. The
+ * winsys refuses to submit a buffer it thinks is unbound, so a handle that
+ * arrives here with no binding is exactly that disagreement, and naming it is
+ * worth an ioctl's return.
+ *
+ * bound is false for the handle checks that are not a frame's. */
+static int sgx_check_handles(struct drm_device *dev, struct drm_file *file,
+			     struct sgx_file *sf, u64 uptr, u32 count,
+			     bool bound)
 {
 	u32 *handles;
 	u32 k;
@@ -2296,6 +2338,15 @@ static int sgx_check_handles(struct drm_file *file, u64 uptr, u32 count)
 		if (!o) {
 			kfree(handles);
 			return -ENOENT;
+		}
+		if (bound && sgx_bind_check && sf &&
+		    !sgx_obj_is_bound(sf, o)) {
+			drm_err(dev,
+				"submit: object %u (handle %u of %u) is not bound in this address space; the frame would fault at whatever address it names\n",
+				handles[k], k + 1, count);
+			drm_gem_object_put(o);
+			kfree(handles);
+			return -EINVAL;
 		}
 		drm_gem_object_put(o);
 	}
@@ -2346,7 +2397,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * Checking it is cheap and it is the difference between a submit that
 	 * references an object this client bound and one that references a
 	 * handle it made up. */
-	ret = sgx_check_handles(file, args->bo_handles, args->bo_count);
+	ret = sgx_check_handles(dev, file, sf, args->bo_handles,
+				args->bo_count, true);
 	if (ret)
 		return ret;
 
@@ -3246,9 +3298,12 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 		return -EINVAL;
 	if (!n || n > SGX_2D_MAX_DWORDS)
 		return -EINVAL;
-	ret = sgx_check_handles(file, args->bo_handles, args->bo_count);
-	if (ret)
+	ret = sgx_check_handles(dev, file, sf, args->bo_handles,
+				args->bo_count, false);
+	if (ret) {
+		sgx->twod_refused++;
 		return ret;
+	}
 	stream = kmalloc_array(n + SGX_2D_TRAILER_DWORDS, sizeof(u32),
 			       GFP_KERNEL);
 	if (!stream)
