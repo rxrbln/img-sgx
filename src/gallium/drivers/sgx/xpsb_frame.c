@@ -1633,15 +1633,22 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			"%08x\n", n, nd, nc, XPSB_PRI_PDS_OFF + off, code[0],
 			h[XPSB_SEC_PDS_NULL / 4]);
 
-	/* SGX_DMS_CALC computes the task sizes rather than inheriting the
-	 * capture's - see xpsb_pds_dms_word(). It is off because it is not
-	 * yet right: it produces the figures the DDK's own arithmetic gives,
-	 * and the feature suite's fragment-discard case then fails, so one of
-	 * its inputs - most likely the attribute register budget, which is
-	 * the one number taken from the microkernel rather than a header -
-	 * is still wrong. */
+	/* The whole word, not only the pixel size: the task sizes beside it
+	 * are derived from the same per-pixel cost and the capture's 24 and 4
+	 * are a budget computed for the capture's own. See
+	 * xpsb_pds_dms_word().
+	 *
+	 * This used to be behind SGX_DMS_CALC, on the grounds that the
+	 * fragment-discard case failed with it - which was
+	 * attribs.ntemps being read before codegen had run, fixed in the same
+	 * commit that added the calculation. A program with constants has had
+	 * the computed word ever since, because the driver's secondary-PDS
+	 * builder writes it again with its own secondary size; a program with
+	 * none never entered that builder and so kept the capture's task
+	 * sizes. Both get the arithmetic now, and the secondary size is the
+	 * builder's to add. SGX_DMS_KEEP inherits the capture's for an A/B. */
 	ctl = h + xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL);
-	if (XPSB_ENVS("SGX_DMS_CALC"))
+	if (!XPSB_ENVS("SGX_DMS_KEEP"))
 		*ctl = xpsb_pds_dms_word(*ctl, xpsb_pds_issue_regs(n, issue),
 					 a->ntemps, 0u);
 	else
