@@ -2986,7 +2986,8 @@ static void sgx_pipe_settle_borders(struct sgx_pipe_context *c)
 	if (!sgx_border_mode())
 		return;
 	for (u = 0; u < c->ncur_samplers && u < SGX_MAX_TEX_UNITS; u++) {
-		const struct sgx_sampler_state *st = c->cur_samplers[u];
+		const struct sgx_sampler_state *st =
+			(const struct sgx_sampler_state *)c->cur_samplers[u];
 		struct pipe_sampler_view *pv = u < c->ncur_views ?
 					       c->cur_views[u] : NULL;
 		struct sgx_pipe_resource *r = pv ?
@@ -5274,6 +5275,7 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 	sgx_shader_compile_lock();
 	sgx_shader_swz_units(swz_less_cmp(sh, swz, n, buf), n);
 	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_npot_units(sh->npot_key);
 	sgx_shader_face_swap((int)sh->face_key);
 	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
@@ -5283,6 +5285,7 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
 	sgx_shader_compile_unlock();
@@ -5301,6 +5304,36 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 	return 0;
 }
 
+/* A texture the unit cannot wrap by itself: its size is not a power of two,
+ * and the sampler asks for a wrap that repeats. Clamping modes are exact at
+ * any size and are left to the unit. */
+static int npot_axis(uint32_t size, enum sgx_wrap w, int mirror)
+{
+	if (!size || !(size & (size - 1u)))
+		return 0;
+	return mirror ? w == SGX_WRAP_MIRROR_REPEAT : w == SGX_WRAP_REPEAT;
+}
+
+static unsigned sgx_npot_wrap_mask(const struct sgx_pipe_context *c)
+{
+	unsigned rs = 0, rt = 0, ms = 0, mt = 0, u;
+
+	for (u = 0; u < SGX_MAX_TEX_UNITS; u++) {
+		const struct sgx_sampler_state *st = c->cur_samplers[u];
+		const struct pipe_sampler_view *pv = c->cur_views[u];
+		const struct sgx_pipe_resource *r;
+
+		if (!st || !pv || !pv->texture)
+			continue;
+		r = (const struct sgx_pipe_resource *)pv->texture;
+		rs |= (unsigned)npot_axis(r->r.width, st->wrap_s, 0) << u;
+		rt |= (unsigned)npot_axis(r->r.height, st->wrap_t, 0) << u;
+		ms |= (unsigned)npot_axis(r->r.width, st->wrap_s, 1) << u;
+		mt |= (unsigned)npot_axis(r->r.height, st->wrap_t, 1) << u;
+	}
+	return SGX_NPOT_KEY(rs, rt, ms, mt);
+}
+
 int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 {
 	char cerr[256] = "";
@@ -5312,6 +5345,7 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 		return -1;
 	sgx_shader_compile_lock();
 	sgx_shader_srgb_units(mask);
+	sgx_shader_npot_units(sh->npot_key);
 	/* Rebuilding for one piece of baked-in state must not drop the other:
 	 * without this the swizzle came back out of the program and the two
 	 * rebuilds took turns undoing each other. */
@@ -5325,6 +5359,7 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
 	sgx_shader_compile_unlock();
@@ -5337,6 +5372,50 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
 		fprintf(sgx_log(), "sgx: rebuilding for sRGB units %x no longer "
 			"fits: %s - the draw is skipped\n", mask, cerr);
+		return -1;
+	}
+	return 0;
+}
+
+/* Rebuild a program for a different set of self-wrapped units. Which units
+ * need it depends on the bound views and samplers, not on the program, so it
+ * is baked in the way the sRGB mask is and rebuilt when it changes. */
+int sgx_shader_retarget_npot(struct sgx_shader *sh, unsigned mask)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT || sh->npot_key == mask)
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_compile_lock();
+	sgx_shader_npot_units(mask);
+	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
+	sgx_shader_face_swap((int)sh->face_key);
+	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_face_swap(0);
+	sgx_shader_srgb_units(0);
+	sgx_shader_npot_units(0);
+	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_cls_units(NULL, 0);
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: rebuilding for the wrap of units %x "
+			"failed: %s%s%s\n", mask, sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
+		fprintf(sgx_log(), "sgx: rebuilding for the wrap of units %x "
+			"no longer fits: %s - the draw is skipped\n", mask,
+			cerr);
 		return -1;
 	}
 	return 0;
@@ -5359,6 +5438,7 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	sgx_shader_compile_lock();
 	sgx_shader_face_swap((int)swap);
 	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_npot_units(sh->npot_key);
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
@@ -5368,6 +5448,7 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
 	sgx_shader_compile_unlock();
@@ -5410,6 +5491,7 @@ int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 	sgx_shader_cls_units(cls, n);
 	sgx_shader_face_swap((int)sh->face_key);
 	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_npot_units(sh->npot_key);
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_prefer_preiterated(preiter);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
@@ -5427,6 +5509,7 @@ int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
 	sgx_shader_compile_unlock();
@@ -6942,6 +7025,23 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			return;
 		}
 		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
+	}
+	/* The unit's REPEAT wraps at the padded power of two, so a repeating
+	 * sample of a texture that is not one has to wrap in the program.
+	 * Which units those are is a property of what is bound, so it is baked
+	 * into the program and rebuilt when it changes, the same way the sRGB
+	 * mask is. Usually nothing is bound that needs it, and then this costs
+	 * the walk over three units and a comparison. */
+	if (c->cur_fs) {
+		unsigned npot = sgx_npot_wrap_mask(c);
+
+		if (((struct sgx_shader *)c->cur_fs)->npot_key != npot &&
+		    sgx_shader_retarget_npot((struct sgx_shader *)c->cur_fs,
+					     npot)) {
+			sgx_dbg("draw_vbo: no program for the wrap of units "
+				"%x\n", npot);
+			return;
+		}
 	}
 	/* An sRGB view has to be converted to linear as it is sampled. The
 	 * texture unit does that itself under DOUTT0 GAMMA; with the program

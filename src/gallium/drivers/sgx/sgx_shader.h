@@ -59,6 +59,7 @@ struct sgx_shader {
 	unsigned src_n;
 	struct tgsi_io *src_io;
 	unsigned srgb_key;		/* the mask this form was built for */
+	unsigned npot_key;		/* and the wraps it does itself     */
 	/* The per-unit texture swizzles this form was built for, one entry
 	 * per unit, grown to whatever the context binds. Kept beside the
 	 * source for the same reason: a change of swizzle rebuilds. */
@@ -236,6 +237,22 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
 /* Rebuild a program that reads gl_FrontFacing for the other winding. */
 int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap);
 unsigned sgx_shader_srgb_units_get(void);
+
+/* Which units sample a texture whose width or height is not a power of two
+ * with a repeating wrap, by axis, so that the program wraps the coordinate
+ * itself - the unit's own REPEAT wraps at the padded power of two. One byte
+ * per treatment, indexed by texture unit. */
+#define SGX_NPOT_REPEAT_S(m)	((m) & 0xffu)
+#define SGX_NPOT_REPEAT_T(m)	(((m) >> 8) & 0xffu)
+#define SGX_NPOT_MIRROR_S(m)	(((m) >> 16) & 0xffu)
+#define SGX_NPOT_MIRROR_T(m)	(((m) >> 24) & 0xffu)
+#define SGX_NPOT_KEY(rs, rt, ms, mt)					\
+	(((rs) & 0xffu) | (((rt) & 0xffu) << 8) |			\
+	 (((ms) & 0xffu) << 16) | (((mt) & 0xffu) << 24))
+
+void sgx_shader_npot_units(unsigned mask);
+unsigned sgx_shader_npot_units_get(void);
+int sgx_shader_retarget_npot(struct sgx_shader *sh, unsigned mask);
 /* Whether a program compiled now reads the face bit inverted: set from the
  * rasterizer's winding and the target's flip, sgx_face_swap_of(). */
 void sgx_shader_face_swap(int swap);

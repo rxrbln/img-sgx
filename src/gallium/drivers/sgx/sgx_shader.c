@@ -654,6 +654,164 @@ static int sgx_face_apply(struct uir_shader *s, unsigned in, int swap)
 	return 0;
 }
 
+/* The texture unit's REPEAT wraps at a power of two rather than at the
+ * texture's own width: a 40-wide texture repeats every 64 texels and the 24
+ * between are padding. The coordinate is scaled by the real width, though -
+ * measured on the booklet with driver/test/sgx_egl_npot, where every
+ * power-of-two width is exact and 24 wraps at 32, 40 at 64, 96 at 128 - so
+ * the program's own fractional part is the whole of REPEAT, with no scale to
+ * undo afterwards.
+ *
+ * The vendor never meets this: texmgmt.c forces CLAMP on a non-power-of-two
+ * texture, so a repeating sample of one cannot arise on its stack. This
+ * driver advertises ARB_texture_non_power_of_two, so the wrap is done in the
+ * program instead of taken away from the caller.
+ *
+ * A projective sample is left alone. Its coordinate is divided by w after
+ * this point, so a fraction taken here would be the fraction of the wrong
+ * number; that case keeps the hardware wrap and is still wrong for a
+ * non-power-of-two texture.
+ *
+ * Linear filtering has one texel of seam: at the top of the range the unit
+ * blends the last texel with the padding beside it rather than with texel
+ * zero, which REPEAT would have wrapped to. Point sampling is exact. */
+static unsigned sgx_npot_mask;
+
+void sgx_shader_npot_units(unsigned mask)
+{
+	sgx_npot_mask = mask;
+}
+
+unsigned sgx_shader_npot_units_get(void)
+{
+	return sgx_npot_mask;
+}
+
+/* The coordinate components of one sample that the program has to wrap, as a
+ * writemask: bit 0 is s, bit 1 is t. */
+static unsigned npot_site(const struct uir_insn *n, unsigned mask,
+			  unsigned *mirror)
+{
+	unsigned j;
+
+	*mirror = 0;
+	if (n->op != UIR_TEX && n->op != UIR_TEXLOD)
+		return 0;
+	for (j = 0; j < n->nsrc; j++) {
+		unsigned i = n->src[j].index;
+
+		if (n->src[j].cls != UIR_REG_SAMPLER)
+			continue;
+		if (i >= 8u)
+			return 0;
+		*mirror = ((SGX_NPOT_MIRROR_S(mask) >> i) & 1u)
+			| (((SGX_NPOT_MIRROR_T(mask) >> i) & 1u) << 1);
+		return ((SGX_NPOT_REPEAT_S(mask) >> i) & 1u)
+		     | (((SGX_NPOT_REPEAT_T(mask) >> i) & 1u) << 1);
+	}
+	return 0;
+}
+
+static unsigned npot_cost(unsigned repeat, unsigned mirror)
+{
+	if (!repeat && !mirror)
+		return 0;
+	return 1u + (repeat ? 1u : 0u) + (mirror ? 5u : 0u);
+}
+
+static void npot_insn(struct uir_insn *o, enum uir_op op, uint32_t dst,
+		      unsigned mask, unsigned nsrc)
+{
+	memset(o, 0, sizeof *o);
+	o->op = op;
+	o->type = UIR_F32;
+	o->dst = uir_reg(UIR_REG_VIRT, dst);
+	o->writemask = (uint8_t)mask;
+	o->nsrc = nsrc;
+}
+
+/* Returns how many samples were given their own wrap, or -1. The count is
+ * what tells the caller the coordinate is computed now: a sample the iterator
+ * serves reads the varying the rasteriser produced, which a fraction of it is
+ * not, so the two cannot both be chosen. */
+static int sgx_npot_wrap(struct uir_shader *s, unsigned mask)
+{
+	size_t r, w, add = 0;
+	int sites = 0;
+	uint32_t t, t2;
+
+	if (!mask || !s)
+		return 0;
+	for (r = 0; r < s->ninsns; r++) {
+		unsigned mir, rep = npot_site(&s->insns[r], mask, &mir);
+
+		if (npot_cost(rep, mir))
+			sites++;
+		add += npot_cost(rep, mir);
+	}
+	if (!add)
+		return 0;
+
+	t = uir_alloc_virt(s);
+	t2 = uir_alloc_virt(s);
+
+	/* Reserve the room through the shader's own growth, then fill from the
+	 * back so nothing is overwritten before it has been moved. */
+	w = s->ninsns;
+	for (r = 0; r < add; r++)
+		if (!uir_emit(s, UIR_MOV))
+			return -1;
+	r = w;
+	w = s->ninsns;
+	while (r > 0) {
+		struct uir_insn n = s->insns[--r];
+		unsigned mir, rep = npot_site(&n, mask, &mir);
+		unsigned cost = npot_cost(rep, mir), k = 0;
+		struct uir_ref coord = n.src[0];
+		struct uir_insn *o;
+
+		if (cost)
+			n.src[0] = uir_reg(UIR_REG_VIRT, t);
+		s->insns[--w] = n;
+		if (!cost)
+			continue;
+		w -= cost;
+		o = &s->insns[w];
+		/* The coordinate as the program computed it, so that whatever
+		 * swizzle it carried is applied once and the sample then reads
+		 * one register. */
+		npot_insn(&o[k], UIR_MOV, t, 0xf, 1);
+		o[k++].src[0] = coord;
+		if (rep) {
+			npot_insn(&o[k], UIR_FRC, t, rep, 1);
+			o[k++].src[0] = uir_reg(UIR_REG_VIRT, t);
+		}
+		if (mir) {
+			/* min(m, 2 - m) over m = frac(u / 2) * 2, which is the
+			 * mirror without a branch. The second term is a MAD
+			 * rather than a subtraction from an immediate: an
+			 * immediate is a source the backend folds, not one it
+			 * takes first. */
+			npot_insn(&o[k], UIR_MUL, t, mir, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k++].src[1] = uir_imm1(0.5f);
+			npot_insn(&o[k], UIR_FRC, t, mir, 1);
+			o[k++].src[0] = uir_reg(UIR_REG_VIRT, t);
+			npot_insn(&o[k], UIR_MUL, t, mir, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k++].src[1] = uir_imm1(2.0f);
+			npot_insn(&o[k], UIR_MAD, t2, mir, 3);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k].src[1] = uir_imm1(-1.0f);
+			o[k++].src[2] = uir_imm1(2.0f);
+			npot_insn(&o[k], UIR_MIN, t, mir, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k++].src[1] = uir_reg(UIR_REG_VIRT, t2);
+		}
+	}
+	return sites;
+}
+
 /* Whether a vertex program compiled now should pack its colour output into
  * one dword. It belongs to the pair rather than to the program - the same
  * vertex shader is right either way and only a fragment program that takes a
@@ -1162,6 +1320,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	unsigned *temp_in;
 	unsigned char *tex_class = NULL, *tex_chunks = NULL;
 	int wide_texel = 0;
+	int npot_sites = 0;
 	enum tgsi_xlat_status xs;
 	int rc = -1;
 
@@ -1197,6 +1356,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		sh->shadow_mask = keep_shadow;
 	}
 	sh->srgb_key = sgx_srgb_mask;
+	sh->npot_key = sgx_npot_mask;
 	/* And the texel classes, split into what the backend takes. */
 	if (sgx_cls_units_n > sh->ncls_key) {
 		unsigned char *p = realloc(sh->cls_key, sgx_cls_units_n);
@@ -1280,6 +1440,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 "a register the swizzle can rewrite");
 		uir_shader_free(s);
 		return SGX_SHADER_TRANSLATE_FAILED;
+	}
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
+	    sgx_npot_mask) {
+		npot_sites = sgx_npot_wrap(s, sgx_npot_mask);
+		if (npot_sites < 0) {
+			if (err)
+				snprintf(err, errn, "a sample of a "
+					 "non-power-of-two texture could not "
+					 "be given its own wrap");
+			uir_shader_free(s);
+			return SGX_SHADER_TRANSLATE_FAILED;
+		}
 	}
 	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
 	    sgx_srgb_mask && sgx_srgb_decode(s, sgx_srgb_mask)) {
@@ -1554,7 +1726,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		smp_and_read = q < io_nin && q < 16;
 	}
 	opts.vtx_pack_colour = stage == UIR_STAGE_VERTEX && sgx_vtx_pack_colour;
-	opts.frag_tex_preiterated = getenv("SGX_NO_SMP") ? 1 :
+	/* A wrapped coordinate is computed, so the iterated form cannot serve
+	 * it whatever anything else asks for - this comes first. */
+	opts.frag_tex_preiterated = npot_sites ? 0 :
+				    getenv("SGX_NO_SMP") ? 1 :
 				    getenv("SGX_FORCE_SMP") ? 0 :
 				    smp_and_read ? 0 :
 				    sgx_preiter_pref >= 0 ? sgx_preiter_pref :
