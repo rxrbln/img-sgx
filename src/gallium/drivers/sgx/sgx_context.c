@@ -2370,6 +2370,7 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 	int ret;
 	struct sgx_bo *prev = NULL;
 	uint64_t prev_va = 0;
+	int alias;
 
 	enum sgx_ctx_bo slot;
 
@@ -2402,6 +2403,26 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 	}
 	if (ctx->tex_bo[unit] == bo)
 		return 0;
+	/* The buffer arriving at this unit can be the one the frame renders
+	 * into. sgx_use_target() has handled that from its side since a moved
+	 * window came out as the fallback checkerboard - the incoming target
+	 * can be a bound texture, and the unit follows it rather than the
+	 * buffer being evicted - and this is the same case seen from the
+	 * other end, which was never handled at all.
+	 *
+	 * Unhandled, it unbinds the buffer from the target's fixed address
+	 * and rebinds it at this unit's. ctx->target_bo still points at it,
+	 * but ctx->bo[SGX_CTX_BO_TARGET] is a copy by value and still holds
+	 * the address it no longer has - so the next frame is built against
+	 * an address nothing is bound at, and the part faults inside the
+	 * target's own slot. The state tracker does not have to be asking
+	 * for anything illegal for this to happen: it sets sampler views and
+	 * the framebuffer in separate calls, this driver moves buffers on
+	 * each of them, and a legal end state can pass through an
+	 * intermediate one where the new texture is still the old target.
+	 *
+	 * So the target keeps its address and the unit reads it there. */
+	alias = ctx->target_bo == bo;
 	if (ctx->bound[slot]) {
 		sgx_bo_free(ctx->ws, &ctx->bo[slot]);
 		ctx->bound[slot] = 0;
@@ -2412,6 +2433,26 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
 		sgx_bo_unbind(ctx->ws, ctx->tex_bo[unit]);
 		prev = ctx->tex_bo[unit];
 		prev_va = ctx->tex_prev_va[unit];
+	}
+	if (alias) {
+		/* The outgoing texture goes back first: this unit is not
+		 * taking the fixed address, so nothing is waiting for it. */
+		if (prev &&
+		    (!prev_va || sgx_bo_bind_at(ctx->ws, prev,
+						sgx_ctx_window[slot], prev_va)))
+			sgx_bo_bind(ctx->ws, prev, sgx_ctx_window[slot]);
+		ctx->tex_bo[unit] = bo;
+		ctx->bo[slot] = *bo;
+		ctx->tex_prev_va[unit] = 0;
+		if (ctx->view_bound & (1u << unit)) {
+			ctx->views[unit].gpu_va = (uint32_t)bo->gpu_va;
+			ctx_refresh_sampler_state(ctx);
+		}
+		if (SGX_ENV("SGX_DEBUG"))
+			fprintf(sgx_log(), "sgx: tex%u is the render target; "
+				"the unit follows it to 0x%llx\n", unit,
+				(unsigned long long)bo->gpu_va);
+		return 0;
 	}
 	ctx->tex_prev_va[unit] = bo->gpu_va;
 	if (bo->gpu_va)
@@ -6054,6 +6095,29 @@ int sgx_flush(struct sgx_context *ctx)
 		return 0;		/* nothing to do, and not an error */
 	if (!ctx->cookie_valid)
 		return -EINVAL;
+
+	/* The context holds the render target twice: by pointer, which the
+	 * winsys keeps current through every bind, and by value, which is
+	 * what the frame's relocations read. They must say the same address,
+	 * and when they do not the frame is built against one and fired at
+	 * the other - which the part reports as a fault inside the target's
+	 * slot with nothing bound there, and which says nothing about the
+	 * copy that went stale.
+	 *
+	 * The pointer is the one to believe. Corrected rather than refused,
+	 * because a frame at the right address is worth more than a frame
+	 * dropped - but said either way, because a copy that goes stale is a
+	 * defect somewhere above this and the message is the only thread
+	 * back to it. */
+	if (ctx->target_bo &&
+	    ctx->bo[SGX_CTX_BO_TARGET].gpu_va != ctx->target_bo->gpu_va) {
+		fprintf(sgx_log(),
+			"sgx: the frame's target address 0x%llx is not where "
+			"the buffer is (0x%llx); using the buffer's\n",
+			(unsigned long long)ctx->bo[SGX_CTX_BO_TARGET].gpu_va,
+			(unsigned long long)ctx->target_bo->gpu_va);
+		ctx->bo[SGX_CTX_BO_TARGET].gpu_va = ctx->target_bo->gpu_va;
+	}
 
 	/* The frame before this one may still be on the core, and everything
 	 * below overwrites what it reads: the state windows and the PDS
