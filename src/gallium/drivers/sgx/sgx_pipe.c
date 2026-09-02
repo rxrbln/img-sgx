@@ -3727,8 +3727,11 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 	unsigned dw, dh, sw, sh;
 	int ret;
 
-	if (SGX_ENVS("SGX_NO_2D") || !sgx_twod_available(c->ctx.ws))
-		return sgx_twod_no(SGX_TWOD_OFF);
+	/* Everything that can be decided from the arguments comes first, and
+	 * nothing above the last of them may have an effect the caller would
+	 * notice - a copy the engine will not take has to cost what it cost
+	 * before the engine existed, which is nothing. sgx_twod_available()
+	 * is below them because the first call to it asks the kernel. */
 	if (dst->format != src->format || box->depth != 1 || box->z ||
 	    box->width <= 0 || box->height <= 0 || box->x < 0 || box->y < 0)
 		return sgx_twod_no(SGX_TWOD_FORMAT);
@@ -3742,6 +3745,8 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 	if ((uint64_t)box->width * box->height *
 	    util_format_get_blocksize(dst->format) < sgx_twod_min_bytes())
 		return sgx_twod_no(SGX_TWOD_SMALL);
+	if (SGX_ENVS("SGX_NO_2D") || !sgx_twod_available(c->ctx.ws))
+		return sgx_twod_no(SGX_TWOD_OFF);
 	/* The draws accumulated so far are meant to have happened before this
 	 * copy, and the kernel drains the render they become before it runs
 	 * the job - so nothing here waits on its own. */
@@ -3803,12 +3808,25 @@ static int sgx_pipe_twod_fill(struct sgx_pipe_context *c,
 	unsigned dw, dh;
 	int ret;
 
-	if (SGX_ENVS("SGX_NO_2D") || !sgx_twod_available(c->ctx.ws) || !w || !h)
+	/* The arguments first, the kernel last: see sgx_pipe_twod_copy(). */
+	if (!w || !h)
 		return 0;
 	if (!sgx_twod_surf_of(dst->texture, dst->level, 1, &d, &dw, &dh))
 		return 0;
 	if (x + w > dw || y + h > dh || dst->first_layer)
 		return 0;
+	if (SGX_ENVS("SGX_NO_2D") || !sgx_twod_available(c->ctx.ws))
+		return 0;
+	/* The draws the caller has accumulated are meant to have happened
+	 * before this clear, so they go first - on this path and on the CPU
+	 * one below it, which makes the same call for the same reason. It is
+	 * not the engine's requirement: it is what "clear this surface now"
+	 * means when there is a frame open on the same surface, and leaving
+	 * it out puts the fill under the drawing it was meant to precede.
+	 * That is how twm's menu lost its text once already.
+	 *
+	 * Below the refusals, so a clear the engine will not take does not
+	 * pay for it here - it pays for it once, in the CPU path. */
 	sgx_pipe_submit_pending(c);
 	ret = sgx_twod_queue_fill(c->ctx.ws, &d, (int)x, (int)y, (int)w,
 				  (int)h, sgx_twod_colour(r->r.format, color));
