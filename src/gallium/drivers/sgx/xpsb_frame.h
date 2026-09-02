@@ -187,8 +187,20 @@ unsigned xpsb_state_size(unsigned group);
 unsigned xpsb_state_dwords(uint32_t mask);
 /* Heap dword of the block's presence mask: home while a mask is there, else
  * the alternate - a move zeroes the dwords it leaves, and a mask is never
- * zero (ISP word A is always present). */
+ * zero (ISP word A is always present). A block goes home while what the DMA
+ * carries for it fits before the descriptor: a seventeen-dword block is
+ * carried as eighteen, and the part did not take that from home (the first
+ * booklet run after the DMA fix), so it goes to the alternate like eighteen. */
 unsigned xpsb_heap_state_base(const uint32_t *h);
+/* Dwords a DOUTD control word transfers: bursts times lines. */
+unsigned xpsb_dma_ctl_dwords(uint32_t ctl);
+/* The primary attribute registers the state task is given, in the TA PDS
+ * state command's USEATTRIBUTESIZE unit of four (EURASIA_TAPDSSTATE_-
+ * USEATTRIBUTESIZE_ALIGNSHIFT 4 bytes-log2, sgxdefs.h:919-921): what the
+ * block's DMA carries, rounded up, as the vendor sizes it from its state
+ * dword count (opengles2/validate.c:2925, 3075). The draw record's word 1
+ * carries it in [7:0]; the capture's four covered fifteen. */
+unsigned xpsb_heap_state_regs(const uint32_t *h);
 /* The DOUTD control word that carries a block of n dwords into the primary
  * attributes. A burst is at most sixteen dwords and a transfer at most
  * sixteen bursts (EURASIA_PDS_DOUTD1_BSIZE_MAX, BLINES_MAX, sgxdefs.h:4226-

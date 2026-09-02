@@ -372,11 +372,24 @@ unsigned xpsb_state_dwords(uint32_t mask)
 	return n;
 }
 
-/* Home while the block fits between the mask and the descriptor, else the
- * run past it. */
-static unsigned state_base_for(unsigned n)
+/* Home while what the DMA carries fits between the mask and the descriptor,
+ * else the run past it. Seventeen dwords are carried as eighteen and go to
+ * the alternate: measured, a seventeen-dword block at home reaching the
+ * descriptor's dword renders nothing while eighteen at the alternate does. */
+static unsigned state_base_for(unsigned carried)
 {
-	return n <= XPSB_STATE_HOME_ROOM ? XPSB_HEAP_STATE : XPSB_HEAP_STATE_ALT;
+	return carried <= XPSB_STATE_HOME_ROOM ? XPSB_HEAP_STATE :
+						 XPSB_HEAP_STATE_ALT;
+}
+
+unsigned xpsb_dma_ctl_dwords(uint32_t ctl)
+{
+	return ((ctl & 0xfu) + 1u) * (((ctl >> 4) & 0xfu) + 1u);
+}
+
+unsigned xpsb_heap_state_regs(const uint32_t *h)
+{
+	return (xpsb_dma_ctl_dwords(h[XPSB_HEAP_STATE_DESC + 1]) + 3u) / 4u;
 }
 
 /* By the mask's presence, not by the descriptor's count: the count is the
@@ -491,11 +504,12 @@ int xpsb_heap_state_set(uint32_t *h, unsigned group, int on,
 		nmask = mask | (1u << group);
 	}
 	nn = xpsb_state_dwords(nmask);
-	nbase = state_base_for(nn);
 	ctl = xpsb_state_dma_ctl(nn, &carried);
-	/* The DMA may read a dword past the block; the window has it. */
-	if (!ctl || carried > (nbase == XPSB_HEAP_STATE ? XPSB_STATE_HOME_ROOM + 1u :
-						   XPSB_STATE_ALT_ROOM))
+	if (!ctl)
+		return -ENOSPC;
+	nbase = state_base_for(carried);
+	if (carried > (nbase == XPSB_HEAP_STATE ? XPSB_STATE_HOME_ROOM :
+						  XPSB_STATE_ALT_ROOM))
 		return -ENOSPC;
 	/* Rebuilt group by group rather than shifted: the two blocks may not
 	 * even overlap. */

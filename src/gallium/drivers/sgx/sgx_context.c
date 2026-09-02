@@ -5059,11 +5059,16 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				ret = ctx_state_use_word(ctx, win);
 				if (ret)
 					return ret;
+				/* The state task's primary attributes, word 1
+				 * [7:0] in blocks of four: the template's four
+				 * covered the captured fifteen and no more. */
+				r[1] = (r[1] & ~0xffu) |
+				       (xpsb_heap_state_regs(win) & 0xffu);
 				if (SGX_ENV("SGX_DEBUG"))
 					fprintf(sgx_log(), "sgx: record %u: state "
 						"block at %04x (heap +0x%x), mask "
 						"%08x, %u dwords, desc %08x ctl "
-						"%08x, doutu %08x\n", k,
+						"%08x, doutu %08x, regs %u\n", k,
 						xpsb_heap_state_base(win),
 						off - SGX_STATE_WINDOW_OFF +
 						xpsb_heap_state_base(win) * 4u,
@@ -5072,7 +5077,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 							win[xpsb_heap_state_base(win)]),
 						win[XPSB_HEAP_STATE_DESC],
 						win[XPSB_HEAP_STATE_DESC + 1],
-						win[XPSB_HEAP_STATE_USE]);
+						win[XPSB_HEAP_STATE_USE],
+						r[1] & 0xffu);
 			}
 
 			/* And its own copy of the PDS data, so the texture the
