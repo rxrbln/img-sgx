@@ -116,6 +116,14 @@ struct cg {
 
 	uint16_t moe[4];
 	int moe_known;
+	/* What the next instruction emitted needs of the MOE. emit() puts the
+	 * state right, so a caller that programs nothing gets the canonical
+	 * increment-1 on every slot it steps. */
+	uint16_t moe_req[4];
+	int moe_req_set;
+	uint8_t *label_target;		/* label ids a branch names */
+	int eff;			/* SGX_EFF_TRACE */
+	int moe_old;			/* SGX_MOE_OLD: the state churn back */
 
 	/* The EFO formation pass works on the finished instruction stream, so
 	 * it needs every word back in decoded form together with the MOE
@@ -192,6 +200,113 @@ static unsigned moe_reach(const struct cg *c, unsigned slot, unsigned span)
 	return top;
 }
 
+/* The register offset one MOE slot applies at iteration k. */
+static unsigned moe_off(uint16_t m, unsigned k)
+{
+	if (m == MOE_INC0)
+		return 0;
+	if (m & 0x100)
+		return chan(m & 0xFFu, k);
+	return k;
+}
+
+/* Whether two slot programmings name the same registers over `span`
+ * iterations. An unused slot - span 0 - always does, which is what lets a
+ * state a previous instruction left stand for one that does not step it.
+ *
+ * The equivalence is exact, not a heuristic: increment-1 and swizzle(xyzw)
+ * both give offsets 0,1,2,3, and at one iteration every increment gives 0.
+ * A swizzle has four channels, so nothing beyond four iterations is
+ * comparable against one. */
+static int moe_slot_same(uint16_t a, uint16_t b, unsigned span)
+{
+	unsigned k;
+
+	if (a == b)
+		return 1;
+	if (span > 4 && ((a | b) & 0x100))
+		return 0;
+	for (k = 0; k < span; k++)
+		if (moe_off(a, k) != moe_off(b, k))
+			return 0;
+	return 1;
+}
+
+/* The cheapest MOE programming for a swizzled operand read over `span`
+ * iterations, and the register offset that goes with it.
+ *
+ * Swizzle mode is only needed where the channels are neither all the same nor
+ * consecutive. A replicate is increment 0 on the channel's own register, and
+ * a consecutive run is increment 1 on the first of them - and those two are
+ * the states every other instruction is already in, where a swizzle is a
+ * state nothing else shares. It is what made the four multiply-adds of a
+ * matrix product carry four SMLSIs where they need one. */
+static uint16_t moe_slot_for(const struct cg *c, unsigned swz, unsigned span,
+			     unsigned *off)
+{
+	unsigned c0 = chan(swz, 0), k, rep = 1, run = 1;
+
+	*off = 0;
+	if (c->moe_old)
+		return swz == UIR_SWZ_XYZW ? MOE_INC1 : MOE_SWZ(swz);
+	if (span > 4)
+		return MOE_SWZ(swz);
+	for (k = 1; k < span; k++) {
+		if (chan(swz, k) != c0)
+			rep = 0;
+		if (chan(swz, k) != c0 + k)
+			run = 0;
+	}
+	if (run) {
+		*off = c0;
+		return MOE_INC1;
+	}
+	if (rep) {
+		*off = c0;
+		return MOE_INC0;
+	}
+	return MOE_SWZ(swz);
+}
+
+/* How many iterations an instruction runs. */
+static unsigned insn_span(const struct usse_insn *in)
+{
+	unsigned span;
+
+	if (in->repeat)
+		span = in->repeat;
+	else	/* mask mode stops after the highest enabled iteration */
+		span = in->mask & 8 ? 4 : (in->mask & 4 ? 3 :
+			(in->mask & 2 ? 2 : (in->mask & 1 ? 1 : 0)));
+	/* An instruction with neither a repeat nor a mask still names its
+	 * registers once. */
+	if (!span && usse_op_has_dst(in->op))
+		span = 1;
+	return span;
+}
+
+/* How many iterations each MOE slot is stepped over: 0 where the instruction
+ * does not use the slot at all.
+ *
+ * A sample is the exception. Its coordinate operand names the first of two or
+ * three registers the unit reads for itself, and its state operand a block of
+ * them; whether the MOE steps those is not established, so a sample asks for
+ * the canonical state on every slot, which is what the code that emitted one
+ * straight used to program by hand. */
+static void insn_spans(const struct usse_insn *in, unsigned sp[4])
+{
+	unsigned slots = usse_op_srcs(in->op), span = insn_span(in), i;
+
+	if (in->op == USSE_SMP) {
+		for (i = 0; i < 4; i++)
+			sp[i] = 4;
+		return;
+	}
+	sp[0] = usse_op_has_dst(in->op) ? span : 0;
+	for (i = 0; i < 3; i++)
+		sp[i + 1] = ((slots >> i) & 1) ? span : 0;
+}
+
 /* The instructions the part will not take two of in one pair. The full list
  * also names LAPC, moves to and from the link register, PCOEFF and
  * LOCK/RELEASE; this backend emits none of those, so a branch is all that can
@@ -201,12 +316,18 @@ static int pair_ctrl(unsigned op)
 	return op == USSE_BR || op == USSE_BA;
 }
 
+static void emit(struct cg *c, struct usse_insn *in);
+static void moe_reconcile(struct cg *c, const struct usse_insn *in);
+
 static void emit(struct cg *c, struct usse_insn *in)
 {
 	const char *e = NULL;
 	unsigned slots, i, span;
 	uint64_t w;
 
+	if (c->failed)
+		return;
+	moe_reconcile(c, in);
 	if (c->failed)
 		return;
 	/* The USSE fetches instructions in pairs and refuses two branches in
@@ -242,19 +363,13 @@ static void emit(struct cg *c, struct usse_insn *in)
 	/* Whether the program as emitted so far terminates. */
 	c->last_end = in->end;
 
-	slots = usse_op_srcs(in->op);
-	if (in->repeat)
-		span = in->repeat;
-	else	/* mask mode stops after the highest enabled iteration */
-		span = in->mask & 8 ? 4 : (in->mask & 4 ? 3 :
-			(in->mask & 2 ? 2 : (in->mask & 1 ? 1 : 0)));
 	/* An instruction with neither a repeat nor a mask still names its
 	 * registers once. LIMM carries neither, so every literal a vertex
 	 * program loads was counted as touching no register at all - the
 	 * quad was reported only as far as whatever read it back happened to
 	 * reach, up to three registers short. */
-	if (!span && usse_op_has_dst(in->op))
-		span = 1;
+	slots = usse_op_srcs(in->op);
+	span = insn_span(in);
 	if (span) {
 		struct usse_operand o = in->dst;
 
@@ -323,6 +438,42 @@ static void emit(struct cg *c, struct usse_insn *in)
 		c->slist[c->n] = *in;
 		memcpy(c->smoe[c->n], c->moe, sizeof c->moe);
 	}
+	/* SGX_EFF_TRACE: every register this instruction actually names, per
+	 * iteration, with the MOE it runs under already applied - so an SMLSI
+	 * itself prints nothing.
+	 *
+	 * This is what makes a change to the MOE provable rather than
+	 * plausible. Reprogramming the state less often, or naming a register
+	 * differently because the state differs, is sound exactly when this
+	 * trace does not move; a change that alters which register an
+	 * iteration reads shows up here as a diff, where the instruction
+	 * counts and the encoder checks show nothing. */
+	if (c->eff && in->op != USSE_SMLSI) {
+		unsigned k;
+
+		fprintf(stderr, "%s m%x r%u", usse_op_name(in->op),
+			in->mask, in->repeat);
+		if (in->end) fprintf(stderr, " end");
+		if (in->pred) fprintf(stderr, " p%u", in->pred);
+		for (k = 0; k < span; k++) {
+			if (usse_op_has_dst(in->op))
+				fprintf(stderr, " |%u d=%u:%u", k, in->dst.bank,
+					in->dst.num + moe_off(c->moe[0], k));
+			else
+				fprintf(stderr, " |%u", k);
+			for (i = 0; i < 3; i++) {
+				if (!((slots >> i) & 1))
+					continue;
+				fprintf(stderr, " s%u=%u:%u%s%s", i,
+					in->src[i].bank,
+					in->src[i].num +
+					moe_off(c->moe[i + 1u], k),
+					in->src[i].neg ? "n" : "",
+					in->src[i].abs ? "a" : "");
+			}
+		}
+		fputc('\n', stderr);
+	}
 	if (c->listing && c->n < c->lcap)
 		c->listing[c->n] = *in;
 	if (c->out && c->n < c->cap)
@@ -335,14 +486,13 @@ static void emit(struct cg *c, struct usse_insn *in)
 	c->n++;
 }
 
-/* Reconcile the MOE to what the next instruction needs. */
-static void set_moe(struct cg *c, const uint16_t want[4])
+/* Program the MOE. The state is written whole - one SMLSI carries all four
+ * slots - so this is the only place the recorded state changes. */
+static void emit_smlsi(struct cg *c, const uint16_t want[4])
 {
 	struct usse_insn in;
 	unsigned i;
 
-	if (c->moe_known && !memcmp(c->moe, want, 4 * sizeof want[0]))
-		return;
 	memset(&in, 0, sizeof in);
 	in.op = USSE_SMLSI;
 	for (i = 0; i < 4; i++) {
@@ -353,9 +503,111 @@ static void set_moe(struct cg *c, const uint16_t want[4])
 			in.moe_inc[i] = (want[i] == MOE_INC0) ? 0 : 1;
 		}
 	}
-	emit(c, &in);
 	memcpy(c->moe, want, 4 * sizeof want[0]);
 	c->moe_known = 1;
+	emit(c, &in);
+}
+
+static const uint16_t moe_default[4] = {
+	MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+};
+
+/* Whether the state in force redirects the registers of an instruction that
+ * runs once. Only a swizzle can: every increment contributes nothing at
+ * iteration 0. */
+static int moe_shifts_first(const uint16_t m[4])
+{
+	unsigned i;
+
+	for (i = 0; i < 4; i++)
+		if (moe_off(m[i], 0))
+			return 1;
+	return 0;
+}
+
+/* usc2's rule, groupinst.c:8561-8582: a state that shifts nothing on its
+ * first iteration cannot affect an unrepeated instruction, so a block with
+ * several predecessors can rely on that much even where the state itself is
+ * not known. Restoring it before a branch and before a join is what makes the
+ * state at a label worth something rather than nothing - without it every
+ * label cost an SMLSI, and this front end ends every shader with one. */
+static void moe_block_end(struct cg *c)
+{
+	if (c->moe_old)
+		return;
+	if (c->moe_known && moe_shifts_first(c->moe))
+		emit_smlsi(c, moe_default);
+}
+
+/* A join. The state is no longer exact, but moe_block_end() has established
+ * on every path here that it shifts no register at iteration 0, so the
+ * default stands in for it: instructions that run once may rely on it, and
+ * anything repeated reprograms the state outright. */
+static void moe_join(struct cg *c)
+{
+	if (!c->moe_old)
+		memcpy(c->moe, moe_default, sizeof c->moe);
+	c->moe_known = 0;
+}
+
+/* Say what the next instruction emitted needs of the MOE. Nothing is emitted
+ * here: emit() decides, from what the instruction actually steps, whether the
+ * state in force already names the same registers.
+ *
+ * This used to program the state eagerly whenever it differed by a memcmp,
+ * which is what made 32% of this backend's output SMLSI: every scalar
+ * instruction asked for the canonical increments although at one iteration no
+ * increment applies, and every request named all four slots although most
+ * instructions step two. */
+static void moe_need(struct cg *c, const uint16_t want[4])
+{
+	memcpy(c->moe_req, want, 4 * sizeof want[0]);
+	c->moe_req_set = 1;
+}
+
+/* Put the state right for one instruction, if it is not already.
+ *
+ * A caller that programmed nothing gets increment 1 on every slot it steps,
+ * which is the canonical state and what every straight-emitted instruction in
+ * this backend used to ask for by hand. */
+static void moe_reconcile(struct cg *c, const struct usse_insn *in)
+{
+	uint16_t want[4];
+	unsigned sp[4], i;
+	int need = 0, req = c->moe_req_set;
+
+	c->moe_req_set = 0;
+	if (in->op == USSE_SMLSI)
+		return;
+	insn_spans(in, sp);
+	if (c->moe_old)
+		for (i = 0; i < 4; i++)
+			sp[i] = 4;
+	for (i = 0; i < 4; i++)
+		want[i] = req ? c->moe_req[i] : MOE_INC1;
+	for (i = 0; i < 4; i++) {
+		if (!sp[i])
+			continue;
+		/* Where the state is not exact it is still known to shift
+		 * nothing at iteration 0, which is all a slot stepped once
+		 * asks of it. */
+		if (!c->moe_known && sp[i] > 1) {
+			need = 1;
+			continue;
+		}
+		if (c->moe_old ? c->moe[i] != want[i]
+			       : !moe_slot_same(c->moe[i], want[i], sp[i]))
+			need = 1;
+	}
+	if (!need)
+		return;
+	/* A slot this instruction does not step is left as it stands where
+	 * that is known, so putting one slot right does not force the next
+	 * instruction to put another back. */
+	for (i = 0; i < 4; i++)
+		if (!sp[i])
+			want[i] = c->moe_known ? c->moe[i] : MOE_INC1;
+	emit_smlsi(c, want);
 }
 
 static unsigned popcount4(unsigned m)
@@ -380,7 +632,7 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 {
 	struct usse_insn in = *proto;
 	uint16_t want[4] = { MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1 };
-	unsigned i, identity = 1;
+	unsigned i, span;
 
 	if (!mask)
 		return;
@@ -412,7 +664,7 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 			in.src[i].neg = s[i].neg;
 			in.src[i].abs = s[i].abs;
 		}
-		set_moe(c, want);
+		moe_need(c, want);
 		emit(c, &in);
 		return;
 	}
@@ -471,14 +723,6 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 		}
 	}
 
-	for (i = 0; i < 3; i++)
-		if (((slots >> i) & 1) && s[i].swz != UIR_SWZ_XYZW)
-			identity = 0;
-	if (!identity)
-		for (i = 0; i < 3; i++)
-			if ((slots >> i) & 1)
-				want[i + 1] = MOE_SWZ(s[i].swz);
-
 	if (mask == 0xF) {
 		in.repeat = 4;
 		in.mask = 0;
@@ -486,17 +730,21 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 		in.repeat = 0;
 		in.mask = (uint8_t)mask;
 	}
+	span = insn_span(&in);
 	in.dst.bank = d->bank;
 	in.dst.num = (uint8_t)d->base;
 	for (i = 0; i < 3; i++) {
+		unsigned off;
+
 		if (!((slots >> i) & 1))
 			continue;
+		want[i + 1] = moe_slot_for(c, s[i].swz, span, &off);
 		in.src[i].bank = s[i].bank;
-		in.src[i].num = (uint8_t)s[i].base;
+		in.src[i].num = (uint8_t)(s[i].base + off);
 		in.src[i].neg = s[i].neg;
 		in.src[i].abs = s[i].abs;
 	}
-	set_moe(c, want);
+	moe_need(c, want);
 	emit(c, &in);
 }
 
@@ -2416,7 +2664,7 @@ static void lower_dot(struct cg *c, const struct uir_insn *n, unsigned terms)
 		want[i + 2] = s[i + 1].swz == UIR_SWZ_XYZW ? MOE_INC1
 							   : MOE_SWZ(s[i + 1].swz);
 	want[1] = MOE_INC1;
-	set_moe(c, want);
+	moe_need(c, want);
 
 	proto.repeat = (uint8_t)terms;
 	proto.op = USSE_DP;
@@ -2772,7 +3020,7 @@ static void smp_unpack_class(struct cg *c, struct opnd d, struct opnd raw,
 
 	if (chans > QUAD)
 		chans = QUAD;
-	set_moe(c, reset);
+	moe_need(c, reset);
 	switch (cls) {
 	case UIR_TEXCLASS_U8888:
 		/* Back to front: the texel sits in the first register of the
@@ -2876,11 +3124,23 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 	case UIR_RET:
 		return;
 
-	case UIR_LABEL:
+	case UIR_LABEL: {
+		int join = c->moe_old ||
+			   (n->label_id <= c->s->next_label &&
+			    c->label_target[n->label_id]);
+
+		/* Only a label a branch names is a join. One that nothing
+		 * names is fallen into, so the state the instruction before
+		 * it left still stands - and every shader this front end
+		 * emits ends in such a label. */
+		if (join)
+			moe_block_end(c);
 		if (n->label_id < c->s->next_label)
 			c->labelpc[n->label_id] = (uint32_t)c->n;
-		c->moe_known = 0;	/* a join point: state is not known here */
+		if (join)
+			moe_join(c);
 		return;
+	}
 
 	case UIR_MOV:
 		d = resolve(c, &n->dst);
@@ -3061,7 +3321,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			for (i = 0; i < 2; i++)
 				want[i + 2] = ds[i + 1].swz == UIR_SWZ_XYZW
 					    ? MOE_INC1 : MOE_SWZ(ds[i + 1].swz);
-			set_moe(c, want);
+			moe_need(c, want);
 			p2.op = USSE_DP;
 			p2.repeat = 3;
 			p2.dst.bank = sc.bank; p2.dst.num = sc.base;
@@ -3228,7 +3488,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				/* Emitted straight, so the MOE has to be put
 				 * back first or a swizzle left by the last
 				 * vector instruction redirects the source. */
-				set_moe(c, reset);
+				moe_need(c, reset);
 				for (k = 0; k < QUAD; k++)
 					emit_unpack(c, USSE_UNPCKF32U8,
 						    (uint8_t)(d.base + k),
@@ -3290,7 +3550,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			 * swizzle's first channel. The f16 path resets the MOE
 			 * before its pack; this path went out under whatever
 			 * was in force. */
-			set_moe(c, reset);
+			moe_need(c, reset);
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_SMP;
 			/* CDIM: a volume or cube reads a third float, the
@@ -3392,7 +3652,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			struct opnd cf = packed ?
 					 scratch_qw(c, 2, lodm ? 2 : 1) : coord;
 
-			set_moe(c, want);
+			moe_need(c, want);
 			/* The coordinate goes to the unit as two (or three)
 			 * f32 registers, which is the form the SMP's CTYPE
 			 * field calls F32 - EURASIA_USE1_SMP_CTYPE_F32 is 0,
@@ -3594,6 +3854,9 @@ smp_unpack:
 		/* The vector write is suppressed, so the destination is only
 		 * a placeholder the encoding still needs. */
 		emit_vec(c, USSE_TEST, &bd, 0x1, s, 0x6, &proto);
+		/* Before the fixup is recorded: a reset emitted after it
+		 * would take the address the branch was to have. */
+		moe_block_end(c);
 		if (branch_fixup(c, n->branch_target, 1))
 			return;
 		memset(&proto, 0, sizeof proto);
@@ -3601,17 +3864,16 @@ smp_unpack:
 		proto.skipinv = 1;
 		proto.pred = 1;			/* p0 */
 		emit(c, &proto);
-		c->moe_known = 0;
 		break;
 	}
 
 	case UIR_BR:
+		moe_block_end(c);
 		if (branch_fixup(c, n->branch_target, 0))
 			return;
 		memset(&proto, 0, sizeof proto);
 		proto.op = USSE_BR;
 		emit(c, &proto);
-		c->moe_known = 0;
 		break;
 
 	case UIR_EMIT:
@@ -3652,7 +3914,7 @@ smp_unpack:
 			 * the second pack read one register past the one it
 			 * was given, and the pixel came out white or black
 			 * rather than the colour. */
-			set_moe(c, reset);
+			moe_need(c, reset);
 
 			/* The pair packs into a register, and one move puts it
 			 * in the pixel.
@@ -3726,7 +3988,7 @@ smp_unpack:
 				/* Emitted straight, so a swizzle the last
 				 * vector instruction left in the MOE would
 				 * read these constants one register apart. */
-				set_moe(c, reset);
+				moe_need(c, reset);
 				memset(&proto, 0, sizeof proto);
 				proto.op = USSE_MOV;
 				proto.mask = 0xf;
@@ -3798,6 +4060,8 @@ static void reset_emit(struct cg *c)
 {
 	uint32_t i;
 
+	if (c->eff)
+		fprintf(stderr, "--- pass ---\n");
 	c->n = 0;
 	c->last_op = 0;
 	c->pairfix = 0;
@@ -4727,6 +4991,10 @@ int usse_codegen_ex(const struct uir_shader *s,
 	 * and neither reports anything. */
 	c.efo = opts && opts->efo ? opts->efo > 0
 				  : getenv("SGX_EFO") != NULL;
+	c.eff = getenv("SGX_EFF_TRACE") != NULL;
+	/* An A/B lever on one binary. Two builds compared against each other
+	 * have already reported regressions this project did not have. */
+	c.moe_old = getenv("SGX_MOE_OLD") != NULL;
 	if (err && errn) err[0] = 0;
 
 	c.labelpc = calloc(s->next_label + 1, sizeof *c.labelpc);
@@ -4738,6 +5006,24 @@ int usse_codegen_ex(const struct uir_shader *s,
 	if (!c.labelpc) {
 		if (err && errn) snprintf(err, errn, "out of memory");
 		return -1;
+	}
+	/* Which labels a branch actually names. One that none does is not a
+	 * join - control only falls into it - so the MOE state in force there
+	 * is the state the instruction before it left, and need not be
+	 * reprogrammed. Every shader this front end emits ends in such a
+	 * label. */
+	c.label_target = calloc(s->next_label + 1, 1);
+	if (!c.label_target) {
+		free(c.labelpc);
+		if (err && errn) snprintf(err, errn, "out of memory");
+		return -1;
+	}
+	for (i = 0; i < s->ninsns; i++) {
+		const struct uir_insn *n = &s->insns[i];
+
+		if ((n->op == UIR_BR || n->op == UIR_BRC) &&
+		    n->branch_target <= s->next_label)
+			c.label_target[n->branch_target] = 1;
 	}
 
 	/* Values as numbered fuse unrelated quantities under one index; split
@@ -4958,6 +5244,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		free(split);
 	}
 	free(c.labelpc);
+	free(c.label_target);
 	free(c.fix);
 	free(c.slist);
 	free(c.smoe);
