@@ -145,6 +145,8 @@ struct sgx_pipe_context {
 	 * on such a sample is compiled into the fragment program, so a change
 	 * here means the program is built again. */
 	unsigned srgb_mask;
+	/* And which carry a depth view, whose texel the program reassembles. */
+	unsigned depth_mask;
 	/* And what each unit's view makes of the channels it fetched, for the
 	 * same reason - grown to the highest unit the context has bound. */
 	uint16_t *swz;
@@ -290,12 +292,15 @@ struct sgx_pipe_resource {
 	 * is filled in on the way past. */
 	unsigned no_alpha;
 	/* A depth resource's own format, for the CPU's view of it. The
-	 * surface holds one float a pixel whatever the caller named, and
-	 * a map converts through this staging copy: OES_depth_texture data
-	 * arrives as Z24 or Z16 and glReadPixels wants it back that way. */
+	 * surface holds what the ISP stores - SGX_DEPTH_SURF_FMT - whatever
+	 * the caller named, and a map converts through this staging copy:
+	 * OES_depth_texture data arrives as Z24 or Z16 and glReadPixels wants
+	 * it back that way. zrow is the row of floats the two meet in. */
 	enum pipe_format zfmt;
 	void *zstage;
 	unsigned zstage_size;
+	float *zrow;
+	unsigned zrow_n;
 	struct pipe_box zbox;
 	unsigned zlevel;
 };
@@ -495,16 +500,42 @@ static unsigned sgx_format_chunks(enum pipe_format f)
 	}
 }
 
-/* The code a sampler view of the format is described with. A depth
- * resource has no code of its own - the frame owns the surface - but the
- * surface it is holds one float a pixel, and the unit fetches that as
- * raw F32 (code 18): the vendor's DF32 over PVRSRV_PIXEL_FORMAT_D32F
- * (opengles2/texformat.c:491, sgx535pixfmts.h:1478). */
+/* The code a sampler view of the format is described with. A depth resource
+ * has no code of its own - the frame owns the surface - and the texture unit
+ * has no depth format at any width: EURASIA_PDS_DOUTT1_TEXFORMAT_* runs from
+ * U8 to F32 with no depth row, and the two that would serve one, X8U24 (21)
+ * and U8U24 (22), are behind SGX545/543/544/554 (sgxdefs.h:4607-4619).
+ *
+ * What the surface holds is not a float either. The ISP's store format is
+ * I24ZI8S - ZLSCTL [19:18] = 1, the 0x00450000 the raster stream carries
+ * (xpsb_frame.c:2887) - a 24-bit integer depth with the stencil byte above
+ * it, measured at a window depth of 0.25 as the 0x00400000 recorded in
+ * xpsb_frame.c:3129-3140. Read as F32 that is a denormal, which is why every
+ * depth sample came back as zero.
+ *
+ * So it is described as the 32-bit BGRA it is, which is the vendor's own row
+ * for D24X8 and D24S8 (sgx535pixfmts.h:758, 774), and the fragment program
+ * puts the three bytes back together - sgx_depth_expand() in sgx_shader.c. */
 static enum sgx_format sgx_view_format_of(enum pipe_format f)
 {
 	if (util_format_is_depth_or_stencil(f))
-		return SGX_FMT_F32;
+		return SGX_FMT_A8R8G8B8;
 	return sgx_format_of(f);
+}
+
+/* What a depth surface holds, for the CPU: the ISP's I24ZI8S store format is
+ * a little-endian dword with the depth in [23:0] and the stencil above it,
+ * which is exactly this. The texture unit is given the BGRA code instead -
+ * it has no depth format - but every conversion the CPU does goes through
+ * this one. */
+#define SGX_DEPTH_SURF_FMT	PIPE_FORMAT_Z24_UNORM_S8_UINT
+
+/* Whether a view is sampled through that reassembly, which is every depth
+ * one: the program carries it, so a change of which units hold one rebuilds
+ * the program the way an sRGB view does. */
+static int sgx_depth_in_shader(const struct pipe_sampler_view *pv)
+{
+	return pv && util_format_is_depth_or_stencil(pv->format);
 }
 
 static unsigned sgx_bind_of(unsigned pipe_bind)
@@ -1458,6 +1489,7 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 	}
 	sgx_resource_destroy(&r->r, r->ws);
 	free(r->zstage);
+	free(r->zrow);
 	FREE(r);
 }
 
@@ -2760,7 +2792,7 @@ static void sgx_set_unit_swizzle(struct sgx_pipe_context *c, unsigned unit,
 	if (SGX_ENVS("SGX_DEBUG") && pv)
 		sgx_dbg("unit %u view %s (hw %d) swizzle %u%u%u%u -> key %03x\n",
 			unit, util_format_short_name(pv->format),
-			(int)sgx_format_of(pv->format), pv->swizzle_r,
+			(int)sgx_view_format_of(pv->format), pv->swizzle_r,
 			pv->swizzle_g, pv->swizzle_b, pv->swizzle_a, k);
 	/* Only grow for a unit that asks for something: an unbound unit and an
 	 * ordinary view are both the identity, which the lookup supplies for
@@ -2881,6 +2913,10 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				c->srgb_mask |= bit;
 			else
 				c->srgb_mask &= ~bit;
+			if (sgx_depth_in_shader(pv))
+				c->depth_mask |= bit;
+			else
+				c->depth_mask &= ~bit;
 		}
 		sgx_set_unit_swizzle(c, start + i, pv);
 		sgx_set_unit_cls(c, start + i, pv);
@@ -3012,11 +3048,11 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			memset(&v, 0, sizeof(v));
 			/* The texels, behind the border map if there is one. */
 			v.gpu_va = (uint32_t)r->r.bo.gpu_va + r->r.border_map;
-			/* The depth surface is sampled as the float a pixel
-			 * it holds; its stride is already the four-byte
-			 * rule's (sgx_resource_create). */
+			/* The depth surface is sampled as the packed dword it
+			 * holds; its stride is already the four-byte rule's
+			 * (sgx_resource_create). */
 			v.format = (r->r.bind & SGX_BIND_DEPTH_STENCIL) ?
-				   SGX_FMT_F32 : r->r.format;
+				   sgx_view_format_of(pv->format) : r->r.format;
 			v.width = r->r.width;
 			v.height = r->r.height;
 			v.stride = r->r.stride;
@@ -3496,16 +3532,37 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 			r->zstage = z;
 			r->zstage_size = (unsigned)need;
 		}
+		if ((unsigned)box->width > r->zrow_n) {
+			float *f = realloc(r->zrow,
+					   (size_t)box->width * sizeof *f);
+
+			if (!f) {
+				sgx_resource_unmap_level(&r->r);
+				pipe_resource_reference(&t->base.resource, NULL);
+				FREE(t);
+				return NULL;
+			}
+			r->zrow = f;
+			r->zrow_n = (unsigned)box->width;
+		}
 		if (usage & PIPE_MAP_READ) {
 			int y;
 
-			for (y = 0; y < box->height; y++)
+			/* Out of the form the ISP stored, then into the one
+			 * the caller asked for: reading the surface as floats
+			 * is what made every depth read back as nothing. */
+			for (y = 0; y < box->height; y++) {
+				const char *src = (const char *)p +
+					(size_t)(box->y + y) * lstride +
+					(size_t)box->x * 4u;
+
+				util_format_unpack_z_float(SGX_DEPTH_SURF_FMT,
+					r->zrow, src, box->width);
 				util_format_pack_z_float(r->zfmt,
 					(char *)r->zstage +
 					(size_t)y * bs * box->width,
-					(const float *)((const char *)p +
-					(size_t)(box->y + y) * lstride +
-					(size_t)box->x * 4u), box->width);
+					r->zrow, box->width);
+			}
 		} else if (!(usage & PIPE_MAP_WRITE)) {
 			memset(r->zstage, 0, need);
 		}
@@ -3584,20 +3641,25 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 				"bytes of face %u level %u\n", (unsigned)n,
 				t->face, pt->level);
 	}
-	/* The depth copy goes back as floats, where the map took it from. */
+	/* And back the same way round, into the form the ISP stores. */
 	if (r && r->zfmt != PIPE_FORMAT_NONE && r->zstage && r->r.map &&
+	    r->zrow && (unsigned)r->zbox.width <= r->zrow_n &&
 	    (pt->usage & PIPE_MAP_WRITE)) {
 		unsigned bs = util_format_get_blocksize(r->zfmt);
 		uint32_t stride = r->r.stride ? r->r.stride : r->r.width * 4u;
 		int y;
 
-		for (y = 0; y < r->zbox.height; y++)
-			util_format_unpack_z_float(r->zfmt,
-				(float *)((char *)r->r.map +
+		for (y = 0; y < r->zbox.height; y++) {
+			char *dst = (char *)r->r.map +
 				(size_t)(r->zbox.y + y) * stride +
-				(size_t)r->zbox.x * 4u),
+				(size_t)r->zbox.x * 4u;
+
+			util_format_unpack_z_float(r->zfmt, r->zrow,
 				(const char *)r->zstage +
 				(size_t)y * bs * r->zbox.width, r->zbox.width);
+			util_format_pack_z_float(SGX_DEPTH_SURF_FMT, dst,
+				r->zrow, r->zbox.width);
+		}
 	}
 	if (r)
 		sgx_resource_unmap_level(&r->r);
@@ -5928,6 +5990,7 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 	sgx_shader_compile_lock();
 	sgx_shader_swz_units(swz_less_cmp(sh, swz, n, buf), n);
 	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_depth_units(sh->depth_key);
 	sgx_shader_npot_units(sh->npot_key);
 	sgx_shader_face_swap((int)sh->face_key);
 	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
@@ -5938,6 +6001,7 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_depth_units(0);
 	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
@@ -6004,6 +6068,7 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 		return -1;
 	sgx_shader_compile_lock();
 	sgx_shader_srgb_units(mask);
+	sgx_shader_depth_units(sh->depth_key);
 	sgx_shader_npot_units(sh->npot_key);
 	/* Rebuilding for one piece of baked-in state must not drop the other:
 	 * without this the swizzle came back out of the program and the two
@@ -6018,6 +6083,7 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_depth_units(0);
 	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
@@ -6031,6 +6097,51 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
 		fprintf(sgx_log(), "sgx: rebuilding for sRGB units %x no longer "
 			"fits: %s - the draw is skipped\n", mask, cerr);
+		return -1;
+	}
+	return 0;
+}
+
+/* And the same for the units carrying a depth view: the reassembly is baked
+ * into the program, so binding a depth texture where a colour one was rebuilds
+ * it. */
+int sgx_shader_retarget_depth(struct sgx_shader *sh, unsigned mask)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT || sh->depth_key == mask)
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_compile_lock();
+	sgx_shader_depth_units(mask);
+	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_npot_units(sh->npot_key);
+	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
+	sgx_shader_face_swap((int)sh->face_key);
+	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_face_swap(0);
+	sgx_shader_srgb_units(0);
+	sgx_shader_depth_units(0);
+	sgx_shader_npot_units(0);
+	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_cls_units(NULL, 0);
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: rebuilding for depth units %x failed: "
+			"%s%s%s\n", mask, sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
+		fprintf(sgx_log(), "sgx: rebuilding for depth units %x no "
+			"longer fits: %s - the draw is skipped\n", mask, cerr);
 		return -1;
 	}
 	return 0;
@@ -6051,6 +6162,7 @@ int sgx_shader_retarget_npot(struct sgx_shader *sh, unsigned mask)
 	sgx_shader_compile_lock();
 	sgx_shader_npot_units(mask);
 	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_depth_units(sh->depth_key);
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_face_swap((int)sh->face_key);
 	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
@@ -6061,6 +6173,7 @@ int sgx_shader_retarget_npot(struct sgx_shader *sh, unsigned mask)
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_depth_units(0);
 	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
@@ -6097,6 +6210,7 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	sgx_shader_compile_lock();
 	sgx_shader_face_swap((int)swap);
 	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_depth_units(sh->depth_key);
 	sgx_shader_npot_units(sh->npot_key);
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
@@ -6107,6 +6221,7 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_depth_units(0);
 	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
@@ -6162,6 +6277,7 @@ int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 	sgx_shader_cls_units(cls, n);
 	sgx_shader_face_swap((int)sh->face_key);
 	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_depth_units(sh->depth_key);
 	sgx_shader_npot_units(sh->npot_key);
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_prefer_preiterated(preiter);
@@ -6180,6 +6296,7 @@ int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 	sgx_shader_prefer_preiterated(-1);
 	sgx_shader_face_swap(0);
 	sgx_shader_srgb_units(0);
+	sgx_shader_depth_units(0);
 	sgx_shader_npot_units(0);
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
@@ -7841,6 +7958,17 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 				     c->srgb_mask)) {
 		sgx_dbg("draw_vbo: no program for sRGB units %x\n",
 			c->srgb_mask);
+		return;
+	}
+	/* A depth view is sampled as the four bytes the ISP stored and the
+	 * depth put back together in the program, so which units carry one is
+	 * baked in the same way. */
+	if (c->cur_fs &&
+	    ((struct sgx_shader *)c->cur_fs)->depth_key != c->depth_mask &&
+	    sgx_shader_retarget_depth((struct sgx_shader *)c->cur_fs,
+				      c->depth_mask)) {
+		sgx_dbg("draw_vbo: no program for depth units %x\n",
+			c->depth_mask);
 		return;
 	}
 	/* And the same for what the views make of the channels they fetched.

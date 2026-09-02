@@ -602,6 +602,18 @@ unsigned sgx_shader_srgb_units_get(void)
 	return sgx_srgb_mask;
 }
 
+static unsigned sgx_depth_mask;
+
+void sgx_shader_depth_units(unsigned mask)
+{
+	sgx_depth_mask = mask;
+}
+
+unsigned sgx_shader_depth_units_get(void)
+{
+	return sgx_depth_mask;
+}
+
 static int sgx_face_swap;
 
 void sgx_shader_face_swap(int swap)
@@ -1038,6 +1050,143 @@ static int sgx_srgb_decode(struct uir_shader *s, unsigned mask)
 	return 0;
 }
 
+/* A depth surface sampled as the four bytes it is. The texture unit has no
+ * depth format at any width on this core - EURASIA_PDS_DOUTT1_TEXFORMAT_*
+ * runs U8 to F32 with no depth row, and the X8U24/U8U24 codes at 21 and 22
+ * are behind SGX545/543/544/554 (sgxdefs.h:4607-4619) - and the ISP stores
+ * depth as I24ZI8S, a 24-bit integer with the stencil above it (ZLSCTL
+ * [19:18] = 1, the 0x00450000 the raster stream carries; measured at a window
+ * depth of 0.25 as the 0x00400000 in xpsb_frame.c:3129-3140). So the surface
+ * is described as the 32-bit BGRA it is - the vendor's own row for D24X8,
+ * sgx535pixfmts.h:774 - and the depth is put back together here.
+ *
+ * The unit hands the texel over as four bytes in one register, unpacked to
+ * floats byte 2, 1, 0, 3 into x, y, z, w (usse_cg.c:2686). The dword is
+ * little-endian, so x is z[23:16], y is z[15:8] and z is z[7:0]:
+ *
+ *   d = (x * 65536 + y * 256 + z) * 255 / (2^24 - 1)
+ *     = x * 65536/65793 + y * 256/65793 + z * 1/65793
+ *
+ * whose three coefficients sum to one exactly, so a fully set depth reads
+ * 1.0 rather than one ulp below it. The result goes to all four channels
+ * as GL says a depth sample reads - (d, d, d, 1) - so it is right whatever
+ * the view swizzle then makes of it, including the identity. */
+#define SGX_DEPTH_INSNS	5u
+#define SGX_DEPTH_SCALE	65793.0f
+
+static int depth_site(const struct uir_insn *n, unsigned mask)
+{
+	unsigned j;
+
+	if (n->op != UIR_TEX && n->op != UIR_TEXPROJ && n->op != UIR_TEXLOD &&
+	    n->op != UIR_TEXBIAS)
+		return 0;
+	for (j = 0; j < n->nsrc; j++)
+		if (n->src[j].cls == UIR_REG_SAMPLER)
+			return n->src[j].index < 32 &&
+			       (mask >> n->src[j].index) & 1;
+	return 0;
+}
+
+static void depth_insn(struct uir_insn *o, enum uir_op op, uint32_t dst,
+		       unsigned mask, unsigned nsrc)
+{
+	memset(o, 0, sizeof *o);
+	o->op = op;
+	o->type = UIR_F32;
+	o->dst = uir_reg(UIR_REG_VIRT, dst);
+	o->writemask = (uint8_t)mask;
+	o->nsrc = nsrc;
+}
+
+/* Returns 0, or -1 if the expansion could not be built. A sample that writes
+ * straight to an output is retargeted to a register of its own and moved out
+ * once the depth has been assembled, exactly as the sRGB decode does. */
+static int sgx_depth_expand(struct uir_shader *s, unsigned mask)
+{
+	size_t r, w, nd = 0, nout = 0, iout;
+	uint32_t t0, *outv = NULL;
+
+	if (!mask || !s)
+		return 0;
+	for (r = 0; r < s->ninsns; r++)
+		if (depth_site(&s->insns[r], mask)) {
+			if (s->insns[r].dst.cls != UIR_REG_VIRT)
+				nout++;
+			nd++;
+		}
+	if (!nd)
+		return 0;
+
+	if (nout) {
+		outv = malloc(nout * sizeof *outv);
+		if (!outv)
+			return -1;
+		for (r = 0; r < nout; r++)
+			outv[r] = uir_alloc_virt(s);
+	}
+	t0 = uir_alloc_virt(s);
+
+	w = s->ninsns;
+	for (r = 0; r < SGX_DEPTH_INSNS * nd + nout; r++)
+		if (!uir_emit(s, UIR_MOV)) {
+			free(outv);
+			return -1;
+		}
+	r = w;
+	w = s->ninsns;
+	iout = nout;
+	while (r > 0) {
+		struct uir_insn n = s->insns[--r];
+
+		if (depth_site(&n, mask)) {
+			struct uir_ref out = n.dst;
+			unsigned blk = SGX_DEPTH_INSNS;
+			struct uir_ref v;
+			struct uir_insn *o;
+
+			if (out.cls != UIR_REG_VIRT) {
+				n.dst = uir_reg(UIR_REG_VIRT, outv[--iout]);
+				blk++;
+			}
+			v = uir_reg(UIR_REG_VIRT, n.dst.index);
+			o = &s->insns[w - blk];
+			w -= blk;
+			/* Low byte first, so the two multiply-adds above it
+			 * accumulate into one register. */
+			depth_insn(&o[0], UIR_MUL, t0, 0x1, 2);
+			o[0].src[0] = uir_swz(v, UIR_SWZ(2, 2, 2, 2));
+			o[0].src[1] = uir_imm1(1.0f / SGX_DEPTH_SCALE);
+			depth_insn(&o[1], UIR_MAD, t0, 0x1, 3);
+			o[1].src[0] = uir_swz(v, UIR_SWZ(1, 1, 1, 1));
+			o[1].src[1] = uir_imm1(256.0f / SGX_DEPTH_SCALE);
+			o[1].src[2] = uir_reg(UIR_REG_VIRT, t0);
+			depth_insn(&o[2], UIR_MAD, t0, 0x1, 3);
+			o[2].src[0] = uir_swz(v, UIR_SWZ_XXXX);
+			o[2].src[1] = uir_imm1(65536.0f / SGX_DEPTH_SCALE);
+			o[2].src[2] = uir_reg(UIR_REG_VIRT, t0);
+			/* The whole depth is assembled in a register of its
+			 * own and moved back over the texel, rather than
+			 * permuting the texel where it lies: reading and
+			 * writing one register under a swizzle is the
+			 * write-after-read the backend has to break up. */
+			depth_insn(&o[3], UIR_MOV, n.dst.index, 0x7, 1);
+			o[3].src[0] = uir_swz(uir_reg(UIR_REG_VIRT, t0),
+					      UIR_SWZ_XXXX);
+			depth_insn(&o[4], UIR_MOV, n.dst.index, 0x8, 1);
+			o[4].src[0] = uir_imm1(1.0f);
+			if (out.cls != UIR_REG_VIRT) {
+				depth_insn(&o[5], UIR_MOV, 0, 0xf, 1);
+				o[5].dst = out;
+				o[5].src[0] = v;
+			}
+		}
+		s->insns[--w] = n;
+	}
+	free(outv);
+	return 0;
+}
+
 /* The view's swizzle, applied to what the part fetched. Held while a program
  * is compiled, the same way the sRGB mask is. */
 static uint16_t *sgx_swz_units_arr;
@@ -1453,6 +1602,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		sh->shadow_mask = keep_shadow;
 	}
 	sh->srgb_key = sgx_srgb_mask;
+	sh->depth_key = sgx_depth_mask;
 	sh->npot_key = sgx_npot_mask;
 	/* And the texel classes, split into what the backend takes. */
 	if (sgx_cls_units_n > sh->ncls_key) {
@@ -1524,6 +1674,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	}
 	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_VERTEX && io &&
 	    sgx_vs_drop_outputs(s, io)) {
+		uir_shader_free(s);
+		return SGX_SHADER_TRANSLATE_FAILED;
+	}
+	/* Before the swizzle, which gathers channels: the depth is spread over
+	 * three of them until this has put it back together, and a swizzle
+	 * that names one would keep a single byte. */
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
+	    sgx_depth_mask && sgx_depth_expand(s, sgx_depth_mask)) {
+		if (err)
+			snprintf(err, errn, "a depth sample does not write a "
+				 "register the expansion can rewrite");
 		uir_shader_free(s);
 		return SGX_SHADER_TRANSLATE_FAILED;
 	}
@@ -1797,6 +1958,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			       !frag_computes_with_tex(insns, n) &&
 			       !swz_any_nonidentity() &&
 			       !(sgx_srgb_mask & sh->sampler_mask) &&
+			       !(sgx_depth_mask & sh->sampler_mask) &&
 			       !(wide_texel && sh->sampler_mask);
 
 	/* Where the fragment stage's inputs land. A program that samples, or

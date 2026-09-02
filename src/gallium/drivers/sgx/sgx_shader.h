@@ -70,6 +70,9 @@ struct sgx_shader {
 	unsigned src_n;
 	struct tgsi_io *src_io;
 	unsigned srgb_key;		/* the mask this form was built for */
+	/* And which units carry a depth view, whose texel is three bytes of
+	 * a 24-bit integer the program puts back together. */
+	unsigned depth_key;
 	unsigned npot_key;		/* and the wraps it does itself     */
 	/* The per-unit texture swizzles this form was built for, one entry
 	 * per unit, grown to whatever the context binds. Kept beside the
@@ -253,6 +256,13 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
 /* Rebuild a program that reads gl_FrontFacing for the other winding. */
 int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap);
 unsigned sgx_shader_srgb_units_get(void);
+
+/* Which sampler units carry a depth view. The texture unit has no depth
+ * format on this core and the ISP stores a 24-bit integer, so the sample
+ * comes back as four bytes and the program reassembles the depth. */
+void sgx_shader_depth_units(unsigned mask);
+int sgx_shader_retarget_depth(struct sgx_shader *sh, unsigned mask);
+unsigned sgx_shader_depth_units_get(void);
 
 /* Which units sample a texture whose width or height is not a power of two
  * with a repeating wrap, by axis, so that the program wraps the coordinate
