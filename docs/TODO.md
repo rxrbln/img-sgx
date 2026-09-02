@@ -107,19 +107,51 @@ genuinely remains.
 - **`GL_CLAMP_TO_BORDER` and the border colour.** The only wrap mode left.
   The part's border forms (`ADDRMODE_REPEATBDRMEM` 4, `CLAMPBDR` 5,
   `CLAMPBDRMEM` 6) read a border map laid out in front of the texture, which
-  nothing in the vendor stack builds; the map's size is closed-form from
-  `EURASIA_TAG_BORDERMAP_*` but which end of it the unit is given is not
-  established. `CLAMPBDR`, the one form with no `MEM` suffix, is a cheap
-  experiment nobody has run. Approximated as clamp-to-edge and reported.
+  nothing in the vendor stack builds. The map is now built - square,
+  power-of-two, twiddled, sampled textures only, filled from the sampler's
+  `border_color` - behind `SGX_BORDER`, and its size is the DDK's table
+  read as one prefix sum: `EURASIA_TAG_BORDERMAP_OFFSET_<n>x<n>` is where
+  the face for size *n* starts and that face is 8*n* texels, so the map is
+  48 + 16*n*, not the 48 + 8*n* that stopped one face short of level 0's own
+  border (`work/feat-texgaps`). What is still not established is which end
+  of the map the unit is handed - `SGX_BORDER=1` and `=2` are the two
+  readings - and what `CLAMPBDR`, the one form with no `MEM` suffix, clamps
+  to without a map (`SGX_BORDER=fixed`). Nothing here has run on hardware,
+  so the default is still clamp-to-edge and reported.
+  `GL_MIRROR_CLAMP_TO_BORDER` has no address mode at all and keeps the
+  mirror while losing the border.
 - **PVRTC 2/4bpp - blocked upstream, not here.** Gallium carries no PVRTC
   pixel format at all, so there is nothing to map to; the hardware has it
   (codes 23 and 24). Doing it means Mesa core first.
-- **Array textures.** No descriptor and no use of one. 1D, 3D and cube are
-  done.
-- **sRGB is decoded after filtering**, not before as GL requires, so a
-  bilinear fetch across an sRGB edge is slightly wrong. The part has
-  `GAMMACORRECT_TEXTURES` and the DOUTT bit for it is identified but the
-  vendor never sets it; the shader decode is what runs.
+- **Array textures are not missing, they are impossible**, and the entry
+  that used to stand here was wrong to file them as a gap. `TEXTYPE`, DOUTT1
+  [31:29], holds 2D, 3D, CEM, STRIDE and TILED on this core and nothing else
+  (`sgxdefs.h:4558-4567`); no SGX core in the DDK defines an array texture
+  type at all. There is no layer operand either - `SMP`'s coordinate count
+  stops at `CDIM_UVS` and the fourth encoding is reserved (`:6332-6337`) -
+  and this core has three texture control words, not the four that carry a
+  linear `DEPTH` on later ones (`EURASIA_TAG_TEXTURE_STATE_SIZE` 3,
+  `:5047-5053`). A volume is no substitute: its depth is log2 only
+  (`SSIZE`, `:4730-4744`) and one filter serves all three axes
+  (`:4391-4405`), so stopping the slice blend also gives up bilinear inside
+  the layer. The vendor's own answer, in its D3D compiler and never in GL,
+  is to emulate - the shader computes `TEX_BASE = ARRAY_BASE + ARRAY_INDEX *
+  ELEMENT_SIZE` into the descriptor's address word before the sample
+  (`usc2/icvt_core.c:3826-3844`), which forces dependent sampling
+  (`regpack.c:5666-5675`) and per-instance mode (`icvt_core.c:5771-5777`).
+  Refused explicitly now, at `is_format_supported`, at `resource_create` and
+  in `max_texture_array_layers`. 1D, 3D and cube are done.
+- **sRGB is decoded by the texture unit**, on the read and so before the
+  filter, which is the order GL asks for: DOUTT0 GAMMA, bit 27
+  (`sgxdefs.h:4344`), whose feature is described by the DDK itself as "gamma
+  correction is supported on texture reads" (`sgxfeaturedefs.h:44-46`, and
+  SGX535 has it at `:192`). No vendor code path sets the bit, so nothing has
+  confirmed it on silicon; `SGX_SRGB_SHADER=1` restores the fragment
+  program's own decode of the filtered texel, which is the fallback and the
+  control (`sgx_gl_feat -t srgbdec`). The bit is claimed only for the two
+  sRGB rows the unit unpacks as four unsigned bytes; any other sRGB format
+  keeps the program's decode. Whether the bit spares alpha, as GL requires,
+  is not stated by the DDK and is an experiment.
 - **A one-byte texture two texels wide loses its second row** - see the open
   defects above; the vendor's own errata refuses regions under three texels.
 
