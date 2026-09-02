@@ -184,6 +184,13 @@ struct sgx_context {
 	float vp_scale[3], vp_translate[3];
 	int vp_set;
 	int isp_dirty;
+	/* Which of the ISP's eight visibility counters the draws that follow
+	 * increment, or -1 for none. One field per object, so one live query:
+	 * a record cannot count into two registers at once. It goes into every
+	 * record built while it is set, which is what makes a query that spans
+	 * a frame split still count - each split's records carry it, and the
+	 * kernel sums each render's contribution. */
+	int vis_reg;
 
 	/* the scene cookie, from the framebuffer size */
 	uint32_t cookie[16];
@@ -419,6 +426,15 @@ void sgx_context_fini(struct sgx_context *ctx);
  * the new size needs; a resize is what makes the parameter heap grow. */
 int sgx_set_framebuffer(struct sgx_context *ctx,
 			const struct sgx_framebuffer *fb);
+
+/* Count the records that follow into one of the ISP's eight visibility
+ * counters, or stop counting with -1. Opens a record of its own, so the draw
+ * before the query is not in it. Returns 0, or -EINVAL for an index outside
+ * the three bits ISP word B has for it. */
+int sgx_set_vistest(struct sgx_context *ctx, int reg);
+/* Whether any record in the frame about to be submitted is armed, which is
+ * what tells the kernel to harvest the counters when the render ends. */
+int sgx_frame_has_vistest(const struct sgx_context *ctx);
 
 /* pipe_context::bind_depth_stencil_alpha_state and ::bind_rasterizer_state */
 void sgx_bind_dsa(struct sgx_context *ctx, const struct sgx_dsa_state *dsa);

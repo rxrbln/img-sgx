@@ -168,6 +168,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	ctx->ws = ws;
 	ctx->isp_dirty = 1;
 	ctx->colormask = 0xfu;
+	ctx->vis_reg = -1;		/* no query counting */
 	{
 		/* A diagnostic knob: each draw record is a primitive block and
 		 * the DPM allocates parameter memory per block, so a frame
@@ -1342,6 +1343,9 @@ static void ctx_isp_words(const struct sgx_context *ctx,
 	ff->a = ctx_isp_word_a(ctx, ff->a);
 	if (ff->a & SGX_ISP_2SIDED)
 		bf->a = ctx_isp_word_a(ctx, bf->a);
+	/* Per record, not per frame: a query's draws carry the counter and the
+	 * ones around them do not. */
+	(void)sgx_isp_set_vistest(ff, bf, ctx->vis_reg);
 }
 
 /* The vendor sends word B with every object - "HW doesn't have default for
@@ -3577,6 +3581,34 @@ void sgx_next_draw_record(struct sgx_context *ctx)
 {
 	if (ctx)
 		ctx->range_open = 0;
+}
+
+int sgx_set_vistest(struct sgx_context *ctx, int reg)
+{
+	if (!ctx)
+		return -EINVAL;
+	if (reg >= 0 && (unsigned)reg >= SGX_ISP_VISTEST_REGS)
+		return -EINVAL;
+	if (ctx->vis_reg == reg)
+		return 0;
+	ctx->vis_reg = reg;
+	/* The draws already in the open record were made under the old
+	 * setting, and a record carries one ISP word for all of them. */
+	sgx_next_draw_record(ctx);
+	return 0;
+}
+
+int sgx_frame_has_vistest(const struct sgx_context *ctx)
+{
+	unsigned k;
+
+	if (!ctx)
+		return 0;
+	for (k = 0; k < ctx->nrange; k++)
+		if (ctx->range[k].isp.a & SGX_ISP_BPRES &&
+		    ctx->range[k].isp.b & SGX_ISPB_VISTEST)
+			return 1;
+	return 0;
 }
 
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
@@ -6751,6 +6783,11 @@ int sgx_flush(struct sgx_context *ctx)
 		for (u = 0; u < SGX_MAX_TEX_UNITS; u++)
 			sgx_bo_mark_busy(ctx->ws, ctx->tex_bo[u]);
 	}
+	/* Only a frame that actually carries an armed object asks the kernel
+	 * to read the counters back, so a frame with no query outstanding
+	 * costs it nothing. */
+	if (sgx_frame_has_vistest(ctx))
+		sgx_vistest_arm(ctx->ws);
 	ret = sgx_submit_oom(ctx->ws, cmd + XPSB_TA_TA_OFF / 4, nta,
 			     cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 			     cmd + XPSB_TA_OOM_OFF / 4, noom, bos, nh,

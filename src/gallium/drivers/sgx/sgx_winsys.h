@@ -173,6 +173,30 @@ void sgx_winsys_set_async(struct sgx_winsys *ws, int on);
 int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where);
 #define sgx_wait_idle(ws) sgx_wait_idle_where((ws), __func__)
 
+/*
+ * The ISP's visibility counters, which is what an occlusion query counts.
+ *
+ * Eight of them and they are device registers on this core, so the kernel is
+ * what reads them: it harvests all eight when a render armed for them ends,
+ * adds them into a per-file running total and clears the registers - the same
+ * accumulate-and-clear the vendor's microkernel does per render
+ * (3d.asm:714-776). What comes back here is that total, so a caller reads it
+ * once before a query and once after and takes the difference; a query that
+ * spanned several frames has every one of them in it.
+ *
+ * A frame is armed by sgx_vistest_arm(), which the next submit consumes: a
+ * frame that has no visibility-tested object costs the kernel nothing.
+ */
+#define SGX_VISTEST_COUNTERS	8
+
+void sgx_vistest_arm(struct sgx_winsys *ws);
+/* The totals. With wait, drains a deferred render first, so what comes back
+ * includes the frame the last submit fired; without it, *pending says a render
+ * of this file's is still outstanding and a count in it has not landed.
+ * counts[] takes SGX_VISTEST_COUNTERS entries. */
+int sgx_vistest_read(struct sgx_winsys *ws, int wait, uint64_t *counts,
+		     int *pending);
+
 /* A winsys on a real DRM file descriptor: the ioctl and mmap the tests
  * inject, done for real. Kept separate from sgx_winsys_create() so the tests
  * can supply their own without this file ever opening anything. */

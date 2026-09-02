@@ -124,6 +124,10 @@ struct sgx_winsys {
 	 * resource map goes through this layer, and that is the choke point
 	 * where the wait has to happen. */
 	int async, busy;
+	/* The next submit carries SGX_SUBMIT_VISTEST, because the frame it
+	 * builds has an object armed for a visibility counter. Consumed by
+	 * that submit: arming is per frame, not per context. */
+	int vistest_next;
 	/* A wait that failed means a frame the core never finished. It is
 	 * sticky because that is what GL asks about: a context wants to know
 	 * that it lost work at some point, not whether the last wait failed. */
@@ -442,6 +446,42 @@ int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo)
 		return ret;
 	bo->map = ws->ops.mmap(ws->ops.dev, a.offset, (size_t)bo->size);
 	return bo->map ? 0 : -ENOMEM;
+}
+
+/* The header's count and the UAPI's are the same eight registers. */
+_Static_assert(SGX_VISTEST_COUNTERS == SGX_VISTEST_REGS,
+	       "the winsys and the UAPI disagree on the counter count");
+
+void sgx_vistest_arm(struct sgx_winsys *ws)
+{
+	if (ws)
+		ws->vistest_next = 1;
+}
+
+int sgx_vistest_read(struct sgx_winsys *ws, int wait, uint64_t *counts,
+		     int *pending)
+{
+	struct drm_sgx_vistest a;
+	unsigned i;
+	int ret;
+
+	if (!ws || !counts)
+		return -EINVAL;
+	/* A promised blit is not a render and adds nothing here, but the wait
+	 * this asks for is the same drain every other reader goes through -
+	 * so it goes through the same door, which flushes the open job. */
+	if (wait)
+		(void)sgx_wait_idle(ws);
+	memset(&a, 0, sizeof a);
+	a.flags = wait ? SGX_VISTEST_WAIT : 0u;
+	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VISTEST, &a);
+	if (ret)
+		return ret;
+	for (i = 0; i < SGX_VISTEST_COUNTERS; i++)
+		counts[i] = a.count[i];
+	if (pending)
+		*pending = a.pending != 0;
+	return 0;
 }
 
 int sgx_get_scanout(struct sgx_winsys *ws, struct sgx_scanout *out)
@@ -859,6 +899,13 @@ int sgx_submit_oom(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords
 	a.out_sync_fd = -1;
 	if (ws->async)
 		a.flags |= SGX_SUBMIT_DEFER_WAIT;
+	/* Cleared whether or not the submit succeeds: the arming belongs to
+	 * the frame that has just been handed over, and a frame that was
+	 * refused took its armed objects with it. */
+	if (ws->vistest_next) {
+		a.flags |= SGX_SUBMIT_VISTEST;
+		ws->vistest_next = 0;
+	}
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_SUBMIT, &a);
 	if (!ret && out_fence)
 		*out_fence = a.out_sync_fd;
