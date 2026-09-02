@@ -34,6 +34,12 @@
  * Going past it needs a larger data segment and a primary program generated to
  * issue that many DOUTTs; see work/q3-opengl2/, which needs seven. */
 #define SGX_MAX_TEX_UNITS	3
+
+/* Sampler units the vertex stage may declare. The part has no vertex
+ * texture unit at all - the draw module samples these on the CPU - so this
+ * is bounded by what that costs rather than by the hardware. Two is what
+ * glmark2's terrain wants (a displacement map and a normal map). */
+#define SGX_MAX_VTX_SAMPLERS	4
 #define SGX_MAX_SUBMITTABLE_SAMPLERS	1
 
 /* pipe_sampler_state, reduced to what the hardware has a field for. */

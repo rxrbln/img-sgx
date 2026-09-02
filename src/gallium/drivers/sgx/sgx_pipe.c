@@ -214,6 +214,13 @@ struct sgx_pipe_context {
 	 * the real state back. */
 	unsigned char border_sub[SGX_MAX_TEX_UNITS];
 	struct pipe_sampler_view *cur_views[SGX_MAX_TEX_UNITS];
+	/* The vertex stage's own, which the draw module samples on the CPU:
+	 * the part has no vertex texture unit, so a vertex fetch is the
+	 * module's to do. Kept apart from the fragment stage's above. */
+	struct pipe_sampler_view *vtx_views[SGX_MAX_VTX_SAMPLERS];
+	void *vtx_samplers[SGX_MAX_VTX_SAMPLERS];
+	unsigned nvtx_views;
+	unsigned nvtx_samplers;
 	unsigned ncur_views;
 	struct pipe_scissor_state scissor_state;
 	struct pipe_stencil_ref stencil_ref;
@@ -808,8 +815,14 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 	c->fp16_const_buffers = false;
 	c->glsl_16bit_load_dst = false;
 	c->indirect_temp_addr = false;
-	c->max_texture_samplers = 0;
-	c->max_sampler_views = 0;
+	/* Vertex texture fetch, which the draw module does on the CPU -
+	 * the part has no vertex texture unit. Reported as zero before,
+	 * which is what made glmark2's terrain refuse to run at all:
+	 * it wants GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS above zero and
+	 * says "Unsupported" without it. */
+	c->max_texture_samplers = getenv("SGX_NO_VTF") ? 0u :
+				     SGX_MAX_VTX_SAMPLERS;
+	c->max_sampler_views = c->max_texture_samplers;
 	c->max_shader_buffers = 0;
 	c->max_shader_images = 0;
 
@@ -2614,8 +2627,15 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 	 * and asserts on anything else - the fragment stage's constants are
 	 * the frame's business, not its. */
 	if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY ||
-	    stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL)
+	    stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL) {
+		/* The JIT loads constants as aligned vectors, so an unaligned
+		 * base is not merely slow there. */
+		if (getenv("SGX_DUMP_CB"))
+			fprintf(sgx_log(), "sgx: cb: stage %u slot %u p %p "
+				"align %u size %u\n", (unsigned)stage, index,
+				p, (unsigned)((uintptr_t)p & 15u), size);
 		draw_set_mapped_constant_buffer(c->draw, stage, index, p, size);
+	}
 }
 
 /* Gallium's swizzle terms in the program's own encoding. Mapped rather than
@@ -2883,6 +2903,23 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 	static int move_va = -1;
 	unsigned i;
 
+	/* The vertex stage's views go to the draw module, which samples them
+	 * on the CPU. They are not the fragment stage's and share none of the
+	 * unit state below. */
+	if (stage == MESA_SHADER_VERTEX) {
+		for (i = 0; i < n && start + i < SGX_MAX_VTX_SAMPLERS; i++)
+			c->vtx_views[start + i] = views ? views[i] : NULL;
+		for (i = 0; i < unbind && start + n + i < SGX_MAX_VTX_SAMPLERS;
+		     i++)
+			c->vtx_views[start + n + i] = NULL;
+		c->nvtx_views = 0;
+		for (i = 0; i < SGX_MAX_VTX_SAMPLERS; i++)
+			if (c->vtx_views[i])
+				c->nvtx_views = i + 1u;
+		draw_set_sampler_views(c->draw, MESA_SHADER_VERTEX,
+				       c->vtx_views, c->nvtx_views);
+		return;
+	}
 	if (stage != MESA_SHADER_FRAGMENT)
 		return;
 	/* The vendor never names a texture address at all: a texture is a
@@ -3333,6 +3370,18 @@ static void sgx_pipe_bind_sampler_states(struct pipe_context *pc,
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	unsigned i;
 
+	if (stage == MESA_SHADER_VERTEX) {
+		for (i = 0; i < n && start + i < SGX_MAX_VTX_SAMPLERS; i++)
+			c->vtx_samplers[start + i] = states ? states[i] : NULL;
+		c->nvtx_samplers = 0;
+		for (i = 0; i < SGX_MAX_VTX_SAMPLERS; i++)
+			if (c->vtx_samplers[i])
+				c->nvtx_samplers = i + 1u;
+		draw_set_samplers(c->draw, MESA_SHADER_VERTEX,
+				  (struct pipe_sampler_state **)
+				  c->vtx_samplers, c->nvtx_samplers);
+		return;
+	}
 	if (stage != MESA_SHADER_FRAGMENT)
 		return;
 	for (i = 0; i < n; i++) {
@@ -3418,6 +3467,8 @@ static int sgx_format_has_alpha_byte(const struct sgx_resource *r)
 
 
 static void sgx_pipe_submit_pending(struct sgx_pipe_context *c);
+static void sgx_pipe_submit_pending_why(struct sgx_pipe_context *c,
+					const char *why);
 
 /* A texture transfer. The level's own mapping is kept so the unmap can walk
  * exactly the level - the staging copy of a twiddled one, the padded rows of
@@ -3476,7 +3527,7 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	 * it: a deferred submit returns as soon as the render starts. Both
 	 * halves were free while the submit was synchronous. */
 	if (usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) {
-		sgx_pipe_submit_pending(c);
+		sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_texture_map");
 		sgx_wait_idle(c->ctx.ws);
 	}
 	sgx_dbg("texmap: %ux%u bind 0x%x face %u level %u of %u, stride %u, "
@@ -4056,7 +4107,7 @@ static void sgx_pipe_flush_resource(struct pipe_context *pc,
 
 	sgx_xfer_flushres++;
 	(void)r;
-	sgx_pipe_submit_pending(c);
+	sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_flush_resource");
 	/* Whoever asked is about to hand this resource to something outside
 	 * this driver, so a blit that has only been promised has to run. */
 	sgx_twod_flush(c->ctx.ws);
@@ -4235,7 +4286,7 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 	/* The draws accumulated so far are meant to have happened before this
 	 * copy, and the kernel drains the render they become before it runs
 	 * the job - so nothing here waits on its own. */
-	sgx_pipe_submit_pending(c);
+	sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_twod_copy");
 	/* Appended, not run: the winsys hands the job over when something has
 	 * to see it. Refused here means the caller takes its usual path, so
 	 * everything that could refuse the job is tested at this point - once
@@ -4312,7 +4363,7 @@ static int sgx_pipe_twod_fill(struct sgx_pipe_context *c,
 	 *
 	 * Below the refusals, so a clear the engine will not take does not
 	 * pay for it here - it pays for it once, in the CPU path. */
-	sgx_pipe_submit_pending(c);
+	sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_twod_fill");
 	ret = sgx_twod_queue_fill(c->ctx.ws, &d, (int)x, (int)y, (int)w,
 				  (int)h, sgx_twod_colour(r->r.format, color));
 	if (ret) {
@@ -4365,7 +4416,7 @@ static void sgx_pipe_clear_render_target(struct pipe_context *pc,
 		return;
 	if (sgx_pipe_twod_fill(c, dst, color, dstx, dsty, width, height))
 		return;
-	sgx_pipe_submit_pending(c);
+	sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_clear_render_target");
 	sgx_wait_idle(c->ctx.ws);
 	p = sgx_pipe_map_res_level(c, dst->texture, dst->level, &stride, &fmt);
 	if (!p) {
@@ -4487,7 +4538,7 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 			(unsigned)src->format,
 			((struct sgx_pipe_resource *)src)->r.twiddled);
 		c->in_blit = 1;
-		sgx_pipe_submit_pending(c);
+		sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_resource_copy_region");
 		sgx_blitter_save(c);
 		util_blitter_copy_texture(c->blitter, dst, dst_level, dstx,
 					  dsty, dstz, src, src_level, box);
@@ -4505,7 +4556,7 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	 * glyph - and then copied it to the screen with a CopyArea, which
 	 * lands here. The glyphs were still pending, so what reached the
 	 * screen was the background fill that had been flushed earlier. */
-	sgx_pipe_submit_pending(c);
+	sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_resource_copy_region");
 	sgx_wait_idle(c->ctx.ws);
 	dp = sgx_pipe_map_res_level(c, dst, dst_level, &ds, &df);
 	sp = sgx_pipe_map_res_level(c, src, src_level, &ss, &sf);
@@ -7861,6 +7912,56 @@ attribs:
 
 /* pipe_context::draw_vbo. Gallium batches several draws into one call, and
  * each is a separate primitive range, so each is a separate draw here. */
+/* Hand the draw module the texels of every view the vertex stage samples.
+ *
+ * Only level zero: a vertex texture2D has no derivatives to take a level
+ * from, so that is the one it reads, and mapping the level rather than the
+ * object gives a linear copy of a twiddled one for free. Returns the number
+ * mapped, which the caller unmaps again once the draw is through the module.
+ */
+static unsigned sgx_pipe_map_vtx_textures(struct sgx_pipe_context *c)
+{
+	unsigned i, n = 0;
+
+	for (i = 0; i < c->nvtx_views; i++) {
+		struct pipe_sampler_view *v = c->vtx_views[i];
+		struct sgx_pipe_resource *r;
+		uint32_t row[PIPE_MAX_TEXTURE_LEVELS] = { 0 };
+		uint32_t img[PIPE_MAX_TEXTURE_LEVELS] = { 0 };
+		uint32_t off[PIPE_MAX_TEXTURE_LEVELS] = { 0 };
+		uint32_t stride = 0;
+		void *p = NULL;
+
+		if (!v || !v->texture)
+			continue;
+		r = (struct sgx_pipe_resource *)v->texture;
+		if (sgx_resource_map_level(&r->r, c->ctx.ws, 0, &p, &stride) !=
+		    SGX_RESOURCE_OK || !p)
+			continue;
+		row[0] = stride;
+		img[0] = stride * r->r.level[0].height;
+		draw_set_mapped_texture(c->draw, MESA_SHADER_VERTEX, i,
+						r->r.level[0].width,
+						r->r.level[0].height, 1, 0, 0, 1, 0,
+						p, row, img, off);
+		n = i + 1u;
+	}
+	return n;
+}
+
+/* And put them back: a twiddled level's mapping is a staging copy. */
+static void sgx_pipe_unmap_vtx_textures(struct sgx_pipe_context *c,
+						unsigned n)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if (c->vtx_views[i] && c->vtx_views[i]->texture)
+			sgx_resource_unmap_level(
+				&((struct sgx_pipe_resource *)
+				  c->vtx_views[i]->texture)->r);
+}
+
 static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			      const struct pipe_draw_info *info,
 			      unsigned drawid_offset,
@@ -8235,9 +8336,14 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			memcpy(had_view, c->cur_views, sizeof had_view);
 			memcpy(had_sampler, c->cur_samplers, sizeof had_sampler);
 		}
-		draw_vbo(c->draw, info, drawid_offset, indirect, draws,
-			 num_draws, 0);
-		draw_flush(c->draw);
+		{
+			unsigned nvt = sgx_pipe_map_vtx_textures(c);
+
+			draw_vbo(c->draw, info, drawid_offset, indirect, draws,
+				 num_draws, 0);
+			draw_flush(c->draw);
+			sgx_pipe_unmap_vtx_textures(c, nvt);
+		}
 		if (stip && c->stipple_unit >= 0 &&
 		    c->stipple_unit < (int)SGX_MAX_TEX_UNITS &&
 		    (c->cur_views[c->stipple_unit] !=

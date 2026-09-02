@@ -2412,6 +2412,24 @@ done:
 	free(live);
 }
 
+/* The register budget a pass is held to.
+ *
+ * The measuring pass is meant to be the relaxed one - how much scratch the
+ * code reaches is only known once it has been emitted - but it was handed
+ * DEFAULT_TEMPS outright, which is stricter than the caller's own count
+ * whenever that is larger. A program needing sixty-eight of the ninety-six
+ * the driver allows was refused by the loose pass and never reached the
+ * strict one: glmark2's terrain noise shader, to the register. */
+static uint32_t cg_budget(const struct cg *c)
+{
+	uint32_t want = c->opts.max_temps ? (uint32_t)c->opts.max_temps :
+					    DEFAULT_TEMPS;
+
+	if (c->relax_budget && want < DEFAULT_TEMPS)
+		want = DEFAULT_TEMPS;
+	return want;
+}
+
 /* Everything placed above the values - the uniform staging quads, the unpacked
  * inputs, the output stand-in, the discard flag - has to fit the same budget.
  * Growing past it unchecked produced a register number the encoding cannot
@@ -2435,9 +2453,7 @@ static int alloc_regs(struct cg *c)
 	 * scratch the code reaches is only known once it has been emitted, and
 	 * refusing a shader against the worst-case estimate turned away
 	 * programs that fit comfortably once the real figure was in. */
-	uint32_t budget = c->relax_budget ? DEFAULT_TEMPS :
-			  c->opts.max_temps ? (uint32_t)c->opts.max_temps :
-					      DEFAULT_TEMPS;
+	uint32_t budget = cg_budget(c);
 	uint32_t *freeat;
 	uint32_t i, k, ix, next = 0, peak = 0;
 

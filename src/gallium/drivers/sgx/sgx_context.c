@@ -6121,6 +6121,11 @@ void sgx_perf_note(const char *why)
 
 	if (!sgx_perf_on())
 		return;
+	/* A client whose swap does not reach sgx_perf_swap() - the DRM
+	 * platform's does not - never prints the tally, so SGX_PERF=2
+	 * says each reason as it happens instead. */
+	if (atoi(SGX_ENVS("SGX_PERF")) > 1)
+		fprintf(sgx_log(), "sgx: split: %s\n", why);
 	for (i = 0; i < sgx_perf_nreason; i++)
 		if (sgx_perf_reason[i].why == why) {
 			sgx_perf_reason[i].n++;

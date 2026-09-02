@@ -447,6 +447,21 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	}
 	draw_compute_vertex_size(vi);
 	v->vertex_size = vi->size * 4;
+	/* What the module is asked to emit, and from which shader output.
+	 * The JIT and the interpreter each build the post-vertex vertex
+	 * from this, so a position read as -nan under one and not the
+	 * other is answered here. */
+	if (getenv("SGX_DUMP_VINFO")) {
+		unsigned q;
+
+		fprintf(sgx_log(), "sgx: vinfo: %u attrib(s), size %u:",
+			vi->num_attribs, vi->size);
+		for (q = 0; q < vi->num_attribs; q++)
+			fprintf(sgx_log(), " [emit %u src %u]",
+				(unsigned)vi->attrib[q].emit,
+				(unsigned)vi->attrib[q].src_index);
+		fprintf(sgx_log(), "\n");
+	}
 }
 
 static const struct vertex_info *sgx_vbuf_get_vertex_info(struct vbuf_render *r)
