@@ -84,8 +84,9 @@ unsigned xpsb_pds_issue_regs(unsigned nissue, const struct xpsb_pds_issue *issue
 
 	for (i = 0; i < nissue; i++) {
 		if (issue[i].useissue != XPSB_DOUTI_NONE)
-			n += issue[i].unpacked ? (issue[i].usedim ?
-						  issue[i].usedim : 1u) : 1u;
+			n += issue[i].unpacked ?
+			     xpsb_douti_regs(issue[i].usedim,
+					     issue[i].usef16) : 1u;
 		if (issue[i].texissue != XPSB_DOUTI_NONE)
 			n++;
 	}
@@ -139,6 +140,9 @@ int xpsb_pds_gen_primary_issues(unsigned nissue,
 					    issue[i].useissue, issue[i].usedim,
 					    (issue[i].unpacked ?
 					     XPSB_DOUTI_UNPACKED : 0u) |
+					    (issue[i].unpacked &&
+					     issue[i].usef16 ?
+					     XPSB_DOUTI_USEFORMAT_F16 : 0u) |
 					    ((int)i == lasttex ?
 					     XPSB_DOUTI_TEXLAST : 0u) |
 					    ((int)i == lastuse ?

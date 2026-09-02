@@ -767,6 +767,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 					out[n].useissue = (uint8_t)it;
 					out[n].usedim = a->set[it].width;
 					out[n].unpacked = 1;
+					out[n].usef16 = a->set[it].f16;
 				}
 			}
 			n++;
@@ -784,6 +785,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 		out[n].useissue = (uint8_t)i;
 		out[n].usedim = a->set[i].width;
 		out[n].unpacked = 1;
+		out[n].usef16 = a->set[i].f16;
 		n++;
 	}
 	/* A frame that issues no texture at all renders many times slower than
@@ -1073,16 +1075,18 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 		fprintf(stderr, "xpsb: in nset %u colour %u", a->nset,
 			a->colour);
 		for (q = 0; q < a->nset; q++)
-			fprintf(stderr, " [w %u samp %u iter %u]",
+			fprintf(stderr, " [w %u samp %u iter %u f16 %u]",
 				a->set[q].width, a->set[q].sampled,
-				a->set[q].iterated);
+				a->set[q].iterated, a->set[q].f16);
 		fprintf(stderr, "\n");
 		fprintf(stderr, "xpsb: %u issue(s):", n);
 		for (q = 0; q < n; q++)
 			fprintf(stderr, " [tex %d dim %u, use %d dim %u "
-				"unpacked %u]", (int)(int8_t)issue[q].texissue,
+				"unpacked %u f16 %u]",
+				(int)(int8_t)issue[q].texissue,
 				issue[q].texdim, (int)(int8_t)issue[q].useissue,
-				issue[q].usedim, issue[q].unpacked);
+				issue[q].usedim, issue[q].unpacked,
+				issue[q].usef16);
 		fprintf(stderr, "\n");
 	}
 	for (i = 0; i < n; i++) {
@@ -1100,7 +1104,8 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 				if (set_base &&
 				    issue[i].useissue < XPSB_NSET_MAX)
 					set_base[issue[i].useissue] = reg;
-				reg += issue[i].usedim;
+				reg += xpsb_douti_regs(issue[i].usedim,
+						       issue[i].usef16);
 			} else {
 				if (colour)
 					*colour = reg;

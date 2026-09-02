@@ -1025,6 +1025,15 @@ struct xpsb_attribs {
 		 * divisor: the set goes to the unit as UVS
 		 * (EURASIA_MTE_TEXDIM_UVS, sgxdefs.h:2064) rather than UVT. */
 		uint8_t volume;
+		/* Deliver the set to the USE as half floats. The record is
+		 * unaffected - the MTE reads a coordinate set as F32 and has
+		 * no format field for it, only the component count of group
+		 * 14 - so this is the iterator's delivery format alone, and
+		 * what it halves is the primary attribute space and the
+		 * per-pixel iteration into it: four components arrive in two
+		 * registers instead of four. The program then reads two
+		 * components per register at byte offsets 0 and 2. */
+		uint8_t f16;
 	} set[XPSB_NSET_MAX];
 	/* Temporaries the fragment program needs. Only the pixel data-master
 	 * word reads this - a task holding more temporaries holds fewer

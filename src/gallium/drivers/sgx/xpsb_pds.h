@@ -104,6 +104,33 @@ struct xpsb_pds_tex {
 #define XPSB_DOUTI_FLAT_MASK	(3u << XPSB_DOUTI_FLAT_SHIFT)
 #define XPSB_DOUTI_FMT_DEFAULT	(3u << 26)	/* FLATSHADE_GOURAUD         */
 
+/* DOUTI[29:28], EURASIA_PDS_DOUTI_USEFORMAT (sgxdefs.h:3757-3763). The field
+ * exists on this core: it is guarded by SGX_FEATURE_EXTENDED_USE_ALU, which
+ * SGX535 defines (sgxfeaturedefs.h:215). Code 0 is INT8, which the vendor
+ * documents as "backwards compatible with SGX535" - INT8 only for a base or
+ * highlight colour with USECOLFLOAT clear, F32 in every other case
+ * (opengles2/use.c:2185-2192) - so it is what every frame here has been
+ * emitting for a coordinate set. Code 2 delivers the iterated value as half
+ * floats instead, two components to a primary attribute register. */
+#define XPSB_DOUTI_USEFORMAT_SHIFT	28
+#define XPSB_DOUTI_USEFORMAT_INT8	(0u << XPSB_DOUTI_USEFORMAT_SHIFT)
+#define XPSB_DOUTI_USEFORMAT_INT10	(1u << XPSB_DOUTI_USEFORMAT_SHIFT)
+#define XPSB_DOUTI_USEFORMAT_F16	(2u << XPSB_DOUTI_USEFORMAT_SHIFT)
+
+/* Primary attribute registers an iterated value of ncomp components claims.
+ * The USEDIM field always counts components - the vendor writes uCoordDim - 1
+ * into it whatever the format (opengles2/use.c:2179), and its own dummy
+ * iteration pairs a four-component F16 load with a two-register data size
+ * (usp/finalise.c:3646-3652) - so the register count follows from the format:
+ * one component to a register as F32, two as F16 (usp_inputdata.c:1401-1409,
+ * uCompsPerReg 2 and uRegChansPerComp 2). */
+static inline unsigned xpsb_douti_regs(unsigned ncomp, int f16)
+{
+	unsigned n = ncomp ? ncomp : 1u;
+
+	return f16 ? (n + 1u) / 2u : n;
+}
+
 /* DOUTU word 0's dependency bits: the task waits for the issues it is told to
  * expect, so they have to match the DOUTI/DOUTT list exactly. */
 /* DOUTU word 1's punch-through field, EURASIA_PDS_DOUTU1_PUNCHTHROUGH: 0 is
@@ -143,6 +170,11 @@ struct xpsb_pds_issue {
 	 * colour is ever flat: a texture coordinate is always interpolated
 	 * (usegles.c:2240-2252). */
 	uint8_t flatshade;
+	/* Delivered as half floats: usedim still counts components, but two
+	 * of them share a register, so the issue claims half as many. Only
+	 * read for an unpacked issue - the packed colour is one dword and the
+	 * field is not honoured for it. */
+	uint8_t usef16;
 	/* A texture issue added only so the frame has one - a pixel task with
 	 * no TAG issue runs an order of magnitude slower on this part, and the
 	 * vendor driver never submits one - so it is the first thing dropped
@@ -163,8 +195,9 @@ int xpsb_pds_gen_primary_issues(unsigned nissue,
 				unsigned *code_off);
 
 /* How many primary-attribute registers an issue list claims: a packed value
- * occupies one register whatever its usedim says, and every sampled unit's
- * texel occupies one more. */
+ * occupies one register whatever its usedim says, an unpacked one as many as
+ * xpsb_douti_regs() gives for its format, and every sampled unit's texel
+ * occupies one more. */
 unsigned xpsb_pds_issue_regs(unsigned nissue, const struct xpsb_pds_issue *issue);
 
 /* Build the primary PDS program for ntex sampled units. use[] is the 3-dword
