@@ -141,14 +141,21 @@ genuinely remains.
   (`regpack.c:5666-5675`) and per-instance mode (`icvt_core.c:5771-5777`).
   Refused explicitly now, at `is_format_supported`, at `resource_create` and
   in `max_texture_array_layers`. 1D, 3D and cube are done.
-- **sRGB is decoded by the texture unit**, on the read and so before the
-  filter, which is the order GL asks for: DOUTT0 GAMMA, bit 27
-  (`sgxdefs.h:4344`), whose feature is described by the DDK itself as "gamma
-  correction is supported on texture reads" (`sgxfeaturedefs.h:44-46`, and
-  SGX535 has it at `:192`). No vendor code path sets the bit, so nothing has
-  confirmed it on silicon; `SGX_SRGB_SHADER=1` restores the fragment
-  program's own decode of the filtered texel, which is the fallback and the
-  control (`sgx_gl_feat -t srgbdec`). The bit is claimed only for the two
+- **sRGB decodes, but still after the filter, on both paths.** The unit's
+  decode is in and correct - DOUTT0 GAMMA, bit 27 (`sgxdefs.h:4344`), whose
+  feature the DDK describes as "gamma correction is supported on texture
+  reads" (`sgxfeaturedefs.h:44-46`, SGX535 has it at `:192`), and
+  `sgx_gl_feat -t srgb` reads 128 where no decode reads 188. But the order
+  the DDK's wording implies is **not what the part does**: measured twice on
+  2026-09-02, `srgbdec` reads 28 with the bit and 29 with the program's
+  decode, where decode-before-filter is 64. So the bit is a cheaper way to
+  get the same answer, not a more correct one, and GL's order is still not
+  reached. What would reach it is not established.
+  The shader fallback (`SGX_SRGB_SHADER=1`) had two defects of its own,
+  both now fixed: it refused a sample written straight to the output, which
+  dropped the draw and rendered black, and its decode ran under a fragment
+  output still marked a pass-through of the packed texel, which sent floats
+  out as a dword and rendered white. The bit is claimed only for the two
   sRGB rows the unit unpacks as four unsigned bytes; any other sRGB format
   keeps the program's decode. Whether the bit spares alpha, as GL requires,
   is not stated by the DDK and is an experiment.
