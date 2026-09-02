@@ -1991,7 +1991,13 @@ psb_intel_sdvo_dvi_init(struct psb_intel_sdvo *psb_intel_sdvo, int device)
 
 	intel_connector = &psb_intel_sdvo_connector->base;
 	connector = &intel_connector->base;
-	// connector->polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
+	/* Poulsbo raises no hot-plug interrupt for this port - psb_chip_ops has
+	 * no ->hotplug, so gma_irq_preinstall() leaves _PSB_IRQ_DISP_HOTSYNC
+	 * masked. Without this the poll helper skips the connector too and a
+	 * plug is never noticed at all. detect() asks the SDVO device over the
+	 * control bus, which is what the vendor driver polls as well. */
+	connector->polled = DRM_CONNECTOR_POLL_CONNECT |
+			    DRM_CONNECTOR_POLL_DISCONNECT;
 	encoder->encoder_type = DRM_MODE_ENCODER_TMDS;
 	connector->connector_type = DRM_MODE_CONNECTOR_DVID;
 
