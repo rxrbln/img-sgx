@@ -1954,20 +1954,35 @@ int xpsb_untwiddle3_level(void *dst, const void *src, uint32_t w, uint32_t h,
 			     dst_slice, bpp, order, 0);
 }
 
-/* EURASIA_TAG_BORDERMAP_CORNERS_OFFSET is 52 and the per-size offsets run
- * 56, 64, 80, ... 16432 for 1x1 to 2048x2048: each doubling adds four edges
- * of the new top level, so the table is closed-form up to there. 545's table
- * (56, 60, 68, ...) is one level longer and confirms the reading. The 535
- * table's last entry, 4096x4096, is 32820 - four texels more than the form
- * gives and the same number as 545's - so it is carried as written rather
- * than derived; nothing here reaches it, the texture size cap is 2048. */
+/* EURASIA_TAG_BORDERMAP_OFFSET_<n>x<n> (sgxdefs.h:5064-5075, the !SGX545
+ * branch) is "offset to first map face, in texels" and runs 56, 64, 80, ...
+ * 16432 for 1x1 to 2048x2048. The steps are 8, 16, 32, ... - 8n between the
+ * entry for n and the entry for 2n - so the table is one prefix sum: the
+ * corner block first (CORNERS_OFFSET 52, padded to 56, sgxdefs.h:5061), then
+ * the face for each size in turn, the face for size n occupying 8n texels.
+ * 545's table is the same form four texels further along, its corner block
+ * being 56 (sgxdefs.h:5080-5096), and it confirms the reading. */
+uint32_t xpsb_border_map_face_offset(uint32_t size)
+{
+	/* EURASIA_TEXTURESIZE_MAX is 2048 on this core (sgxdefs.h:423) and
+	 * the table's last entry is 2048x2048; a larger texture has no
+	 * border map at all rather than an extrapolated one. */
+	if (!size || size > 2048u || exact_log2(size) < 0)
+		return 0;
+	return 48u + 8u * size;
+}
+
+/* The whole map a texture of that top-level size needs: everything up to its
+ * own face, and that face too. A texture of size n samples the faces for n,
+ * n/2, ... 1, which are exactly the table entries at or below its own, so the
+ * map ends 8n texels past xpsb_border_map_face_offset(n). Sizing it at the
+ * offset alone - as this did - stops the map one face short and the unit
+ * reads the texture's own texels as the top level's border. */
 uint32_t xpsb_border_map_texels(uint32_t size)
 {
-	if (!size || size > 4096u || exact_log2(size) < 0)
-		return 0;
-	if (size == 4096u)
-		return 32820u;
-	return 48u + 8u * size;
+	uint32_t face = xpsb_border_map_face_offset(size);
+
+	return face ? face + 8u * size : 0u;
 }
 
 /* Word 1 agrees with both decodes bit for bit. Word 0 differs: a clamp/nearest

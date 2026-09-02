@@ -558,13 +558,17 @@ struct xpsb_surface_desc {
 	uint32_t border_map;
 };
 
-/* The border map's size in texels for a square power-of-two texture of the
- * given top-level size, from EURASIA_TAG_BORDERMAP_OFFSET_* on this core:
- * 52 corner texels - four per level, thirteen levels from 1x1 to 4096x4096 -
- * then four edges of every level from 1x1 up to the top, so 48 + 8 * size.
- * Zero for a size the table has no entry for. The map is in the texture's
- * own format; the order of texels inside it is not stated by the DDK, which
- * does not matter for a single border colour. */
+/* Where the map's face for a square power-of-two texture of that top-level
+ * size starts, in texels: EURASIA_TAG_BORDERMAP_OFFSET_<n>x<n> on this core
+ * (sgxdefs.h:5064-5075), which is 48 + 8 * size in closed form. Zero for a
+ * size the table has no entry for - anything above EURASIA_TEXTURESIZE_MAX,
+ * which is 2048 here (sgxdefs.h:423), and anything not a power of two. */
+uint32_t xpsb_border_map_face_offset(uint32_t size);
+
+/* The whole map such a texture needs, in texels: its own face is 8 * size
+ * texels and sits at the offset above, so the map is 48 + 16 * size. The map
+ * is in the texture's own format; the order of texels inside a face is not
+ * stated by the DDK, which does not matter for a single border colour. */
 uint32_t xpsb_border_map_texels(uint32_t size);
 
 /* The 3D twiddle. The DDK names the type and the size field and nothing
