@@ -19,6 +19,7 @@
 #define _XPSB_FRAME_H_
 
 #include <stdint.h>
+#include <stdio.h>
 
 #include "xpsb_shader.h"
 #include "xpsb_vidshader.h"
@@ -825,6 +826,10 @@ int xpsb_gen_rastgeom(uint32_t *b, int w, int h);
  * target survives. It is what a caller drawing over an existing picture
  * needs, and dropping the records instead leaves the tiler unfinished. */
 void xpsb_rastgeom_clear_none(uint32_t *b);
+/* The three records decoded, from the mapped buffer at submit: positions in
+ * pixels, the (u,v) they carry, and the header words. What reached memory,
+ * not what the generator meant to write. */
+void xpsb_rastgeom_dump(FILE *f, const uint32_t *b);
 void xpsb_gen_draw_records(uint32_t *b);
 unsigned xpsb_gen_ta_stream(uint32_t *p);
 unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);

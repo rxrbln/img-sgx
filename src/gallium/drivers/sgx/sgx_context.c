@@ -6654,6 +6654,18 @@ int sgx_flush(struct sgx_context *ctx)
 			step = "applying the raster relocations";
 			goto drop;
 		}
+		/* The background objects as they now stand in memory, after
+		 * every relocation that could have rewritten them. A region
+		 * the load-back does not reach is either the record's or it is
+		 * not, and this is what says which without guessing. */
+		if (SGX_ENV("SGX_BG_DUMP")) {
+			fprintf(sgx_log(), "sgx: frame %ux%u, clear %d, "
+				"bg_load %d, covers %d\n", ctx->fb.width,
+				ctx->fb.height, ctx->clear_on, !ctx->clear_on,
+				ctx->bg_covers);
+			xpsb_rastgeom_dump(sgx_log(),
+					   ctx->bo[SGX_CTX_BO_RASTGEOM].map);
+		}
 
 		/* Two sampled units make the primary PDS program long enough
 		 * to run into the secondary null program that sits right

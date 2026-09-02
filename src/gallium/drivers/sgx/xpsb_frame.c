@@ -2338,6 +2338,30 @@ rast_rec[3] = {
 
 #define RAST_H0(o) (((XPSB_HEAP_ADDR + (o)) >> 4) & 0x00ffffffu)
 
+/* SGX_BG_SCALE and SGX_BG_OFF move the two background objects' triangle
+ * without moving anything else, so a sweep can say whether the region a
+ * load-back reaches follows this record at all. SCALE is the leg as a multiple
+ * of the surface - 1.0 is the capture, 2.0 the triangle that contains the
+ * whole render - and OFF="dx,dy" translates it in pixels. The coordinates
+ * follow the positions in both cases, so a picture that moves is the record
+ * and a picture that does not is something else.
+ *
+ * Diagnostic only: unset, the generator behaves exactly as it does below. */
+static int rast_user_tri(float fw, float fh, float *sx, float *sy,
+			 float *dx, float *dy)
+{
+	const char *es = XPSB_ENVS("SGX_BG_SCALE"), *eo = XPSB_ENVS("SGX_BG_OFF");
+
+	*dx = *dy = 0.0f;
+	if (eo)
+		sscanf(eo, "%f,%f", dx, dy);
+	if (!es)
+		return eo != NULL ? 1 : 0;
+	*sx = (float)strtod(es, NULL) * fw;
+	*sy = (float)strtod(es, NULL) * fh;
+	return 2;
+}
+
 int xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 {
 	unsigned r;
@@ -2347,13 +2371,17 @@ int xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 		uint32_t *p = b + rast_rec[r].at;
 		float ox = (float)rast_rec[r].ox, oy = (float)rast_rec[r].oy;
 		float fw = (float)w, fh = (float)h;
-		float a, c;
+		float a, c, dx, dy;
+		int user;
 
 		if (rast_cover(ox, oy, fw, fh, &a, &c)) {
 			/* Refused, not silently halved: the caller decides. */
 			a = fw; c = fh;
 			ret = -1;
 		}
+		user = rast_user_tri(fw, fh, &a, &c, &dx, &dy);
+		ox += dx;
+		oy += dy;
 		p[0] = RAST_H0(rast_rec[r].off0);
 		p[1] = rast_rec[r].h1;
 		p[2] = 0x0c000000u | RAST_H0(rast_rec[r].offc);
@@ -2368,13 +2396,52 @@ int xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 		p[2] = XY(ox + a, oy);     p[3] = 0x3f800000;
 		p[4] = XY(ox, oy + c);     p[5] = 0x3f800000;
 		/* Record 0 samples nothing, so its coordinate slot stays as
-		 * the capture left it. */
+		 * the capture left it. All six of the others are written, not
+		 * only the two the capture has non-zero, because a translated
+		 * triangle has no zero coordinate left. */
 		if (r >= 1) {
-			b[rast_rec[r].at + 5] = f32_bits(a / fw);
-			b[rast_rec[r].at + 8] = f32_bits(c / fh);
+			uint32_t *t = b + rast_rec[r].at + 3;
+
+			t[0] = f32_bits(dx / fw);       t[1] = f32_bits(dy / fh);
+			t[2] = f32_bits((dx + a) / fw); t[3] = f32_bits(dy / fh);
+			t[4] = f32_bits(dx / fw);       t[5] = f32_bits((dy + c) / fh);
 		}
+		if (user)
+			ret = 0;
 	}
 	return ret;
+}
+
+/* The three records as the hardware will read them, decoded. Called at submit
+ * with the mapped buffer, so what it prints is what reached memory and not
+ * what the generator meant to write - which is the difference between "the
+ * region does not follow the record" and "the record never arrived". */
+void xpsb_rastgeom_dump(FILE *f, const uint32_t *b)
+{
+	static const char *name[3] = { "clear", "loadback", "present" };
+	unsigned r, i;
+
+	if (!f || !b)
+		return;
+	for (r = 0; r < 3; r++) {
+		const uint32_t *p = b + rast_rec[r].at;
+		const uint32_t *v = b + rast_rec[r].vtx;
+
+		fprintf(f, "sgx: rastgeom %u (%s) hdr %08x %08x %08x vf %08x\n",
+			r, name[r], p[0], p[1], p[2], b[rast_rec[r].vtx - 2]);
+		for (i = 0; i < 3; i++) {
+			float u, uv;
+			uint32_t xy = v[i * 2];
+
+			memcpy(&u, p + 3 + i * 2, sizeof u);
+			memcpy(&uv, p + 4 + i * 2, sizeof uv);
+			fprintf(f, "sgx:   v%u xy %08x = (%.2f,%.2f) z %08x "
+				"uv (%.4f,%.4f)\n", i, xy,
+				((double)(int)((xy >> 16) & 0xffffu) - 0x4000) / 16.0,
+				((double)(int)(xy & 0xffffu) - 0x4000) / 16.0,
+				v[i * 2 + 1], (double)u, (double)uv);
+		}
+	}
 }
 
 void xpsb_rastgeom_clear_none(uint32_t *b)
