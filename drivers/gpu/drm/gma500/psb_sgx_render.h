@@ -129,6 +129,9 @@ struct sgx_device {
 		u32 rca;
 		u32 w, h;
 		ktime_t t_in, t_ta, t_ras;
+		/* SGX_SUBMIT_VISTEST: the frame armed objects for the ISP's
+		 * visibility counters, so the wait harvests them. */
+		bool vistest;
 	} pend;
 
 	u32 dpm_pages;
@@ -188,7 +191,7 @@ extern const struct drm_ioctl_desc psb_sgx_ioctls[];
 
 /* drm_driver is const, so the count has to be a constant too. The definition
  * carries a BUILD_BUG_ON against ARRAY_SIZE, so the two cannot drift. */
-#define PSB_SGX_NUM_IOCTLS	10
+#define PSB_SGX_NUM_IOCTLS	11
 int psb_sgx_open(struct drm_device *dev, struct drm_file *file);
 void psb_sgx_postclose(struct drm_device *dev, struct drm_file *file);
 

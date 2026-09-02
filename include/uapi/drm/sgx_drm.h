@@ -49,6 +49,7 @@ extern "C" {
 #define DRM_SGX_SCANOUT			0x07
 #define DRM_SGX_WAIT			0x08
 #define DRM_SGX_BLIT			0x09
+#define DRM_SGX_VISTEST			0x0a
 
 /*
  * A buffer object. Nothing here is SGX specific except the flags: the display
@@ -151,6 +152,16 @@ struct drm_sgx_submit {
  * code or a bound texture without waiting is racing the core, and the
  * corruption that follows is its own. */
 #define SGX_SUBMIT_DEFER_WAIT	(1 << 2)
+/* This frame has objects armed for the ISP's visibility counters, so the
+ * kernel has to harvest them when the render ends. The vendor's microkernel
+ * takes the same flag through the kick - SGXMKIF_RENDERFLAGS_GETVISRESULTS,
+ * "setting this flag will cause the uKernel to collect the visibility
+ * results" (services4/include/sgx_mkif_client.h:54-57), set from
+ * SGX_KICKTA_FLAGS_GETVISRESULTS in sgxkick_client.c:2338-2354 - and only
+ * then runs the accumulate-and-clear at 3d.asm:714-776. A frame without it
+ * arms no object, so the counters do not move and there is nothing to read.
+ */
+#define SGX_SUBMIT_VISTEST	(1 << 3)
 
 	/* The render target's geometry, which the kernel needs to size the
 	 * scene and the parameter heap - xpsb_scene_info() and
@@ -226,6 +237,49 @@ struct drm_sgx_wait {
 };
 
 /*
+ * The ISP's visibility counters, which are what an occlusion query counts.
+ *
+ * Eight of them, EUR_CR_ISP_VISTEST_VISIBLE0..7 (sgx535defs.h:1378-1415), and
+ * on this core they are device registers and nothing else: the SGX535 feature
+ * block does not define SGX_FEATURE_VISTEST_IN_MEMORY (sgxfeaturedefs.h:
+ * 189-232), so there is no in-memory result the way later cores have. A
+ * submitted stream is register writes and userspace cannot read a register, so
+ * the counter has to be read on this side and handed back - which is why this
+ * is an ioctl of its own rather than a field somewhere. It cannot be a field
+ * in DRM_IOCTL_SGX_WAIT either: that one is DRM_IOW and giving it an output
+ * changes its command number, which would break every existing caller.
+ *
+ * What comes back is an accumulator per counter, not the register. The kernel
+ * reads all eight when a render armed with SGX_SUBMIT_VISTEST ends, adds them
+ * into these, and clears the registers - which is exactly what the vendor's
+ * microkernel does per render (3d.asm:714-776, the read-add-write into the
+ * client's eight-dword buffer followed by the all-eight CLEAR write at :767).
+ * Accumulating is not optional there and is not optional here: on SGX535 the
+ * client's SGX_KICKTA_FLAGS_DISABLE_ACCUMVISRESULTS is ignored and the flag is
+ * always set (sgxkick_client.c:2344-2351), and the accumulate runs "after
+ * every render including SPM partial renders" (3d.asm:1170-1191). A query that
+ * spans a frame split therefore still counts every part of itself.
+ *
+ * The accumulators are per open file and never reset. A caller reads them
+ * before it arms a query and again after, and the difference is that query's
+ * count - which is also what lets several queries share one file without a
+ * reset racing between them.
+ */
+#define SGX_VISTEST_REGS	8
+
+struct drm_sgx_vistest {
+	__u32 flags;
+/* Drain a deferred render before reading, so the counts include the frame the
+ * last submit fired. Without it the read is a snapshot of what has landed. */
+#define SGX_VISTEST_WAIT	(1 << 0)
+	/* Out: this file still has a render outstanding, so a count that has
+	 * not landed yet is missing from what follows. Always zero when
+	 * SGX_VISTEST_WAIT was asked for and the drain succeeded. */
+	__u32 pending;
+	__u64 count[SGX_VISTEST_REGS];		/* out */
+};
+
+/*
  * A 2D job: copies and solid fills on the SGX535's 2D block, which is a
  * separate engine from the 3D pipeline - no scene, no shaders, no tiler.
  *
@@ -293,6 +347,7 @@ struct drm_sgx_get_param {
 #define DRM_IOCTL_SGX_SCANOUT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_SCANOUT,   struct drm_sgx_scanout)
 #define DRM_IOCTL_SGX_WAIT	 DRM_IOW (DRM_COMMAND_BASE + DRM_SGX_WAIT,      struct drm_sgx_wait)
 #define DRM_IOCTL_SGX_BLIT	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_BLIT,      struct drm_sgx_blit)
+#define DRM_IOCTL_SGX_VISTEST	 DRM_IOWR(DRM_COMMAND_BASE + DRM_SGX_VISTEST,   struct drm_sgx_vistest)
 
 #if defined(__cplusplus)
 }

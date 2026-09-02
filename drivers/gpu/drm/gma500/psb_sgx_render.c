@@ -348,6 +348,13 @@ struct sgx_file {
 	void *twod_fence_cpu;
 
 	struct sgx_use_regs use;
+
+	/* The ISP's eight visibility counters, summed over every render this
+	 * file has fired. The registers are cleared each time they are read,
+	 * so what a caller sees here is a running total it takes differences
+	 * of - the vendor's microkernel keeps the same running total in the
+	 * client's own buffer (3d.asm:714-776). */
+	u64 vistest[SGX_VISTEST_REGS];
 };
 
 
@@ -872,6 +879,34 @@ static void sgx_fault_clear(struct sgx_device *sgx)
 #define SGX_R_TA_SIG_BASE	0x0308
 #define SGX_R_ISP_SIG_BASE	0x04cc
 #define SGX_R_MISC_SIG		0x0b08
+
+/* The ISP's visibility counters: EUR_CR_ISP_VISTEST_CTRL, whose low eight bits
+ * are CLEAR0..CLEAR7, and EUR_CR_ISP_VISTEST_VISIBLE0..7 four bytes apart
+ * (sgx535defs.h:1352-1415). Read-only from here; the only write is the clear.
+ */
+#define SGX_R_ISP_VISTEST_CTRL		0x0494
+#define SGX_R_ISP_VISTEST_VISIBLE0	0x0498
+#define SGX_R_ISP_VISTEST_CLEAR_ALL	0xffu
+
+/* What the vendor's microkernel does once a render has ended: read all eight,
+ * add them into the running total, then clear all eight in one write
+ * (3d.asm:714-776, the read-add-write followed by the CLEAR0..7 store at
+ * :767). Accumulating rather than replacing is what makes a query that spans a
+ * frame split count every part of itself - the vendor accumulates "after every
+ * render including SPM partial renders" (3d.asm:1170-1191) and on this core
+ * cannot be told not to (sgxkick_client.c:2344-2351). */
+static void sgx_vistest_harvest(struct sgx_device *sgx, struct sgx_file *sf)
+{
+	unsigned int i;
+
+	if (!sgx->regs)
+		return;
+	for (i = 0; sf && i < SGX_VISTEST_REGS; i++)
+		sf->vistest[i] += readl(sgx->regs + SGX_R_ISP_VISTEST_VISIBLE0 +
+					4 * i);
+	writel(SGX_R_ISP_VISTEST_CLEAR_ALL, sgx->regs + SGX_R_ISP_VISTEST_CTRL);
+	(void)readl(sgx->regs + SGX_R_ISP_VISTEST_CTRL);
+}
 
 static u32 sgx_progress_sig(struct sgx_device *sgx)
 {
@@ -2059,6 +2094,7 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 	ktime_t t_ras = sgx->pend.t_ras;
 	u32 rca = sgx->pend.rca;
 	u32 width = sgx->pend.w, height = sgx->pend.h;
+	bool vistest = sgx->pend.vistest;
 	int ret;
 
 	if (!sgx->pend.active)
@@ -2115,6 +2151,13 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 					"stopped" : "timed out") :
 				       "finished", waited);
 	}
+	/* Before anything below can take a lock or recover: the counters are
+	 * this render's and the next fire has to start from zero. A render
+	 * that did not finish is harvested too - the count is then partial,
+	 * which the caller learns from the lost-render report, but leaving the
+	 * registers loaded would add this frame to the next one's. */
+	if (vistest)
+		sgx_vistest_harvest(sgx, sf);
 	if (sgx_timing) {
 		ktime_t now = ktime_get();
 
@@ -2373,7 +2416,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 
 	if (!sgx_flags_ok(args->flags, SGX_SUBMIT_NO_PRESENT |
 				       SGX_SUBMIT_FENCE_OUT |
-				       SGX_SUBMIT_DEFER_WAIT))
+				       SGX_SUBMIT_DEFER_WAIT |
+				       SGX_SUBMIT_VISTEST))
 		return -EINVAL;
 	/* Nothing here waits on a fence, so a caller handing one over would be
 	 * told its ordering was honoured when it was not. Refused instead. */
@@ -2880,6 +2924,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		sgx->pend.t_in = t_in;
 		sgx->pend.t_ta = t_ta;
 		sgx->pend.t_ras = ktime_get();
+		sgx->pend.vistest = (args->flags & SGX_SUBMIT_VISTEST) != 0;
 		/* Deferred only when the caller asked for it and nothing in
 		 * this submit needs the answer now. A fence handed out before
 		 * the render has ended would be a lie, and everything that
@@ -2967,6 +3012,43 @@ static int sgx_ioctl_wait(struct drm_device *dev, void *data,
 		return -EINVAL;
 	mutex_lock(&sgx->fire_lock);
 	ret = sgx_render_wait(dev, sgx);
+	mutex_unlock(&sgx->fire_lock);
+	return ret;
+}
+
+/* The ISP's visibility counters, as running totals for this file.
+ *
+ * The counters are device registers on this core - SGX535 has no
+ * SGX_FEATURE_VISTEST_IN_MEMORY (sgxfeaturedefs.h:189-232) - and a submitted
+ * stream is register writes, so userspace has no way to read one. This is that
+ * way. What it returns is not the register: it is what the harvest above has
+ * summed, so the difference between two reads is what the renders between them
+ * counted, however many frame splits that was.
+ *
+ * The totals are per file, and the harvest attributes each render to the file
+ * that fired it, so two clients counting into the same register index do not
+ * mix. Two contexts on one file share the totals, which is why the register
+ * pool userspace allocates from is per file as well. */
+static int sgx_ioctl_vistest(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct drm_sgx_vistest *args = data;
+	struct sgx_device *sgx = psb_sgx_of(dev);
+	struct sgx_file *sf = file->driver_priv;
+	unsigned int i;
+	int ret = 0;
+
+	if (!sgx_flags_ok(args->flags, SGX_VISTEST_WAIT))
+		return -EINVAL;
+	mutex_lock(&sgx->fire_lock);
+	if (args->flags & SGX_VISTEST_WAIT)
+		ret = sgx_render_wait(dev, sgx);
+	/* Only this file's own render matters: another client's outstanding
+	 * frame cannot add to these totals, and reporting it as pending would
+	 * make a caller poll for something that will never change. */
+	args->pending = (sgx->pend.active && sgx->pend.sf == sf) ? 1 : 0;
+	for (i = 0; i < SGX_VISTEST_REGS; i++)
+		args->count[i] = sf->vistest[i];
 	mutex_unlock(&sgx->fire_lock);
 	return ret;
 }
@@ -3554,6 +3636,7 @@ const struct drm_ioctl_desc psb_sgx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SGX_SCANOUT,   sgx_ioctl_scanout,   DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_WAIT,      sgx_ioctl_wait,      DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_BLIT,      sgx_ioctl_blit,      DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGX_VISTEST,   sgx_ioctl_vistest,   DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(sgx_fops);
@@ -3708,6 +3791,12 @@ static void sgx_cold_init(struct sgx_device *sgx)
 	writel(SGX_PDS_EXEC_VA, sgx->regs + SGX_CR_PDS_EXEC_BASE);
 	writel((u32)sgx_windows[SGX_VM_RASTGEOM].start,
 	       sgx->regs + SGX_CR_BIF_3D_REQ_BASE);
+
+	/* The visibility counters survive the block reset above, and nothing
+	 * else zeroes them, so the first armed render would carry whatever the
+	 * firmware or the previous driver left. */
+	writel(SGX_R_ISP_VISTEST_CLEAR_ALL, sgx->regs + SGX_R_ISP_VISTEST_CTRL);
+	(void)readl(sgx->regs + SGX_R_ISP_VISTEST_CTRL);
 
 	writel(0, sgx->regs + SGX_CR_EVENT_HOST_ENABLE);
 	writel(0, sgx->regs + SGX_CR_EVENT_HOST_ENABLE2);
