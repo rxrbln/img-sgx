@@ -217,6 +217,13 @@ genuinely remains.
   partial render, so a query survives one, where the vendor's loses its count
   (`spm.asm:2276-2287`). Every count still reads zero, because the harvest
   needs the new kernel module and none has been loaded yet.
+  Two errata are named for this revision and neither can be read: 23815 is
+  "occlusion query specific" and 23971 is the MTE bounding box with the
+  visibility test, and both say the workaround is in the DirectX driver.
+  Searched with no hit: the whole DDK, the openpvrsgx trees, the psb X
+  driver, and the Windows binaries including their assert and string tables.
+  Unavailable rather than unexamined; the counting cases are what would
+  expose either.
 - **MSAA, implemented and unmeasured.** 2x2 only: the two-sample forms are
   behind features SGX535's block does not define, so they are refused rather
   than rounded. Positions are nibble pairs in sixteenths of a pixel, the part
