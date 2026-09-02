@@ -192,7 +192,7 @@ uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
 /* Whether a square, twiddled, sampled texture is laid out with a border map
  * in front of it. SGX_BORDER, off by default: the map's size is the DDK's,
  * which end of it the unit is given is not, so this is an experiment until
- * work/feat-texunit/TESTPLAN.md has run. */
+ * work/feat-texgaps/TESTPLAN.md has run. */
 int sgx_resource_border_maps(void);
 /* The 3D twiddle order volumes are laid out in: SGX_3D_LAYOUT=slices for
  * the per-slice form, the three-axis interleave otherwise. */

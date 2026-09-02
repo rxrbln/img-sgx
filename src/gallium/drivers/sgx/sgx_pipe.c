@@ -3045,6 +3045,11 @@ static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap)
 	case PIPE_TEX_WRAP_MIRROR_REPEAT:	return SGX_WRAP_MIRROR_REPEAT;
 	case PIPE_TEX_WRAP_MIRROR_CLAMP:
 	case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
+	/* No mode mirrors and reads a border: the border codes 4-6 have no
+	 * FLIP form (sgxdefs.h:4407-4414). Mirror-clamp-to-border keeps the
+	 * mirror and loses the border, which is what the diagnostic below
+	 * says; falling to the default lost the mirror as well. */
+	case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER:
 						return SGX_WRAP_MIRROR_CLAMP;
 	case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
 		if (sgx_border_mode() == 3)

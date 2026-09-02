@@ -345,7 +345,10 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 	r->twiddle3 = (uint32_t)sgx_resource_twiddle3_order();
 	/* The border map is the DDK's square table, in the texture's own
 	 * format, ahead of the texels; a shape it has no entry for gets none
-	 * and the border modes are refused on it. */
+	 * and the border modes are refused on it. The size covers the face
+	 * for this top level as well as every smaller one - a map stopped at
+	 * the table's offset leaves the unit reading level 0's own texels as
+	 * its border (xpsb_border_map_texels()). */
 	if (sgx_resource_border_maps() && twiddled && !faces && !depth &&
 	    !block && nchunks == 1 && w == h && (bind & SGX_BIND_SAMPLER_VIEW))
 		r->border_map = bpp * xpsb_border_map_texels(w);
