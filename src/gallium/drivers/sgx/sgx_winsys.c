@@ -889,6 +889,29 @@ int sgx_winsys_lost(const struct sgx_winsys *ws)
 
 /* ---- the 2D block ---- */
 
+/* Drain this CPU's write-combining buffers.
+ *
+ * Every surface the engine reads was filled through a write-combining
+ * mapping, and a write-combining buffer is emptied by a store fence on the
+ * CPU that filled it. The kernel fences before it pushes the stream, but by
+ * then the thread may be on another CPU and the buffer holding the last of
+ * the pixels is on the one it left - which is the reasoning sgx_flush()
+ * already carries for a frame's own contents, and the 2D path had no fence at
+ * all. A source the CPU wrote and the engine then read as zeros is what that
+ * costs; XPutImage is the case with no render behind it, so nothing else
+ * could have made those bytes visible.
+ *
+ * Cheap enough to do at both ends: once where the caller's writes just
+ * happened, and once where the job is handed over. */
+static void twod_store_fence(void)
+{
+#if defined(__i386__) || defined(__x86_64__)
+	__builtin_ia32_sfence();
+#else
+	__sync_synchronize();
+#endif
+}
+
 struct sgx_twod {
 	struct sgx_winsys *ws;
 	uint32_t *w;			/* the stream, grown as blits are added */
@@ -1208,6 +1231,7 @@ static int twod_submit(struct sgx_twod *t)
 	a.bo_count = t->nh;
 	a.in_sync_fd = -1;
 	a.out_sync_fd = -1;
+	twod_store_fence();
 	/* Deferred when asked for: the ioctl then comes back once the stream
 	 * is on the engine, and the kernel drains it wherever it drains a
 	 * deferred render - the next submit, a bind, a wait. Off unless
@@ -1339,8 +1363,13 @@ int sgx_twod_queue_copy(struct sgx_winsys *ws, const struct sgx_twod_surf *dst,
 	if (!t)
 		return -ENODEV;
 	ret = sgx_twod_copy(t, dst, dx, dy, src, sx, sy, w, h);
-	if (!ret)
+	if (!ret) {
+		/* Here, rather than only at the flush: this is the CPU the
+		 * caller's writes were made on, and the flush may be on
+		 * another one an unbounded time later. */
+		twod_store_fence();
 		ws->twod_queued++;
+	}
 	return ret;
 }
 
@@ -1353,7 +1382,9 @@ int sgx_twod_queue_fill(struct sgx_winsys *ws, const struct sgx_twod_surf *dst,
 	if (!t)
 		return -ENODEV;
 	ret = sgx_twod_fill(t, dst, x, y, w, h, argb);
-	if (!ret)
+	if (!ret) {
+		twod_store_fence();
 		ws->twod_queued++;
+	}
 	return ret;
 }
