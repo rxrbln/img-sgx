@@ -38,7 +38,8 @@ enum usse_bank {
 /* The upper half of the special bank is the global registers (useasm.c
  * CheckAndEncodeGlobalRegisterNumber: g<n> encodes as the SPECIAL bank with
  * EURASIA_USE_SPECIAL_INTERNALDATA, 0x40, set). g16 is BFCONTROL, whose bit 0
- * the ISP sets for a triangle wound clockwise in device space. */
+ * the ISP sets by the triangle's winding - measured set for GL's front face
+ * under GL_CCW with no flip, see sgx_face_swap_of(). */
 #define USSE_G_BASE		0x40
 #define USSE_G_BFCONTROL	(USSE_G_BASE + 16)
 

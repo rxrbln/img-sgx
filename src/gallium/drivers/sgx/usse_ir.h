@@ -87,10 +87,11 @@ enum uir_op {
 	 * 0x04 - and Imagination's own compiler emits "fdsx r0, r0, r0" for
 	 * dFdx, both sources the same register, which is the form below. */
 	UIR_DDX, UIR_DDY,
-	/* The face the fragment belongs to, as a float: +1.0 for a triangle
-	 * wound counter-clockwise in device space, -1.0 clockwise. Read from
-	 * the ISP's backface bit the way the vendor's compiler reads it
-	 * (usc2/icvt_f32.c UF_MISC_FACETYPE), so it needs no varying. */
+	/* The face the fragment belongs to, as a float: +1.0 where bit 0 of
+	 * the USE's BFCONTROL register is clear, -1.0 where it is set. Read
+	 * the way the vendor's compiler reads it (usc2/icvt_f32.c
+	 * UF_MISC_FACETYPE), so it needs no varying; which winding sets the
+	 * bit is the driver's to say (sgx_face_swap_of(), measured). */
 	UIR_FACE,
 	/* As TEX, src2.x = a LOD bias the unit adds to the level it computed
 	 * (the SMP's LODM_BIAS mode; TEXLOD is LODM_REPLACE). */

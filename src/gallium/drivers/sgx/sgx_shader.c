@@ -569,9 +569,12 @@ void sgx_shader_face_swap(int swap)
  * the answer under a "swap front face" uniform the GLES driver sets from
  * glFrontFace and the surface's Y inversion (opengles2/uniform.c
  * GLSLBV_PMXSWAPFRONTFACE). Here that uniform is a compile-time sign, since
- * the program is rebuilt when it changes: UIR_FACE is +1.0 counter-clockwise,
- * and the front winding in device space is front_ccw XOR the target's flip -
- * the same three booleans sgx_raster_word() culls by.
+ * the program is rebuilt when it changes: UIR_FACE is +1.0 where the bit is
+ * clear, and sgx_face_swap_of() says whether that is the front. Measured on
+ * the booklet (b45eef0): under GL_CCW with no flip the bit is set for the
+ * front-facing quad, the opposite of what the cull word's derivation
+ * predicted, so the sign is front_ccw XOR the target's flip rather than its
+ * inverse.
  *
  * The input is read from a fresh register the face is computed into ahead
  * of everything, and it takes no coordinate set, so it works on both vertex
