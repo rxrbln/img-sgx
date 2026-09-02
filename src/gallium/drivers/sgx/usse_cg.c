@@ -1400,6 +1400,254 @@ static unsigned insn_succs(const struct uir_shader *s, const uint32_t *lbl,
 	return k;
 }
 
+/* Which IR operations write their destination. An instruction that does not
+ * still carries a zeroed dst, which reads as virtual register 0 - counting
+ * those as writes made every value 0 look many-times-written and stopped both
+ * passes below from firing at all. */
+static int ir_has_dst(enum uir_op op)
+{
+	switch (op) {
+	case UIR_NOP: case UIR_KILL: case UIR_EMIT:
+	case UIR_BR: case UIR_BRC: case UIR_LABEL: case UIR_RET:
+		return 0;
+	default:
+		return 1;
+	}
+}
+
+/* Compose two swizzles: read `outer` through `inner`. Both are two bits a
+ * channel, x in the low pair. */
+static uint8_t swz_compose(uint8_t inner, uint8_t outer)
+{
+	unsigned k, r = 0;
+
+	for (k = 0; k < 4; k++)
+		r |= chan(inner, chan(outer, k)) << (2 * k);
+	return (uint8_t)r;
+}
+
+/* Copy propagation.
+ *
+ * `mov vD, vS.swz` where vD is a virtual written exactly once and read only
+ * further down the same straight-line run, and vS is not written again before
+ * the last of those reads, is a rename: every read of vD becomes a read of vS
+ * through the composed swizzle, and the move goes. 391 of the 1814
+ * instructions this backend emitted for its own corpus were moves.
+ *
+ * Confined to one run of instructions on purpose. A value that crosses a
+ * branch or a label needs a real liveness analysis to propagate, and getting
+ * that wrong on a branchy shader is exactly what live-range splitting in this
+ * file already does - which is why that one is behind SGX_SPLIT. A run ends
+ * at a label and at a branch, so no path but the fall-through can reach the
+ * uses this rewrites.
+ *
+ * Refuses, and each refusal is a case that would be wrong:
+ *   - a partial write, which leaves the other channels of vD to some other
+ *     instruction;
+ *   - a saturating move, or one with a modifier the reader would have to
+ *     carry;
+ *   - a second write of vD anywhere, so the read that follows may not be of
+ *     this value;
+ *   - a write of vS between the move and the last read of vD, which is the
+ *     write the copy existed to get out of the way of;
+ *   - a destination or a source that is not a virtual: an output, an input
+ *     or a uniform is placed by the hardware ABI, not by the allocator.
+ */
+int usse_ir_copy_prop(struct uir_shader *s)
+{
+	size_t n = s->ninsns, i, j;
+	uint32_t *ndef;
+	int removed = 0, again = 1;
+	unsigned pass;
+
+	if (!n || !s->nvirt)
+		return 0;
+	ndef = calloc(s->nvirt, sizeof *ndef);
+	if (!ndef)
+		return 0;
+	for (i = 0; i < n; i++)
+		if (ir_has_dst(s->insns[i].op) &&
+		    s->insns[i].dst.cls == UIR_REG_VIRT &&
+		    s->insns[i].dst.index < s->nvirt)
+			ndef[s->insns[i].dst.index]++;
+
+	/* Deleting one copy can expose the next in a chain, so this runs to a
+	 * fixed point. The bound is a bound, not an expectation. */
+	for (pass = 0; again && pass < 8; pass++) {
+		again = 0;
+		for (i = 0; i < n; i++) {
+			struct uir_insn *m = &s->insns[i];
+			size_t last = i, end;
+			uint32_t D, S;
+			int ok = 1;
+
+			if (m->op != UIR_MOV || m->saturate ||
+			    m->writemask != 0xF)
+				continue;
+			if (m->dst.cls != UIR_REG_VIRT ||
+			    m->src[0].cls != UIR_REG_VIRT)
+				continue;
+			if (m->src[0].negate || m->src[0].absolute)
+				continue;
+			D = m->dst.index;
+			S = m->src[0].index;
+			if (D >= s->nvirt || S >= s->nvirt || D == S)
+				continue;
+			if (ndef[D] != 1)
+				continue;
+
+			/* The run this move sits in. */
+			for (end = i + 1; end < n; end++) {
+				enum uir_op o = s->insns[end].op;
+
+				if (o == UIR_LABEL)
+					break;
+				if (o == UIR_BR || o == UIR_BRC) {
+					end++;
+					break;
+				}
+			}
+
+			/* Every read of vD must be inside it, and nothing may
+			 * write vS before the last of them. */
+			for (j = 0; j < n && ok; j++) {
+				const struct uir_insn *u = &s->insns[j];
+				unsigned k;
+
+				if (j == i)
+					continue;
+				for (k = 0; k < u->nsrc; k++) {
+					if (u->src[k].cls != UIR_REG_VIRT ||
+					    u->src[k].index != D)
+						continue;
+					if (j < i || j >= end)
+						ok = 0;
+					else if (j > last)
+						last = j;
+				}
+			}
+			if (!ok || last == i)
+				continue;
+			for (j = i + 1; j <= last; j++)
+				if (ir_has_dst(s->insns[j].op) &&
+				    s->insns[j].dst.cls == UIR_REG_VIRT &&
+				    s->insns[j].dst.index == S)
+					ok = 0;
+			if (!ok)
+				continue;
+
+			for (j = i + 1; j <= last; j++) {
+				struct uir_insn *u = &s->insns[j];
+				unsigned k;
+
+				for (k = 0; k < u->nsrc; k++) {
+					if (u->src[k].cls != UIR_REG_VIRT ||
+					    u->src[k].index != D)
+						continue;
+					u->src[k].index = S;
+					u->src[k].swizzle =
+						swz_compose(m->src[0].swizzle,
+							    u->src[k].swizzle);
+				}
+			}
+			ndef[D] = 0;
+			memset(m, 0, sizeof *m);
+			m->op = UIR_NOP;
+			m->dst.index = s->nvirt;	/* named by nothing */
+			removed++;
+			again = 1;
+		}
+	}
+	free(ndef);
+	/* Compacted rather than left as NOPs: the scan that follows records a
+	 * value's first and last instruction, and a dead one still standing
+	 * where the copy was would hold a live range open across it. */
+	if (removed) {
+		size_t k = 0;
+
+		for (i = 0; i < n; i++)
+			if (s->insns[i].op != UIR_NOP)
+				s->insns[k++] = s->insns[i];
+		s->ninsns = k;
+	}
+	return removed;
+}
+
+/* A dot product broadcast into a quad, made scalar.
+ *
+ * DP3 and DP4 replicate one number across the destination mask, so the
+ * backend accumulated into a scratch register and then copied it out four
+ * times - `fdp.repeat3 r8` then `mov.repeat4 r0, r8`. Every channel of the
+ * result is the same number, so a reader can take it from one register
+ * through .xxxx and the copy goes with the other three registers. It is what
+ * the vendor's own output does: the dot lands in one place and everything
+ * reads it there.
+ *
+ * Sound because the value is a broadcast: any swizzle of it selects the same
+ * number, so rewriting every read to .xxxx cannot change what is read. The
+ * conditions are that nothing else writes the value - a second write would
+ * fill channels this no longer writes - and that every read comes after the
+ * write, so no read is of the wider form. */
+int usse_ir_dot_scalarise(struct uir_shader *s)
+{
+	size_t n = s->ninsns, i, j;
+	uint32_t *ndef;
+	int done = 0;
+
+	if (!n || !s->nvirt)
+		return 0;
+	ndef = calloc(s->nvirt, sizeof *ndef);
+	if (!ndef)
+		return 0;
+	for (i = 0; i < n; i++)
+		if (ir_has_dst(s->insns[i].op) &&
+		    s->insns[i].dst.cls == UIR_REG_VIRT &&
+		    s->insns[i].dst.index < s->nvirt)
+			ndef[s->insns[i].dst.index]++;
+
+	for (i = 0; i < n; i++) {
+		struct uir_insn *d = &s->insns[i];
+		uint32_t D;
+		int ok = 1;
+
+		if ((d->op != UIR_DP3 && d->op != UIR_DP4) || d->saturate)
+			continue;
+		if (d->dst.cls != UIR_REG_VIRT || d->dst.index >= s->nvirt)
+			continue;
+		if (popcount4(d->writemask) < 2)
+			continue;
+		D = d->dst.index;
+		if (ndef[D] != 1)
+			continue;
+		for (j = 0; j < n && ok; j++) {
+			const struct uir_insn *u = &s->insns[j];
+			unsigned k;
+
+			if (j == i)
+				continue;
+			for (k = 0; k < u->nsrc; k++)
+				if (u->src[k].cls == UIR_REG_VIRT &&
+				    u->src[k].index == D && j < i)
+					ok = 0;
+		}
+		if (!ok)
+			continue;
+		for (j = i + 1; j < n; j++) {
+			struct uir_insn *u = &s->insns[j];
+			unsigned k;
+
+			for (k = 0; k < u->nsrc; k++)
+				if (u->src[k].cls == UIR_REG_VIRT &&
+				    u->src[k].index == D)
+					u->src[k].swizzle = UIR_SWZ_XXXX;
+		}
+		d->writemask = 1;
+		done++;
+	}
+	free(ndef);
+	return done;
+}
+
 /* Returns a renumbered copy, or NULL to compile the shader as it stands -
  * splitting is an optimisation, so running out of room for the analysis or
  * failing to converge costs registers, not correctness. */
@@ -4932,7 +5180,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		    char *err, size_t errn)
 {
 	struct cg c;
-	struct uir_shader *split = NULL;
+	struct uir_shader *split = NULL, *propped = NULL;
 	size_t i;
 	unsigned pass;
 	int rc;
@@ -5037,6 +5285,36 @@ int usse_codegen_ex(const struct uir_shader *s,
 	 * and the suite's two glamor cases went from passing to failing. The
 	 * webs and the intervals need re-deriving against real control flow
 	 * before this can be trusted; SGX_SPLIT turns it on meanwhile. */
+	/* Copy propagation runs before anything looks at liveness, so the
+	 * allocator sees the shorter form. */
+	if (!getenv("SGX_NO_COPYPROP")) {
+		struct uir_shader *cp = malloc(sizeof *cp);
+		struct uir_insn *ci = s->ninsns ?
+			malloc(s->ninsns * sizeof *ci) : NULL;
+
+		if (cp && (ci || !s->ninsns)) {
+			*cp = *s;
+			if (s->ninsns)
+				memcpy(ci, s->insns, s->ninsns * sizeof *ci);
+			cp->insns = ci;
+			cp->insns_cap = s->ninsns;
+			{
+				int d = usse_ir_dot_scalarise(cp);
+				int k = usse_ir_copy_prop(cp);
+
+				if (getenv("SGX_IR_TRACE"))
+					fprintf(stderr, "sgx: ir: %d dot(s) "
+						"scalarised, %d copy(s) "
+						"propagated\n", d, k);
+			}
+			propped = cp;
+			s = cp;
+			c.s = cp;
+		} else {
+			free(ci);
+			free(cp);
+		}
+	}
 	if (getenv("SGX_SPLIT") && !getenv("SGX_NO_SPLIT")) {
 		split = split_ranges(s);
 		if (split) {
@@ -5242,6 +5520,10 @@ int usse_codegen_ex(const struct uir_shader *s,
 	if (split) {
 		free(split->insns);
 		free(split);
+	}
+	if (propped) {
+		free(propped->insns);
+		free(propped);
 	}
 	free(c.labelpc);
 	free(c.label_target);

@@ -61,4 +61,11 @@ int usse_codegen_ex(const struct uir_shader *s,
 
 void usse_layout_free(struct usse_layout *lay);
 
+
+/* The two IR passes the backend runs before it allocates registers, exposed
+ * so usse-irdiff can execute a shader before and after them. Both rewrite the
+ * shader in place and return how many instructions they removed or changed. */
+int usse_ir_copy_prop(struct uir_shader *s);
+int usse_ir_dot_scalarise(struct uir_shader *s);
+
 #endif /* USSE_BACKEND_H */
