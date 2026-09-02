@@ -176,15 +176,32 @@ genuinely remains.
   to go before either can be on by default. The default path still widens
   every point and line on the CPU, which is why core-font text is a triangle
   pair per glyph.
-- **Occlusion queries.** The counter is there and unused - `VISTEST_RESULT`,
-  `EUR_CR_ISP_VISTEST_CTRL`, and the per-object bits in ISP word B, which the
-  state block now carries. No query entry point is implemented. This is the
-  one remaining feature the block already has room for.
-- **MSAA.** `EUR_CR_ISP_MULTISAMPLECTL` carries programmable sample positions
-  and the vendor uses it; nothing here refers to it. `set_sample_mask` is a
-  stub, so a mask of zero draws everything.
-- **Render size cap** claims 4096 against the core's `RENDERSIZE_MAX` of
-  2048 - a plausible over-claim, untested.
+- **Occlusion queries, implemented and unmeasured.** ISP word B bit 3 arms an
+  object and the three bits beside it pick one of eight counters, so eight
+  queries and no ninth; a ninth and a second concurrently counting query are
+  refused by name. This core has no visibility test in memory, so the eight
+  results are registers userspace cannot read and the kernel harvests them at
+  render end through `DRM_SGX_VISTEST`, returning per-file running totals -
+  which is what lets a query span a frame split, and is the microkernel's own
+  sequence (`3d.asm:643-816`). Nothing here clears the counters during a
+  partial render, so a query survives one, where the vendor's loses its count
+  (`spm.asm:2276-2287`). Every count still reads zero, because the harvest
+  needs the new kernel module and none has been loaded yet.
+- **MSAA, implemented and unmeasured.** 2x2 only: the two-sample forms are
+  behind features SGX535's block does not define, so they are refused rather
+  than rounded. Positions are nibble pairs in sixteenths of a pixel, the part
+  resolves on store, depth is per sample, and the region headers are one entry
+  per sample tile - which is why the kernel sizes the scene and why a
+  multisampled submit carries a flag. `set_sample_mask` no longer draws
+  everything on a mask of zero: zero drops the draws, a partial mask is
+  refused, because the part has no per-sample write mask at all. The three
+  multisampled cases need the new module; the render size case does not and
+  passes.
+- **Render size is 2048, and multisampling costs none of it.** Measured on the
+  part: renderbuffer, texture and viewport all cap at 2048 and 4096 is refused.
+  The 4096 this tree claimed was the scene cookie's twelve-bit extent field.
+  The render box register holds the last tile inclusive, so its eight bits
+  reach 256 sample tiles - the whole 2048 at 2x2 as well.
 
 ### Shaders / compiler
 
@@ -274,35 +291,102 @@ against 36 MB/s over the CPU's write-combining mapping. What it still lacks is
 use for small work - copies under 256 bytes stay on the CPU deliberately, and
 core-font glyphs are below that.
 
-- **MSVDX/VXD video decode.** The firmware upload path is open source; the
-  per-frame programming is not started.
-- **Two hardware scene contexts.** The part multiplexes scenes; we serialise
-  the whole device per submit. This is the multi-client and throughput
-  ceiling, and the reason a whole-core wait is the only tool available for
-  buffer hazards.
-- **SPM mask-plane accumulation.** We do out-of-memory recovery, not the
-  mask-accumulated partial renders the ukernel performs; `spm.asm` is the
-  specification and the ukernel builds but is not shippable.
-- **F16 attribute and varying formats**, which halve iteration bandwidth.
-- **The damage rectangle.** Built, off by default, worth twenty times on small
-  fills; a rectangle whose origin is not 0,0 draws its content offset by that
-  origin, and the surface address is what is not being moved.
+- **MSVDX/VXD video decode, brought up but not decoding.** The block's map,
+  the message ring in VEC local RAM, the firmware format and the render
+  message are established from the GPL kernel driver that shipped against
+  this machine's own firmware blob, and the kernel side is in: bring-up,
+  firmware upload with read-back, its own page directory, the ring, and a
+  `PING` that exercises firmware, both rings, the kick and the interrupt
+  latch without touching a decode field. What is in no source this project
+  holds is the per-slice command stream - the descriptor chain layout, the
+  command register block, the picture parameters, the operating mode and the
+  surface tiling - so `DECODE` allocates and binds every buffer it can
+  justify and then refuses, naming which of five unknowns stopped it.
+- **Two hardware scene contexts: exactly two, and they cannot both be live.**
+  `EUR_CR_DPM_STATE_CONTEXT_ID` has three one-bit selectors - the tiler's
+  allocations, the render's deallocations, and the state load/store - so the
+  count is read off the field width, and separate ALLOC and DALLOC bits are
+  the whole of the multiplexing. Per context: the DPM state and control
+  tables, the MTE OTPM and the TE tail-pointer cache. Per device: the free
+  lists, the page tables and the global list. What blocks concurrency is not
+  the context count but the shared parameter heap, and on this exact revision
+  `FIX_HW_BRN_25910` forces the tiler's and the render's parameter-buffer
+  registers to name the same buffer. So the pool, the ownership rule and a
+  recovery-baseline fix are in; running two scenes at once waits on the heap.
+- **A parameter heap per client is the blocker, and the DPM page table is
+  software.** The earlier attempt failed because a second client's page table
+  was never filled - and the vendor's host builds that table as a free list
+  rather than the hardware writing it, so it can be seeded from a copy of the
+  one the single load produced. Behind `sgx_heap_per_client`, default off.
+- **SPM mask-plane accumulation: the mask plane is two register bits, not a
+  buffer.** `EUR_CR_ISP_ZLSCTL` bits 21 and 22 load and store it, and the
+  rule - store it with every partial render's depth store, load it on a target
+  a partial render has already touched, and the render that finishes the scene
+  loads without storing - is read off `spm.asm` preprocessed for this exact
+  core. The driver already wrote that register, so the change was three
+  statements. It also named a bit this tree had measured and could not
+  explain: bit 8 of the background object word is that object's participation
+  in the mask plane. Off by default; where a mask store lands on this core is
+  not established, which is what the store-only test asks.
+- **F16 attribute and varying formats.** Both sides are in. The two paths are
+  different mechanisms: the varying side is the iterator's delivery format,
+  where the component count keeps counting and the *registers* halve; the
+  vertex record cannot be narrowed at all, because the MTE dimension field
+  names a component count and carries no format. So the saving is per pixel,
+  not per vertex, which the entry used to have backwards. The attribute side
+  is fetch-and-expand, unpacked per component. The varying half is behind
+  `SGX_F16_VARY` until it runs on the part.
+- **The driver refused every vertex-buffer format**, so Mesa rewrote every
+  vertex array before every draw, float arrays included - one `false` sets
+  `fallback_always`. Found while adding half-float elements. `SGX_NO_VTX_FORMATS=1`
+  restores the old behaviour for an A/B.
+- **The damage rectangle: both halves of this entry were wrong.** It is not
+  off - the gate is an opt-*out* - and the surface address *is* moved, and has
+  been since the feature was written; moving it is also what the part expects,
+  because the parameter heap and scene cookie carry no origin and the extent
+  registers are maxima only. What was actually wrong is that nothing bounded
+  the render at the rectangle's far edge: the pixel-emit clip named the whole
+  surface, which bounds nothing once the base has moved, and the render box
+  register was written as a tile count where the vendor writes the last tile
+  inclusive. On a full-surface render the extra tile column and row fall
+  outside the surface and are discarded for free, which is why this has been
+  in every frame ever built and only shows when the address moves.
 
-## Kernel, from the audit (no patch yet)
+## Kernel, from the audit (patched, not yet run on the part)
 
-- **BRN 27251**: the vendor says this core should use `INVALDC`, not `FLUSH`
-  (`sgxerrata.h:800`; the ukernel macro is INVALDC-only); the driver's own
-  measurement said INVALDC alone let one client translate through another's
-  tables. `sgx_bif_flush=0` is the experiment (`work/audit-kernel/TESTPLAN.md`).
-- **`SGX_SCANOUT` is `DRM_RENDER_ALLOW`**: any local process can read and
-  write the console framebuffer through the GPU. A policy decision.
-- **One parameter heap for every client** (one DPM load per boot): a client's
-  binned geometry is addressable by the next client's render.
-- Reset order differs from `SGXReset` (BIF held in reset while the bases are
-  zeroed); no `BIF_MEM_REQ_STAT` poll after INVALDC; `gem_new` truncates a
-  u64 size on 32-bit; `gem_wait` does not validate its flags; `SGX_BO_SCANOUT`
-  objects reserve GTT for life. `driver/kernel/sgx_drv.c` is stale (refuses
-  `DEFER_WAIT`/`FENCE_OUT`, no SCANOUT/WAIT/OOM stream).
+- **BRN 27251 was never in conflict with our measurement - our comment
+  misnamed the cache.** Both bits are translation-cache operations: `INVALDC`
+  invalidates the page directory, `FLUSH` the page-table entries. Calling
+  `FLUSH` "the BIF's data cache" is what made the erratum look like it
+  contradicted the measurement, and the erratum is a widening rather than a
+  narrowing. What was actually missing is what the vendor does around the
+  pulse: read the directory base back, pause the bus interface and poll its
+  request status to zero. Both are compiled out of the vendor's own 535 build,
+  because that part has sixteen directory-base registers with per-requestor
+  bank indices and never re-points a live directory - and this driver has one
+  and re-points it every submit, which is exactly the case the guarded code
+  exists for. Behind `sgx_bif_pause`, with a drain-timeout counter that
+  invalidates the conclusion if it is ever non-zero.
+- **`SGX_SCANOUT` is no longer render-allow to anyone.** It now takes an
+  authenticated client of the DRM master, which is the bar X already sets for
+  reading the screen, so a session gains nothing new and an outside process
+  gets nothing. `sgx_scanout_policy` picks another answer; an unrecognised
+  value refuses rather than defaulting open.
+- The five smaller defects are patched: the reset order (the bus interface is
+  held in reset while its registers are written), the request-status poll,
+  `gem_new`'s truncated 64-bit size on a 32-bit build, `gem_wait`'s
+  unvalidated flags and its 49-day timeout wrap, and scanout objects holding
+  translation-table space for life.
+- **`driver/kernel/sgx_drv.c` could never have loaded**, which is worth more
+  than the staleness the entry recorded: it called four unexported symbols,
+  and its auxiliary probe path can no longer bind because gma500 stopped
+  publishing that device. Its headers had also *drifted* from the ones the
+  in-tree path uses, so identical-looking code produced different hardware
+  behaviour - three registers misnamed as flushes and an uncached clock read
+  per poll pass. The headers are shared now and the module builds with no
+  gma500 symbols left. The two paths should converge, and the honest choice
+  after that is to revive the auxiliary path or retire the module; the submit
+  ioctl must not be shared either way.
 
 ## Priorities, one take
 
