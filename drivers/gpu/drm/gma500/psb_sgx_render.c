@@ -304,6 +304,18 @@ static const struct {
 	[SGX_VM_SCENE]    = { 0x40000000ull, 0x02000000ull, "scene and DPM tables" },
 };
 
+/* The widest window, which is the largest object that could ever be bound. */
+static u64 sgx_vm_max_object_bytes(void)
+{
+	u64 max = 0;
+	unsigned int w;
+
+	for (w = 0; w < ARRAY_SIZE(sgx_windows); w++)
+		if (sgx_windows[w].size > max)
+			max = sgx_windows[w].size;
+	return max;
+}
+
 /* The address space is per *file*, not per device.
  *
  * A render node is meant to be opened by several unprivileged clients at once.
@@ -661,6 +673,13 @@ static int sgx_ioctl_gem_new(struct drm_device *dev, void *data,
 	int ret;
 
 	if (!args->size || (args->size & ~PAGE_MASK))
+		return -EINVAL;
+	/* size is a __u64 and every allocator below takes a size_t. On the
+	 * 32-bit build the high half was dropped, so 0x100001000 asked for one
+	 * page and the caller then had a handle it believed was four
+	 * gigabytes. Nothing can be bound larger than the widest window, so
+	 * refuse above that and the truncation cannot be constructed. */
+	if (args->size > sgx_vm_max_object_bytes())
 		return -EINVAL;
 	/* drm_sgx_gem_new is fully packed - size, flags, handle - so there is
 	 * no pad here to check. */
