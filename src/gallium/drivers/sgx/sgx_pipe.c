@@ -3369,6 +3369,8 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 		unsigned n = c->ctx.draws;
 		int ret;
 
+		int had_clear = sgx_clear_pending(&c->ctx);
+
 		sgx_context_dump_ranges(&c->ctx);
 		sgx_perf_note("readback or upload");
 		ret = sgx_flush(&c->ctx);
@@ -3379,7 +3381,17 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 			if (path)
 				sgx_dump_target(&c->ctx, path);
 		}
-		sgx_set_clear_enable(&c->ctx, 0);
+		/* Only when the frame reached the hardware. A flush that
+		 * dropped its frame - sgx_context_drop_frame() forgets the
+		 * pending clear along with everything else - has not painted
+		 * the clear the caller asked for, and turning clearing off
+		 * anyway loses it silently: the next frame keeps the picture
+		 * the last one left, which is the previous draw's, not the
+		 * clear colour. A clear that was never painted stays owed. */
+		if (!ret)
+			sgx_set_clear_enable(&c->ctx, 0);
+		else if (had_clear)
+			sgx_request_clear(&c->ctx);
 	}
 }
 
@@ -4073,6 +4085,7 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		/* Read before the flush: it zeroes the counter on success, so
 		 * reporting afterwards always said none. */
 		unsigned n = c->ctx.draws;
+		int had_clear = sgx_clear_pending(&c->ctx);
 		int ret;
 
 		/* Dumped before the flush for the same reason the count is
@@ -4178,8 +4191,13 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 			}
 		}
 		/* The next frame keeps what this one drew unless its caller
-		 * asks for a clear of its own. */
-		sgx_set_clear_enable(&c->ctx, 0);
+		 * asks for a clear of its own - but only if this one drew.
+		 * A frame that was dropped painted no clear, and forgetting
+		 * it here leaves the previous picture standing. */
+		if (!ret)
+			sgx_set_clear_enable(&c->ctx, 0);
+		else if (had_clear)
+			sgx_request_clear(&c->ctx);
 	} else {
 		sgx_dbg("flush: nothing to submit\n");
 	}
