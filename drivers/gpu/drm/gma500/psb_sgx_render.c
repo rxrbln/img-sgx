@@ -417,11 +417,16 @@ MODULE_PARM_DESC(sgx_twod_async,
  * before every job; 0 leaves the job with the combined pulse sgx_mmu_arm()
  * already does. A parameter rather than a change to sgx_mmu_invalidate(),
  * because the 3D path works as it is and this is the path that does not.
+ *
+ * Measured on the part and it changed nothing: the blank cells were a render
+ * that faulted, not a job that read stale memory. So it is off. It stays
+ * because the mismatch with the vendor is real and worth having a switch for,
+ * not because it is known to matter.
  */
-static unsigned int sgx_twod_bif = 1;
+static unsigned int sgx_twod_bif;
 module_param_named(sgx_twod_bif, sgx_twod_bif, uint, 0644);
 MODULE_PARM_DESC(sgx_twod_bif,
-	"flush the BIF the vendor's way before a 2D job: 1 separate pulses, 0 off");
+	"flush the BIF the vendor's way before a 2D job: 1 separate pulses, 0 off (default off)");
 
 /* Flush the CPU's caches over every extent the stream reads or writes before
  * the job is pushed. A surface written through a write-combining mapping
