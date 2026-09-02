@@ -1035,6 +1035,15 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->max_vertex_attrib_stride = 2048;
 	c->max_viewports = 1;
 	c->constant_buffer_offset_alignment = 16;
+	/* Constants in a real buffer rather than a pointer into the state
+	 * tracker's parameter list. The draw module's JIT bounds-checks every
+	 * constant read against the size it was given and returns zero past
+	 * it, and on the user-buffer path that size is the parameter list's
+	 * own byte count - short of what the shader reads, so a projection
+	 * matrix came back as zeros, w as zero, and every vertex through the
+	 * module as -nan. llvmpipe, which drives the same JIT, sets this and
+	 * asserts a user buffer never reaches it. */
+	c->prefer_real_buffer_in_constbuf0 = true;
 	c->min_map_buffer_alignment = 64;
 	c->fs_coord_origin_upper_left = true;
 	c->fs_coord_pixel_center_half_integer = true;
@@ -2646,6 +2655,17 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 			unsigned sz = size;
 			const char *e = getenv("SGX_CB_PAD");
 
+			/* What the stage may read, not what the state tracker says it
+			 * wrote. The JIT bounds-checks every constant read against this
+			 * and returns zero past it, while the interpreter reads on - so
+			 * a shader indexing past buffer_size gets a matrix of zeroes
+			 * under one and the right one under the other, which is every
+			 * vertex through the module arriving as -nan. The buffer is
+			 * ours and the values past the mark are the ones the shader
+			 * wants, so the readable extent is the rest of the resource. */
+			if (cb && cb->buffer && !cb->user_buffer &&
+			    cb->buffer->width0 > cb->buffer_offset)
+				sz = cb->buffer->width0 - cb->buffer_offset;
 			if (e && *e && sz)
 				sz += (unsigned)atoi(e);
 			draw_set_mapped_constant_buffer(c->draw, stage, index, p,
