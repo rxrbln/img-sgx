@@ -35,9 +35,16 @@
 
 /* The BIF registers that point the hardware at a directory and flush it. */
 #define SGX_CR_BIF_CTRL			0x0c00
+/* sgx535defs.h:2714-2723. Both INVALDC and FLUSH are translation-cache
+ * operations, not data ones: INVALDC drops the page-*directory* cache, FLUSH
+ * the page-table-entry cache. PAUSE stops the BIF taking new requests, which
+ * is what makes a drain of the outstanding ones terminate. */
+#define SGX_CB_CTRL_PAUSE		(1u << 1)
 #define SGX_CB_CTRL_INVALDC		(1u << 3)
 #define SGX_CB_CTRL_FLUSH		(1u << 2)
 #define SGX_CB_CTRL_CLEAR_FAULT		(1u << 4)
+/* sgx535defs.h:3060 - reads the BIF has issued and not yet retired. */
+#define SGX_CB_MEM_REQ_READS		0x000000ffu
 #define SGX_CR_BIF_INT_STAT		0x0c04
 #define SGX_CR_BIF_FAULT		0x0c08
 #define SGX_CR_BIF_DIR_LIST_BASE0	0x0c84

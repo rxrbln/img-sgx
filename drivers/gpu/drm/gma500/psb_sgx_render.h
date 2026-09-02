@@ -59,6 +59,11 @@ struct sgx_device {
 	u32 event_irq_mask;
 	u64 irq_events;		/* waits ended by the interrupt */
 	u64 poll_events;	/* waits ended by the status re-read */
+	/* Invalidates where the BIF never retired its outstanding reads. Not
+	 * zero means the drain is not doing what it is there for, and the
+	 * invalidate is landing on a directory cache that is still being
+	 * refilled from the directory being replaced. */
+	u64 bif_drain_timeouts;
 
 	/* The DPM's heap load is a handshake with no matching teardown, so the
 	 * state it leaves outlives the client that made it and accumulates:

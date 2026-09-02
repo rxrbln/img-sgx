@@ -236,6 +236,15 @@ module_param_named(sgx_regdump_w, sgx_regdump_w, uint, 0644);
 static bool sgx_bif_flush = true;
 module_param_named(sgx_bif_flush, sgx_bif_flush, bool, 0644);
 
+/* Pause the BIF and wait out its outstanding reads around an invalidate, the
+ * way the vendor's microkernel does on a running core. */
+static bool sgx_bif_pause = true;
+module_param_named(sgx_bif_pause, sgx_bif_pause, bool, 0644);
+
+/* Microseconds. The vendor polls to MAX_HW_TIME_US; a BIF that has not
+ * retired its reads in a millisecond is not going to. */
+#define SGX_BIF_DRAIN_TRIES	1000u
+
 static bool sgx_pte_watch;
 module_param_named(sgx_pte_watch, sgx_pte_watch, bool, 0644);
 
@@ -1161,21 +1170,64 @@ static void sgx_report_faults(struct sgx_device *sgx, const char *where)
 	sgx_report_faults_for(sgx, NULL, where);
 }
 
+/* Wait for the reads the BIF has already issued to retire.
+ *
+ * An invalidate is a pulse, and a read that was in flight when it happened
+ * comes back afterwards carrying a translation made from the *old* directory -
+ * which is then what the cache holds. The vendor's own invalidate on a running
+ * core pauses the BIF, waits for BIF_MEM_REQ_STAT's read count to reach zero
+ * and only then pulses the bit (usedefs.h:1791-1810); its reset path polls the
+ * same register after the pulse (sgxreset.c:303-325). Neither is compiled for
+ * this part in the vendor build, because the vendor never re-points one
+ * directory: SGX535 has sixteen BIF_DIR_LIST_BASE registers and gives each
+ * memory context its own. This driver has one and re-points it per submit, so
+ * it is in the position the guarded code was written for. */
+static void sgx_bif_drain(struct sgx_device *sgx)
+{
+	unsigned int i;
+
+	for (i = 0; i < SGX_BIF_DRAIN_TRIES; i++) {
+		if (!(readl(sgx->regs + SGX_CR_BIF_MEM_REQ_STAT) &
+		      SGX_CB_MEM_REQ_READS))
+			return;
+		udelay(1);
+	}
+	sgx->bif_drain_timeouts++;
+	drm_warn_once(sgx->ddev,
+		      "the BIF still had reads outstanding %u us after a pause; MEM_REQ_STAT 0x%08x\n",
+		      SGX_BIF_DRAIN_TRIES,
+		      readl(sgx->regs + SGX_CR_BIF_MEM_REQ_STAT));
+}
+
 static void sgx_mmu_invalidate(struct sgx_device *sgx)
 {
 	u32 ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
+	u32 base = ctrl;
 
-	/* Both bits, as psb_mmu_flush() does: INVALDC drops the directory
-	 * cache, FLUSH drops the BIF's data cache. Dropping only the directory
-	 * left a client translating through the page tables of whichever file
-	 * submitted before it. */
+	/* INVALDC is the page-directory invalidate and FLUSH the page-table
+	 * one (sgx535defs.h:2714-2720); BRN 27251 says this core's FLUSH is
+	 * not to be relied on, and the vendor's microkernel issues INVALDC for
+	 * both cases (usedefs.h:1823-1829). Dropping only the directory left a
+	 * client translating through the page tables of whichever file
+	 * submitted before it - which the drain below is the explanation for,
+	 * so FLUSH stays only as something to take back out. */
 	u32 bits = SGX_CB_CTRL_INVALDC |
 		   (sgx_bif_flush ? SGX_CB_CTRL_FLUSH : 0u);
 
-	writel(ctrl | bits, sgx->regs + SGX_CR_BIF_CTRL);
+	if (sgx_bif_pause) {
+		base = ctrl | SGX_CB_CTRL_PAUSE;
+		writel(base, sgx->regs + SGX_CR_BIF_CTRL);
+		(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+		sgx_bif_drain(sgx);
+	}
+	writel(base | bits, sgx->regs + SGX_CR_BIF_CTRL);
 	wmb();
-	writel(ctrl & ~bits, sgx->regs + SGX_CR_BIF_CTRL);
+	writel(base & ~bits, sgx->regs + SGX_CR_BIF_CTRL);
 	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+	if (sgx_bif_pause) {
+		writel(ctrl & ~SGX_CB_CTRL_PAUSE, sgx->regs + SGX_CR_BIF_CTRL);
+		(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+	}
 }
 
 /* Point the BIF at a directory. Both hardware contexts get the same one. The
@@ -1186,6 +1238,14 @@ static void sgx_mmu_point(struct sgx_device *sgx, unsigned long pd_phys)
 	writel((u32)pd_phys, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE0);
 	writel((u32)pd_phys, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE1 + 4);
 	wmb();
+	/* Read the bases back before the invalidate. wmb() orders the writes
+	 * as the CPU issues them; it does not wait for the device to take
+	 * them, and a posted write still in flight when the pulse arrives
+	 * means the cache is invalidated and then refilled from the directory
+	 * that is being replaced. The vendor's microkernel reads the register
+	 * back for the same reason (sgx_utils.asm:3525-3539). */
+	(void)readl(sgx->regs + SGX_CR_BIF_DIR_LIST_BASE0);
+	(void)readl(sgx->regs + SGX_CR_BIF_DIR_LIST_BASE1 + 4);
 	sgx_mmu_invalidate(sgx);
 }
 
