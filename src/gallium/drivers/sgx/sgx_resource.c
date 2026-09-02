@@ -181,8 +181,8 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 		r->level[i].height = h;
 		r->level[i].depth = d;
 		/* The border map, when there is one, sits ahead of level 0
-		 * and the chain follows it. */
-		r->level[i].offset = r->border_map +
+		 * and the chain follows it, behind the low guard. */
+		r->level[i].offset = r->border_guard + r->border_map +
 				     level_bytes_before(r, bpp, i);
 		/* The pitch is never a choice: the descriptor has no pitch
 		 * field, so the hardware reads a level at ALIGN(width,32)
@@ -193,7 +193,8 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 		h = h > 1u ? h >> 1 : 1u;
 		d = d > 1u ? d >> 1 : 1u;
 	}
-	off = r->border_map + level_bytes_before(r, bpp, r->nlevels);
+	off = r->border_guard + r->border_map +
+	      level_bytes_before(r, bpp, r->nlevels);
 	/* A cube map is six of that chain in one object, and the hardware
 	 * finds a face by multiplying the index by a stride it is never told -
 	 * so the stride has to be the one the unit assumes. The DDK aligns it
@@ -211,6 +212,9 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 		r->face_stride = off;
 		off *= r->nfaces;
 	}
+	/* The high guard. A texture with a map has no faces, so this lands
+	 * past the whole chain either way. */
+	off += r->border_guard;
 	/* Diagnostic slack, in rows of the top level's stride. The hardware
 	 * walks a linear chain at a stride this layout does not use, so a
 	 * minified sample can compute an address past the object - see
@@ -253,6 +257,8 @@ unsigned sgx_resource_slack_rows(void)
 	}
 	return (unsigned)rows;
 }
+
+const float sgx_border_guard_rgba[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
 
 /* Not cached: the host suite sets SGX_BORDER around a case. */
 enum sgx_border_policy sgx_border_policy(void)
@@ -362,8 +368,15 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 	 * the table's offset leaves the unit reading level 0's own texels as
 	 * its border (xpsb_border_map_texels()). */
 	if (sgx_resource_border_maps() && twiddled && !faces && !depth &&
-	    !block && nchunks == 1 && w == h && (bind & SGX_BIND_SAMPLER_VIEW))
+	    !block && nchunks == 1 && w == h && (bind & SGX_BIND_SAMPLER_VIEW)) {
 		r->border_map = bpp * xpsb_border_map_texels(w);
+		/* The reading not taken addresses the map one map-size below
+		 * the base it was handed, and the chain one map-size above:
+		 * a guard of the map's own size at each end covers both, so
+		 * the run that settles which end reads a colour rather than
+		 * faulting the MMU. */
+		r->border_guard = r->border_map;
+	}
 	/* Laid out before anything is allocated, so the chain is allocated
 	 * once at its real extent rather than allocated flat and grown. */
 	layout_levels(r, bpp);
@@ -422,8 +435,8 @@ sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
 			 const float rgba[4])
 {
 	enum sgx_resource_status st;
-	unsigned char texel[4];
-	unsigned bpp, i;
+	unsigned char texel[4], guard[4];
+	unsigned bpp, i, hi;
 	void *p = NULL;
 
 	if (!r || !rgba)
@@ -435,11 +448,19 @@ sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
 	bpp = sgx_format_pack(r->format, rgba, texel);
 	if (!bpp || bpp != xpsb_format_bpp((uint32_t)r->format))
 		return SGX_RESOURCE_BAD_FORMAT;
+	if (sgx_format_pack(r->format, sgx_border_guard_rgba, guard) != bpp)
+		return SGX_RESOURCE_BAD_FORMAT;
 	st = sgx_resource_map(r, ws, &p);
 	if (st != SGX_RESOURCE_OK)
 		return st;
+	for (i = 0; i < r->border_guard; i += bpp)
+		memcpy((char *)p + i, guard, bpp);
 	for (i = 0; i < r->border_map; i += bpp)
-		memcpy((char *)p + i, texel, bpp);
+		memcpy((char *)p + r->border_guard + i, texel, bpp);
+	hi = r->border_guard + r->border_map +
+	     level_bytes_before(r, bpp, r->nlevels);
+	for (i = 0; i < r->border_guard && hi + i + bpp <= r->size; i += bpp)
+		memcpy((char *)p + hi + i, guard, bpp);
 	sgx_resource_unmap(r);
 	memcpy(r->border_rgba, rgba, sizeof r->border_rgba);
 	r->border_filled = 1;

@@ -91,6 +91,11 @@ struct sgx_resource {
 	/* Bytes of border map ahead of level 0 - the texels the border modes
 	 * read - and the colour it currently holds. Zero for none. */
 	uint32_t border_map;
+	/* Bytes of guard either side of the map, its own size again. Which
+	 * end of the map the unit is handed is the open question, so the
+	 * addresses the reading we did not take would compute are backed by
+	 * memory rather than by whatever follows the object. */
+	uint32_t border_guard;
 	float border_rgba[4];
 	int border_filled;
 	/* A format wider than the unit fetches in one go is stored as
@@ -230,11 +235,17 @@ enum sgx_border_policy sgx_border_policy(void);
  * SGX_BORDER=fixed leaves every texture's layout alone - which is what makes
  * it the cheap experiment. */
 int sgx_resource_border_maps(void);
+/* What the guard either side of the map holds: opaque yellow, a colour no
+ * case asks for as a border and no texture here is filled with, so a probe
+ * that reads it names the end of the map the unit actually took. */
+extern const float sgx_border_guard_rgba[4];
 /* The 3D twiddle order volumes are laid out in: SGX_3D_LAYOUT=slices for
  * the per-slice form, the three-axis interleave otherwise. */
 enum xpsb_twiddle3 sgx_resource_twiddle3_order(void);
-/* Fill the border map with one colour, in the resource's own format. A
- * no-op when it already holds that colour. */
+/* Fill the border map with one colour, in the resource's own format, and the
+ * guard either side of it with SGX_BORDER_GUARD_RGBA so that a read from the
+ * end of the map the unit was not handed is a colour and not a fault. A
+ * no-op when the map already holds that colour. */
 enum sgx_resource_status
 sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
 			 const float rgba[4]);

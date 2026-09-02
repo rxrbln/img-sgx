@@ -3119,8 +3119,10 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			}
 			c->cur_tex = pv->texture;
 			memset(&v, 0, sizeof(v));
-			/* The texels, behind the border map if there is one. */
-			v.gpu_va = (uint32_t)r->r.bo.gpu_va + r->r.border_map;
+			/* The texels, behind the border map and its guard if
+			 * there is one - level 0's own offset either way. */
+			v.gpu_va = (uint32_t)r->r.bo.gpu_va +
+				   r->r.border_guard + r->r.border_map;
 			/* The depth surface is sampled as the packed dword it
 			 * holds; its stride is already the four-byte rule's
 			 * (sgx_resource_create). */
