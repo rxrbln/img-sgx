@@ -55,6 +55,27 @@ void gma_wait_for_vblank(struct drm_device *dev)
 	mdelay(20);
 }
 
+/* dev_priv->scanout describes the console framebuffer the 3D core renders
+ * straight into, and psb_fbdev_driver_fbdev_probe() fills it in once. A mode
+ * set can put a different buffer on the pipe - a resolution change under X, a
+ * client's own framebuffer, a re-probed console at another size - and the
+ * record then names geometry that is no longer being displayed. Anything
+ * rendering at it would write at the wrong pitch into memory nothing scans
+ * out, so the record is only valid while the pipe really carries the buffer it
+ * describes. */
+static void gma_scanout_track(struct drm_psb_private *dev_priv,
+			      const struct psb_gem_object *pobj,
+			      const struct drm_framebuffer *fb)
+{
+	dev_priv->scanout.valid = pobj->stolen &&
+		dev_priv->scanout.size &&
+		pobj->offset == dev_priv->scanout.offset &&
+		fb->pitches[0] == dev_priv->scanout.pitch &&
+		fb->width == dev_priv->scanout.width &&
+		fb->height == dev_priv->scanout.height &&
+		fb->format->cpp[0] == 4;
+}
+
 int gma_pipe_set_base(struct drm_crtc *crtc, int x, int y,
 		      struct drm_framebuffer *old_fb)
 {
@@ -75,6 +96,7 @@ int gma_pipe_set_base(struct drm_crtc *crtc, int x, int y,
 	/* no fb bound */
 	if (!fb) {
 		dev_err(dev->dev, "No FB bound\n");
+		dev_priv->scanout.valid = false;
 		goto gma_pipe_cleaner;
 	}
 
@@ -129,6 +151,8 @@ int gma_pipe_set_base(struct drm_crtc *crtc, int x, int y,
 		REG_WRITE(map->surf, start);
 		REG_READ(map->surf);
 	}
+
+	gma_scanout_track(dev_priv, pobj, fb);
 
 gma_pipe_cleaner:
 	/* If there was a previous display we can now unpin it */
