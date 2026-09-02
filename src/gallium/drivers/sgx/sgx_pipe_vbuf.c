@@ -915,12 +915,32 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
  * in holds 2 vertices per segment. Each becomes two triangles around the
  * segment's own normal, the attributes taken from the endpoint each corner
  * belongs to so anything interpolated along the line still is. */
+/* Where an axis-aligned line's band lies, in whole pixels: the first row (or
+ * column) the centre falls in, and one past the last.
+ *
+ * Extruded by half the width either side, a one-pixel line through y = 32.0
+ * has its long edges at 31.5 and 32.5 - which is exactly where the rasteriser
+ * samples, so whether a row is covered is settled by the fill rule and by
+ * rounding rather than by the geometry. sgx_vbuf_widen_points() snaps a
+ * square for the same reason and records what leaving it unsnapped cost. A
+ * diagonal has no whole-pixel band and keeps the extrusion. */
+static void sgx_vbuf_line_band(float c, float hw, float *lo, float *hi)
+{
+	float w = hw * 2.0f < 1.0f ? 1.0f : floorf(hw * 2.0f + 0.5f);
+
+	*lo = floorf(c - hw + 0.5f);
+	*hi = *lo + w;
+}
+
 static unsigned sgx_vbuf_widen_lines(struct sgx_vbuf *v, const float *in,
 				     unsigned nverts, float **out)
 {
 	unsigned floats = v->vertex_size / 4;
 	unsigned seg = nverts / 2, s, m = 0;
 	float hw = v->ctx->line_width * 0.5f;
+	/* SGX_NO_LINE_SNAP restores the unsnapped extrusion, to compare. */
+	static signed char nosnap = -1;
+	int snap = !sgx_vbuf_env_set("SGX_NO_LINE_SNAP", &nosnap);
 
 	if (!seg)
 		return 0;
@@ -940,7 +960,7 @@ static unsigned sgx_vbuf_widen_lines(struct sgx_vbuf *v, const float *in,
 		const float *b = in + (size_t)(2 * s + 1) * floats;
 		float dx = b[0] - a[0], dy = b[1] - a[1];
 		float len = sqrtf(dx * dx + dy * dy);
-		float nx, ny;
+		float nx, ny, lox, loy, hix, hiy;
 		unsigned k;
 		/* corner c takes its attributes from endpoint src[c] */
 		static const unsigned char src[6] = { 0, 0, 1, 0, 1, 1 };
@@ -951,13 +971,32 @@ static unsigned sgx_vbuf_widen_lines(struct sgx_vbuf *v, const float *in,
 		} else {
 			nx = -dy / len * hw; ny = dx / len * hw;
 		}
+		lox = -nx; loy = -ny; hix = nx; hiy = ny;
+		/* Both endpoints share the coordinate the band is built on -
+		 * a[1] for a flat segment, a[0] for an upright one - so one
+		 * snap covers the whole quad. */
+		if (snap && dy == 0.0f && dx != 0.0f) {
+			float lo, hi;
+
+			sgx_vbuf_line_band(a[1], hw, &lo, &hi);
+			lox = hix = 0.0f;
+			loy = lo - a[1];
+			hiy = hi - a[1];
+		} else if (snap && dx == 0.0f && dy != 0.0f) {
+			float lo, hi;
+
+			sgx_vbuf_line_band(a[0], hw, &lo, &hi);
+			loy = hiy = 0.0f;
+			lox = lo - a[0];
+			hix = hi - a[0];
+		}
 		for (k = 0; k < 6; k++) {
 			const float *e = src[k] ? b : a;
 			float *o = v->line + (size_t)m * floats;
 
 			memcpy(o, e, v->vertex_size);
-			o[0] = e[0] + nx * (float)sgn[k];
-			o[1] = e[1] + ny * (float)sgn[k];
+			o[0] = e[0] + (sgn[k] > 0 ? hix : lox);
+			o[1] = e[1] + (sgn[k] > 0 ? hiy : loy);
 			m++;
 		}
 	}
