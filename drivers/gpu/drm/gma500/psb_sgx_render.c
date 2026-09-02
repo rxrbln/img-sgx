@@ -742,8 +742,25 @@ static int sgx_ioctl_gem_wait(struct drm_device *dev, void *data,
 {
 	struct drm_sgx_gem_wait *args = data;
 	struct drm_gem_object *obj;
+	unsigned long timeout;
 	long ret;
 
+	/* No flag has a meaning yet, and one accepted now cannot be given one
+	 * later: the caller would ask an old kernel for behaviour it silently
+	 * did not have. */
+	if (!sgx_flags_ok(args->flags, 0))
+		return -EINVAL;
+	/* nsecs_to_jiffies() returns an unsigned long, so on the 32-bit build
+	 * a timeout beyond about 49 days wrapped and a long wait returned at
+	 * once. Anything that large is the infinite wait the caller meant. */
+	if (args->timeout_ns < 0)
+		timeout = MAX_SCHEDULE_TIMEOUT;
+	else {
+		u64 j = nsecs_to_jiffies64(args->timeout_ns);
+
+		timeout = j >= MAX_SCHEDULE_TIMEOUT ? MAX_SCHEDULE_TIMEOUT
+						    : (unsigned long)j;
+	}
 	obj = drm_gem_object_lookup(file, args->handle);
 	if (!obj)
 		return -ENOENT;
@@ -759,8 +776,7 @@ static int sgx_ioctl_gem_wait(struct drm_device *dev, void *data,
 		mutex_unlock(&sgx->fire_lock);
 	}
 	ret = dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_READ, true,
-				    args->timeout_ns < 0 ? MAX_SCHEDULE_TIMEOUT
-				    : nsecs_to_jiffies(args->timeout_ns));
+				    timeout);
 	drm_gem_object_put(obj);
 	if (ret == 0)
 		return -ETIMEDOUT;
