@@ -946,11 +946,18 @@ int sgx_twod_available(struct sgx_winsys *ws)
 		 * surface is reachable when it falls inside the 28-bit offset
 		 * field from there - which twod_surf_offset() is what tests. */
 		ws->twod_base = p.value;
-		if (ws->twod && sgx_ws_debug())
-			fprintf(sgx_ws_log(), "sgx: 2D base 0x%llx, reach to "
-				"0x%llx\n", (unsigned long long)ws->twod_base,
-				(unsigned long long)(ws->twod_base +
-						     SGX_2D_REACH));
+		/* Said once, and not only under SGX_DEBUG. Whether the block
+		 * is in use is a variable experiments are controlled on, and
+		 * an environment variable set on the wrong process reads as a
+		 * control that is not one - the same trap
+		 * LIBGL_ALWAYS_SOFTWARE=1 on an X server is. This line is in
+		 * the log of the process that actually reads the switch. */
+		fprintf(sgx_ws_log(),
+			"sgx: 2D block %s (SGX_NO_2D %s, base 0x%llx, reach to 0x%llx)\n",
+			ws->twod > 0 ? "in use" : "not in use",
+			SGX_ENVS_WS("SGX_NO_2D") ? "set" : "unset",
+			(unsigned long long)ws->twod_base,
+			(unsigned long long)(ws->twod_base + SGX_2D_REACH));
 	}
 	return ws->twod > 0;
 }
