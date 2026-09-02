@@ -692,26 +692,26 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 					  (XPSB_ENVS("SGX_TEXISSUE_ZERO") ? 0u :
 					   (uint8_t)i) : XPSB_DOUTI_NONE;
 			/* Not a width: [9:8] of the word is the DDK's TEXPROJ,
-			 * and 3 - encoded as 2 - divides the coordinate by
-			 * its own last component, which with the record's
-			 * (u, v, q) layout is q. That divide against planes
-			 * corrected by the position's RHW float is the
-			 * perspective correction. "Two" is TEXPROJ_RHW, which
-			 * stalled because it waits on the RHW plane and the
-			 * frame at the time carried none. */
-			out[n].texdim = 3;
-			/* A volume's third float is its slice, not a divisor.
-			 * TEXPROJ_T divides the coordinate by it - measured:
-			 * every slice coordinate selected the last slice -
-			 * so a volume set takes the vendor's form for a set
-			 * it does not project, TEXPROJ_RHW
-			 * (opengles2/use.c:2271), perspective-correct against
+			 * written here as the code plus one. The vendor's
+			 * rule is one branch - a projected sample (TXP) asks
+			 * for TEXPROJ_T and divides by the coordinate's own
+			 * last component, and every other sample asks for
+			 * TEXPROJ_RHW and is perspective-corrected against
 			 * the RHW plane the record's fourth position float
-			 * carries. TEXPROJ_S (3) is only on cores with
-			 * SGX_FEATURE_CEM_S_USES_PROJ and reserved here
-			 * (sgxdefs.h:3695-3698). */
-			if (a->set[i].volume)
-				out[n].texdim = volume_texproj();
+			 * carries (opengles1/usegles.c:2209-2219,
+			 * opengles2/use.c:2263-2273). TEXPROJ_S (3) is only
+			 * on cores with SGX_FEATURE_CEM_S_USES_PROJ and is
+			 * reserved here (sgxdefs.h:3695-3698).
+			 *
+			 * RHW is what lets a sampled set be two floats rather
+			 * than three: under T the third float is the divisor
+			 * and nothing else - a volume's slice was measured
+			 * consumed by it, every coordinate selecting the last
+			 * slice. "texdim 2 stalls the render" was this
+			 * waiting on a plane the frame did not then declare;
+			 * every frame declares one now. */
+			out[n].texdim = a->set[i].projected ? 3 :
+					volume_texproj();
 			out[n].useissue = XPSB_DOUTI_NONE;
 			out[n].usedim = 1;
 			{
@@ -1187,9 +1187,9 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex)
 	heap_set_pri_pds(h, ntex);
 }
 
-/* The TEXPROJ a volume set's issue carries, as texdim (the code plus one):
- * RHW by default; SGX_3D_TEXPROJ=<0..3> puts any of the four codes in for
- * the experiment. */
+/* The TEXPROJ an unprojected sample's issue carries, as texdim (the code plus
+ * one): RHW, the vendor's answer for every sample that is not a TXP;
+ * SGX_3D_TEXPROJ=<0..3> puts any of the four codes in for the experiment. */
 static unsigned volume_texproj(void)
 {
 	const char *e = XPSB_ENVS("SGX_3D_TEXPROJ");
@@ -1223,24 +1223,25 @@ unsigned xpsb_attrib_texproj(const struct xpsb_attribs *a, unsigned unit)
  * divisor is: T is the last component the code names. */
 static unsigned tcset_code(const struct xpsb_attribs *a, unsigned i)
 {
-	/* Four floats when the set is that wide, sampled or not: a
-	 * three-float sampled set is projected, so its third component
-	 * is the divisor and nothing else fits there. A varying the
-	 * program reads as well as samples needs a fourth. */
-	/* Four floats, not three-floats-projected: the record carries
-	 * a coordinate the driver has already divided, so the
-	 * iterator has nothing to divide and the set is an ordinary
-	 * one. Encoding it as three left the record packing four and
-	 * the two disagreeing about the vertex. */
+	/* By the set's own component count, which is the whole of the
+	 * vendor's rule: two floats are UV, three UVS and four UVST, and the
+	 * vertex size grows by that many (opengles2/shader.c:2245-2270,
+	 * opengles1/fftnlgles.c:1024-1090). Nothing there declares a UVT set
+	 * for an ordinary sample - T is the projection divisor, and a sample
+	 * that needs one is a projected sample, which carries the coordinate
+	 * and the divisor together.
+	 *
+	 * This used to answer 5 - UVT - for every sampled set, so a two-float
+	 * coordinate cost three record floats and the third was read as a
+	 * divisor. attrib_issues() asks for TEXPROJ_RHW instead and the
+	 * divisor comes off the position's RHW plane. */
+	unsigned w = a->set[i].width & 7u;
+
 	if (a->set[i].projected)
 		return 7;
-	if (a->set[i].volume && a->set[i].sampled && a->set[i].width == 3)
-		return 3;
-	if (a->set[i].sampled && a->set[i].width < 4)
-		return 5;
-	if (a->set[i].width >= 4)
+	if (w >= 4)
 		return 7;
-	if (a->set[i].width == 3)
+	if (w == 3)
 		return 3;
 	return 1;
 }
@@ -1260,6 +1261,11 @@ int xpsb_attrib_proj_float(const struct xpsb_attribs *a, unsigned set)
 	unsigned code;
 
 	if (!a || set >= a->nset || !a->set[set].sampled)
+		return -1;
+	/* Only a projected sample is divided by a component of its own set;
+	 * every other one is TEXPROJ_RHW and divided by the position's plane,
+	 * so no float of the set is a divisor. */
+	if (!a->set[set].projected)
 		return -1;
 	code = tcset_code(a, set);
 	if (!(code & 4u))		/* no T, so nothing is divided by it */

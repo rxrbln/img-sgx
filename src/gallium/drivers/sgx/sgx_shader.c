@@ -2182,8 +2182,19 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 * goes from blue-dominant to green-only, the same
 				 * picture SGX_ITER_PROJ produces. A recorded
 				 * negative; the sets are packed by width. */
+				/* Two floats for a set the unit iterates:
+				 * the coordinate and nothing else. The third
+				 * was only ever the TEXPROJ_T divisor, and
+				 * the issue asks for TEXPROJ_RHW now, so the
+				 * projection comes off the position's own
+				 * reciprocal-w plane. It is also the third
+				 * float the hardware-transform path never
+				 * filled - there the vertex program writes
+				 * the varying's own z there, not a one.
+				 * SGX_SET_W3 keeps the three-float form. */
 				sh->attribs.set[set].width =
-					(issue && !getenv("SGX_SET_ALIGN4")) ? 3 : 4;
+					(issue && !getenv("SGX_SET_ALIGN4")) ?
+					(getenv("SGX_SET_W3") ? 3 : 2) : 4;
 				/* A four-float iterated set renders the same
 				 * geometry eighteen times slower than a frame
 				 * that also carries a three-float one, so how
