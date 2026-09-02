@@ -1579,6 +1579,50 @@ void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords)
 
 /* ---- caller-supplied surfaces ---- */
 
+/* The row pitch of a linear (TEXTYPE_STRIDE) surface, in bytes.
+ *
+ * The descriptor carries no pitch - xpsb_tex_state_mode() writes a width and
+ * a height and nothing else - so the unit derives one, and the layout, the
+ * upload and the sampler check all have to agree with whatever it derives.
+ * The vendor's own figure for this core is ALIGN(width, 32) texels:
+ * sgxfeaturedefs.h:189-224 gives SGX535 SGX_FEATURE_TEXTURE_STRIDE_
+ * GRANULARITY_32, sgxdefs.h:5015-5044 turns that into EURASIA_TAG_STRIDE_
+ * ALIGN0 = ALIGN1 = 32 with THRESHOLD 0, and opengles1/texmgmt.c:1873-1886
+ * compares a surface's own stride against exactly that before deciding it
+ * needs an explicit one. (The granularity-8 figure in the same header is
+ * SGX520's, one block up, and reading it as ours cost a wrong theory once.)
+ *
+ * The suite says the derived pitch is nevertheless not what a one-byte
+ * surface is read at: lumrows gets row 0 of a 2x2 GL_LUMINANCE right and row
+ * 1 black, while texquad reads row 1 of a 2x2 four-byte texture correctly at
+ * this same rule. So the rule is a parameter until one sweep settles it -
+ * SGX_TEX_PITCH_ALIGN sets the texel granularity (32 by default) and
+ * SGX_TEX_PITCH_MIN a floor in bytes (none by default). Both are read here,
+ * where the layout, the view and both surface checks reach them, so the
+ * three cannot disagree. */
+unsigned xpsb_linear_stride(uint32_t format, uint32_t width)
+{
+	unsigned bpp = xpsb_format_bpp(format);
+	unsigned align = 32u, min = 0u, n;
+	const char *e;
+
+	if (!bpp || !width)
+		return 0;
+	e = XPSB_ENVS("SGX_TEX_PITCH_ALIGN");
+	if (e && *e) {
+		unsigned v = (unsigned)strtoul(e, NULL, 0);
+
+		/* A power of two, or the pitch is not a pitch. */
+		if (v && !(v & (v - 1u)))
+			align = v;
+	}
+	e = XPSB_ENVS("SGX_TEX_PITCH_MIN");
+	if (e && *e)
+		min = (unsigned)strtoul(e, NULL, 0);
+	n = bpp * ((width + align - 1u) & ~(align - 1u));
+	return n < min ? min : n;
+}
+
 unsigned xpsb_format_bpp(uint32_t format)
 {
 	switch (format) {
@@ -1641,7 +1685,7 @@ int xpsb_surface_check(const struct xpsb_surface_desc *s)
 			errno = EINVAL;
 			return -1;
 		}
-	} else if (s->stride != bpp * ((s->w + 31u) & ~31u)) {
+	} else if (s->stride != xpsb_linear_stride(s->format, s->w)) {
 		errno = EINVAL;
 		return -1;
 	}

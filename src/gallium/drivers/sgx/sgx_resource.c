@@ -39,8 +39,10 @@ uint32_t sgx_resource_stride(enum sgx_format fmt, uint32_t width)
 	if (!bpp || !width)
 		return 0;
 	/* Not a choice: the descriptor has no pitch field, so this is what the
-	 * hardware will read whatever the driver allocates. */
-	return (uint32_t)bpp * ((width + 31u) & ~31u);
+	 * hardware will read whatever the driver allocates. One definition,
+	 * shared with the two surface checks that used to carry their own
+	 * copy of it. */
+	return xpsb_linear_stride((uint32_t)fmt, width);
 }
 
 int sgx_resource_window(unsigned bind)
@@ -186,7 +188,7 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 		 * field, so the hardware reads a level at ALIGN(width,32)
 		 * whatever is allocated. A twiddled level has none. */
 		r->level[i].stride = r->twiddled ? 0u :
-				     bpp * ((w + 31u) & ~31u);
+				     xpsb_linear_stride((uint32_t)r->format, w);
 		w = w > 1u ? w >> 1 : 1u;
 		h = h > 1u ? h >> 1 : 1u;
 		d = d > 1u ? d >> 1 : 1u;

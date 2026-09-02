@@ -1017,6 +1017,8 @@ unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
 /* Surface helpers. bpp returns 0 for a format the hardware has no code for;
  * check returns -1 unless stride == bpp * ALIGN(w,32). */
 unsigned xpsb_format_bpp(uint32_t format);
+/* The row pitch a linear surface is read at, in bytes; see the definition. */
+unsigned xpsb_linear_stride(uint32_t format, uint32_t width);
 int xpsb_surface_check(const struct xpsb_surface_desc *s);
 /* Twiddled-surface address arithmetic. The hardware reads a twiddled level as
  * Morton order over the low min(log2w,log2h) bits - Y in the even bit of each

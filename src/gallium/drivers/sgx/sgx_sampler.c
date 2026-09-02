@@ -116,7 +116,8 @@ enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v)
 		if ((v->width & (v->width - 1u)) ||
 		    (v->height & (v->height - 1u)))
 			return SGX_SAMPLER_BAD_SIZE;
-	} else if (v->stride != bpp * ((v->width + 31u) & ~31u)) {
+	} else if (v->stride != xpsb_linear_stride((uint32_t)v->format,
+						  v->width)) {
 		return SGX_SAMPLER_BAD_STRIDE;
 	}
 	/* A volume is described in log2 on every axis, so it is twiddled and
