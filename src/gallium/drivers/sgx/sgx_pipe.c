@@ -5364,6 +5364,12 @@ static unsigned sgx_npot_wrap_mask(const struct sgx_pipe_context *c)
 {
 	unsigned rs = 0, rt = 0, ms = 0, mt = 0, u;
 
+	/* SGX_NO_NPOT_WRAP gives the unit's own REPEAT back, which wraps at
+	 * the padded power of two. It is wrong for a texture that is not one,
+	 * and it is the only way to tell this pass apart from a defect that
+	 * merely arrived with it - which is what it was wanted for. */
+	if (SGX_ENVS("SGX_NO_NPOT_WRAP"))
+		return 0;
 	for (u = 0; u < SGX_MAX_TEX_UNITS; u++) {
 		const struct sgx_sampler_state *st = c->cur_samplers[u];
 		const struct pipe_sampler_view *pv = c->cur_views[u];
