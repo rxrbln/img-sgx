@@ -40,13 +40,12 @@ fixed against the part rather than by reading:
 
 ## Open, with the evidence that localises each
 
-- **A packed colour from a vertex attribute renders black.** Five cases
-  (`tricol`, `packcol4`, `packcol2`, `packcollist`, `packcolone`,
-  `packcolcalc`) and the third draw of `linestrip`. Dated to two commits two
-  days apart that are each correct alone: `c01da8b` made a pass-through
-  forward the packed dword, `0cd2838` then unpacked every packed input for
-  the general case, so the tail forwards a float where the pixel back end
-  reads four bytes. A fix is in hand at the time of writing.
+- ~~**A packed colour from a vertex attribute renders black.**~~ Closed. All
+  six cases and the line strip pass on the part. The last of them was the
+  errata-25211 colour routing, which took a textureless colour pass-through
+  off the packed path and lost every one of them; the routing is behind
+  `SGX_FF_COLOUR_SET` now and the hardware-transform guard it had removed is
+  back.
 - ~~**A one-byte texture two texels wide loses its second row.**~~ Closed, and
   it was never the driver. Six cases - `narrowtex`, `lumrows`, `lumwidth`,
   `lumrowmap`, `lumswz` and `lumswzclamp` - built textures with packed rows and
@@ -63,10 +62,9 @@ fixed against the part rather than by reading:
   entered in that run (`0 call(s), 0 refused, 0 job(s) run`), so it is not the
   engine. What the availability changes is that both 2D entry points flush the
   frame before their refusals. A render then faults with its target unbound.
-- **`gl_FrontFacing` under `glFrontFace(GL_CW)`**: the counter-clockwise quad
-  renders black rather than the other colour, while the clockwise one is right.
-  Black is "nothing drawn", so the suspect is the cull word or the flip
-  predicate rather than the face bit.
+- ~~**`gl_FrontFacing` under `glFrontFace(GL_CW)`**~~ passes, as does
+  `cull keeps front`. Closed by the front-face rebuild fix; the entry outlived
+  it.
 - **A depth texture samples as nothing, and the cause is one line.** The
   driver's format table has no depth entry at all, so a `GL_DEPTH_COMPONENT`
   view resolves to hardware format -1 and the sample returns zero - which is
