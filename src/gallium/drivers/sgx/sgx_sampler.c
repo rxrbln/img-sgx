@@ -168,8 +168,10 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 	d.border_map = v->border_map ? 1u : 0u;
 	d.gamma = v->srgb ? 1u : 0u;
 	d.chanrep = v->chanrep ? 1u : 0u;
+	d.twiddled = v->twiddled;
 	/* The slice axis. A volume is one of the log2 encodings, so it is
-	 * twiddled whatever the resource said. */
+	 * twiddled whatever the resource said - and the assignment that used
+	 * to follow this block undid that. */
 	if (v->depth > 1) {
 		d.depth = v->depth;
 		d.smode = wrap_hw(st->wrap_r);
@@ -187,7 +189,6 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 		if (d.magfilter == XPSB_FILTER_LINEAR)
 			d.magfilter = XPSB_FILTER_ANISO;
 	}
-	d.twiddled = v->twiddled;
 	/* A chain is only described when the sampler asks for one: a texture
 	 * with levels but a non-mipmapping filter must still read as level 0
 	 * only, which is what the saturated field means. */
