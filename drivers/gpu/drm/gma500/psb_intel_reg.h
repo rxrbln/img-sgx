@@ -563,8 +563,20 @@
 #define PIPE_PIXEL_MASK		0x00ffffff
 #define PIPE_PIXEL_SHIFT	0
 
+/* Poulsbo's display FIFO watermarks live here, not in the DSPFW block below.
+ * Layouts from xserver-xorg-video-psb-0.32.1/src/psb_driver.h:1097-1148. */
+#define FW_BLC1			0x20d8
+#define FW_BLC1_DISPA_WM1_SHIFT		0
+#define FW_BLC1_DISPB_WM1_SHIFT		16
+#define FW_BLC1_WM1_MASK		0xff
 #define FW_BLC_SELF		0x20e0
+#define FW_BLC_SELF_DISPAB_WM2_SHIFT	0
+#define FW_BLC_SELF_DISPAB_WM2_MASK	0xff
 #define FW_BLC_SELF_EN          (1<<15)
+#define FW_BLC3			0x20ec
+#define FW_BLC3_WM1_STATUS1_SHIFT	0
+#define FW_BLC3_WM1_STATUS0_SHIFT	8
+#define FW_BLC3_WM1_STATUS_MASK		0xff
 
 #define DSPARB			0x70030
 #define DSPFW1			0x70034

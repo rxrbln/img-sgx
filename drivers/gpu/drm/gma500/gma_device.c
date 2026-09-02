@@ -24,6 +24,12 @@ void gma_get_core_freq(struct drm_device *dev)
 	pci_read_config_dword(pci_root, 0xD4, &clock);
 	pci_dev_put(pci_root);
 
+	/* Bit 7 of the same word is the memory controller clock, which the
+	 * display FIFO watermarks are computed against - psbGetMemClock() in
+	 * xserver-xorg-video-psb-0.32.1/src/psb_crtc.c:313-340 reads it from
+	 * this very register. */
+	dev_priv->mem_freq = (clock & 0x80) ? 133 : 100;
+
 	switch (clock & 0x07) {
 	case 0:
 		dev_priv->core_freq = 100;

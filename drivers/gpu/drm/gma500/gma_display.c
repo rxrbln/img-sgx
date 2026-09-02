@@ -343,11 +343,12 @@ void gma_crtc_dpms(struct drm_crtc *crtc, int mode)
 		break;
 	}
 
-	if (IS_CDV(dev))
-		dev_priv->ops->update_wm(dev, crtc);
-
-	/* Set FIFO watermarks */
+	/* Set FIFO watermarks. The arbiter's split first: the watermark levels
+	 * are computed from the share it gives each plane. */
 	REG_WRITE(DSPARB, 0x3F3E);
+
+	if (dev_priv->ops->update_wm)
+		dev_priv->ops->update_wm(dev, crtc);
 }
 
 static int gma_crtc_cursor_set(struct drm_crtc *crtc,

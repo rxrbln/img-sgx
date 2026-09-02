@@ -496,6 +496,7 @@ struct drm_psb_private {
 	u32 mipi_ctrl_display;
 
 	unsigned int core_freq;
+	unsigned int mem_freq;	/* memory controller clock, MHz */
 	uint32_t iLVDS_enable;
 
 	/* MID specific */

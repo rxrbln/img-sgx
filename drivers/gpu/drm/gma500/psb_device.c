@@ -7,6 +7,8 @@
 
 #include <drm/drm.h>
 #include <drm/drm_crtc_helper.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_print.h>
 
 #include "gma_device.h"
 #include "intel_bios.h"
@@ -75,6 +77,159 @@ static int psb_backlight_setup(struct drm_device *dev)
 	psb_intel_lvds_set_brightness(dev, PSB_MAX_BRIGHTNESS);
 
 	return 0;
+}
+
+/*
+ *	Display FIFO watermarks
+ *
+ *	Transcribed from psbCalculateWaterMark() and psbSetWatermarks() in
+ *	xserver-xorg-video-psb-0.32.1/src/psb_crtc.c:342-515, with the register
+ *	layouts from src/psb_driver.h:1074-1148 and the constants from
+ *	src/i810_reg.h:2287-2303. Nothing here programmed them, so every mode
+ *	ran on whatever the firmware left behind for the panel it booted with,
+ *	and a wider or faster pipe than that underruns the display FIFO.
+ */
+
+#define PSB_WM_QUEUE_SIZE		16
+#define PSB_WM_SR_EXIT_LATENCY		100
+#define PSB_WM_BITS_PER_CACHE_LINE	512
+#define PSB_WM_FIFO_A_LATENCY		12
+#define PSB_WM_FIFO_B_LATENCY		10
+#define PSB_WM_DUAL_A_LATENCY		15
+#define PSB_WM_MAX_FIFO_START		128
+#define PSB_WM_PRECISION		10000
+#define PSB_WM_ROUNDING			5000
+
+/* What one pipe drains from its FIFO while the memory controller is away for
+ * @latency of its own clocks, in FIFO entries. */
+static u32 psb_wm_drain(struct drm_psb_private *dev_priv, u32 latency,
+			u32 dotclock_mhz, u32 bpp)
+{
+	u32 per_line = PSB_WM_BITS_PER_CACHE_LINE / bpp;
+	u32 ratio = (dotclock_mhz * PSB_WM_PRECISION) / dev_priv->mem_freq;
+
+	return ((latency * (ratio / per_line)) + PSB_WM_ROUNDING) /
+		PSB_WM_PRECISION;
+}
+
+/* The level the plane has to refill from, given the FIFO it starts with. A
+ * mode the FIFO cannot cover at all drains past zero; the vendor lets that
+ * wrap, which writes a large watermark into a small field. Clamp instead and
+ * say so - the mode is beyond what this pipe can feed. */
+static u32 psb_wm_level(struct drm_device *dev, u32 start, bool sr_exit,
+			u32 latency, u32 dotclock_mhz, u32 bpp)
+{
+	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	u32 drain;
+
+	if (!dotclock_mhz || !bpp || !dev_priv->mem_freq)
+		return 0;
+
+	drain = psb_wm_drain(dev_priv, PSB_WM_QUEUE_SIZE * latency,
+			     dotclock_mhz, bpp);
+	if (sr_exit)
+		drain += psb_wm_drain(dev_priv, PSB_WM_SR_EXIT_LATENCY,
+				      dotclock_mhz, bpp);
+
+	if (drain >= start) {
+		drm_dbg_kms(dev, "display FIFO too small: %u of %u entries drain at %u MHz\n",
+			    drain, start, dotclock_mhz);
+		return 0;
+	}
+
+	return start - drain;
+}
+
+/* The pipe's dot clock in MHz and its bits per pixel, or zero for both when
+ * the plane is not scanning anything out. */
+static void psb_wm_pipe(struct drm_device *dev, int pipe, u32 *mhz, u32 *bpp)
+{
+	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	struct drm_crtc *crtc = dev_priv->pipe_to_crtc_mapping[pipe];
+	const struct psb_offset *map = &dev_priv->regmap[pipe];
+
+	*mhz = 0;
+	*bpp = 0;
+
+	if (!crtc || !crtc->primary->fb)
+		return;
+	if (!(REG_READ(map->cntr) & DISPLAY_PLANE_ENABLE))
+		return;
+
+	*mhz = crtc->mode.clock / 1000;
+	*bpp = crtc->primary->fb->format->cpp[0] * 8;
+}
+
+static void psb_update_wm(struct drm_device *dev, struct drm_crtc *unused)
+{
+	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	u32 mhz_a, bpp_a, mhz_b, bpp_b, b_start, c_start, wm_a1, wm_a2, val;
+
+	if (!dev_priv->mem_freq)
+		return;
+
+	psb_wm_pipe(dev, 0, &mhz_a, &bpp_a);
+	psb_wm_pipe(dev, 1, &mhz_b, &bpp_b);
+
+	/* Neither plane is on, so there is nothing to feed */
+	if (!bpp_a && !bpp_b)
+		return;
+
+	if (bpp_a && bpp_b) {
+		u32 wm_b1, wm_b2;
+
+		/* Each plane gets the share of the FIFO the arbiter gave it */
+		val = REG_READ(DSPARB);
+		b_start = val & 0x7f;
+		c_start = (val >> 7) & 0x7f;
+		if (c_start <= b_start)
+			return;
+
+		wm_a1 = psb_wm_level(dev, b_start, true, PSB_WM_DUAL_A_LATENCY,
+				     mhz_a, bpp_a);
+		wm_a2 = psb_wm_level(dev, b_start, false, PSB_WM_DUAL_A_LATENCY,
+				     mhz_a, bpp_a);
+		wm_b1 = psb_wm_level(dev, c_start - b_start, true,
+				     PSB_WM_FIFO_B_LATENCY, mhz_b, bpp_b);
+		wm_b2 = psb_wm_level(dev, c_start - b_start, false,
+				     PSB_WM_FIFO_B_LATENCY, mhz_b, bpp_b);
+
+		val = REG_READ(FW_BLC1);
+		val &= ~((FW_BLC1_WM1_MASK << FW_BLC1_DISPA_WM1_SHIFT) |
+			 (FW_BLC1_WM1_MASK << FW_BLC1_DISPB_WM1_SHIFT));
+		val |= (wm_a1 & FW_BLC1_WM1_MASK) << FW_BLC1_DISPA_WM1_SHIFT;
+		val |= (wm_b1 & FW_BLC1_WM1_MASK) << FW_BLC1_DISPB_WM1_SHIFT;
+		REG_WRITE(FW_BLC1, val);
+
+		/* One field for both planes, so the tighter of the two */
+		val = REG_READ(FW_BLC_SELF);
+		val &= ~(FW_BLC_SELF_DISPAB_WM2_MASK <<
+			 FW_BLC_SELF_DISPAB_WM2_SHIFT);
+		val |= (min(wm_a2, wm_b2) & FW_BLC_SELF_DISPAB_WM2_MASK) <<
+			FW_BLC_SELF_DISPAB_WM2_SHIFT;
+		REG_WRITE(FW_BLC_SELF, val);
+	} else {
+		/* One plane, so it has the whole FIFO */
+		u32 mhz = bpp_a ? mhz_a : mhz_b;
+		u32 bpp = bpp_a ? bpp_a : bpp_b;
+		u32 latency = bpp_a ? PSB_WM_FIFO_A_LATENCY :
+				      PSB_WM_FIFO_B_LATENCY;
+
+		wm_a1 = psb_wm_level(dev, PSB_WM_MAX_FIFO_START, true, latency,
+				     mhz, bpp);
+		wm_a2 = psb_wm_level(dev, PSB_WM_MAX_FIFO_START, false, latency,
+				     mhz, bpp);
+
+		val = REG_READ(FW_BLC3);
+		val &= ~((FW_BLC3_WM1_STATUS_MASK << FW_BLC3_WM1_STATUS0_SHIFT) |
+			 (FW_BLC3_WM1_STATUS_MASK << FW_BLC3_WM1_STATUS1_SHIFT));
+		val |= (wm_a2 & FW_BLC3_WM1_STATUS_MASK) <<
+			FW_BLC3_WM1_STATUS0_SHIFT;
+		val |= (wm_a1 & FW_BLC3_WM1_STATUS_MASK) <<
+			FW_BLC3_WM1_STATUS1_SHIFT;
+		REG_WRITE(FW_BLC3, val);
+	}
+	REG_READ(FW_BLC1);
 }
 
 /*
@@ -180,6 +335,10 @@ static int psb_restore_display_registers(struct drm_device *dev)
 	drm_connector_list_iter_end(&conn_iter);
 
 	drm_modeset_unlock_all(dev);
+
+	/* The restore above writes the pipe registers straight back rather than
+	 * going through DPMS, so nothing recomputed the watermarks. */
+	psb_update_wm(dev, NULL);
 	return 0;
 }
 
@@ -281,6 +440,8 @@ const struct psb_ops psb_chip_ops = {
 	.backlight_init = psb_backlight_setup,
 	.backlight_set = psb_intel_lvds_set_brightness,
 	.backlight_name = "psb-bl",
+
+	.update_wm = psb_update_wm,
 
 	.init_pm = psb_init_pm,
 	.save_regs = psb_save_display_registers,
