@@ -310,6 +310,12 @@ struct uir_codegen_opts {
 	const unsigned char *tex_class;
 	const unsigned char *tex_chunks;
 	unsigned ntex_units;
+	/* Fuse pairs of single-iteration multiply-adds into EFO instructions.
+	 * Zero follows SGX_EFO in the environment, which is how the driver
+	 * reaches it and which is off unless it is set; 1 turns the pass on
+	 * and -1 off whatever the environment says, so a test can compile the
+	 * same shader both ways in one process. */
+	int efo;
 };
 
 #define UIR_MAX_LIMM	128u

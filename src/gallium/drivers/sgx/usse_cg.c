@@ -117,6 +117,14 @@ struct cg {
 	uint16_t moe[4];
 	int moe_known;
 
+	/* The EFO formation pass works on the finished instruction stream, so
+	 * it needs every word back in decoded form together with the MOE
+	 * state each one ran under. Kept only when the pass is on. */
+	int efo;
+	struct usse_insn *slist;
+	uint16_t (*smoe)[4];
+	size_t scap;
+
 	uint32_t *labelpc;
 	uint32_t reg_values;	/* registers the values themselves took */
 	uint8_t last_end;
@@ -297,6 +305,23 @@ static void emit(struct cg *c, struct usse_insn *in)
 			     c->pool_base, c->npool, pm);
 		}
 		return;
+	}
+	if (c->efo) {
+		if (c->n >= c->scap) {
+			size_t nc = c->scap ? c->scap * 2 : 256;
+			struct usse_insn *ni = realloc(c->slist, nc * sizeof *ni);
+			uint16_t (*nm)[4] = realloc(c->smoe, nc * sizeof *nm);
+
+			if (ni) c->slist = ni;
+			if (nm) c->smoe = nm;
+			if (!ni || !nm) {
+				fail(c, "out of memory");
+				return;
+			}
+			c->scap = nc;
+		}
+		c->slist[c->n] = *in;
+		memcpy(c->smoe[c->n], c->moe, sizeof c->moe);
 	}
 	if (c->listing && c->n < c->lcap)
 		c->listing[c->n] = *in;
@@ -3780,6 +3805,820 @@ static void reset_emit(struct cg *c)
 	}
 }
 
+/* --- EFO formation ------------------------------------------------------
+ *
+ * One EFO carries two multiplies and two adders. Its unified-store
+ * destination takes one of the four results and the other two go to the
+ * internal registers i0 and i1 (sgxdefs.h:5398-5427), so a pair of
+ * independent instructions becomes one instruction plus one internal
+ * register that a later instruction reads.
+ *
+ * What that costs is the internal registers' lifetime. Execution-thread
+ * switching happens between instruction pairs and loses i0..i3
+ * (usc2/finalise.c:325-333), a WDF or an instruction with .syncs forces a
+ * switch after its own pair, and the internal registers are never live
+ * across a basic-block boundary. The .nosched flag on either instruction of
+ * a pair disables descheduling at the end of the *following* pair
+ * (finalise.c:334-341), which is why the flag has to go two pairs before
+ * the boundary it protects: usc2 asserts exactly that placement
+ * (finalise.c:643 psLastInPair == psInst->psPrev->psPrev->psPrev).
+ *
+ * The pass runs on the finished stream because that is where the register
+ * allocation, the MOE state and the instruction addresses are final. Each
+ * candidate is applied to a trial copy and kept only if the copy still
+ * encodes, still splits the branch pairs the way emit() does, and can carry
+ * every .nosched the internal-register lifetime asks for. Nothing is
+ * assumed: a fusion that cannot be made legal is dropped, not patched over.
+ */
+
+#define EFO_WINDOW	8u	/* instructions a partner may be away */
+
+/* Why a candidate pair was turned down. SGX_EFO_TRACE prints the tally,
+ * which is how the reach of the pass on a given shader is measured rather
+ * than guessed. */
+enum efo_why {
+	EFO_OK = 0,
+	EFO_NOT_ALU,	/* not two single-iteration multiply-adds        */
+	EFO_NO_SHAPE,	/* no 535 wiring computes both results          */
+	EFO_DEPEND,	/* one feeds the other, or something between     */
+	EFO_NOT_DEAD,	/* the second result is not read exactly once    */
+	EFO_READER,	/* the reader cannot name an internal register   */
+	EFO_SCHED,	/* the lifetime cannot be held across a pair     */
+	EFO_PAIR,	/* it would put two branches in one pair         */
+	EFO_ENCODE,
+	EFO_WHY_COUNT
+};
+
+static const char *const efo_why_name[EFO_WHY_COUNT] = {
+	"formed", "not-alu", "no-shape", "depend", "not-dead", "reader",
+	"nosched", "pair", "encode"
+};
+
+/* One instruction's view as the pass needs it: what it computes, in three
+ * shapes, since the backend lowers MUL and ADD to FMAD as well as MAD. */
+enum efo_kind { EFO_NONE = 0, EFO_MUL, EFO_ADD, EFO_MAD };
+
+struct efo_val {
+	enum efo_kind kind;
+	struct usse_operand d;		/* destination register */
+	struct usse_operand a, b, c;	/* a*b + c, a*b, or a + b */
+};
+
+/* The banks an EFO operand slot can name. Source 0 has no bank extension
+ * and sources 1 and 2 have none either (useasm.c:7994 EncodeSrc0/1/2 with
+ * the extension disabled), so the constant bank is out of reach in all
+ * three - which is why only the shapes whose constants fall away can fuse. */
+static int efo_bank_ok(const struct usse_operand *o, unsigned slot)
+{
+	if (slot == 0)
+		return o->bank == USSE_TEMP || o->bank == USSE_PA;
+	return o->bank == USSE_TEMP || o->bank == USSE_PA ||
+	       o->bank == USSE_OUT || o->bank == USSE_SA;
+}
+
+static int efo_same(const struct usse_operand *x, const struct usse_operand *y)
+{
+	return x->bank == y->bank && x->num == y->num && x->neg == y->neg &&
+	       x->abs == y->abs;
+}
+
+static int is_const(const struct usse_operand *o, unsigned base)
+{
+	return o->bank == USSE_CONST && o->num >= base && o->num < base + 4;
+}
+
+/* Classify one emitted instruction. Only a single-iteration FMAD under a
+ * MOE with no swizzled slot qualifies: an EFO's second result lands in one
+ * internal register, which no repeat steps, and a swizzled slot moves the
+ * registers an operand names even for one iteration. */
+static int efo_classify(const struct usse_insn *in, const uint16_t moe[4],
+			struct efo_val *v)
+{
+	unsigned i;
+
+	memset(v, 0, sizeof *v);
+	if (in->op != USSE_MAD || in->pred || in->end || in->syncstart)
+		return 0;
+	/* Mask mode gates iterations, so a mask other than the first bit
+	 * writes a register above the one named; the EFO the pass builds
+	 * runs one iteration and writes the named one. */
+	if (in->repeat > 1 || in->mask != 1)
+		return 0;
+	for (i = 0; i < 4; i++)
+		if (moe[i] & 0x100)
+			return 0;
+	v->d = in->dst;
+	if (is_const(&in->src[2], USSE_C_ZERO)) {
+		v->kind = EFO_MUL;
+		v->a = in->src[0];
+		v->b = in->src[1];
+	} else if (is_const(&in->src[1], USSE_C_ONE) && !in->src[1].neg) {
+		v->kind = EFO_ADD;
+		v->a = in->src[0];
+		v->b = in->src[2];
+	} else {
+		v->kind = EFO_MAD;
+		v->a = in->src[0];
+		v->b = in->src[1];
+		v->c = in->src[2];
+	}
+	return 1;
+}
+
+/* The registers one instruction reads or writes, as [first, last] per bank.
+ * Mirrors emit()'s own accounting so a range is never understated. */
+struct efo_range { uint8_t bank; uint8_t first, last; };
+
+static unsigned efo_span(const struct usse_insn *in)
+{
+	if (in->repeat)
+		return in->repeat;
+	if (in->mask & 8) return 4;
+	if (in->mask & 4) return 3;
+	if (in->mask & 2) return 2;
+	if (in->mask & 1) return 1;
+	return usse_op_has_dst(in->op) ? 1 : 0;
+}
+
+static unsigned efo_step(const uint16_t moe[4], unsigned slot, unsigned span)
+{
+	unsigned i, top = 0;
+
+	if (!span)
+		return 0;
+	if (moe[slot] == MOE_INC0)
+		return 0;
+	if (!(moe[slot] & 0x100))
+		return span - 1u;
+	for (i = 0; i < span && i < 4; i++)
+		if (chan(moe[slot] & 0xFFu, i) > top)
+			top = chan(moe[slot] & 0xFFu, i);
+	return top;
+}
+
+static unsigned efo_reads(const struct usse_insn *in, const uint16_t moe[4],
+			  struct efo_range *r)
+{
+	unsigned slots = usse_op_srcs(in->op), span = efo_span(in), i, n = 0;
+
+	for (i = 0; i < 3; i++) {
+		unsigned reach;
+
+		if (!((slots >> i) & 1))
+			continue;
+		reach = efo_step(moe, i + 1u, span);
+		if (in->op == USSE_SMP && i == 0 && in->smp_dim > 1)
+			reach += in->smp_dim - 1u;
+		r[n].bank = in->src[i].bank;
+		r[n].first = in->src[i].num;
+		r[n].last = (uint8_t)(in->src[i].num + reach);
+		n++;
+	}
+	return n;
+}
+
+static unsigned efo_writes(const struct usse_insn *in, const uint16_t moe[4],
+			   struct efo_range *r)
+{
+	unsigned span = efo_span(in);
+
+	if (!usse_op_has_dst(in->op) || !span)
+		return 0;
+	r[0].bank = in->dst.bank;
+	r[0].first = in->dst.num;
+	r[0].last = (uint8_t)(in->dst.num + efo_step(moe, 0, span));
+	/* An EFO's implicit results are not in this list; the internal
+	 * registers are tracked by efo_schedule() instead. */
+	return 1;
+}
+
+/* Whether this instruction certainly writes one named register. efo_writes()
+ * gives the range an operand may reach, which overstates a masked write -
+ * mask 0b0100 names three registers and writes the third. Ending the search
+ * for readers on the range would end it at a write that never happens and
+ * leave a later reader unaccounted for, so that search uses this instead. */
+static int efo_writes_reg(const struct usse_insn *in, const uint16_t moe[4],
+			  unsigned bank, unsigned num)
+{
+	unsigned span = efo_span(in), i;
+
+	if (!usse_op_has_dst(in->op) || !span || in->dst.bank != bank)
+		return 0;
+	for (i = 0; i < span; i++) {
+		unsigned at = in->dst.num;
+
+		if (!in->repeat && !(in->mask & (1u << i)))
+			continue;
+		if (moe[0] == MOE_INC0)
+			;
+		else if (moe[0] & 0x100)
+			at += chan(moe[0] & 0xFFu, i < 4 ? i : 3);
+		else
+			at += i;
+		if (at == num)
+			return 1;
+	}
+	return 0;
+}
+
+static int efo_hits(const struct efo_range *r, unsigned n, unsigned bank,
+		    unsigned lo, unsigned hi)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if (r[i].bank == bank && r[i].first <= hi && lo <= r[i].last)
+			return 1;
+	return 0;
+}
+
+/* Does this instruction touch an internal register, either as an operand or
+ * as an EFO's implicit result? */
+static int efo_touches_ireg(const struct usse_insn *in)
+{
+	unsigned slots = usse_op_srcs(in->op), i;
+
+	if (in->op == USSE_EFO)
+		return 1;
+	if (usse_op_has_dst(in->op) && in->dst.bank == USSE_INTERNAL)
+		return 1;
+	for (i = 0; i < 3; i++)
+		if (((slots >> i) & 1) && in->src[i].bank == USSE_INTERNAL)
+			return 1;
+	return 0;
+}
+
+/* Instructions after which the part may switch execution thread, and so
+ * lose the internal registers: a WDF and anything carrying .syncs force one
+ * (usc2/finalise.c:65 IsDeschedule), and a branch or the end of the program
+ * ends the basic block, across which usc2 asserts the internal registers are
+ * never live (finalise.c:311, :770). A sample is counted with them: its
+ * dependent read is what the following WDF waits on. */
+static int efo_is_switch(const struct usse_insn *in)
+{
+	switch (in->op) {
+	case USSE_WDF: case USSE_BA: case USSE_BR: case USSE_EMIT:
+	case USSE_SMP:
+		return 1;
+	default:
+		return in->syncstart || in->end;
+	}
+}
+
+/* Can this instruction read an internal register in the given source slot?
+ * Slot 0 reaches i0..i3 as the top four temporaries and slots 1 and 2 reach
+ * them through the extended bank; the pack, sample and test forms encode
+ * those slots differently, so they are left out. */
+static int efo_can_read_ireg(unsigned op)
+{
+	switch (op) {
+	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
+	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
+	case USSE_DP: case USSE_MIN: case USSE_MAX:
+	case USSE_MOV: case USSE_MOVC:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* Can this instruction carry .nosched? A WDF has no such field, and usc2
+ * refuses to put the flag on an instruction that itself forces a switch
+ * (finalise.c:648 ASSERT(!GetBit(..., INST_SYNCSTART))). */
+static int efo_can_nosched(const struct usse_insn *in)
+{
+	if (in->syncstart || in->op == USSE_WDF)
+		return 0;
+	return in->op == USSE_EFO || in->op == USSE_PCKU8F32 ||
+	       in->op == USSE_UNPCKF32U8 || in->op == USSE_PCKF16F32 ||
+	       in->op == USSE_UNPCKF32F16 || in->op == USSE_UNPCKF32U16 ||
+	       in->op == USSE_UNPCKF32S16 || in->op == USSE_LIMM ||
+	       usse_op_has_dst(in->op);
+}
+
+/* Fill in the EFO that computes `p` into its own destination register and
+ * `q` into internal register *ireg. Returns 0 when no 535 wiring does it. */
+static int efo_build(const struct efo_val *p, const struct efo_val *q,
+		     struct usse_insn *out, unsigned *ireg)
+{
+	struct usse_operand s0, s1, s2;
+	unsigned i;
+
+	memset(out, 0, sizeof *out);
+	out->op = USSE_EFO;
+	out->repeat = 1;
+	out->dst = p->d;
+
+	if (p->kind == EFO_MUL && q->kind == EFO_MUL) {
+		/* m0 = s0*s1, m1 = s0*s2 (MSRC 0): two products sharing one
+		 * multiplicand, q in m0 and p in m1. */
+		const struct usse_operand *sh = NULL, *po = NULL, *qo = NULL;
+
+		if (efo_same(&p->a, &q->a))      { sh = &p->a; po = &p->b; qo = &q->b; }
+		else if (efo_same(&p->a, &q->b)) { sh = &p->a; po = &p->b; qo = &q->a; }
+		else if (efo_same(&p->b, &q->a)) { sh = &p->b; po = &p->a; qo = &q->b; }
+		else if (efo_same(&p->b, &q->b)) { sh = &p->b; po = &p->a; qo = &q->a; }
+		if (sh) {
+			s0 = *sh; s1 = *qo; s2 = *po;
+			out->efo_msrc = USSE_EFO_M_S0S1_S0S2;
+			out->efo_isrc = USSE_EFO_I_M0M1;
+			out->efo_dsrc = USSE_EFO_D_I1;
+			out->efo_wi0 = 1;
+			*ireg = 0;
+			goto place;
+		}
+		/* m0 = s1*s2, m1 = s0*s0 (MSRC 2): p as the free product and
+		 * q as the square of one register. */
+		if (efo_same(&q->a, &q->b)) {
+			s0 = q->a; s1 = p->a; s2 = p->b;
+			out->efo_msrc = USSE_EFO_M_S1S2_S0S0;
+			out->efo_isrc = USSE_EFO_I_M0M1;
+			out->efo_dsrc = USSE_EFO_D_I0;
+			out->efo_wi1 = 1;
+			*ireg = 1;
+			goto place;
+		}
+		if (efo_same(&p->a, &p->b)) {
+			s0 = p->a; s1 = q->a; s2 = q->b;
+			out->efo_msrc = USSE_EFO_M_S1S2_S0S0;
+			out->efo_isrc = USSE_EFO_I_M0M1;
+			out->efo_dsrc = USSE_EFO_D_I1;
+			out->efo_wi0 = 1;
+			*ireg = 0;
+			goto place;
+		}
+		return 0;
+	}
+
+	if (p->kind == EFO_ADD && q->kind == EFO_ADD) {
+		/* a0 = s0+s1, a1 = s2+s0 (ASRC 3): two sums sharing one
+		 * addend, p in a0 and q in a1. */
+		const struct usse_operand *sh = NULL, *po = NULL, *qo = NULL;
+
+		if (efo_same(&p->a, &q->a))      { sh = &p->a; po = &p->b; qo = &q->b; }
+		else if (efo_same(&p->a, &q->b)) { sh = &p->a; po = &p->b; qo = &q->a; }
+		else if (efo_same(&p->b, &q->a)) { sh = &p->b; po = &p->a; qo = &q->b; }
+		else if (efo_same(&p->b, &q->b)) { sh = &p->b; po = &p->a; qo = &q->a; }
+		if (!sh)
+			return 0;
+		s0 = *sh; s1 = *po; s2 = *qo;
+		out->efo_asrc = USSE_EFO_A_S0S1_S2S0;
+		out->efo_isrc = USSE_EFO_I_A0A1;
+		out->efo_dsrc = USSE_EFO_D_A0;
+		out->efo_wi1 = 1;
+		*ireg = 1;
+		goto place;
+	}
+
+	if ((p->kind == EFO_ADD && q->kind == EFO_MUL) ||
+	    (p->kind == EFO_MUL && q->kind == EFO_ADD)) {
+		/* a0 = s0+s1 with m1 = s0*s2 (ASRC 3, MSRC 0, ISRC 3): a sum
+		 * and a product sharing one operand. */
+		const struct efo_val *ad = p->kind == EFO_ADD ? p : q;
+		const struct efo_val *mu = p->kind == EFO_ADD ? q : p;
+		const struct usse_operand *sh = NULL, *ao = NULL, *mo = NULL;
+
+		if (efo_same(&ad->a, &mu->a))      { sh = &ad->a; ao = &ad->b; mo = &mu->b; }
+		else if (efo_same(&ad->a, &mu->b)) { sh = &ad->a; ao = &ad->b; mo = &mu->a; }
+		else if (efo_same(&ad->b, &mu->a)) { sh = &ad->b; ao = &ad->a; mo = &mu->b; }
+		else if (efo_same(&ad->b, &mu->b)) { sh = &ad->b; ao = &ad->a; mo = &mu->a; }
+		if (!sh)
+			return 0;
+		s0 = *sh; s1 = *ao; s2 = *mo;
+		out->efo_asrc = USSE_EFO_A_S0S1_S2S0;
+		out->efo_msrc = USSE_EFO_M_S0S1_S0S2;
+		out->efo_isrc = USSE_EFO_I_A0M1;
+		if (p->kind == EFO_ADD) {
+			out->efo_dsrc = USSE_EFO_D_I0;	/* a0 */
+			out->efo_wi1 = 1;
+			*ireg = 1;
+		} else {
+			out->efo_dsrc = USSE_EFO_D_I1;	/* m1 */
+			out->efo_wi0 = 1;
+			*ireg = 0;
+		}
+		goto place;
+	}
+
+	if ((p->kind == EFO_MAD && q->kind == EFO_MUL) ||
+	    (p->kind == EFO_MUL && q->kind == EFO_MAD)) {
+		/* a0 = m0+s2 with m0 = s0*s1 and m1 = s0*s2 (ASRC 1, MSRC 0,
+		 * ISRC 3): the vendor's sS0S1S0S2_M0S2. The product has to be
+		 * the multiply-add's first multiplicand times its addend. */
+		const struct efo_val *ma = p->kind == EFO_MAD ? p : q;
+		const struct efo_val *mu = p->kind == EFO_MAD ? q : p;
+
+		if (efo_same(&mu->a, &ma->a) && efo_same(&mu->b, &ma->c)) {
+			s0 = ma->a; s1 = ma->b; s2 = ma->c;
+		} else if (efo_same(&mu->b, &ma->a) && efo_same(&mu->a, &ma->c)) {
+			s0 = ma->a; s1 = ma->b; s2 = ma->c;
+		} else {
+			return 0;
+		}
+		out->efo_asrc = USSE_EFO_A_M0S2_I1I0;
+		out->efo_msrc = USSE_EFO_M_S0S1_S0S2;
+		out->efo_isrc = USSE_EFO_I_A0M1;
+		if (p->kind == EFO_MAD) {
+			out->efo_dsrc = USSE_EFO_D_I0;	/* a0 */
+			out->efo_wi1 = 1;
+			*ireg = 1;
+		} else {
+			out->efo_dsrc = USSE_EFO_D_I1;	/* m1 */
+			out->efo_wi0 = 1;
+			*ireg = 0;
+		}
+		goto place;
+	}
+	return 0;
+
+place:
+	if (!efo_bank_ok(&s0, 0) || !efo_bank_ok(&s1, 1) || !efo_bank_ok(&s2, 2))
+		return 0;
+	/* The whole point is to lose one instruction; an EFO whose
+	 * destination is the internal bank would need one more to get the
+	 * value out again. */
+	if (out->dst.bank != USSE_TEMP && out->dst.bank != USSE_PA &&
+	    out->dst.bank != USSE_OUT)
+		return 0;
+	out->src[0] = s0;
+	out->src[1] = s1;
+	out->src[2] = s2;
+	out->skipinv = 1;
+	for (i = 0; i < 3; i++)
+		out->src[i].comp = 0;
+	return 1;
+}
+
+/* A trial copy of the whole stream, so a fusion that turns out to be
+ * illegal is dropped rather than patched. */
+struct efo_trial {
+	struct usse_insn *ins;
+	uint16_t (*moe)[4];
+	uint32_t *orig;		/* where each instruction started */
+	size_t n;
+	uint32_t *labelpc;
+	uint32_t nlab;
+};
+
+static int efo_label_in(const struct efo_trial *t, size_t lo, size_t hi)
+{
+	uint32_t i;
+
+	for (i = 0; i < t->nlab; i++)
+		if (t->labelpc[i] != NOREG && t->labelpc[i] > lo &&
+		    t->labelpc[i] <= hi)
+			return 1;
+	return 0;
+}
+
+/* Walk the internal registers' lifetimes and place the .nosched flags they
+ * need. Returns 0 when every lifetime can be kept, -1 when one cannot. */
+static int efo_schedule(struct efo_trial *t)
+{
+	size_t i, j, q;
+	unsigned r;
+
+	/* Nothing else in this backend sets the flag, so recomputing it from
+	 * scratch keeps it exactly where the lifetimes want it after a
+	 * deletion has moved the parities. */
+	for (i = 0; i < t->n; i++)
+		t->ins[i].nosched = 0;
+
+	for (i = 0; i < t->n; i++) {
+		if (t->ins[i].op != USSE_EFO)
+			continue;
+		for (r = 0; r < 2; r++) {
+			size_t last = i;
+
+			if (!(r ? t->ins[i].efo_wi1 : t->ins[i].efo_wi0))
+				continue;
+			for (j = i + 1; j < t->n; j++) {
+				struct efo_range rd[3];
+				unsigned nr = efo_reads(&t->ins[j], t->moe[j], rd);
+
+				if (efo_hits(rd, nr, USSE_INTERNAL, r, r))
+					last = j;
+				if (t->ins[j].op == USSE_EFO &&
+				    (r ? t->ins[j].efo_wi1 : t->ins[j].efo_wi0))
+					break;
+				if (efo_writes_reg(&t->ins[j], t->moe[j],
+						   USSE_INTERNAL, r))
+					break;
+			}
+			if (last == i)
+				continue;	/* written, never read */
+			/* Nothing may deschedule, and no other path may join,
+			 * while the register holds the value. */
+			for (j = i; j < last; j++)
+				if (efo_is_switch(&t->ins[j]))
+					return -1;
+			if (efo_label_in(t, i, last))
+				return -1;
+			/* A pair boundary sits after every odd slot. The flag
+			 * disables descheduling at the end of the pair after
+			 * the one carrying it, so it goes two pairs back. */
+			for (q = i | 1u; q < last; q += 2) {
+				size_t p2;
+
+				if (q < 3)
+					return -1;
+				p2 = q - 2;
+				if (!efo_can_nosched(&t->ins[p2]))
+					p2 = q - 3;
+				if (!efo_can_nosched(&t->ins[p2]))
+					return -1;
+				t->ins[p2].nosched = 1;
+			}
+		}
+	}
+	return 0;
+}
+
+/* emit() splits two branches that would share a pair; after a deletion the
+ * parities have moved, so the result has to be checked again rather than
+ * padded - padding would cost back what the fusion saved. */
+static int efo_pairs_ok(const struct efo_trial *t)
+{
+	size_t k;
+
+	for (k = 1; k < t->n; k += 2)
+		if (pair_ctrl(t->ins[k - 1].op) && pair_ctrl(t->ins[k].op))
+			return -1;
+	return 0;
+}
+
+static int efo_encodes(const struct efo_trial *t)
+{
+	size_t k;
+	uint64_t w;
+
+	for (k = 0; k < t->n; k++)
+		if (usse_encode(&t->ins[k], &w, NULL) != 0)
+			return -1;
+	return 0;
+}
+
+/* Every later instruction that reads one register of one bank, up to the
+ * point where it is written again. Returns the count, and the single reader
+ * in *reader when there is exactly one. */
+static unsigned efo_readers(const struct efo_trial *t, size_t from,
+			    unsigned bank, unsigned num, size_t *reader)
+{
+	size_t j;
+	unsigned n = 0;
+
+	for (j = from + 1; j < t->n; j++) {
+		struct efo_range rd[3];
+		unsigned nr = efo_reads(&t->ins[j], t->moe[j], rd);
+
+		if (efo_hits(rd, nr, bank, num, num)) {
+			if (!n)
+				*reader = j;
+			n++;
+		}
+		if (efo_writes_reg(&t->ins[j], t->moe[j], bank, num))
+			break;
+	}
+	return n;
+}
+
+/* Point the reader's sources at the internal register instead. Returns 0
+ * when every slot that names the register can be redirected exactly. */
+static int efo_redirect(struct efo_trial *t, size_t r, unsigned bank,
+			unsigned num, unsigned ireg)
+{
+	struct usse_insn *in = &t->ins[r];
+	unsigned slots = usse_op_srcs(in->op), span = efo_span(in), i, hit = 0;
+
+	if (!efo_can_read_ireg(in->op))
+		return -1;
+	for (i = 0; i < 3; i++) {
+		if (!((slots >> i) & 1))
+			continue;
+		if (in->src[i].bank != bank)
+			continue;
+		if (in->src[i].num != num) {
+			/* The slot steps over a range that covers it; the
+			 * internal register does not step, so it cannot
+			 * stand in for one element of that range. */
+			if (in->src[i].num <= num &&
+			    num <= in->src[i].num + efo_step(t->moe[r], i + 1u, span))
+				return -1;
+			continue;
+		}
+		if (efo_step(t->moe[r], i + 1u, span) != 0)
+			return -1;
+		in->src[i].bank = USSE_INTERNAL;
+		in->src[i].num = (uint8_t)ireg;
+		hit++;
+	}
+	return hit ? 0 : -1;
+}
+
+static void efo_delete(struct efo_trial *t, size_t at)
+{
+	uint32_t i;
+
+	memmove(t->ins + at, t->ins + at + 1,
+		(t->n - at - 1) * sizeof *t->ins);
+	memmove(t->moe + at, t->moe + at + 1,
+		(t->n - at - 1) * sizeof *t->moe);
+	memmove(t->orig + at, t->orig + at + 1,
+		(t->n - at - 1) * sizeof *t->orig);
+	t->n--;
+	for (i = 0; i < t->nlab; i++)
+		if (t->labelpc[i] != NOREG && t->labelpc[i] > at)
+			t->labelpc[i]--;
+}
+
+/* Try to fuse the instructions at a and b, with `keep` naming which of the
+ * two keeps its own destination register - the other one's result lives in
+ * an internal register and its single later reader is pointed at that.
+ * Returns 0 when the trial holds the fused stream, -1 when it is unchanged. */
+static enum efo_why efo_try(struct efo_trial *t, size_t a, size_t b,
+			    size_t keep)
+{
+	struct efo_val va, vb;
+	const struct efo_val *p, *q;
+	struct usse_insn efo;
+	struct efo_range rd[3], wr[2];
+	unsigned ireg, nr, nw, k;
+	size_t r = 0, j, from;
+
+	if (!efo_classify(&t->ins[a], t->moe[a], &va) ||
+	    !efo_classify(&t->ins[b], t->moe[b], &vb))
+		return EFO_NOT_ALU;
+	p = keep == a ? &va : &vb;
+	q = keep == a ? &vb : &va;
+	if (!efo_build(p, q, &efo, &ireg))
+		return EFO_NO_SHAPE;
+	/* The result that goes to an internal register loses its own write,
+	 * so it has to be a temporary read exactly once afterwards. */
+	if (q->d.bank != USSE_TEMP || efo_same(&va.d, &vb.d))
+		return EFO_NOT_DEAD;
+	nr = efo_reads(&t->ins[b], t->moe[b], rd);
+	if (efo_hits(rd, nr, va.d.bank, va.d.num, va.d.num))
+		return EFO_DEPEND;		/* b reads what a writes */
+	nr = efo_reads(&t->ins[a], t->moe[a], rd);
+	if (efo_hits(rd, nr, vb.d.bank, vb.d.num, vb.d.num))
+		return EFO_DEPEND;		/* a reads what b writes */
+	/* Both instructions now issue at a's slot, so nothing between may
+	 * write what they read, deschedule, or touch the internal registers -
+	 * and when b's destination is the one kept, nothing between may read
+	 * or write it either, because it is written earlier than it was. */
+	nr = efo_reads(&efo, t->moe[a], rd);
+	for (j = a + 1; j < b; j++) {
+		if (efo_is_switch(&t->ins[j]) || efo_touches_ireg(&t->ins[j]))
+			return EFO_DEPEND;
+		nw = efo_writes(&t->ins[j], t->moe[j], wr);
+		for (k = 0; k < nw; k++)
+			if (efo_hits(rd, nr, wr[k].bank, wr[k].first, wr[k].last))
+				return EFO_DEPEND;
+		if (keep != b)
+			continue;
+		if (efo_hits(wr, nw, p->d.bank, p->d.num, p->d.num))
+			return EFO_DEPEND;
+		nw = efo_reads(&t->ins[j], t->moe[j], wr);
+		if (efo_hits(wr, nw, p->d.bank, p->d.num, p->d.num))
+			return EFO_DEPEND;
+	}
+	if (efo_label_in(t, a, b))
+		return EFO_DEPEND;
+	from = keep == a ? b : a;
+	if (efo_readers(t, from, q->d.bank, q->d.num, &r) != 1 || r == b)
+		return EFO_NOT_DEAD;
+	if (efo_redirect(t, r, q->d.bank, q->d.num, ireg) != 0)
+		return EFO_READER;
+	t->ins[a] = efo;
+	efo_delete(t, b);
+	return EFO_OK;
+}
+
+/* Behind SGX_EFO and off by default: nothing has run this on the part yet,
+ * and a wrong internal-register lifetime does not fault, it renders the
+ * wrong value or stalls the core. */
+static void efo_pass(struct cg *c)
+{
+	struct efo_trial cur, trial;
+	unsigned why[EFO_WHY_COUNT];
+	size_t a, b;
+	uint32_t i;
+
+	if (!c->efo || c->failed || c->n < 2 || !c->slist)
+		return;
+	memset(&cur, 0, sizeof cur);
+	memset(&trial, 0, sizeof trial);
+	memset(why, 0, sizeof why);
+	cur.n = trial.n = c->n;
+	cur.nlab = trial.nlab = c->s->next_label + 1u;
+	cur.ins = malloc(c->n * sizeof *cur.ins);
+	cur.moe = malloc(c->n * sizeof *cur.moe);
+	cur.orig = malloc(c->n * sizeof *cur.orig);
+	cur.labelpc = malloc(cur.nlab * sizeof *cur.labelpc);
+	trial.ins = malloc(c->n * sizeof *trial.ins);
+	trial.moe = malloc(c->n * sizeof *trial.moe);
+	trial.orig = malloc(c->n * sizeof *trial.orig);
+	trial.labelpc = malloc(trial.nlab * sizeof *trial.labelpc);
+	if (!cur.ins || !cur.moe || !cur.orig || !cur.labelpc || !trial.ins ||
+	    !trial.moe || !trial.orig || !trial.labelpc)
+		goto out;
+	memcpy(cur.ins, c->slist, c->n * sizeof *cur.ins);
+	memcpy(cur.moe, c->smoe, c->n * sizeof *cur.moe);
+	memcpy(cur.labelpc, c->labelpc, cur.nlab * sizeof *cur.labelpc);
+	for (i = 0; i < c->n; i++)
+		cur.orig[i] = i;
+
+	for (a = 0; a + 1 < cur.n; a++) {
+		unsigned keep, took = 0;
+
+		for (b = a + 1; !took && b < cur.n && b <= a + EFO_WINDOW; b++)
+		    for (keep = 0; keep < 2; keep++) {
+			trial.n = cur.n;
+			memcpy(trial.ins, cur.ins, cur.n * sizeof *cur.ins);
+			memcpy(trial.moe, cur.moe, cur.n * sizeof *cur.moe);
+			memcpy(trial.orig, cur.orig, cur.n * sizeof *cur.orig);
+			memcpy(trial.labelpc, cur.labelpc,
+			       cur.nlab * sizeof *cur.labelpc);
+			enum efo_why w = efo_try(&trial, a, b, keep ? b : a);
+
+			if (w != EFO_OK) {
+				why[w]++;
+				continue;
+			}
+			if (efo_schedule(&trial) != 0)
+				w = EFO_SCHED;
+			else if (efo_pairs_ok(&trial) != 0)
+				w = EFO_PAIR;
+			else if (efo_encodes(&trial) != 0)
+				w = EFO_ENCODE;
+			if (w != EFO_OK) {
+				why[w]++;
+				continue;
+			}
+			why[EFO_OK]++;
+			memcpy(cur.ins, trial.ins, trial.n * sizeof *cur.ins);
+			memcpy(cur.moe, trial.moe, trial.n * sizeof *cur.moe);
+			memcpy(cur.orig, trial.orig, trial.n * sizeof *cur.orig);
+			memcpy(cur.labelpc, trial.labelpc,
+			       cur.nlab * sizeof *cur.labelpc);
+			cur.n = trial.n;
+			took = 1;
+			break;
+		    }
+	}
+	if (getenv("SGX_EFO_TRACE")) {
+		struct efo_val v;
+		unsigned cand = 0;
+
+		for (a = 0; a < c->n; a++)
+			cand += efo_classify(&c->slist[a], c->smoe[a], &v);
+		fprintf(stderr, "sgx: efo: %zu instructions, %u fusable,",
+			c->n, cand);
+		for (i = 0; i < EFO_WHY_COUNT; i++)
+			fprintf(stderr, " %s %u", efo_why_name[i], why[i]);
+		fprintf(stderr, "\n");
+	}
+	if (cur.n == c->n)
+		goto out;
+
+	/* The branch fixups still name the addresses emission gave them. A
+	 * branch is never one of the fused instructions, so each address is
+	 * still in the stream; orig[] says where it moved to. */
+	for (i = 0; i < c->nfix; i++) {
+		uint32_t k;
+
+		for (k = 0; k < cur.n; k++)
+			if (cur.orig[k] == c->fix[i].at) {
+				c->fix[i].at = k;
+				break;
+			}
+		if (k == cur.n) {
+			fail(c, "efo: a branch fixup lost its instruction");
+			goto out;
+		}
+	}
+	memcpy(c->slist, cur.ins, cur.n * sizeof *cur.ins);
+	memcpy(c->smoe, cur.moe, cur.n * sizeof *cur.moe);
+	memcpy(c->labelpc, cur.labelpc, cur.nlab * sizeof *cur.labelpc);
+	c->n = cur.n;
+	for (i = 0; i < c->n; i++) {
+		uint64_t w;
+		const char *e = NULL;
+
+		if (usse_encode(&c->slist[i], &w, &e) != 0) {
+			fail(c, "efo: %s", e ? e : "encode failed");
+			break;
+		}
+		if (c->out && i < c->cap)
+			c->out[i] = w;
+		if (c->listing && i < c->lcap)
+			c->listing[i] = c->slist[i];
+	}
+out:
+	free(cur.ins); free(cur.moe); free(cur.orig); free(cur.labelpc);
+	free(trial.ins); free(trial.moe); free(trial.orig); free(trial.labelpc);
+}
+
 /* --- entry points ------------------------------------------------------ */
 
 void uir_codegen_result_fini(struct uir_codegen_result *res)
@@ -3858,6 +4697,11 @@ int usse_codegen_ex(const struct uir_shader *s,
 							 NULL;
 	c.vtx_out_dw = opts && opts->vtx_out_dwords ? opts->vtx_out_dw : NULL;
 	c.moe_known = 1;	/* reset state is increment 1 on every slot */
+	/* Off until it has been measured on the part: an internal register
+	 * lost to a thread switch renders a wrong value or stalls the core,
+	 * and neither reports anything. */
+	c.efo = opts && opts->efo ? opts->efo > 0
+				  : getenv("SGX_EFO") != NULL;
 	if (err && errn) err[0] = 0;
 
 	c.labelpc = calloc(s->next_label + 1, sizeof *c.labelpc);
@@ -3945,6 +4789,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 		else if (pass)
 			break;	/* held to the real count, nothing left to trim */
 	}
+
+	efo_pass(&c);
 
 	/* Branch offsets are relative to the following instruction; the base is
 	 * an assumption, see README "what is not verified". */
@@ -4088,6 +4934,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 	}
 	free(c.labelpc);
 	free(c.fix);
+	free(c.slist);
+	free(c.smoe);
 	return rc;
 }
 
