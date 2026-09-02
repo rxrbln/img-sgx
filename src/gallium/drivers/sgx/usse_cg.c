@@ -3588,7 +3588,8 @@ smp_unpack:
 			 * correct and the feature suite fails 12 of 26 with
 			 * it set. */
 			const struct pkstep *pk =
-				getenv("SGX_BGRA") ? pk_bgr : pk_rgb;
+				(c->opts.frag_out_reverse ||
+				 getenv("SGX_BGRA")) ? pk_bgr : pk_rgb;
 			static const uint16_t reset[4] = {
 				MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
 			};

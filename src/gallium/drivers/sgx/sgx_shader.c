@@ -2386,6 +2386,28 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			sh->attribs.set[1] = sw.set[0];
 			sh->sets_swapped = 1;
 		}
+	/* A pass-through whose colour arrives packed is unpacked at entry -
+	 * every packed input is, because a computing program needs the four
+	 * bytes as floats - so the register the tail would forward holds a
+	 * float, not the dword the pixel back end reads. Two changes that are
+	 * each right alone: the packed tail is c01da8b (26 Aug), the entry
+	 * unpack 0cd2838 (28 Aug), and they have contradicted each other
+	 * since. Let such a program pack its result like any other; the pack
+	 * path is the one every rendering program already uses.
+	 *
+	 * Forwarding the packed dword instead reaches the back end in the
+	 * iterator's byte order, which is a red/blue swap - measured on
+	 * tricol, which wants ff0000 and read 0012ed. */
+	if (opts.frag_in_packed && opts.frag_out_packed) {
+		opts.frag_out_packed = 0;
+		/* And reversed, because the record's colour reaches the entry
+		 * unpack in the opposite byte order to the one the pack path
+		 * writes for the target. A program that computes is unaffected:
+		 * it never forwarded the record's dword, and solid colours,
+		 * which come from a uniform rather than the record, are
+		 * already right. */
+		opts.frag_out_reverse = 1;
+	}
 		sh->attribs.colour = in_packed || opts.frag_in_packed ? 1u : 0u;
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
 		if (getenv("SGX_DEBUG")) {

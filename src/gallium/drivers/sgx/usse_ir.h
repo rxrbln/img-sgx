@@ -194,6 +194,12 @@ struct uir_codegen_opts {
 	 * captured frame hands the fragment program a packed 8888 dword in a
 	 * primary attribute, and packing that again produces nonsense. */
 	int frag_out_packed;
+	/* The value came out of the record's packed colour, which the MTE
+	 * packs in the opposite byte order to the one the pack path writes
+	 * for the target - so this program's pack runs reversed. Only a
+	 * pass-through of that colour sets it; everything else, including
+	 * every program that computes, keeps the ordinary order. */
+	int frag_out_reverse;
 	/* The texel is not sampled by the program. On the frame this driver
 	 * builds, the texture unit samples per fragment and the result is
 	 * delivered as a primary attribute - pa0 is the iterated colour and
