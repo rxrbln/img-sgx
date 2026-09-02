@@ -224,16 +224,47 @@ genuinely remains.
 
 ### Hardware transform
 
-- **A fixed-function colour still stops the tiler.** Making the record's
-  colour four floats did not fix it; the guard in `sgx_pipe_settle_hwtcl()`
-  stays and glxgears keeps to the draw module. The DDK lead is unexplored:
-  `FIX_HW_BRN_25211` is on this revision's list and every workaround site is
-  the vertex colour - the vendor routes it through a texture-coordinate slot
-  and clamps it to [0,1] under an app hint.
-- **A sampled set could be two floats** with the projection taken from the
-  RHW plane, as the vendor does, instead of three. One float a vertex per set.
-- **The pixel data-master word for a program without constants** is still the
-  captured one rather than computed.
+All three of these are implemented in `work/feat-hwtcl-gaps/` and **have not
+run on the part**; its `TESTPLAN.md` is the run that decides them, and every
+case there is run twice because this path alternates.
+
+- **A fixed-function colour still stops the tiler.** Two causes are now on the
+  table and the test plan's step 1 separates them, a 2x2 of
+  `SGX_FF_COLOUR_PACKED` against `SGX_DMS_KEEP`.
+  `FIX_HW_BRN_25211` is on this revision's list (`sgxerrata.h:785`) and its
+  whole workaround is to stop using the MTE's base colour: the vertex colour
+  goes through a texture coordinate slot, clamped to [0,1]
+  (`fftnlgles.c:900-975`, `usegles.c:2077-2118`, `codegen.c:1369-1446`). That
+  is now what a colour pass-through compiles to, and the guard in
+  `sgx_pipe_settle_hwtcl()` is gone. But the same programs - no uniforms, no
+  samplers, no literal pool - are also the only ones that kept the captured
+  pixel task sizes, and 24 blocks claims 384 attribute registers where the
+  quarter this part allows is 232: the pixel task can never be allocated, the
+  render makes no progress, and the core times out with no MMU fault, which
+  is the symptom exactly. The routing raises the per-pixel cost from two
+  registers to five, so it needs the computed word to fit at all.
+  Still not done, and the next thing if both fail: clearing
+  `EURASIA_MTE_BASE` outright, which moves the record's fixed part from eight
+  floats to four and follows through `sgx_pipe_vbuf.c`'s three `off = 8`
+  sites. The VDM's `EURASIA_VDM_FLATSHADE` is not written either; the DOUTI
+  `FLATSHADE` field is, which is what a routed colour needs for flat shading.
+- **A sampled set is two floats now**, declared `TEXDIM_UV` with the
+  projection taken from the RHW plane as the vendor does
+  (`usegles.c:2209-2219`). Beyond the float a vertex, it removes a divisor the
+  hardware-transform path never filled - there no CPU stage writes the record,
+  so the third float held whatever the varying's `.z` was and the TAG divided
+  by it. It does **not** raise the three-set ceiling: that is
+  `xpsb_pds_issues_fit()` - the primary PDS program lives in the heap's
+  `0x340`..`0x3a0` hole and the fourth issue does not fit its data segment, so
+  raising `XPSB_NSET_MAX` alone changes nothing and the frame silently keeps
+  the previous program's iterators. The TAG addresses TC0..TC9; the ceiling
+  moves by relocating that program.
+- **The pixel data-master word is computed for every program**, not only one
+  with constants. The `SGX_DMS_CALC` gate cited the fragment-discard case,
+  whose cause - `attribs.ntemps` read before codegen had run - was fixed in
+  the same commit that added the gate. `SGX_DMS_KEEP=1` inherits the
+  capture's. `SECATTRSIZE` is still `ctx_sec_pds()`'s field and a program with
+  no secondary program does not set it.
 
 ## B. Hardware blocks entirely unused
 
