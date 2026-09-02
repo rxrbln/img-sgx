@@ -227,6 +227,10 @@ struct sgx_context {
 		/* The ISP state the record was opened with: the front set and,
 		 * under 2SIDED, the back one. */
 		struct sgx_isp_set isp, isp_bf;
+		/* And its MTE control word - the cull face and shade model -
+		 * with whether the group is emitted at all. */
+		uint32_t cull;
+		int cull_on;
 		/* The texture this group samples, as the PDS data needs it:
 		 * the two descriptor words and the address. A record after the
 		 * first carries its own copy of that data, so these are what

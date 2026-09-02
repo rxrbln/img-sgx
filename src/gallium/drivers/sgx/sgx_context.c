@@ -1358,6 +1358,27 @@ static void ctx_isp_for_record(const struct sgx_context *ctx, unsigned k,
 	}
 }
 
+/* The MTE control word a draw opens its record with, and whether the group
+ * goes in at all. It used to be the frame's, written once at flush from
+ * whatever rasterizer state was bound last - so a frame whose draws culled
+ * different faces culled them all by the last one's: stencilcull's
+ * front-facing quad, drawn under glCullFace(GL_BACK), vanished because the
+ * draw after it culled the front. */
+static void ctx_cull_word(const struct sgx_context *ctx, uint32_t *rw, int *on)
+{
+	*rw = ctx->raster_word;
+	*on = *rw != 0;
+	/* Under hardware transform the vertices have NOT been transformed on
+	 * the CPU, so bit 16 has to go - and the group has to be there at
+	 * all, because its presence is what puts the MTE's viewport in
+	 * circuit. A word of zero would otherwise leave the group out and the
+	 * transform undone. */
+	if (ctx->hwtcl && sgx_mte_viewport()) {
+		*rw &= ~(1u << 16);
+		*on = 1;
+	}
+}
+
 static int ctx_emit_state(struct sgx_context *ctx)
 {
 	uint32_t *heap;
@@ -1390,17 +1411,16 @@ static int ctx_emit_state(struct sgx_context *ctx)
 	 * to ignoring glCullFace, which is what this did before. */
 	ctx_set_mte_viewport(ctx);
 	if (!SGX_ENV("SGX_NO_CULL")) {
-		uint32_t rw = ctx->raster_word;
-		int on = rw != 0;
+		uint32_t rw;
+		int on;
 
-		/* Under hardware transform the vertices have NOT been
-		 * transformed on the CPU, so bit 16 has to go - and the group
-		 * has to be there at all, because its presence is what puts
-		 * the MTE's viewport in circuit. A word of zero would
-		 * otherwise leave the group out and the transform undone. */
-		if (ctx->hwtcl && sgx_mte_viewport()) {
-			rw &= ~(1u << 16);
-			on = 1;
+		/* Record 0's, like the ISP words: the frame's own block is
+		 * what the first record copies. */
+		if (ctx->nrange && ctx->range) {
+			rw = ctx->range[0].cull;
+			on = ctx->range[0].cull_on;
+		} else {
+			ctx_cull_word(ctx, &rw, &on);
 		}
 		ret = xpsb_heap_state_set(heap, XPSB_STATE_CULL, on, &rw);
 		if (ret)
@@ -3293,6 +3313,8 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx_update_state(ctx);
 		ctx_isp_words(ctx, &ctx->range[ctx->nrange].isp,
 			      &ctx->range[ctx->nrange].isp_bf);
+		ctx_cull_word(ctx, &ctx->range[ctx->nrange].cull,
+			      &ctx->range[ctx->nrange].cull_on);
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: range %u isp %08x b %08x c %08x "
 				"bf %08x/%08x/%08x (blend %d, "
@@ -5065,6 +5087,16 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				ret = xpsb_heap_set_isp(win, &ff.a, &bf.a);
 				if (ret)
 					return ret;
+				/* And its own cull word, per record like the
+				 * ISP words. */
+				if (!SGX_ENV("SGX_NO_CULL")) {
+					ret = xpsb_heap_state_set(win,
+						XPSB_STATE_CULL,
+						ctx->range[k].cull_on,
+						&ctx->range[k].cull);
+					if (ret)
+						return ret;
+				}
 				win[XPSB_HEAP_STATE_DESC] =
 					(uint32_t)(va + off - SGX_STATE_WINDOW_OFF +
 						   xpsb_heap_state_base(win) * 4u);
@@ -5080,7 +5112,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					fprintf(sgx_log(), "sgx: record %u: state "
 						"block at %04x (heap +0x%x), mask "
 						"%08x, %u dwords, desc %08x ctl "
-						"%08x, doutu %08x, regs %u\n", k,
+						"%08x, doutu %08x, regs %u, cull %08x/%d\n", k,
 						xpsb_heap_state_base(win),
 						off - SGX_STATE_WINDOW_OFF +
 						xpsb_heap_state_base(win) * 4u,
@@ -5090,7 +5122,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						win[XPSB_HEAP_STATE_DESC],
 						win[XPSB_HEAP_STATE_DESC + 1],
 						win[XPSB_HEAP_STATE_USE],
-						r[1] & 0xffu);
+						r[1] & 0xffu, ctx->range[k].cull,
+						ctx->range[k].cull_on);
 			}
 
 			/* And its own copy of the PDS data, so the texture the
