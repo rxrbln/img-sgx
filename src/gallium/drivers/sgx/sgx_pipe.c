@@ -918,6 +918,23 @@ static unsigned sgx_bind_of_pipe(unsigned bind)
 	return out;
 }
 
+/* How narrow a texture has to be before it is twiddled rather than laid out
+ * linearly. Four texels by default, which is where the lumwidth sweep puts
+ * the boundary; SGX_NARROW_TWIDDLE names another, and 0 turns it off. */
+static unsigned sgx_narrow_twiddle_width(void)
+{
+	static int n = -1;
+
+	if (n < 0) {
+		const char *e = SGX_ENVS("SGX_NARROW_TWIDDLE");
+
+		n = e && *e ? atoi(e) : 4;
+		if (n < 0)
+			n = 0;
+	}
+	return (unsigned)n;
+}
+
 static struct pipe_resource *
 sgx_pipe_resource_create(struct pipe_screen *ps,
 			 const struct pipe_resource *templ)
@@ -1005,6 +1022,50 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 				fprintf(sgx_log(), "sgx: twiddling %ux%u level "
 					"texture, bind 0x%x\n", w, h,
 					templ->bind);
+		}
+		/* A texture fewer than four texels wide is twiddled whatever
+		 * that knob says.
+		 *
+		 * Measured with the lumwidth sweep: a linear GL_LUMINANCE two
+		 * texels wide delivers its first row and nothing else, while
+		 * four and above are right, and the same sweep at four-byte
+		 * texels is right at every width. The row pitch cannot be what
+		 * separates them - ALIGN(2,32) and ALIGN(4,32) are both 32
+		 * texels, so widths two and four have the same pitch in bytes
+		 * - which leaves the width the descriptor carries.
+		 *
+		 * The vendor never puts an ordinary texture in this position.
+		 * With SGX_FEATURE_TAG_POT_TWIDDLE, which this core has,
+		 * opengles2/texmgmt.c:1585-1590 gives every 2D texture
+		 * EURASIA_PDS_DOUTT1_TEXTYPE_2D - the twiddled type - and
+		 * reserves TEXTYPE_STRIDE for EGLImage, arbitrary-stride and
+		 * YUV surfaces (:1756-1810). A narrow linear one-byte surface
+		 * is a shape no vendor stack produces, and the transfer queue
+		 * is already known to fail on regions narrower than four: the
+		 * FIX_HW_BRN_23054 guards in opengles2/texdata.c:375-380
+		 * refuse exactly that.
+		 *
+		 * A twiddled surface is addressed by its log2 sizes and
+		 * carries no pitch, so the question does not arise there, and
+		 * it costs nothing on the smallest textures there are. A power
+		 * of two is required, so a narrow texture that is not one
+		 * keeps the linear layout and the defect with it.
+		 * SGX_NARROW_TWIDDLE=0 turns this off. */
+		/* Sampled and nothing else: the raster pass writes rows and
+		 * cannot write a twiddled surface, so a narrow render target,
+		 * scanout or depth buffer keeps the linear layout. */
+		if (!tw && nl == 1 && templ->target != PIPE_BUFFER &&
+		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
+		    (templ->bind & PIPE_BIND_SAMPLER_VIEW) &&
+		    !(templ->bind & (PIPE_BIND_RENDER_TARGET |
+				     PIPE_BIND_DEPTH_STENCIL |
+				     PIPE_BIND_SCANOUT |
+				     PIPE_BIND_DISPLAY_TARGET)) &&
+		    w < sgx_narrow_twiddle_width()) {
+			tw = 1;
+			sgx_dbg("twiddling a %ux%u texture: %u texels is "
+				"narrower than the part reads a linear row\n",
+				w, h, w);
 		}
 		if (SGX_ENVS("SGX_NO_TWIDDLE"))
 			tw = 0;
