@@ -390,6 +390,20 @@ static unsigned frag_coord_pairs(const struct tgsi_insn *insns, unsigned n,
 /* Whether a sample of this input reads three coordinate components - a
  * volume or a cube. The set then carries the third float as a coordinate
  * (UVS) rather than as a divisor (UVT), and the sample is CDIM 3. */
+/* Whether any sample in the program reads three coordinates - by its
+ * target (3D, cube), not by its operand's width. */
+static int frag_has_three_coord(const struct tgsi_insn *insns, unsigned n)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if ((insns[i].opcode == 52 || insns[i].opcode == 54 ||
+		     insns[i].opcode == 68 || insns[i].opcode == 72) &&
+		    tgsi_tex_coord_dim(insns[i].tex_target) == 3)
+			return 1;
+	return 0;
+}
+
 static int frag_input_volume(const struct tgsi_insn *insns, unsigned n,
 			     unsigned in)
 {
@@ -1534,6 +1548,25 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				    smp_and_read ? 0 :
 				    sgx_preiter_pref >= 0 ? sgx_preiter_pref :
 				    frag_tex_is_iterated(insns, n);
+	/* The caller asks for the iterated form first and falls back only
+	 * when it fails, so a sample the iterator cannot serve has to fail
+	 * it, not merely not prefer it. A volume or a cube is one: the
+	 * iterator hands the unit two coordinates and a projection on this
+	 * core - measured, the slice never arrived under TEXPROJ_T or RHW,
+	 * and TEXPROJ_S is reserved here (sgxdefs.h:3695) - so the sample
+	 * goes to the USE, which reads all three. Keyed on the sampler's
+	 * target, never on how many components the coordinate has: a 2D
+	 * TXP carries three and the iterator applies its divide. SGX_NO_SMP
+	 * still forces the iterated form, for the reserved-code probe. */
+	if (stage == UIR_STAGE_FRAGMENT && opts.frag_tex_preiterated &&
+	    !getenv("SGX_NO_SMP") && frag_has_three_coord(insns, n)) {
+		if (err && errn)
+			snprintf(err, errn, "a volume or cube sample: the "
+				 "iterator delivers two coordinates on this "
+				 "core");
+		uir_shader_free(s);
+		return SGX_SHADER_TRANSLATE_FAILED;
+	}
 
 	if (stage == UIR_STAGE_FRAGMENT && io) {
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
