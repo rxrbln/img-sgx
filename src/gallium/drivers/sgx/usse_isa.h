@@ -72,8 +72,33 @@ enum usse_op {
 	USSE_UNPCKF32F16,
 	USSE_UNPCKF32U16,
 	USSE_UNPCKF32S16,
+	/* The extended float operation: two multipliers and two adders in one
+	 * instruction, one result to the unified store and the other two to
+	 * the internal registers i0 and i1. sgxdefs.h:5141 EURASIA_USE1_OP_EFO
+	 * and the EURASIA_USE1_EFO_* fields at 5398-5427. */
+	USSE_EFO,
 	USSE_OP_COUNT
 };
+
+/* EFO wiring. The four selects name what feeds the two multipliers, the two
+ * adders, the two internal registers and the unified-store destination; the
+ * names are Imagination's own (sgxdefs.h:5402-5427). */
+/* Which result the unified-store destination takes, w1[21:20]. */
+enum usse_efo_dsrc { USSE_EFO_D_I0 = 0, USSE_EFO_D_I1, USSE_EFO_D_A0,
+		     USSE_EFO_D_A1 };
+/* What i0 and i1 take, w1[19:18]. */
+enum usse_efo_isrc { USSE_EFO_I_A0A1 = 0, USSE_EFO_I_A1A0, USSE_EFO_I_M0M1,
+		     USSE_EFO_I_A0M1 };
+/* The adders, w1[17:16]. A1LNEG negates the left-hand input of a1. */
+enum usse_efo_asrc { USSE_EFO_A_M0M1_I1I0 = 0, USSE_EFO_A_M0S2_I1I0,
+		     USSE_EFO_A_M0I0_I1M1, USSE_EFO_A_S0S1_S2S0 };
+/* The multipliers, w1[15:14]. */
+enum usse_efo_msrc { USSE_EFO_M_S0S1_S0S2 = 0, USSE_EFO_M_S0S1_S0S0,
+		     USSE_EFO_M_S1S2_S0S0, USSE_EFO_M_S1I0_S0I1 };
+
+/* Iterations one EFO can run, w1[13:12] holding count - 1
+ * (sgxdefs.h:5425 EURASIA_USE1_EFO_RCOUNT_MAX). */
+#define USSE_EFO_MAX_REPEAT	4
 
 /* TEST condition, w1[11:7]: the sign term in [11:10] and the zero term in
  * [9:7]. "poz" is positive or zero, which is the survive condition for a
@@ -143,6 +168,12 @@ struct usse_insn {
 	uint8_t scale;		/* PCK: scale f32 [0,1] to the byte range */
 	uint8_t emit_target;
 	uint8_t emit_freep;
+
+	/* EFO: the four selects, the two internal-register write enables and
+	 * the a1 left-input negate. */
+	uint8_t efo_dsrc, efo_isrc, efo_asrc, efo_msrc;
+	uint8_t efo_wi0, efo_wi1;
+	uint8_t efo_a1lneg;
 
 	uint32_t imm;		/* LIMM */
 	int32_t offset;		/* BA/BR, in instructions */

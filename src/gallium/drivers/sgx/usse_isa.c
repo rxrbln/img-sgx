@@ -51,7 +51,8 @@ static const uint8_t op_srcs[] = {
 	0x0, 0x0, 0x0, 0x0, 0x0, 0x0,	/* LIMM SMLSI EMIT NOP BA BR */
 	0x6, 0x0,			/* TEST WDF             */
 	0x6,				/* PCKF16F32            */
-	0x6, 0x6, 0x6			/* UNPCKF32F16 U16 S16  */
+	0x6, 0x6, 0x6,			/* UNPCKF32F16 U16 S16  */
+	0x7				/* EFO                  */
 };
 
 _Static_assert(sizeof op_srcs / sizeof op_srcs[0] == USSE_OP_COUNT,
@@ -64,7 +65,8 @@ static const char *const op_names[] = {
 	"fdsx", "fdsy",
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
 	"ba", "br", "fadd", "wdf", "pckf16f32",
-	"unpckf32f16", "unpckf32u16", "unpckf32s16"
+	"unpckf32f16", "unpckf32u16", "unpckf32s16",
+	"efo"
 };
 _Static_assert(sizeof op_names / sizeof op_names[0] == USSE_OP_COUNT,
 	       "op_names[] must have one entry per opcode");
@@ -116,6 +118,7 @@ int usse_op_has_srcmod(unsigned op)
 	case USSE_MAD: case USSE_ADM: case USSE_MSA: case USSE_SUBFLR:
 	case USSE_RCP: case USSE_RSQ: case USSE_LOG: case USSE_EXP:
 	case USSE_DSX: case USSE_DSY: case USSE_DP: case USSE_MIN: case USSE_MAX:
+	case USSE_EFO:
 		return 1;
 	default:
 		return 0;
@@ -141,7 +144,7 @@ int usse_op_has_dst(unsigned op)
 	case USSE_DSX: case USSE_DSY: case USSE_DP: case USSE_MIN: case USSE_MAX:
 	case USSE_PCKU8F32: case USSE_UNPCKF32U8: case USSE_PCKF16F32:
 	case USSE_UNPCKF32F16: case USSE_UNPCKF32U16: case USSE_UNPCKF32S16:
-	case USSE_SMP: case USSE_LIMM: case USSE_TEST:
+	case USSE_SMP: case USSE_LIMM: case USSE_TEST: case USSE_EFO:
 		return 1;
 	default:
 		return 0;
@@ -168,6 +171,12 @@ static unsigned op_feat(unsigned op)
 		return F_SYNCS | F_END;
 	case USSE_TEST:
 		return F_PRED;
+	/* useasm.c:7903 CheckFlags for an EFO admits only .skipinv, .nosched,
+	 * a predicate and a repeat: w1[18] and w1[20] carry ISRC and DSRC, so
+	 * the form has no .end and no .syncs, and w1[15:12] is the repeat
+	 * count alone, so it has no write mask either. */
+	case USSE_EFO:
+		return F_NOSCH | F_PRED;
 	case USSE_WDF:
 		return 0;
 	case USSE_BA: case USSE_BR:
@@ -179,7 +188,7 @@ static unsigned op_feat(unsigned op)
 
 static int op_has_repeat(unsigned op)
 {
-	return (op_feat(op) & F_MASK) != 0;
+	return op == USSE_EFO || (op_feat(op) & F_MASK) != 0;
 }
 
 static void putf(uint32_t *w, unsigned hi, unsigned lo, uint32_t v)
@@ -258,6 +267,106 @@ static int s0_num(const struct usse_operand *s, unsigned *num, const char **err)
 		return -1;
 	}
 	*num = s->num;
+	return 0;
+}
+
+/* EFO reaches the internal registers through the top four temporaries in
+ * every operand slot, not through the extended bank: w1[19] carries ISRC
+ * where a destination would hold DBEXT, and useasm.c:7994-7997 encodes all
+ * three sources and the destination with the extension disabled. `which` is
+ * 0 for the destination and 1..3 for source 0..2. */
+static int efo_num(const struct usse_operand *o, unsigned which, unsigned *num,
+		   unsigned *code, const char **err)
+{
+	static const uint8_t dst_ok[USSE_BANK_COUNT] = { 1, 1, 1, 0, 0, 0, 1, 1 };
+	static const uint8_t s0_ok[USSE_BANK_COUNT]  = { 1, 0, 1, 0, 0, 0, 1, 0 };
+	static const uint8_t s12_ok[USSE_BANK_COUNT] = { 1, 1, 1, 1, 0, 0, 1, 0 };
+	static const uint8_t dst_code[USSE_BANK_COUNT] = { 0, 1, 2, 0, 0, 0, 0, 3 };
+	static const uint8_t s12_code[USSE_BANK_COUNT] = { 0, 1, 2, 3, 0, 0, 0, 0 };
+	const uint8_t *ok = which == 0 ? dst_ok : (which == 1 ? s0_ok : s12_ok);
+
+	if (o->bank >= USSE_BANK_COUNT || !ok[o->bank]) {
+		*err = which == 0 ? "efo destination bank" :
+		       which == 1 ? "efo src0 takes the temporary, primary "
+				    "attribute or internal bank only"
+				  : "efo src1/src2 take the temporary, output, "
+				    "primary attribute, secondary attribute or "
+				    "internal bank only";
+		return -1;
+	}
+	if (o->bank == USSE_INTERNAL) {
+		if (o->num > 3) {
+			*err = "internal register past i3";
+			return -1;
+		}
+		*num = o->num + 124u;
+		*code = 0;
+		return 0;
+	}
+	if (chk_num(o->bank, o->num, which ? "efo source" : "efo destination", err))
+		return -1;
+	*num = o->num;
+	*code = which == 0 ? dst_code[o->bank] :
+		which == 1 ? (o->bank == USSE_PA) : s12_code[o->bank];
+	return 0;
+}
+
+static int enc_efo(uint32_t *w0, uint32_t *w1, const struct usse_insn *in,
+		   const char **err)
+{
+	unsigned num, code, i;
+
+	if (in->end || in->syncstart) {
+		*err = "an efo carries no .end and no .syncs";
+		return -1;
+	}
+	if (in->mask > 1) {
+		*err = "an efo carries no write mask";
+		return -1;
+	}
+	if (in->repeat > USSE_EFO_MAX_REPEAT) {
+		*err = "an efo repeats at most four times";
+		return -1;
+	}
+	if (in->efo_dsrc > 3 || in->efo_isrc > 3 || in->efo_asrc > 3 ||
+	    in->efo_msrc > 3) {
+		*err = "efo source select out of range";
+		return -1;
+	}
+	putf(w1, 31, 27, 0x07);
+	if (efo_num(&in->dst, 0, &num, &code, err))
+		return -1;
+	putf(w0, 27, 21, num);
+	putf(w1, 1, 0, code);
+	if (efo_num(&in->src[0], 1, &num, &code, err))
+		return -1;
+	putf(w0, 20, 14, num);
+	putf(w1, 2, 2, code);
+	if (efo_num(&in->src[1], 2, &num, &code, err))
+		return -1;
+	putf(w0, 13, 7, num);
+	putf(w0, 31, 30, code);
+	if (efo_num(&in->src[2], 3, &num, &code, err))
+		return -1;
+	putf(w0, 6, 0, num);
+	putf(w0, 29, 28, code);
+	for (i = 0; i < 3; i++) {
+		unsigned mod = (unsigned)in->src[i].neg | (in->src[i].abs << 1);
+
+		putf(w1, 8 - 2 * i, 7 - 2 * i, mod);
+	}
+	putf(w1, 21, 20, in->efo_dsrc);
+	putf(w1, 19, 18, in->efo_isrc);
+	putf(w1, 17, 16, in->efo_asrc);
+	putf(w1, 15, 14, in->efo_msrc);
+	if (in->repeat)
+		putf(w1, 13, 12, in->repeat - 1u);
+	putf(w1, 11, 11, in->nosched);
+	putf(w1, 10, 10, in->efo_wi0);
+	putf(w1, 9, 9, in->efo_wi1);
+	putf(w1, 22, 22, in->efo_a1lneg);
+	putf(w1, 23, 23, in->skipinv);
+	putf(w1, 26, 24, in->pred);
 	return 0;
 }
 
@@ -394,6 +503,13 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 				if (enc_src(&w0, &w1, i, &in->src[i], err))
 					return -1;
 		enc_common(&w1, in);
+		*out = ((uint64_t)w1 << 32) | w0;
+		return 0;
+	}
+
+	if (in->op == USSE_EFO) {
+		if (enc_efo(&w0, &w1, in, err))
+			return -1;
 		*out = ((uint64_t)w1 << 32) | w0;
 		return 0;
 	}
@@ -740,6 +856,51 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		else
 			return -1;
 		break;
+	case 0x07: {
+		static const uint8_t s12_from[4] = { USSE_TEMP, USSE_OUT,
+						     USSE_PA, USSE_SA };
+		static const uint8_t d_from[4] = { USSE_TEMP, USSE_OUT,
+						   USSE_PA, USSE_INTERNAL };
+		struct usse_operand *s;
+
+		o->op = USSE_EFO;
+		o->efo_dsrc = (uint8_t)getf(w1, 21, 20);
+		o->efo_isrc = (uint8_t)getf(w1, 19, 18);
+		o->efo_asrc = (uint8_t)getf(w1, 17, 16);
+		o->efo_msrc = (uint8_t)getf(w1, 15, 14);
+		o->repeat = (uint8_t)(getf(w1, 13, 12) + 1u);
+		o->nosched = (uint8_t)getf(w1, 11, 11);
+		o->efo_wi0 = (uint8_t)getf(w1, 10, 10);
+		o->efo_wi1 = (uint8_t)getf(w1, 9, 9);
+		o->efo_a1lneg = (uint8_t)getf(w1, 22, 22);
+		o->skipinv = (uint8_t)getf(w1, 23, 23);
+		o->pred = (uint8_t)getf(w1, 26, 24);
+		o->dst.bank = d_from[getf(w1, 1, 0)];
+		o->dst.num = (uint8_t)getf(w0, 27, 21);
+		o->src[0].bank = getf(w1, 2, 2) ? USSE_PA : USSE_TEMP;
+		o->src[0].num = (uint8_t)getf(w0, 20, 14);
+		o->src[1].bank = s12_from[getf(w0, 31, 30)];
+		o->src[1].num = (uint8_t)getf(w0, 13, 7);
+		o->src[2].bank = s12_from[getf(w0, 29, 28)];
+		o->src[2].num = (uint8_t)getf(w0, 6, 0);
+		for (i = 0; i < 3; i++) {
+			unsigned mod = getf(w1, 8 - 2 * i, 7 - 2 * i);
+
+			o->src[i].neg = (uint8_t)(mod & 1);
+			o->src[i].abs = (uint8_t)((mod >> 1) & 1);
+		}
+		/* The top four of the temporary bank are i0..i3 in every slot.
+		 * The destination's fourth bank code is the dedicated internal
+		 * bank, which the vendor's own output does not use. */
+		for (i = 0; i < 4; i++) {
+			s = i ? &o->src[i - 1] : &o->dst;
+			if (s->bank == USSE_TEMP && s->num >= 124) {
+				s->bank = USSE_INTERNAL;
+				s->num = (uint8_t)(s->num - 124u);
+			}
+		}
+		return 0;
+	}
 	case 0x08: {
 		unsigned df = getf(w1, 8, 6), sf = getf(w1, 11, 9);
 
@@ -983,6 +1144,53 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 			p = put(p, end, "%s, ", in->moe_isswz[i] ? "swizzlemode"
 								 : "incrementmode");
 		put(p, end, "#0, #0, #0");
+		return;
+	}
+
+	/* The vendor's own rendering, which the oracle compares against:
+	 * "efo.skipinv o1= i1, i0 = m0, i1 = m1, a0=m0+m1, a1=i1+i0,
+	 *  m0=src0*src1, m1=src0*src2, pa0, sa12, sa13". The adder line for
+	 * ASRC 3 carries no comma between its halves; that is the
+	 * disassembler's own spelling, not a slip. */
+	if (in->op == USSE_EFO) {
+		static const char *const dsel[4] = { "i0", "i1", "a0", "a1" };
+		static const char *const isel[4][2] = {
+			{ "a0", "a1" }, { "a1", "a0" },
+			{ "m0", "m1" }, { "a0", "m1" }
+		};
+		static const char *const add[4][2] = {
+			{ "a0=m0+m1",   "a1=%si1+i0" },
+			{ "a0=m0+src2", "a1=%si1+i0" },
+			{ "a0=i0+m0",   "a1=%si1+m1" },
+			{ "a0=src0+src1", "a1=%ssrc2+src0" }
+		};
+		static const char *const mul[4] = {
+			"m0=src0*src1, m1=src0*src2",
+			"m0=src0*src1, m1=src0*src0",
+			"m0=src1*src2, m1=src0*src0",
+			"m0=src1*i0, m1=src0*i1"
+		};
+		const char *neg = in->efo_a1lneg ? "-" : "";
+
+		p = put(p, end, "%sefo", pred_pfx[in->pred & 7]);
+		if (in->skipinv) p = put(p, end, ".skipinv");
+		if (in->nosched) p = put(p, end, ".nosched");
+		if (in->repeat > 1) p = put(p, end, ".repeat%u", in->repeat);
+		p = put(p, end, " ");
+		p = put_reg(p, end, in->dst.bank, in->dst.num);
+		p = put(p, end, "= %s, ", dsel[in->efo_dsrc & 3]);
+		p = put(p, end, "%si0 = %s, ", in->efo_wi0 ? "" : "!",
+			isel[in->efo_isrc & 3][0]);
+		p = put(p, end, "%si1 = %s, ", in->efo_wi1 ? "" : "!",
+			isel[in->efo_isrc & 3][1]);
+		p = put(p, end, "%s%s", add[in->efo_asrc & 3][0],
+			(in->efo_asrc & 3) == 3 ? " " : ", ");
+		p = put(p, end, add[in->efo_asrc & 3][1], neg);
+		p = put(p, end, ", %s", mul[in->efo_msrc & 3]);
+		for (i = 0; i < 3; i++) {
+			p = put(p, end, ", ");
+			p = put_src(p, end, &in->src[i], 0);
+		}
 		return;
 	}
 
