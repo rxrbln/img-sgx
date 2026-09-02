@@ -2338,12 +2338,24 @@ int sgx_release_target(struct sgx_context *ctx)
 			sgx_wait_idle(ctx->ws);
 		sgx_bo_unbind(ctx->ws, prev);
 		/* Back where it was, because a buffer that was a render target
-		 * is usually about to be sampled. */
-		if (prev_va &&
-		    sgx_bo_bind_at(ctx->ws, prev,
-				   sgx_ctx_window[SGX_CTX_BO_TARGET], prev_va))
-			sgx_bo_bind(ctx->ws, prev,
-				    sgx_ctx_window[SGX_CTX_BO_TARGET]);
+		 * is usually about to be sampled - and anywhere at all if it
+		 * had no address to go back to.
+		 *
+		 * That second half was missing: with prev_va zero the test
+		 * short-circuited and neither bind ran, so the buffer came out
+		 * of here with no address while the caller still held it. The
+		 * frame that named it next passed the address check further
+		 * up - the winsys still believed the address it had - and the
+		 * part faulted inside the target's own slot with nothing bound
+		 * there. sgx_use_target() spells the same thing !prev_va ||
+		 * bind_at(), and this is now the same sentence. */
+		if ((!prev_va ||
+		     sgx_bo_bind_at(ctx->ws, prev,
+				    sgx_ctx_window[SGX_CTX_BO_TARGET], prev_va)) &&
+		    sgx_bo_bind(ctx->ws, prev,
+				sgx_ctx_window[SGX_CTX_BO_TARGET]))
+			fprintf(sgx_log(), "sgx: the released target kept no "
+				"address; a frame naming it will be refused\n");
 	}
 	ctx->bound[SGX_CTX_BO_TARGET] = 0;
 	memset(&ctx->bo[SGX_CTX_BO_TARGET], 0,
@@ -3653,9 +3665,18 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * vertex fetch faults there and stops the core rather than failing the
 	 * frame - which under X takes every later frame with it. */
 	if (!ctx->bo[SGX_CTX_BO_TARGET].gpu_va) {
-		if (SGX_ENV("SGX_DEBUG"))
-			fprintf(sgx_log(), "sgx: draw refused: the render target "
-				"has no address\n");
+		/* Said every time, not only under SGX_DEBUG. A frame dropped
+		 * for this reason is a window that stays blank, and the whole
+		 * of what distinguishes it from every other blank window is
+		 * this line. */
+		static int said;
+
+		if (!said) {
+			said = 1;
+			fprintf(sgx_log(), "sgx: draw refused: the render "
+				"target has no address - what it would have "
+				"drawn will not appear\n");
+		}
 		return -EFAULT;
 	}
 	/* The frame samples one unit whatever the program does, so the unit
