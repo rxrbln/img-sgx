@@ -6579,6 +6579,16 @@ int sgx_flush(struct sgx_context *ctx)
 					q % 8 ? "" : " |",
 					h[XPSB_PRI_PDS_OFF / 4 + q]);
 			fprintf(sgx_log(), "\n");
+			/* The data-master word as submitted, so a forced
+			 * pixel size can be seen to have survived. */
+			fprintf(sgx_log(), "sgx: dms at submit: %08x "
+				"(pixelsize %u, usetask %u, pdstask %u)\n",
+				h[xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL)],
+				h[xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL)] & 0x7fu,
+				(h[xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL)] >> 16)
+				& 3u,
+				(h[xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL)] >> 25)
+				& 0x1fu);
 		}
 	}
 	if (!ret && SGX_ENV("SGX_DUMP_RECORDS")) {

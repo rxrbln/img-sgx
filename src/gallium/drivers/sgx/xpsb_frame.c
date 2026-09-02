@@ -742,11 +742,6 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 		out[n].texdim = 3;
 		out[n].useissue = (uint8_t)i;
 		out[n].usedim = a->set[i].width;
-		/* Experiment: the issue's iterated width alone, leaving the
-		 * record's stride as it is. */
-		if (XPSB_ENVS("SGX_USEDIM"))
-			out[n].usedim =
-				(uint8_t)atoi(XPSB_ENVS("SGX_USEDIM"));
 		out[n].unpacked = 1;
 		n++;
 	}
@@ -1481,6 +1476,16 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	n = attrib_issues(a, issue);
 	if (!n)
 		return -1;
+	/* Experiment: every issue's iterated width, leaving the record's
+	 * stride as it is. Applied here because the list is built by several
+	 * paths and one of them carries a set from another unit. */
+	if (XPSB_ENVS("SGX_USEDIM")) {
+		unsigned q, wv = (unsigned)atoi(XPSB_ENVS("SGX_USEDIM"));
+
+		for (q = 0; q < n; q++)
+			if (issue[q].useissue != XPSB_DOUTI_NONE)
+				issue[q].usedim = (uint8_t)wv;
+	}
 
 	use[0] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 0)];
 	use[1] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 1)];
