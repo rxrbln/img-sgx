@@ -712,6 +712,25 @@ static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 	 * so moving the coordinate afterwards read a divisor of one where the
 	 * coordinate's first component should have been, and the unit sampled
 	 * one place for every pixel. */
+	/* The module's own vertex, before anything here rewrites it: a
+	 * position that is already -nan at this point came out of the
+	 * vertex shader that way, and one that is not was made so here. */
+	if (getenv("SGX_DUMP_DRAWVTX")) {
+		struct sgx_vbuf *dv = (struct sgx_vbuf *)r;
+
+		if (dv->verts && dv->vertex_size >= 16u) {
+			const float *f = (const float *)
+				((const char *)dv->verts +
+				 (size_t)min * dv->vertex_size);
+			unsigned q, nf = dv->vertex_size / 4u;
+
+			fprintf(sgx_log(), "sgx: drawvtx %u (stride %u):",
+				(unsigned)min, dv->vertex_size);
+			for (q = 0; q < nf && q < 12u; q++)
+				fprintf(sgx_log(), " %g", f[q]);
+			fprintf(sgx_log(), "\n");
+		}
+	}
 	sgx_vbuf_pair_coords((struct sgx_vbuf *)r, min, max);
 	sgx_vbuf_sampled_divisor((struct sgx_vbuf *)r, min, max);
 	sgx_vbuf_split_coord((struct sgx_vbuf *)r, min, max);

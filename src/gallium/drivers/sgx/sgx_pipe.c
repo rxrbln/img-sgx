@@ -2632,9 +2632,25 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 		 * base is not merely slow there. */
 		if (getenv("SGX_DUMP_CB"))
 			fprintf(sgx_log(), "sgx: cb: stage %u slot %u p %p "
-				"align %u size %u\n", (unsigned)stage, index,
-				p, (unsigned)((uintptr_t)p & 15u), size);
-		draw_set_mapped_constant_buffer(c->draw, stage, index, p, size);
+				"align %u size %u off %u user %d res %u\n",
+				(unsigned)stage, index, p,
+				(unsigned)((uintptr_t)p & 15u), size,
+				cb ? cb->buffer_offset : 0,
+				cb && cb->user_buffer ? 1 : 0,
+				(cb && cb->buffer) ? cb->buffer->width0 : 0);
+		{
+			/* Experiment: the JIT bounds-checks a constant read against
+			 * this size and returns zero past it, where the interpreter
+			 * does not. A matrix reading as zero is what w = 0 and an
+			 * infinite RHW look like. */
+			unsigned sz = size;
+			const char *e = getenv("SGX_CB_PAD");
+
+			if (e && *e && sz)
+				sz += (unsigned)atoi(e);
+			draw_set_mapped_constant_buffer(c->draw, stage, index, p,
+								sz);
+		}
 	}
 }
 
