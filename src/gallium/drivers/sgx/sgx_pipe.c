@@ -3757,10 +3757,25 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 		return sgx_twod_no(SGX_TWOD_REFUSED);
 	}
 	sgx_twod_why[SGX_TWOD_TOOK]++;
-	sgx_dbg("2D copy: %dx%d from %d,%d to %u,%u, level %u->%u queued "
-		"(%u pending)\n", box->width, box->height, box->x, box->y,
-		dstx, dsty, src_level, dst_level,
-		sgx_twod_pending(c->ctx.ws));
+	/* Kept open only when the caller has asked for it. The queue is what
+	 * makes a job cost one ioctl for a whole string of copies, and it is
+	 * worth having - but a queued copy is the same unverifiable promise
+	 * the fill above refuses to make, and two rounds of blank rectangles
+	 * came of promises. SGX_2D_BATCH=1 opens the job; the default runs
+	 * each copy before returning, which is what the caller believes
+	 * happened. */
+	if (!SGX_ENVS("SGX_2D_BATCH")) {
+		ret = sgx_twod_flush(c->ctx.ws);
+		if (ret) {
+			fprintf(sgx_log(), "sgx: a 2D copy of %dx%d was "
+				"refused (%d); copying on the CPU instead\n",
+				box->width, box->height, ret);
+			return sgx_twod_no(SGX_TWOD_REFUSED);
+		}
+	}
+	sgx_dbg("2D copy: %dx%d from %d,%d to %u,%u, level %u->%u %s\n",
+		box->width, box->height, box->x, box->y, dstx, dsty, src_level,
+		dst_level, SGX_ENVS("SGX_2D_BATCH") ? "queued" : "done");
 	return 1;
 }
 
@@ -3797,10 +3812,31 @@ static int sgx_pipe_twod_fill(struct sgx_pipe_context *c,
 	sgx_pipe_submit_pending(c);
 	ret = sgx_twod_queue_fill(c->ctx.ws, &d, (int)x, (int)y, (int)w,
 				  (int)h, sgx_twod_colour(r->r.format, color));
-	if (ret)
+	if (ret) {
+		sgx_dbg("2D fill not offered: %d\n", ret);
 		return 0;
-	sgx_dbg("2D fill: %ux%u at %u,%u queued (%u pending)\n", w, h, x, y,
-		sgx_twod_pending(c->ctx.ws));
+	}
+	/* Run it now, and say it was done only if it was.
+	 *
+	 * A queued blit is a promise, and the caller of a clear has no way to
+	 * find out later that the promise was broken: it returns believing
+	 * the surface is cleared, and if the job is refused - or simply never
+	 * closed - the surface keeps whatever it held, which for a fresh
+	 * pixmap is black. That is a promise the caller cannot check, so it
+	 * is not made. The fallback below is still available at this instant,
+	 * because nothing has moved between the queue and here; a moment
+	 * later it would not be.
+	 *
+	 * Clears are rare next to copies - one in several hundred flushes on
+	 * a display server - so the ioctl this costs is not the cost the open
+	 * job was opened to avoid. */
+	ret = sgx_twod_flush(c->ctx.ws);
+	if (ret) {
+		fprintf(sgx_log(), "sgx: a 2D fill of %ux%u was refused (%d); "
+			"clearing on the CPU instead\n", w, h, ret);
+		return 0;
+	}
+	sgx_dbg("2D fill: %ux%u at %u,%u done\n", w, h, x, y);
 	return 1;
 }
 
@@ -3830,7 +3866,12 @@ static void sgx_pipe_clear_render_target(struct pipe_context *pc,
 	sgx_wait_idle(c->ctx.ws);
 	p = sgx_pipe_map_res_level(c, dst->texture, dst->level, &stride, &fmt);
 	if (!p) {
-		sgx_dbg("clear_render_target: the surface would not map\n");
+		/* Loud. Mesa has no fallback behind this hook - before the
+		 * driver had one at all, the state tracker cleared with a
+		 * draw of its own - so a quiet return here is a surface the
+		 * caller believes cleared and nothing cleared. */
+		fprintf(sgx_log(), "sgx: clear_render_target: the surface "
+			"would not map; it has NOT been cleared\n");
 		return;
 	}
 	if (dst->level < (r->r.nlevels ? r->r.nlevels : 1u)) {
@@ -3847,7 +3888,15 @@ static void sgx_pipe_clear_render_target(struct pipe_context *pc,
 			util_pack_color(color->f, dst->format, &uc);
 			util_fill_rect(p, dst->format, stride, dstx, dsty, width,
 				       height, &uc);
+		} else {
+			fprintf(sgx_log(), "sgx: clear_render_target: %u,%u is "
+				"outside the %ux%u level; it has NOT been "
+				"cleared\n", dstx, dsty, lw, lh);
 		}
+	} else {
+		fprintf(sgx_log(), "sgx: clear_render_target: level %u of %u "
+			"does not exist; it has NOT been cleared\n",
+			dst->level, r->r.nlevels);
 	}
 	sgx_resource_unmap_level(&r->r);
 }
