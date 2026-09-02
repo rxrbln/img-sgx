@@ -1260,6 +1260,7 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 
 				sgx_dbg("resource destroy: the frame still "
 					"names this texture, sending it\n");
+				sgx_perf_note("buffer still named");
 				sgx_flush(&c->ctx);
 				if (nd_destroy)
 					sgx_set_clear_enable(&c->ctx, 0);
@@ -1685,6 +1686,7 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	 * and copies it to a window. */
 	if (c->ctx.draws || sgx_clear_pending(&c->ctx)) {
 		unsigned n = c->ctx.draws;
+		sgx_perf_note("render target");
 		int ret = sgx_flush(&c->ctx);
 
 		sgx_dbg("framebuffer: flushed %u draw(s) for the old target: "
@@ -2611,6 +2613,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			 * for it. */
 			if (c->ctx.draws) {
 				unsigned nd = c->ctx.draws;
+				sgx_perf_note("texture released");
 				int fret = sgx_flush(&c->ctx);
 
 				sgx_dbg("view %u: sent %u draw(s) before the "
@@ -2666,6 +2669,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				if (c->ctx.draws &&
 				    sgx_frame_add_tex(&c->ctx, &r->r.bo)) {
 					unsigned nd = c->ctx.draws;
+					sgx_perf_note("texture budget");
 					int fret = sgx_flush(&c->ctx);
 
 					sgx_dbg("view %u: sent %u draw(s), the "
@@ -2683,6 +2687,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			} else if (c->ctx.draws && start + i < 2 &&
 				   c->ctx.tex_bo[start + i] != &r->r.bo) {
 				unsigned nd = c->ctx.draws;
+				sgx_perf_note("texture change");
 				int fret = sgx_flush(&c->ctx);
 
 				sgx_dbg("view %u: flushed %u draw(s) before a "
@@ -4163,6 +4168,7 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 		 * read before it: the flush resets the records, so afterwards
 		 * there is nothing left to report. */
 		sgx_context_dump_ranges(&c->ctx);
+		sgx_perf_note("caller asked to flush");
 		ret = sgx_flush(&c->ctx);
 
 		sgx_dbg("flush: %u draw(s), %u dropped, %u primitive(s) with "
@@ -6293,6 +6299,7 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 	    !SGX_ENVS("SGX_NO_VS_SPLIT")) {
 		unsigned nd = c->ctx.draws;
 
+		sgx_perf_note("vertex program");
 		sgx_flush(&c->ctx);
 		if (nd)
 			sgx_set_clear_enable(&c->ctx, 0);
@@ -6718,6 +6725,7 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 		 * three gears each set their own modelview. */
 		sgx_dbg("hwtcl: the uniforms changed inside a frame; sending "
 			"%u draw(s) and opening another\n", nd);
+		sgx_perf_note("uniform values");
 		if (sgx_flush(&c->ctx))
 			return 0;
 		if (nd)
@@ -7099,6 +7107,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		if (c->ctx.draws) {
 			unsigned nd = c->ctx.draws;
 
+			sgx_perf_note("shadow compare rebuild");
 			sgx_flush(&c->ctx);
 			sgx_set_clear_enable(&c->ctx, 0);
 			sgx_dbg("draw_vbo: sent %u draw(s) before rebuilding "
@@ -7154,6 +7163,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		if (c->ctx.draws) {
 			unsigned nd = c->ctx.draws;
 
+			sgx_perf_note("texture swizzle rebuild");
 			sgx_flush(&c->ctx);
 			sgx_set_clear_enable(&c->ctx, 0);
 			sgx_dbg("draw_vbo: sent %u draw(s) before rebuilding "
@@ -7182,6 +7192,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			if (c->ctx.draws) {
 				unsigned nd = c->ctx.draws;
 
+				sgx_perf_note("front face rebuild");
 				sgx_flush(&c->ctx);
 				sgx_set_clear_enable(&c->ctx, 0);
 				sgx_dbg("draw_vbo: sent %u draw(s) before "
@@ -7205,6 +7216,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		if (c->ctx.draws) {
 			unsigned nd = c->ctx.draws;
 
+			sgx_perf_note("texel class rebuild");
 			sgx_flush(&c->ctx);
 			sgx_set_clear_enable(&c->ctx, 0);
 			sgx_dbg("draw_vbo: sent %u draw(s) before rebuilding "
@@ -7353,6 +7365,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	if (c->hwtcl && c->ctx.hwtcl) {
 		unsigned nd = c->ctx.draws;
 
+		sgx_perf_note("transform fallback");
 		sgx_flush(&c->ctx);
 		/* Only when something went: a flush with nothing in it leaves
 		 * the caller's pending clear pending, and turning clearing off
@@ -7416,6 +7429,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	 * shows when several records share a frame can be told from one in the
 	 * record itself. */
 	if (SGX_ENVS("SGX_ONE_DRAW"))
+		sgx_perf_note("one draw (debug)");
 		sgx_flush(&c->ctx);
 }
 

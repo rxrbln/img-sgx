@@ -5932,8 +5932,11 @@ static void ctx_check_tex_addrs(struct sgx_context *ctx)
  * every tile. So the submits-per-swap ratio is the first thing to know about
  * this driver's speed, and nothing reported it. SGX_PERF=1 prints it. */
 static unsigned sgx_perf_submits;
-static struct { const char *why; unsigned n; } sgx_perf_reason[12];
-static unsigned sgx_perf_nreason;
+/* Grown with the number of distinct reasons rather than fixed: a reason that
+ * did not fit would be a submit the report cannot account for, which is the
+ * thing this is here to find. */
+static struct { const char *why; unsigned n; } *sgx_perf_reason;
+static unsigned sgx_perf_nreason, sgx_perf_reason_max;
 
 static int sgx_perf_on(void)
 {
@@ -5958,11 +5961,19 @@ void sgx_perf_note(const char *why)
 			sgx_perf_reason[i].n++;
 			return;
 		}
-	if (sgx_perf_nreason < 12) {
-		sgx_perf_reason[sgx_perf_nreason].why = why;
-		sgx_perf_reason[sgx_perf_nreason].n = 1;
-		sgx_perf_nreason++;
+	if (sgx_perf_nreason == sgx_perf_reason_max) {
+		unsigned want = sgx_perf_reason_max ?
+				sgx_perf_reason_max * 2u : 16u;
+		void *p = realloc(sgx_perf_reason, want * sizeof *sgx_perf_reason);
+
+		if (!p)
+			return;
+		sgx_perf_reason = p;
+		sgx_perf_reason_max = want;
 	}
+	sgx_perf_reason[sgx_perf_nreason].why = why;
+	sgx_perf_reason[sgx_perf_nreason].n = 1;
+	sgx_perf_nreason++;
 }
 
 void sgx_perf_swap(void)

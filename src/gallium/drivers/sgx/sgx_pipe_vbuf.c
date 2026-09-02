@@ -710,6 +710,7 @@ static void sgx_vbuf_set_primitive(struct vbuf_render *r, enum mesa_prim prim)
 	if (!sgx_vbuf_env_native_prim())
 		want = SGX_ISP_OBJ_TRI;	/* widened on the CPU instead */
 	if (want != v->ctx->prim_objtype) {
+		sgx_perf_note("primitive type");
 		if (v->ctx->draws && !sgx_flush(v->ctx))
 			sgx_set_clear_enable(v->ctx, 0);
 		v->ctx->prim_objtype = want;
@@ -1518,6 +1519,7 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			sgx_dbg("draw: no room and nothing to flush, so the "
 				"draw is lost\n");
 		if (ret == -ENOSPC && v->ctx->draws) {
+			sgx_perf_note("frame vertex budget");
 			int fr = sgx_flush(v->ctx);
 
 			if (fr)
