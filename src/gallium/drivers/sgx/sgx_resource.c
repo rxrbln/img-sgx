@@ -217,6 +217,17 @@ static void layout_levels(struct sgx_resource *r, unsigned bpp)
 	 * IOQUAKE3-PROFILE.md. Measuring how much slack stops the fault is
 	 * what says how far past it reaches. */
 	off += sgx_resource_slack_rows() * r->level[0].stride;
+	/* The raster pass writes past the last row, and sgx_resource_create()
+	 * gives a linear render target thirty-two rows for it. A twiddled
+	 * level has no row stride to count in, so the same allowance is made
+	 * here in bytes off the top level's width. Nothing renders into a
+	 * twiddled surface today - it is why generate_mipmap is advertised -
+	 * but a texture carrying the bind can be handed to one, and an
+	 * overrun outside the object corrupts whatever follows rather than
+	 * drawing wrongly. It is a rounding on the smallest textures there
+	 * are. */
+	if (r->bind & SGX_BIND_RENDER_TARGET)
+		off += 32u * bpp * ((r->width + 31u) & ~31u);
 	/* Each plane is a whole texture of its own, the next starting on a
 	 * texture address boundary (EURASIA_PDS_DOUTT2_TEXADDR_ALIGNSHIFT
 	 * is 2; the vendor's chunks follow one another at the chain's size,
