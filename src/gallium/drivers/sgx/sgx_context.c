@@ -3367,6 +3367,26 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		idx[k] = (uint16_t)(base + k);
 	}
 
+	/* The record as it was written, not as it arrived. Every dump this
+	 * driver has of a draw-module vertex prints the draw module's own
+	 * buffer - sgx_vbuf_emit_raw()'s raw[] and col() - and the elements
+	 * are applied after it, so a value lost in the conversion looks
+	 * exactly like one that was never there. SGX_DUMP_RECORD prints what
+	 * the frame will actually be read from, which is the other end of
+	 * that comparison. */
+	if (SGX_ENV("SGX_DUMP_RECORD")) {
+		unsigned q, e;
+
+		for (q = 0; q < count && q < 6u; q++) {
+			const float *o = out + (size_t)q * ctx->vtx_floats;
+
+			fprintf(sgx_log(), "sgx: record vtx %u:", base + q);
+			for (e = 0; e < ctx->vtx_floats; e++)
+				fprintf(sgx_log(), " %g", o[e]);
+			fputc('\n', sgx_log());
+		}
+	}
+
 	ctx->vtx_uploaded = base + count;
 	ctx->nidx = ctx->vtx_uploaded;
 	/* Extend the open record rather than opening another: draws that share
