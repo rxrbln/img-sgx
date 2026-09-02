@@ -392,8 +392,7 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 #define XPSB_WRAP_CLAMP_BORDER      5
 #define XPSB_WRAP_CLAMP_BORDER_MAP  6
 #define XPSB_WRAP_REPEAT_BORDER_MAP 7
-#define XPSB_FILTER_NEAREST 0
-#define XPSB_FILTER_LINEAR  1
+#define XPSB_FILTER_NEAREST 0	/* the unit's POINT, below */
 
 /* Between levels, word 0 bit 9: nearest picks one level, linear blends two.
  * Orthogonal to the within-level and magnification filters. */
