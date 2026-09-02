@@ -940,25 +940,34 @@ static void srgb_insn(struct uir_insn *o, enum uir_op op, uint32_t dst,
 	o->nsrc = nsrc;
 }
 
-/* Returns 0, or -1 if a sample that needs converting writes somewhere this
- * cannot rewrite - refused rather than sampled without the conversion, which
- * would render every sRGB texture too bright. */
+/* Returns 0, or -1 if the conversion could not be built. A sample that writes
+ * straight to an output - the shape a shader most naturally has, sample and
+ * done - is retargeted to a register of its own, the alpha it fetched is moved
+ * out untouched, and the decoded colour is written over it. */
 static int sgx_srgb_decode(struct uir_shader *s, unsigned mask)
 {
-	size_t r, w, nd = 0;
-	uint32_t t0, t1, t2;
+	size_t r, w, nd = 0, nout = 0, iout;
+	uint32_t t0, t1, t2, *outv = NULL;
 
 	if (!mask || !s)
 		return 0;
 	for (r = 0; r < s->ninsns; r++)
 		if (srgb_site(&s->insns[r], mask)) {
 			if (s->insns[r].dst.cls != UIR_REG_VIRT)
-				return -1;
+				nout++;
 			nd++;
 		}
 	if (!nd)
 		return 0;
 
+	/* One per retargeted sample, taken before the shader grows. */
+	if (nout) {
+		outv = malloc(nout * sizeof *outv);
+		if (!outv)
+			return -1;
+		for (r = 0; r < nout; r++)
+			outv[r] = uir_alloc_virt(s);
+	}
 	t0 = uir_alloc_virt(s);
 	t1 = uir_alloc_virt(s);
 	t2 = uir_alloc_virt(s);
@@ -966,19 +975,32 @@ static int sgx_srgb_decode(struct uir_shader *s, unsigned mask)
 	/* Reserve the room through the shader's own growth, then fill it from
 	 * the back so nothing is overwritten before it has been moved. */
 	w = s->ninsns;
-	for (r = 0; r < SGX_SRGB_INSNS * nd; r++)
-		if (!uir_emit(s, UIR_MOV))
+	for (r = 0; r < SGX_SRGB_INSNS * nd + nout; r++)
+		if (!uir_emit(s, UIR_MOV)) {
+			free(outv);
 			return -1;
+		}
 	r = w;
 	w = s->ninsns;
+	iout = nout;
 	while (r > 0) {
-		const struct uir_insn n = s->insns[--r];
+		struct uir_insn n = s->insns[--r];
 
 		if (srgb_site(&n, mask)) {
-			struct uir_ref v = uir_reg(UIR_REG_VIRT, n.dst.index);
-			struct uir_insn *o = &s->insns[w - SGX_SRGB_INSNS];
+			struct uir_ref out = n.dst;
+			unsigned blk = SGX_SRGB_INSNS;
+			struct uir_ref v;
+			struct uir_insn *o;
 
-			w -= SGX_SRGB_INSNS;
+			/* Filled back to front, so the registers are consumed
+			 * from the end of the array the forward scan filled. */
+			if (out.cls != UIR_REG_VIRT) {
+				n.dst = uir_reg(UIR_REG_VIRT, outv[--iout]);
+				blk++;
+			}
+			v = uir_reg(UIR_REG_VIRT, n.dst.index);
+			o = &s->insns[w - blk];
+			w -= blk;
 			srgb_insn(&o[0], UIR_MAD, t0, 3);
 			o[0].src[0] = v;
 			o[0].src[1] = uir_imm1(1.0f / 1.055f);
@@ -1000,9 +1022,19 @@ static int sgx_srgb_decode(struct uir_shader *s, unsigned mask)
 			o[6].src[0] = uir_reg(UIR_REG_VIRT, t2);
 			o[6].src[1] = uir_reg(UIR_REG_VIRT, t1);
 			o[6].src[2] = uir_reg(UIR_REG_VIRT, t0);
+			/* Every step above writes a register; the retargeted
+			 * sample's own output is written once, at the end,
+			 * with the alpha the decode left untouched. */
+			if (out.cls != UIR_REG_VIRT) {
+				srgb_insn(&o[7], UIR_MOV, 0, 1);
+				o[7].dst = out;
+				o[7].writemask = 0xf;
+				o[7].src[0] = v;
+			}
 		}
 		s->insns[--w] = n;
 	}
+	free(outv);
 	return 0;
 }
 
@@ -1758,10 +1790,13 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * were already packed sends a float's bit pattern to the pixel. */
 	/* A view swizzle is applied after the TGSI was read: its moves permute
 	 * float channels, so the texel cannot go out as the dword it arrived in.
-	 * Nor can a float or 16-bit texel, which is unpacked and packed again. */
+	 * Nor can a float or 16-bit texel, which is unpacked and packed again.
+	 * The sRGB decode is the same case for the same reason - it is inserted
+	 * after this, and it computes. */
 	opts.frag_out_packed = frag_is_passthrough(insns, n) &&
 			       !frag_computes_with_tex(insns, n) &&
 			       !swz_any_nonidentity() &&
+			       !(sgx_srgb_mask & sh->sampler_mask) &&
 			       !(wide_texel && sh->sampler_mask);
 
 	/* Where the fragment stage's inputs land. A program that samples, or
