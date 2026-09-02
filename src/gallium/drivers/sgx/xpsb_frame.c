@@ -688,15 +688,32 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 				out[n].texdim = volume_texproj();
 			out[n].useissue = XPSB_DOUTI_NONE;
 			out[n].usedim = 1;
-			if (!u) {
+			{
 				unsigned it = nset;
 
 				/* This set's own iterated value first, then
 				 * the next set that is iterated and not
 				 * sampled - the colour, in the shape the
-				 * capture has. */
-				if (a->set[i].iterated)
+				 * capture has.
+				 *
+				 * Every unit's issue may carry one, not only
+				 * the first. A set read by two units takes an
+				 * issue per unit and the second used to leave
+				 * its DOUTI empty, so a program with three
+				 * sets and two units on one of them wanted
+				 * four issues where the data array holds
+				 * three - the generator refused the list, the
+				 * frame kept the template's iterators and
+				 * every sample read the wrong coordinate.
+				 * That is glmark2's jellyfish, whose two
+				 * samplers share a set: filling the second
+				 * issue's slot brings it to three and it
+				 * renders. SGX_NO_CARRY_SPARE goes back to
+				 * the first unit only. */
+				if (!u && a->set[i].iterated)
 					it = i;
+				else if (u && XPSB_ENVS("SGX_NO_CARRY_SPARE"))
+					it = nset;
 				else
 					for (j = carried; j < nset; j++)
 						if (a->set[j].iterated &&
@@ -1490,12 +1507,24 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	    XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF) {
 		unsigned kept = 0;
 
-		if (XPSB_ENVS("SGX_PDS_ROOM"))
+		if (XPSB_ENVS("SGX_PDS_ROOM")) {
+			unsigned q;
+
 			fprintf(stderr, "xpsb: pds: %u issue(s) want data %u + "
 				"code %u = %u byte(s) at 0x%x, and the vertex "
 				"descriptor is at 0x%x\n", n, off, nc * 4,
 				off + nc * 4, XPSB_PRI_PDS_OFF,
 				XPSB_PDS_VTXDESC_OFF);
+			/* Data and code of zero mean the generator refused the
+			 * list rather than sizing it, so the count is what did
+			 * not fit and the list itself is what to look at. */
+			for (q = 0; q < n; q++)
+				fprintf(stderr, "xpsb: pds:   issue %u: "
+					"texissue %d, useissue %d, dummy %d\n",
+					q, (int)issue[q].texissue,
+					(int)issue[q].useissue,
+					(int)issue[q].dummy);
+		}
 
 		for (i = 0; i < n; i++) {
 			if (!issue[i].dummy) {
