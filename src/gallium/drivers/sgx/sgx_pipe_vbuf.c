@@ -1346,23 +1346,34 @@ static int sgx_vbuf_is_line(const struct sgx_vbuf *v)
 	       v->prim == MESA_PRIM_LINE_LOOP;
 }
 
-/* Whether this draw's primitive goes to the ISP as itself.
- *
- * Off unless SGX_NATIVE_PRIM asks for it: every frame this driver has ever
- * submitted carried triangles, the object-type and width fields have never
- * been programmed on hardware, and a point or line stream that the VDM
- * assembles differently from what the ISP expects reads geometry at the wrong
- * stride rather than failing. Refused while the scissor is in force, because
- * the clipper below only knows how to cut triangles.
+/* Whether a point or a line goes to the ISP as itself.
  *
  * Points become SPRITEUV, lines LINE - the mapping the vendor's own primitive
- * table uses. Strips and loops are already expanded to lists before here,
- * which is required anyway: the line-strip VDM type is a later core's. */
+ * table uses (opengles2/validate.c:59-66). Strips and loops are already
+ * expanded to lists before here, which is required anyway: the line-strip VDM
+ * type is a later core's (sgxdefs.h:975, inside #if defined(SGX545)).
+ *
+ * On by default. It was behind the knob while a native point rasterised
+ * nothing, which was the record carrying no size for the MTE to read; with
+ * the size in the record a point draws at the size it was asked for. The part
+ * has no erratum against either object on this core - the two the DDK carries
+ * for them, BRN 29546 for points and BRN 31728 for lines, are both inside the
+ * SGX545 block of sgxerrata.h (:2592, :2650) and absent from the SGX535 one -
+ * and the vendor draws every point and line this way, with no software
+ * fallback anywhere in its stack.
+ *
+ * SGX_NATIVE_PRIM=0 widens every point and line into triangles on the CPU
+ * again, which is the whole of the way back. */
 static int sgx_vbuf_env_native_prim(void)
 {
 	static signed char on = -1;
 
-	return sgx_vbuf_env_set("SGX_NATIVE_PRIM", &on);
+	if (on < 0) {
+		const char *e = SGX_ENVS("SGX_NATIVE_PRIM");
+
+		on = !(e && *e == '0');
+	}
+	return on;
 }
 
 /* Settled in sgx_vbuf_set_primitive(), which is where the object type the
