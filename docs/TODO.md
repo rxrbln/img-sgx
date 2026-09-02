@@ -47,11 +47,17 @@ fixed against the part rather than by reading:
   forward the packed dword, `0cd2838` then unpacked every packed input for
   the general case, so the tail forwards a float where the pixel back end
   reads four bytes. A fix is in hand at the time of writing.
-- **A one-byte texture two texels wide loses its second row.** Widths 1 and 2
-  fail, width 3 and up are correct, and two- and four-byte formats are correct
-  at every width, so it is neither a pitch nor a byte-count rule. The vendor's
-  own `FIX_HW_BRN_23054` refuses a region under three texels wide on this
-  silicon. `narrowtex`, `lumrows`, `lumwidth`, `lumrowmap`.
+- ~~**A one-byte texture two texels wide loses its second row.**~~ Closed, and
+  it was never the driver. Six cases - `narrowtex`, `lumrows`, `lumwidth`,
+  `lumrowmap`, `lumswz` and `lumswzclamp` - built textures with packed rows and
+  uploaded them without setting `GL_UNPACK_ALIGNMENT`, whose default is four,
+  so GL read the second row four bytes in and the driver returned exactly what
+  was asked for. That also explains the width rule the entry made so much of:
+  widths whose byte count is a multiple of four were the ones that worked, and
+  a one-byte row of three texels landed on the next row's first texel by luck.
+  `FIX_HW_BRN_23054` is on revision 112 and this part is 121, so the vendor's
+  boundary was never evidence either. All six pass; the narrow-texture twiddle
+  that was added for it is removed.
 - **The X primitives whose source is an off-screen pixmap draw black** when
   submits are deferred and the 2D block is available - and the block is never
   entered in that run (`0 call(s), 0 refused, 0 job(s) run`), so it is not the
@@ -61,11 +67,19 @@ fixed against the part rather than by reading:
   renders black rather than the other colour, while the clockwise one is right.
   Black is "nothing drawn", so the suspect is the cull word or the flip
   predicate rather than the face bit.
-- **The two composite cases** (`compvary`, `compa8v`): the mask reads one
-  texel everywhere, which is the computed-coordinate defect and may be closed
-  by `1615b6d`; and `compvary`'s blue is arithmetically impossible for its
-  program, so a tile's worth of load-back did not return. That second half is
-  a real load-back defect with a proof.
+- **The colour load-back does not reach every object in its record.**
+  `loadblend` is the reduced form and `SGX_LOADMAP=1` draws it: the region
+  that blended against black is exactly one of the two triangles a quad's fan
+  is cut into - the second, a clean right triangle with the hypotenuse corner
+  to corner - while the first blends against the loaded blue correctly. Both
+  are in one record, one draw and one frame. So this is not "a tile's worth of
+  load-back did not return", which is how it was recorded; it is per object
+  within a record, which is a much smaller place to look.
+- **The two composite cases** (`compvary`, `compa8v`) both declare two
+  varyings and sample two units, which is the two-coordinate-set gate the
+  other session has reduced separately - at most one set may precede the last
+  and it must be a two-float pair. They are that bug rather than two of their
+  own, and `compvary`'s masked-in reading is the load-back defect above.
 - **Volume textures** are withdrawn behind `SGX_TEX3D` and **half floats**
   render correctly; the volume gate can go once the cases are re-run.
 
