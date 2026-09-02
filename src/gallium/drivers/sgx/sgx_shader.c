@@ -2151,13 +2151,30 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 					sh->attribs.set[set].width = 4;
 				}
 				/* A volume's coordinate is three floats and
-				 * all three are the coordinate: the unit is
-				 * told UVS rather than UVT, and a program
-				 * sampling for itself reads them as three
-				 * consecutive registers. */
+				 * all three are the coordinate, so the set
+				 * is declared four wide - UVST - and the
+				 * program reads the first three registers.
+				 *
+				 * Not three: measured on the booklet
+				 * (work/feat-texunit/hw4), a sampled set
+				 * declared three floats delivered the
+				 * coordinate pair to the USE and not the
+				 * third component. u and v arrived, the
+				 * slice never did, and every draw sampled
+				 * one slice - though the record carried 33
+				 * distinct third floats and the issue asked
+				 * for USEDIM_3D. A fourth float puts the
+				 * slice where the iterator has no reason to
+				 * drop it, whether or not it takes a sampled
+				 * set's last component as the projector it
+				 * would be in a UVT set. SGX_3D_SETW=3 is
+				 * the three-float form. */
 				if (frag_input_volume(insns, n, i) &&
 				    !sh->attribs.set[set].projected) {
-					sh->attribs.set[set].width = 3;
+					const char *sw = getenv("SGX_3D_SETW");
+
+					sh->attribs.set[set].width =
+						(sw && *sw == '3') ? 3 : 4;
 					sh->attribs.set[set].volume = 1;
 				}
 			}

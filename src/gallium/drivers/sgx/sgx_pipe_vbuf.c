@@ -544,15 +544,24 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 		} else if (at->set[s].volume && w >= 3 &&
 			   off + 3u <= v->vertex_size / 4u) {
 			/* The third float is the slice and stays the
-			 * caller's, apart from the measurement bias. */
+			 * caller's, apart from the measurement bias. The
+			 * fourth, where the set is four wide, is the 1.0 a
+			 * projector would divide by - the record must carry
+			 * a defined float there either way. */
 			float bias = sgx_vbuf_s_bias();
 			unsigned depth = sgx_fs_set_depth(v->ctx, s);
+			int four = w >= 4 && off + 4u <= v->vertex_size / 4u;
 
-			if (bias != 0.0f && depth)
-				for (i = min; i <= max; i++)
-					*((float *)((char *)v->verts +
-						    (size_t)i * v->vertex_size) +
-					  off + 2u) -= bias / (float)depth;
+			for (i = min; i <= max; i++) {
+				float *o = (float *)((char *)v->verts +
+						     (size_t)i *
+						     v->vertex_size) + off;
+
+				if (bias != 0.0f && depth)
+					o[2] -= bias / (float)depth;
+				if (four)
+					o[3] = 1.0f;
+			}
 		} else if (at->set[s].sampled && w >= 3 && preiter &&
 			   off + dv + 1u <= v->vertex_size / 4u) {
 			/* Only when the texture unit iterates the coordinate:

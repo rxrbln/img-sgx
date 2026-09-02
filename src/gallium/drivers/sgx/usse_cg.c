@@ -261,6 +261,16 @@ static void emit(struct cg *c, struct usse_insn *in)
 			note_use(c, &o);
 		}
 	}
+	/* A sample's coordinate operand names its first register and the unit
+	 * reads smp_dim of them, so counting the named one alone reported a
+	 * volume's program as reading one primary attribute where it reads
+	 * three. */
+	if (in->op == USSE_SMP && in->smp_dim > 1) {
+		struct usse_operand o = in->src[0];
+
+		o.num = (uint8_t)(o.num + in->smp_dim - 1u);
+		note_use(c, &o);
+	}
 	if (usse_encode(in, &w, &e) != 0) {
 		/* The sa layout goes in the message: X takes the driver's
 		 * stderr away, so the shader info log is the only channel. */
