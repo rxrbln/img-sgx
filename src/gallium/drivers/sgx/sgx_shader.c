@@ -168,21 +168,30 @@ static int sgx_vs_out_slots(const struct tgsi_io *io, unsigned char *slot,
 					break;
 				}
 			}
-			if (next_tc > 3) {
-				/* The record holds two coordinate sets and a
-				 * colour. A varying past the sets rides in the
-				 * colour slot, packed, and the fragment stage
-				 * unpacks it at entry - which is the shape
-				 * every capture has, its iterated colour on
-				 * useissue 10 while both sets go to the units.
-				 * Only one can: they would otherwise share the
-				 * one colour register. */
+			/* By what the frame carries, not by a fixed two:
+			 * set k is slot 2 + k, so the sets run out at
+			 * 2 + XPSB_NSET_MAX. Written as "> 3" the third
+			 * set's varying went to the colour slot - record
+			 * dword 4 - while the frame declared three sets and
+			 * the iterator read the third at dword 16, which
+			 * nothing had written. */
+			if (next_tc >= 2u + XPSB_NSET_MAX) {
+				/* The record holds the frame's coordinate sets
+				 * and a colour. A varying past the sets rides
+				 * in the colour slot, packed, and the fragment
+				 * stage unpacks it at entry - which is the
+				 * shape every capture has, its iterated colour
+				 * on useissue 10 while the sets go to the
+				 * units. Only one can: they would otherwise
+				 * share the one colour register. */
 				if (colour_used) {
 					fprintf(sgx_log(), "sgx: vertex output %u "
-						"(semantic %u) is past two "
-						"coordinate sets and the "
-						"colour slot is taken\n", i,
-						io->out_semantic[i]);
+						"(semantic %u) is past the "
+						"frame's %u coordinate sets "
+						"and the colour slot is "
+						"taken\n", i,
+						io->out_semantic[i],
+						(unsigned)XPSB_NSET_MAX);
 					return 0;
 				}
 				slot[i] = 1;
