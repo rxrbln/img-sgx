@@ -47,6 +47,7 @@
 #include "sgx_pipe_vbuf.h"
 #include "util/u_blitter.h"
 #include "util/u_surface.h"
+#include "util/u_dump.h"
 #include "sgx_hwtcl.h"
 #include "sgx_twod.h"
 #include "sgx_drm.h"
@@ -85,6 +86,12 @@ struct sgx_pipe_screen {
 	/* Its contexts, so a resource being destroyed can be taken out of
 	 * whatever still names it. Single-threaded, as this driver is. */
 	struct sgx_pipe_context *ctxs;
+	/* Which of the ISP's eight visibility counters are spoken for. The
+	 * kernel's running totals are per open file and the screen is what
+	 * holds the file, so the pool has to be here rather than per context:
+	 * two contexts on one screen counting into the same register would
+	 * each read the other's draws. */
+	unsigned vis_used;
 };
 
 struct sgx_pipe_velems;
@@ -213,6 +220,29 @@ struct sgx_pipe_context {
 	 * the caller's sampler state by count and so never unbinds the unit;
 	 * sgx_pipe_draw_vbo() does, from what was bound before the draw. */
 	int stipple_unit;
+
+	/* The occlusion query whose draws are being counted, and whether the
+	 * state tracker has paused counting (::set_active_query_state, which a
+	 * blit and the mipmap generator turn off around their own draws). One
+	 * at a time: ISP word B names a single counter per object, so two
+	 * queries cannot both have the same draw. */
+	struct sgx_pipe_query *vis_active;
+	int query_paused;
+};
+
+/* One occlusion query.
+ *
+ * The counter it is given is a hardware register index, held from
+ * ::begin_query until the result has been collected - the count is the
+ * difference between the kernel's running total then and now, so nothing else
+ * may use the register in between. Eight of them, so eight queries may be in
+ * flight; see sgx_pipe_begin_query() for what a ninth is told. */
+struct sgx_pipe_query {
+	unsigned type;			/* PIPE_QUERY_OCCLUSION_* */
+	int reg;			/* -1 until begin_query takes one */
+	uint64_t base;			/* the running total when it began */
+	uint64_t result;
+	int ended, have_result;
 };
 
 /* Which transfer path a workload takes. Counted rather than traced: the
@@ -795,13 +825,14 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 
 	c->max_render_targets = sgx_screen_cap(SGX_CAP_MAX_RENDER_TARGETS);
 	c->npot_textures = sgx_screen_cap(SGX_CAP_NPOT_TEXTURES) != 0;
-	/* The part has the counter - VISTEST_RESULT, eight dwords - but this
-	 * driver implements no query entry points at all, so the vtable has no
-	 * create_query/begin_query/end_query/get_query_result. Advertising the
-	 * capability makes the first glBeginQuery(GL_SAMPLES_PASSED), which is
-	 * core GL 1.5, call through a null pointer. The screen's own table
-	 * still records what the hardware can do. */
-	c->occlusion_query = false;
+	/* The part counts: eight ISP visibility registers, armed per object
+	 * through ISP word B (sgxdefs.h:1435-1438), read back by the kernel
+	 * when the render ends. PIPE_QUERY_OCCLUSION_COUNTER is that count and
+	 * both predicate forms are it tested against zero; every other query
+	 * type is refused by name in sgx_pipe_create_query(). This one cap
+	 * governs both GL_SAMPLES_PASSED and GL_ANY_SAMPLES_PASSED
+	 * (st_extensions.c:1061 gates ARB_occlusion_query2 on it). */
+	c->occlusion_query = sgx_screen_cap(SGX_CAP_OCCLUSION_QUERY) != 0;
 	/* The part has DSX and DSY - group 0x04, corroborated by Imagination's
 	 * own compiler emitting fdsx for dFdx - and the backend emits them
 	 * now, so the extension that lets a GLES2 shader ask for them is
@@ -3523,14 +3554,10 @@ static void sgx_pipe_set_min_samples(struct pipe_context *pc, unsigned n)
 	(void)pc; (void)n;
 }
 
-static void sgx_pipe_set_active_query_state(struct pipe_context *pc, bool on)
-{
-	(void)pc; (void)on;
-}
-
 /* Submit whatever the frame has accumulated. A caller that is about to look
  * at a surface has to see the draws that were meant to be in it. */
-static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
+static void sgx_pipe_submit_pending_why(struct sgx_pipe_context *c,
+					const char *why)
 {
 	if (!c->ctx.draws && !sgx_clear_pending(&c->ctx))
 		return;
@@ -3541,7 +3568,7 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 		int had_clear = sgx_clear_pending(&c->ctx);
 
 		sgx_context_dump_ranges(&c->ctx);
-		sgx_perf_note("readback or upload");
+		sgx_perf_note(why);
 		ret = sgx_flush(&c->ctx);
 		sgx_dbg("readback flush: %u draw(s), %d\n", n, ret);
 		{
@@ -3562,6 +3589,227 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 		else if (had_clear)
 			sgx_request_clear(&c->ctx);
 	}
+}
+
+static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
+{
+	sgx_pipe_submit_pending_why(c, "readback or upload");
+}
+
+/* ---- occlusion queries -------------------------------------------------
+ *
+ * The ISP counts, per object, into one of eight registers: ISP word B bit 3
+ * enables the test and bits [2:0] name the register (EURASIA_ISPB_VISTEST and
+ * EURASIA_ISPB_VISREG, sgxdefs.h:1435-1438). The registers are registers -
+ * SGX535 does not define SGX_FEATURE_VISTEST_IN_MEMORY (sgxfeaturedefs.h:
+ * 189-232) - so the kernel reads them when the render ends and keeps a running
+ * total per open file, and a query's count is the difference between the total
+ * when it began and the total when it ended. That is also what makes a query
+ * survive a frame split: every split fires a render, the kernel sums each one,
+ * and the difference has all of them. The vendor's microkernel keeps the same
+ * running total in the client's own buffer and accumulates "after every render
+ * including SPM partial renders" (3d.asm:1170-1191).
+ *
+ * What the count is has one caveat worth stating: the register field is named
+ * COUNT and is 32 bits (sgx535defs.h:1379-1380), and the unit is a fragment
+ * that passed the depth and stencil test - which is what the block it lives in
+ * does - but the DDK in gfx_linux_ddk/ says so nowhere, because it ships no
+ * query implementation at all. The suite's case is what settles it.
+ */
+
+/* The pool the winsys reads back and the field the ISP word encodes are the
+ * same eight registers; the two layers name the count separately because
+ * neither includes the other's header. */
+_Static_assert(SGX_VISTEST_COUNTERS == SGX_ISP_VISTEST_REGS,
+	       "the winsys and the ISP word disagree on the counter count");
+
+/* Only what the counter can serve. A predicate is that counter tested
+ * against zero; this core has no boolean mode of its own - EURASIA_ISPA_VISBOOL
+ * (sgxdefs.h:1345) belongs to the in-memory form. */
+static int sgx_query_servable(unsigned type)
+{
+	return type == PIPE_QUERY_OCCLUSION_COUNTER ||
+	       type == PIPE_QUERY_OCCLUSION_PREDICATE ||
+	       type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE;
+}
+
+static struct pipe_query *sgx_pipe_create_query(struct pipe_context *pc,
+						unsigned type, unsigned index)
+{
+	struct sgx_pipe_query *q;
+
+	(void)pc; (void)index;
+	if (!sgx_query_servable(type)) {
+		/* By name, so a caller that asked for something this part
+		 * cannot count is told which one rather than left with a
+		 * null it has to guess about. */
+		fprintf(sgx_log(), "sgx: %s is not a query this part can "
+			"answer - the ISP counts fragments that passed, and "
+			"nothing else\n", util_str_query_type(type, false));
+		return NULL;
+	}
+	q = CALLOC_STRUCT(sgx_pipe_query);
+	if (!q)
+		return NULL;
+	q->type = type;
+	q->reg = -1;
+	return (struct pipe_query *)q;
+}
+
+/* Give the register back. Only once the result is in hand: the count is a
+ * difference of running totals, so another query taking the register before
+ * this one has read its end value would add its own draws to it. */
+static void sgx_query_release(struct sgx_pipe_context *c,
+			      struct sgx_pipe_query *q)
+{
+	if (q->reg < 0)
+		return;
+	c->screen->vis_used &= ~(1u << q->reg);
+	q->reg = -1;
+}
+
+static void sgx_pipe_destroy_query(struct pipe_context *pc,
+				   struct pipe_query *pq)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_query *q = (struct sgx_pipe_query *)pq;
+
+	if (!q)
+		return;
+	if (c->vis_active == q) {
+		sgx_set_vistest(&c->ctx, -1);
+		c->vis_active = NULL;
+	}
+	/* A query thrown away without its result may still have a render on
+	 * the core counting into its register. Handing that register on now
+	 * would give the next query a base taken before the harvest, and it
+	 * would count this one's draws as well - so the frame goes and the
+	 * render is drained first. */
+	if (q->reg >= 0 && !q->have_result) {
+		uint64_t counts[SGX_VISTEST_COUNTERS];
+
+		sgx_pipe_submit_pending_why(c, "occlusion query dropped");
+		(void)sgx_vistest_read(c->ctx.ws, 1, counts, NULL);
+	}
+	sgx_query_release(c, q);
+	FREE(q);
+}
+
+static bool sgx_pipe_begin_query(struct pipe_context *pc, struct pipe_query *pq)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_query *q = (struct sgx_pipe_query *)pq;
+	uint64_t counts[SGX_VISTEST_COUNTERS];
+	unsigned r;
+
+	if (!q)
+		return false;
+	/* ISP word B names one counter per object, so a draw cannot be in two
+	 * queries. Refused rather than served wrong. */
+	if (c->vis_active) {
+		fprintf(sgx_log(), "sgx: a second occlusion query cannot begin "
+			"while one is counting - the object's ISP word names "
+			"one counter\n");
+		return false;
+	}
+	if (q->reg < 0) {
+		for (r = 0; r < SGX_VISTEST_COUNTERS; r++)
+			if (!(c->screen->vis_used & (1u << r)))
+				break;
+		if (r == SGX_VISTEST_COUNTERS) {
+			/* The three-bit field cannot name a ninth and two
+			 * queries cannot share one, so the caller is told.
+			 * A register is spoken for from begin_query until its
+			 * result is collected or the query is destroyed. */
+			fprintf(sgx_log(), "sgx: all %u visibility counters are "
+				"in flight - this query cannot begin until one "
+				"of them is read back\n",
+				SGX_VISTEST_COUNTERS);
+			return false;
+		}
+		c->screen->vis_used |= 1u << r;
+		q->reg = (int)r;
+	}
+	/* The running total for this register cannot have moved since it was
+	 * free - nothing armed it - so the base needs no drain. */
+	if (sgx_vistest_read(c->ctx.ws, 0, counts, NULL)) {
+		fprintf(sgx_log(), "sgx: the kernel has no visibility counter "
+			"read-back; occlusion queries need one\n");
+		sgx_query_release(c, q);
+		return false;
+	}
+	q->base = counts[q->reg];
+	q->result = 0;
+	q->ended = 0;
+	q->have_result = 0;
+	c->vis_active = q;
+	if (!c->query_paused)
+		sgx_set_vistest(&c->ctx, q->reg);
+	return true;
+}
+
+static bool sgx_pipe_end_query(struct pipe_context *pc, struct pipe_query *pq)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_query *q = (struct sgx_pipe_query *)pq;
+
+	if (!q || c->vis_active != q)
+		return false;
+	sgx_set_vistest(&c->ctx, -1);
+	c->vis_active = NULL;
+	q->ended = 1;
+	/* The counted draws have to reach the core before anything can be
+	 * read back, and only a fired render moves the counters. */
+	sgx_pipe_submit_pending_why(c, "occlusion query ended");
+	return true;
+}
+
+static bool sgx_pipe_get_query_result(struct pipe_context *pc,
+				      struct pipe_query *pq, bool wait,
+				      union pipe_query_result *result)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct sgx_pipe_query *q = (struct sgx_pipe_query *)pq;
+	uint64_t counts[SGX_VISTEST_COUNTERS];
+	int pending = 0;
+
+	if (!q || !result)
+		return false;
+	if (!q->have_result) {
+		if (!q->ended || q->reg < 0)
+			return false;
+		/* A draw made after the query ended may still be sitting in
+		 * the frame, and the frame is what the render is made of. */
+		sgx_pipe_submit_pending_why(c, "occlusion query result");
+		if (sgx_vistest_read(c->ctx.ws, wait, counts, &pending))
+			return false;
+		/* Without the drain the counts are only what has landed, so a
+		 * render of ours still on the core means not yet. */
+		if (!wait && pending)
+			return false;
+		q->result = counts[q->reg] - q->base;
+		q->have_result = 1;
+		sgx_query_release(c, q);
+	}
+	if (q->type == PIPE_QUERY_OCCLUSION_COUNTER)
+		result->u64 = q->result;
+	else
+		result->b = q->result != 0;
+	return true;
+}
+
+/* The state tracker turns counting off around draws that are not the
+ * application's - a blit, the mipmap generator - and back on afterwards. The
+ * query stays open; its records simply stop carrying the counter. */
+static void sgx_pipe_set_active_query_state(struct pipe_context *pc, bool on)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (c->query_paused == !on)
+		return;
+	c->query_paused = !on;
+	if (c->vis_active)
+		sgx_set_vistest(&c->ctx, on ? c->vis_active->reg : -1);
 }
 
 static void sgx_pipe_flush_resource(struct pipe_context *pc,
@@ -7874,6 +8122,11 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.set_clip_state = sgx_pipe_set_clip_state;
 	c->base.set_min_samples = sgx_pipe_set_min_samples;
 	c->base.set_active_query_state = sgx_pipe_set_active_query_state;
+	c->base.create_query = sgx_pipe_create_query;
+	c->base.destroy_query = sgx_pipe_destroy_query;
+	c->base.begin_query = sgx_pipe_begin_query;
+	c->base.end_query = sgx_pipe_end_query;
+	c->base.get_query_result = sgx_pipe_get_query_result;
 	c->base.flush_resource = sgx_pipe_flush_resource;
 	c->base.set_debug_callback = sgx_pipe_set_debug_callback;
 	c->base.resource_copy_region = sgx_pipe_resource_copy_region;
