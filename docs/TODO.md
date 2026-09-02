@@ -67,6 +67,22 @@ fixed against the part rather than by reading:
   renders black rather than the other colour, while the clockwise one is right.
   Black is "nothing drawn", so the suspect is the cull word or the flip
   predicate rather than the face bit.
+- **A depth texture samples as nothing, and the cause is one line.** The
+  driver's format table has no depth entry at all, so a `GL_DEPTH_COMPONENT`
+  view resolves to hardware format -1 and the sample returns zero - which is
+  `shadow`, `shadow compare rebuild` and `depth texture contents`, three cases
+  that have stood as a depth-buffer defect and are really a texture one. The
+  texture unit has no depth row at any width (`sgxdefs.h:4577-4604`), so a
+  depth texture has to be read as the plain integer the surface holds: Z16 as
+  a 16-bit unsigned normal is exactly a depth in [0,1], while the 24-bit forms
+  come back as four separate bytes and need the shader to reassemble them.
+  Mesa picks Z24X8 for the attachment here, so mapping Z16 alone changes
+  nothing.
+  **A tried and rejected experiment, so nobody repeats it:** refusing the
+  24-bit forms for `PIPE_BIND_SAMPLER_VIEW`, to push mesa/st onto Z16, does
+  not fix the case and costs 221 core recoveries in one suite run with two
+  further cases lost. Reverted, measured, and back to a clean sweep.
+
 - **The colour load-back does not reach every object in its record.**
   `loadblend` is the reduced form and `SGX_LOADMAP=1` draws it: the region
   that blended against black is exactly one of the two triangles a quad's fan
