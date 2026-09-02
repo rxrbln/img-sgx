@@ -184,6 +184,24 @@ MODULE_PARM_DESC(sgx_zls,
 static unsigned int sgx_zls_base;
 module_param_named(sgx_zls_base, sgx_zls_base, uint, 0644);
 
+/* Mask-plane accumulation across partial renders - the vendor's SPM. A partial
+ * render stores the ISP's mask plane beside the depth and stencil it already
+ * stores, and every later partial render of the same macro tile, and the render
+ * that finishes the scene, load it back; without it a tile the previous partial
+ * render did not cover is indistinguishable from one it did.
+ *
+ * Off by default and refusable, because getting a partial render wrong locks
+ * the part hard enough to need a power cycle. A bitmask so the store and the
+ * load can be measured apart, which is the lesson of the two-level ZLS enable:
+ * 1 stores the plane, 2 loads it, 4 makes the partial render process empty
+ * regions the way the vendor's does. Nothing here invents a store or a load -
+ * see sgx_spm_store()/sgx_spm_load() in sgx_scene.h - so a client whose ZLSCTL
+ * asks for neither is unaffected whatever this is set to. */
+static unsigned int sgx_spm;
+module_param_named(sgx_spm, sgx_spm, uint, 0644);
+MODULE_PARM_DESC(sgx_spm,
+	"partial-render mask plane: 1 store it, 2 load it back, 4 process empty regions (default 0, off)");
+
 /* Region headers are twelve bytes: dword 0 carries the position, the macro
  * tile and the load/store bits, dword 1 the control base, dword 2 the ZLS
  * base. sgx_scene_info() puts the array at cookie[7] with one entry per
@@ -2020,9 +2038,10 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 	if (ret)
 		return ret;
 	if (sgx_dpm_watch)
-		drm_info(dev, "recovery %u: %s\n", n,
+		drm_info(dev, "recovery %u: %s, ZLSCTL %08x\n", n,
 			 (cookie[13] & 0x40000000u) ?
-			 "came back with under 32 pages" : "headroom recovered");
+			 "came back with under 32 pages" : "headroom recovered",
+			 readl(sgx->regs + SGX_S_DPM_STATE));
 	return 0;
 }
 
@@ -2625,6 +2644,9 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	sgx_kick_env_init(&sgx->scene.k, sgx, sgx->use_ctrl);
 	sgx->scene.isp_reset = sgx_isp_reset;
 	sgx->scene.zls = (sgx_zls & SGX_ZLS_DPM) != 0;
+	/* Re-read per submit, so the parameter can be turned off under a client
+	 * that is already running rather than only at load. */
+	sgx->scene.spm = sgx_spm;
 	/* Point the hardware at this file's address space. Every submit does
 	 * it: another file may have run in between, and its directory is not
 	 * this one. */
@@ -3721,7 +3743,11 @@ static void sgx_dpm_reset(struct sgx_device *sgx)
 	writel(0, sgx->regs + SGX_R_DPM_CONTEXT);
 	sgx->scene.alloc_mode = sgx->alloc_mode0;
 	writel(sgx->alloc_mode0, sgx->regs + SGX_R_DPM_ALLOC_MODE);
-	writel(readl(sgx->regs + SGX_S_DPM_STATE) & ~6u,
+	/* The mask plane goes with the depth load it rides on. Left latched it
+	 * would have the next clean frame read back a plane no partial render
+	 * stored, which is worse than not accumulating one. */
+	writel(readl(sgx->regs + SGX_S_DPM_STATE) &
+	       ~(6u | SGX_S_ZLS_LOADMASK | SGX_S_ZLS_STOREMASK),
 	       sgx->regs + SGX_S_DPM_STATE);
 	writel((readl(sgx->regs + SGX_R_ISP_CTRL) & ~0x100u) |
 	       (sgx->isp_ctrl0 & 0x100u), sgx->regs + SGX_R_ISP_CTRL);

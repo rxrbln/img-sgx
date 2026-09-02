@@ -56,6 +56,23 @@
  * not a flush. The render kick pulses no BIF flush at all. */
 #define SGX_S_BIF_ZLS_REQ_BASE	0x0cb0
 
+/* EUR_CR_ISP_ZLSCTL (0x0480) load and store enables, from the vendor's
+ * sgx535defs.h:1281-1323. Bits 21 and 22 are the mask plane - the ISP's
+ * per-pixel record of which pixels a partial render has already written, the
+ * one piece of the vendor's SPM the driver does not do. */
+#define SGX_S_ZLS_SLOADEN	0x00000002u
+#define SGX_S_ZLS_ZLOADEN	0x00000004u
+#define SGX_S_ZLS_ZSTOREEN	0x00000010u
+#define SGX_S_ZLS_SSTOREEN	0x00000080u
+#define SGX_S_ZLS_LOADMASK	0x00200000u
+#define SGX_S_ZLS_STOREMASK	0x00400000u
+
+/* sgx_spm, per bit. Store and load are separate because the vendor's two
+ * halves run on different renders and either alone is a measurable change. */
+#define SGX_S_SPM_STORE		1u
+#define SGX_S_SPM_LOAD		2u
+#define SGX_S_SPM_PROCESS_EMPTY	4u
+
 #define SGX_S_EV_DPM_A		0x00000010u
 #define SGX_S_EV_DPM_B		0x00000020u
 #define SGX_S_EV_DPM_C		0x00000040u
@@ -91,7 +108,32 @@ struct sgx_scene_env {
 					 * ordinary fire, not only a recovery */
 	unsigned int oom_page_table;	/* GPU address of the private DPM table */
 	unsigned int (*regions)[2];	/* its CPU mapping, 17 records, or NULL */
+	unsigned int spm;		/* mask-plane accumulation, SGX_S_SPM_* */
 };
+
+/* The mask plane rides with the depth store and the depth load rather than
+ * being enabled on its own: the vendor's partial render stores it whenever it
+ * stores depth (spm.asm:2620-2628) and loads it only on a macro tile a partial
+ * render has already touched (spm.asm:2634-2643), which is the condition the
+ * caller here already has in cookie[13]. Neither is ever invented - if the
+ * client's ZLSCTL carries no depth store or no depth load there is no plane to
+ * write or nothing to read, and asking for one addresses memory the client
+ * never sized. */
+static inline unsigned int sgx_spm_store(const struct sgx_scene_env *s,
+					 unsigned int zls)
+{
+	if ((s->spm & SGX_S_SPM_STORE) && (zls & SGX_S_ZLS_ZSTOREEN))
+		zls |= SGX_S_ZLS_STOREMASK;
+	return zls;
+}
+
+static inline unsigned int sgx_spm_load(const struct sgx_scene_env *s,
+					unsigned int zls)
+{
+	if ((s->spm & SGX_S_SPM_LOAD) && (zls & SGX_S_ZLS_ZLOADEN))
+		zls |= SGX_S_ZLS_LOADMASK;
+	return zls;
+}
 
 static inline void sgx_set_alloc_mode(struct sgx_scene_env *s, unsigned int v)
 {
@@ -195,12 +237,26 @@ static inline int sgx_scene_fire_common(struct sgx_scene_env *s,
 	dpm_state = e->rd(e->priv, SGX_S_DPM_STATE);
 	if ((dpm_state & 0x30000) == 0x30000)
 		e->wr(e->priv, SGX_S_BIF_ZLS_REQ_BASE, 0x30000000);
-	e->wr(e->priv, SGX_S_ISP_CTRL,
-	      e->rd(e->priv, SGX_S_ISP_CTRL) & ~0x100u);
+	/* PROCESSEMPTY. The vendor sets it for every SPM render (spm.asm:2653,
+	 * unconditional once BRN 23870 is preprocessed for this core), because
+	 * a region with no objects in this pass still has to run its Z/S and
+	 * mask store or the tile is left stale for the next one. Cleared here
+	 * otherwise, which is what the bare-metal recovery was transcribed
+	 * from. */
+	if (s->spm & SGX_S_SPM_PROCESS_EMPTY)
+		e->wr(e->priv, SGX_S_ISP_CTRL,
+		      e->rd(e->priv, SGX_S_ISP_CTRL) | 0x100u);
+	else
+		e->wr(e->priv, SGX_S_ISP_CTRL,
+		      e->rd(e->priv, SGX_S_ISP_CTRL) & ~0x100u);
 
 	if (cookie[14] == 2) {
 		if ((cookie[13] & 0xffff) != 0) {
-			dpm_state |= 6;
+			/* The resume, and the vendor's render that finishes
+			 * the scene: load what the partial renders stored,
+			 * mask included, and add no store of its own
+			 * (3d.asm:3255-3268). */
+			dpm_state = sgx_spm_load(s, dpm_state | 6);
 			e->wr(e->priv, SGX_S_DPM_STATE, dpm_state);
 			n = num_oom_cmds >> 1;
 			for (i = 0; i < n; i++)
@@ -259,11 +315,14 @@ static inline int sgx_scene_fire_common(struct sgx_scene_env *s,
 		n = num_oom_cmds >> 1;
 		for (i = 0; i < n; i++)
 			e->wr(e->priv, oom_cmds[2 * i], oom_cmds[2 * i + 1]);
-		dpm_state |= 6;
+		/* This macro tile has been partially rendered before, so there
+		 * is a mask plane to consume - the vendor's per-render-target
+		 * SGXMKIF_HWRTDATA_RT_STATUS_SPMRENDER, per macro tile. */
+		dpm_state = sgx_spm_load(s, dpm_state | 6);
 	} else {
 		cookie[13] |= mask;
 	}
-	dpm_state |= 0x90;
+	dpm_state = sgx_spm_store(s, dpm_state | 0x90);
 	e->wr(e->priv, SGX_S_DPM_STATE, dpm_state);
 	e->wr(e->priv, SGX_S_DPM_CONTEXT, ctx_val);
 	e->wr(e->priv, SGX_S_DPM_PARTIAL, 1);
