@@ -330,9 +330,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 						TGSI_SEMANTIC_PSIZE, 0));
 		v->ctx->point_size_in_record = 1;
 	}
-	sprite_uv = v->ctx->prim_objtype != SGX_ISP_OBJ_TRI &&
-		    v->ctx->prim_objtype != SGX_ISP_OBJ_LINE &&
-		    !SGX_ENVS("SGX_NO_SPRITE_UV");
+	sprite_uv = sgx_sprite_uv_set(v->ctx);
 	v->sprite_set = sprite_uv;
 	if (sprite_uv)
 		draw_emit_vertex_attr(vi, EMIT_2F, pos < 0 ? 0 : pos);

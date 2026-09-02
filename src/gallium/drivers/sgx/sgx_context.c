@@ -1184,10 +1184,61 @@ unsigned sgx_record_extra_dwords(const struct sgx_context *ctx)
 	return ctx && ctx->point_size_in_record ? 1u : 0u;
 }
 
+/* Every point object this part has is a "UV" form, so the ISP produces a
+ * coordinate whether or not the program reads one, and ctx_emit_samplers()
+ * declares a set for it ahead of the program's. Asked in one place because
+ * three of them have to give the same answer: the frame that declares the
+ * set, the record's width, and the layout the vbuf emits. */
+int sgx_sprite_uv_set(const struct sgx_context *ctx)
+{
+	return ctx && ctx->prim_objtype != SGX_ISP_OBJ_TRI &&
+	       ctx->prim_objtype != SGX_ISP_OBJ_LINE &&
+	       !SGX_ENVS("SGX_NO_SPRITE_UV");
+}
+
+/* The sets a point object's frame declares: the ISP's own UV ahead of the
+ * program's own. One function because the frame and the record's width have
+ * to describe the same list - computed apart, they differed by this set and
+ * the frame forced the wrong width onto the records. */
+static const struct xpsb_attribs *
+ctx_sprite_attribs(const struct xpsb_attribs *a, struct xpsb_attribs *spr)
+{
+	unsigned q, n = a ? a->nset : 0u;
+
+	memset(spr, 0, sizeof *spr);
+	if (n + 1u > XPSB_NSET_MAX)
+		n = XPSB_NSET_MAX - 1u;
+	spr->set[0].width = 2;
+	/* Sampled, not iterated: a texture unit reads it, which is the issue
+	 * the vendor points at TC0. Declared as an iterated varying instead -
+	 * the program reading it as floats - the point rasterises nothing at
+	 * all. That one bit is the difference between a native point and no
+	 * native point. */
+	spr->set[0].sampled = 1;
+	spr->set[0].iterated = 0;
+	for (q = 0; q < n; q++)
+		spr->set[q + 1u] = a->set[q];
+	spr->nset = n + 1u;
+	return spr;
+}
+
 void sgx_update_vtx_floats(struct sgx_context *ctx)
 {
 	if (!ctx || ctx->hwtcl)
 		return;
+	/* The sprite's set counts, or this width and the one
+	 * ctx_emit_samplers() computes from the same sets differ by it - and
+	 * the frame then forces the wrong one of the two onto the records.
+	 * That is what kept a sized native point behind SGX_NO_FRAME_STRIDE. */
+	if (sgx_sprite_uv_set(ctx)) {
+		struct xpsb_attribs spr;
+
+		ctx->vtx_floats = xpsb_attrib_stride(
+			ctx_sprite_attribs(ctx->fs ? &ctx->fs->attribs : NULL,
+					   &spr)) +
+			sgx_record_extra_dwords(ctx);
+		return;
+	}
 	ctx->vtx_floats = ((ctx->fs && ctx->fs->attribs.nset) ?
 			   xpsb_attrib_stride(&ctx->fs->attribs) :
 			   SGX_VTX_FLOATS) + sgx_record_extra_dwords(ctx);
@@ -1849,27 +1900,8 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	 * never writes. Every point object type this part has is a "UV" form,
 	 * so the coordinate is produced whether or not anything reads it, and
 	 * the set has to be there for it. SGX_NO_SPRITE_UV drops it. */
-	if (ctx->prim_objtype != SGX_ISP_OBJ_TRI &&
-	    ctx->prim_objtype != SGX_ISP_OBJ_LINE &&
-	    !SGX_ENVS("SGX_NO_SPRITE_UV")) {
-		unsigned q, n = a ? a->nset : 0u;
-
-		memset(&spr, 0, sizeof spr);
-		if (n + 1u > XPSB_NSET_MAX)
-			n = XPSB_NSET_MAX - 1u;
-		spr.set[0].width = 2;
-		/* Sampled, not iterated: a texture unit reads it, which is
-		 * the issue the vendor points at TC0. Declared as an iterated
-		 * varying instead - the program reading it as floats - the
-		 * point rasterises nothing at all. That one bit is the
-		 * difference between a native point and no native point. */
-		spr.set[0].sampled = 1;
-		spr.set[0].iterated = 0;
-		for (q = 0; q < n; q++)
-			spr.set[q + 1u] = a->set[q];
-		spr.nset = n + 1u;
-		a = &spr;
-	}
+	if (sgx_sprite_uv_set(ctx))
+		a = ctx_sprite_attribs(a, &spr);
 
 	/* Under the part's transform the varyings are the vertex program's
 	 * outputs past the position, four dwords each, whatever coordinate
