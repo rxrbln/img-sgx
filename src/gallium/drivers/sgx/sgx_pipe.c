@@ -568,10 +568,38 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	 * descriptor, so they are described rather than refused. A 1D
 	 * texture is a 2D one a row high - the unit has no 1D type, and the
 	 * sample is lowered to a 2D one in sgx_pipe_create_shader(). */
+	/* An array texture has no descriptor on this part and cannot be given
+	 * one. TEXTYPE, DOUTT1 [31:29], holds 2D, 3D, CEM, STRIDE and TILED
+	 * on this core and nothing else (sgxdefs.h:4558-4567; the ARB_* codes
+	 * at :4549-4556 are arbitrary sizes, not arrays, and are behind
+	 * SGX_FEATURE_TAG_NPOT_TWIDDLE, which 535 does not have). No SGX core
+	 * in the DDK defines an array type at all - the one ARRAY name in
+	 * hwdefs is SGX_FEATURE_RENDER_TARGET_ARRAYS, 545's layered render
+	 * targets (sgxfeaturedefs.h:509). There is no layer operand either:
+	 * SMP's coordinate count stops at CDIM_UVS and the fourth encoding is
+	 * reserved (sgxdefs.h:6332-6337), and this core has three texture
+	 * control words, not the four that carry a linear DEPTH elsewhere
+	 * (EURASIA_TAG_TEXTURE_STATE_SIZE 3, sgxdefs.h:5047-5053).
+	 *
+	 * A volume is not a substitute. Its depth is log2 only (SSIZE,
+	 * sgxdefs.h:4730-4744) and there is one filter for all three axes -
+	 * MINFILTER/MAGFILTER/MIPFILTER, sgxdefs.h:4391-4405 - so a linear
+	 * filter blends slices, and the only way to stop that also gives up
+	 * bilinear inside the layer.
+	 *
+	 * The vendor's own answer, in its D3D compiler and never in GL, is to
+	 * emulate: the shader computes TEX_BASE = ARRAY_BASE + ARRAY_INDEX *
+	 * ELEMENT_SIZE and writes it into the descriptor's address word
+	 * before issuing the sample (usc2/icvt_core.c:3826-3844), which
+	 * forces the sample dependent (regpack.c:5666-5675), turns on
+	 * per-instance mode (icvt_core.c:5771-5777) and cannot be
+	 * predicated. That is a compiler feature, not a descriptor one, and
+	 * it is out of reach of a driver whose descriptors are built by the
+	 * PDS primary program. So this is refused, not approximated. */
 	if (target != PIPE_TEXTURE_2D && target != PIPE_TEXTURE_RECT &&
 	    target != PIPE_BUFFER && target != PIPE_TEXTURE_CUBE &&
 	    target != PIPE_TEXTURE_1D && target != PIPE_TEXTURE_3D)
-		return false;		/* no array descriptor */
+		return false;
 	/* A volume is described and sampled correctly on paper and reads one
 	 * slice on the part - the third coordinate does not reach the unit,
 	 * work/feat-texunit. Advertising it would give an application a
@@ -867,6 +895,11 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
 	c->max_texture_cube_levels =
 		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
+	/* Zero, and said rather than left to the struct: the descriptor has no
+	 * array texture type at all - see sgx_pipe_is_format_supported() -
+	 * and this cap is what EXT_texture_array is gated on
+	 * (st_extensions.c:1123) as well as GL_MAX_ARRAY_TEXTURE_LAYERS. */
+	c->max_texture_array_layers = 0;
 	c->vertex_color_unclamped = true;
 	c->mixed_colorbuffer_formats = false;
 
@@ -998,6 +1031,18 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 
 	if (!r)
 		return NULL;
+	/* An array target has no descriptor on this part and the screen
+	 * refuses every format for one. Refused here too rather than falling
+	 * through to the 2D path, which would drop array_size and hand the
+	 * caller one layer of the texture it asked for. */
+	if (templ->target == PIPE_TEXTURE_1D_ARRAY ||
+	    templ->target == PIPE_TEXTURE_2D_ARRAY ||
+	    templ->target == PIPE_TEXTURE_CUBE_ARRAY) {
+		sgx_dbg("resource: an array texture has no descriptor on this "
+			"part\n");
+		FREE(r);
+		return NULL;
+	}
 	r->base = *templ;
 	r->base.screen = ps;
 	r->ws = s->ws;
