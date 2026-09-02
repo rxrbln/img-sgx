@@ -573,13 +573,35 @@ static int ctx_build_frame(struct sgx_context *ctx)
 int sgx_set_framebuffer(struct sgx_context *ctx,
 			const struct sgx_framebuffer *fb)
 {
-	uint64_t target_size;
+	uint64_t target_size, depth_size;
+	uint32_t samples, axis;
 	int ret;
 
 	if (!ctx || !fb || !fb->width || !fb->height)
 		return -EINVAL;
-	/* 12-bit extent fields; beyond this the cookie cannot describe it */
-	if (fb->width > 4096 || fb->height > 4096)
+	/* EURASIA_RENDERSIZE_MAXX/MAXY. This said 4096, which is what the
+	 * scene cookie's twelve-bit extent fields hold, not what the ISP
+	 * renders - and a claim the part cannot honour is worse than a
+	 * refusal, because the caller gets a target it believes in. */
+	if (fb->width > XPSB_RENDER_SIZE_MAX ||
+	    fb->height > XPSB_RENDER_SIZE_MAX)
+		return -EINVAL;
+	/* One sample or 2x2, and refused rather than rounded: everything from
+	 * the region-header array to the ZLS extent is sized from this, and a
+	 * count the scene was not built for has the tiler run past the end of
+	 * the array. */
+	samples = fb->samples ? fb->samples : 1u;
+	axis = xpsb_msaa_axis(samples);
+	if (!axis)
+		return -EINVAL;
+	/* At 2x2 the ISP's render box is in sample tiles and its field is
+	 * eight bits a side, so the largest square a multisampled frame
+	 * reaches is short of the 2048 a single-sampled one does. Checked
+	 * here so the refusal names the framebuffer rather than surfacing as
+	 * a frame that builds and then fires at a truncated box. */
+	if (axis > 1 &&
+	    (((fb->width + 15u) / 16u) * axis > 0xffu ||
+	     ((fb->height + 15u) / 16u) * axis > 0xffu))
 		return -EINVAL;
 
 
@@ -596,15 +618,28 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 			   ctx->fb.width == fb->width &&
 			   ctx->fb.height == fb->height &&
 			   ctx->fb.cbuf_format == fb->cbuf_format &&
-			   ctx->fb.has_zsbuf == fb->has_zsbuf;
+			   ctx->fb.has_zsbuf == fb->has_zsbuf &&
+			   ctx->fb.samples == samples;
 
 		if (!same)
 			ctx->depth_stored = 0;
 	}
 	ctx->fb = *fb;
-	sgx_scene_info(&sgx_caps, fb->width, fb->height, ctx->cookie,
-		       &ctx->scene_size, &ctx->clear_start, &ctx->clear_pages);
+	ctx->fb.samples = samples;
+	/* The scene at the sample resolution: the tail-pointer and
+	 * region-header arrays hold one entry per sample tile, so both grow
+	 * by four at 2x2. The kernel builds its own copy of this from the
+	 * submit's SGX_SUBMIT_MSAA_2X2 flag; this one sizes the heap the
+	 * context asks for. */
+	if (sgx_scene_info_ms(&sgx_caps, fb->width, fb->height, axis, axis,
+			      ctx->cookie, &ctx->scene_size, &ctx->clear_start,
+			      &ctx->clear_pages))
+		return -EINVAL;
 	ctx->cookie_valid = 1;
+	/* And the kernel, which sizes its scene from the submit's flag rather
+	 * than from anything in the streams. */
+	if (ctx->ws && sgx_winsys_set_msaa(ctx->ws, samples))
+		return -EINVAL;
 
 	/* How many triangles this target may bin. The kernel hands the DPM a
 	 * quarter of the mapped heap - the ratio the heap is allocated at, so
@@ -712,17 +747,23 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 			ctx->fb.height, ctx->target_is_scanout,
 			ctx->scanout_pitch);
 	target_size = (uint64_t)ctx->stride * (ctx->fb.height + 32u) * 4;
+	/* Depth holds a value per sample and colour does not: the pixel back
+	 * end downscales colour on store, so the target stays the size the
+	 * caller asked for while the depth surface grows by the sample
+	 * count. */
+	depth_size = (uint64_t)ctx->stride * axis *
+		     ((uint64_t)ctx->fb.height + 32u) * axis * 4;
 	/* Not over the caller's own depth attachment, which holds the slot
 	 * the way a caller's colour buffer holds the target's. */
 	if (!ctx->depth_bo) {
-		ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
+		ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, depth_size);
 		if (ret)
 			return ret;
-	} else if (ctx->bo[SGX_CTX_BO_DEPTH].size < target_size) {
+	} else if (ctx->bo[SGX_CTX_BO_DEPTH].size < depth_size) {
 		/* It was big enough for the framebuffer it was attached to
 		 * and is not for this one; the frame would write past it. */
 		sgx_release_depth(ctx);
-		ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
+		ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, depth_size);
 		if (ret)
 			return ret;
 	}
@@ -6256,6 +6297,23 @@ int sgx_flush(struct sgx_context *ctx)
 	nta_ras = xpsb_gen_ta_raster_stream(cmd + XPSB_TA_CMD_OFF / 4,
 					    (int)ctx->fb.width,
 					    (int)ctx->fb.height);
+	/* Multisampling, into both halves: the MTE has to iterate at the
+	 * positions the ISP tested, so the two MULTISAMPLECTL registers carry
+	 * the same word. Refused rather than ignored - a frame fired at a
+	 * sample count only one half was built for renders at the wrong
+	 * positions, which is a picture nobody can read as a fault. */
+	{
+		unsigned smp = ctx->fb.samples ? ctx->fb.samples : 1u;
+
+		if (xpsb_ta_set_msaa(cmd + XPSB_TA_TA_OFF / 4, nta, smp) ||
+		    xpsb_ta_raster_set_msaa(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
+					    (int)ctx->fb.width,
+					    (int)ctx->fb.height, smp)) {
+			step = "programming the sample positions";
+			ret = -EINVAL;
+			goto drop;
+		}
+	}
 	xpsb_ta_raster_set_bg(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 			      ctx->clear_depth, ctx->clear_stencil);
 	/* Goes with the background object the RC_BG relocation names: a frame
@@ -6300,8 +6358,14 @@ int sgx_flush(struct sgx_context *ctx)
 	 * that differs from the one the store used reads another layout - the
 	 * full frame keeps depth and damage coherent instead. */
 	if (ctx->dmg_on > 0 && !ctx->clear_on && !z_load) {
-		unsigned tw = (ctx->dmg_w + 15u) / 16u;
-		unsigned th = (ctx->dmg_h + 15u) / 16u;
+		/* In sample tiles, which is what the render box counts when
+		 * the frame is multisampled - the same rule
+		 * xpsb_ta_raster_set_msaa() applies to the whole-surface box,
+		 * and this rewrites that register, so it has to agree. */
+		unsigned ax = xpsb_msaa_axis(ctx->fb.samples ?
+					     ctx->fb.samples : 1u);
+		unsigned tw = ((ctx->dmg_w + 15u) / 16u) * ax;
+		unsigned th = ((ctx->dmg_h + 15u) / 16u) * ax;
 
 		/* Only the tile range is in this stream. The pixel extent is
 		 * SGX_S_TA_PIXEL_EXTENT, which the kernel programs from the

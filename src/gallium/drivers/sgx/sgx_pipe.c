@@ -135,6 +135,8 @@ struct sgx_pipe_context {
 	unsigned hwel_n;
 
 	struct pipe_framebuffer_state fb;
+	/* Samples a pixel in the bound framebuffer, 1 or 4. */
+	unsigned fb_samples;
 	struct pipe_viewport_state viewport;
 	/* Which sampler units carry an sRGB view. The conversion GL requires
 	 * on such a sample is compiled into the fragment program, so a change
@@ -565,8 +567,36 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	unsigned need = 0;
 
 	(void)ps;
-	if (sample_count > 1 || storage_sample_count > 1)
-		return false;		/* no multisample path on this part */
+	/* Multisampling: one sample a pixel, or the part's 2x2 - and nothing
+	 * between them. The vendor's SGXAddRenderTarget() accepts 1x1, 2x1,
+	 * 1x2 and 2x2 (sgxrender_targets.c:738-753), but the two two-sample
+	 * forms are behind SGX_FEATURE_MSAA_2X_IN_X and _IN_Y and the SGX535
+	 * block of sgxfeaturedefs.h (189-232) defines neither. So two samples
+	 * a pixel is refused here rather than rounded up: mesa/st probes
+	 * downwards from its own maximum and takes the first count that is
+	 * accepted, so refusing two is what makes it settle on four.
+	 *
+	 * Storage is either the same count or one: the part holds the samples
+	 * in the tile buffer and the pixel back end downscales them on store,
+	 * so a multisampled colour surface is single-sampled memory. That is
+	 * what pipe_caps.surface_sample_count describes, and it is why
+	 * EXT_multisampled_render_to_texture is the natural interface to this
+	 * hardware rather than a resolve blit. */
+	if (sample_count > 1) {
+		if (!xpsb_msaa_axis(sample_count))
+			return false;
+		if (storage_sample_count > 1 &&
+		    storage_sample_count != sample_count)
+			return false;
+		/* Only a render target or a depth attachment is ever
+		 * multisampled here: nothing samples a multisample texture,
+		 * because the descriptor has no per-sample form. */
+		if (bind & ~(unsigned)(PIPE_BIND_RENDER_TARGET |
+				       PIPE_BIND_DEPTH_STENCIL))
+			return false;
+	} else if (storage_sample_count > 1) {
+		return false;
+	}
 	/* A cube and a volume are texture types of their own in the
 	 * descriptor, so they are described rather than refused. A 1D
 	 * texture is a 2D one a row high - the unit has no 1D type, and the
@@ -944,6 +974,12 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->vertex_color_clamped = true;
 	c->shareable_shaders = false;	/* they hold draw's per-context state */
 
+	/* The samples live in the tile buffer and the pixel back end
+	 * downscales them on store, so a multisampled render writes a
+	 * single-sampled surface and there is no resolve for the driver to
+	 * do. That is exactly what this cap declares, and it is what gives
+	 * ES 2 GL_EXT_multisampled_render_to_texture on this part. */
+	c->surface_sample_count = true;
 	c->mixed_framebuffer_sizes = true;
 	c->mixed_color_depth_bits = true;
 	c->blend_equation_separate = true;
@@ -1941,6 +1977,24 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	if (fb->nr_cbufs)
 		f.cbuf_format =
 			(uint32_t)sgx_format_of(fb->cbufs[0].format);
+	/* The sample count the frame is built at. util_framebuffer_get_num_
+	 * samples() is the same rule mesa/st uses to decide whether the sample
+	 * mask is live: a pipe_surface's own nr_samples when it has one - the
+	 * EXT_multisampled_render_to_texture case, a multisampled render into
+	 * single-sampled memory, which is what this part actually does - and
+	 * the resource's otherwise.
+	 *
+	 * A count the part cannot reach is not silently rounded: it is left
+	 * at one and said, because a frame drawn at a sample count the scene
+	 * was not built for is a picture with no explanation. */
+	f.samples = util_framebuffer_get_num_samples(fb);
+	if (!xpsb_msaa_axis(f.samples)) {
+		fprintf(sgx_log(), "sgx: %u samples a pixel is not a mode this "
+			"part has (one or 2x2); the framebuffer is built "
+			"single sampled\n", f.samples);
+		f.samples = 1;
+	}
+	c->fb_samples = f.samples;
 
 	util_copy_framebuffer_state(&c->fb, fb);
 	/* The draw module's polygon offset stage scales glPolygonOffset's
@@ -1991,8 +2045,11 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	if (fb->zsbuf.texture) {
 		struct sgx_pipe_resource *z =
 			(struct sgx_pipe_resource *)fb->zsbuf.texture;
-		uint64_t need = (uint64_t)(((fb->width + 31u) & ~31u)) *
-				(fb->height + 32u) * 4u;
+		/* At the sample resolution: depth is held per sample and the
+		 * frame stores it that way, so an attachment sized for one
+		 * sample does not hold a 2x2 frame's. */
+		uint64_t need = sgx_resource_depth_bytes(fb->width, fb->height,
+							 f.samples);
 		int ret = z->r.bo.handle ?
 			  sgx_use_depth(&c->ctx, &z->r.bo, need) : -EINVAL;
 
@@ -8238,6 +8295,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * frame has not lost anything itself, and starting at zero would have
 	 * it report that earlier loss as its own. */
 	c->reset_gen = sgx_winsys_lost_gen(c->ctx.ws);
+	c->fb_samples = 1;
 	sgx_dbg("context create\n");
 	c->base.destroy = sgx_pipe_context_destroy;
 	c->base.clear = sgx_pipe_clear;

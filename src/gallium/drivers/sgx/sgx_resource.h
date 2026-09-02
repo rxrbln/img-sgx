@@ -69,6 +69,11 @@ struct sgx_resource {
 	struct sgx_bo bo;
 	enum sgx_format format;		/* SGX_FMT_NONE for a plain buffer */
 	uint32_t width, height;
+	/* Samples a pixel: 1, or 4 for the part's 2x2 mode. Only a depth
+	 * surface grows with it - the pixel back end downscales colour on
+	 * store, so a multisampled colour target is the same memory a single
+	 * sampled one is. */
+	uint32_t samples;
 	uint32_t stride;		/* bytes per row, as the hardware reads */
 	uint32_t size;
 	uint32_t nlevels;		/* 1 unless there is a mip chain */
@@ -140,9 +145,19 @@ const char *sgx_resource_status_name(enum sgx_resource_status st);
 /* The stride the hardware will read for this width and format, which is not
  * negotiable. Zero for a format with no fixed pixel size. */
 uint32_t sgx_resource_stride(enum sgx_format fmt, uint32_t width);
+/* Bytes a depth surface of this size needs at a sample count (1 or 4); zero
+ * for a count the part cannot reach. The colour target does not grow with the
+ * sample count - the part downscales it on store - and depth does. */
+uint32_t sgx_resource_depth_bytes(uint32_t w, uint32_t h, unsigned samples);
 
 /* Create a 2D resource. Buffers - no format, height 1 - are allowed and are
  * laid out linearly, because nothing reads them through a surface descriptor. */
+/* The multisampled form. samples is 1 or 4; anything else is refused. */
+enum sgx_resource_status
+sgx_resource_create_ms(struct sgx_resource *r, struct sgx_winsys *ws,
+		       enum sgx_format fmt, uint32_t w, uint32_t h,
+		       unsigned bind, unsigned samples);
+
 enum sgx_resource_status
 sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 		    enum sgx_format fmt, uint32_t w, uint32_t h, unsigned bind);

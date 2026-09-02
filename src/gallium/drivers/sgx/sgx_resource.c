@@ -687,14 +687,45 @@ enum sgx_resource_status sgx_resource_unmap_level(struct sgx_resource *r)
 	return sgx_resource_unmap(r);
 }
 
+/* Bytes a depth surface needs, at a sample count.
+ *
+ * The colour target does not grow with the sample count and this does. The
+ * part resolves colour on store: the vendor's EGL allocates the drawable's
+ * colour buffer at the drawable's size whether or not the surface is
+ * multisampled and records the render target as SGX_DOWNSCALING instead
+ * (srv_sgx.c:485-537, sgxrender_targets.c:1067-1091), while the same code
+ * multiplies the depth allocation by four and the ZLS extent by two for a 2x2
+ * surface (srv_sgx.c:704-713, 410-414).
+ *
+ * Zero for a sample count the part cannot reach, so a caller cannot be handed
+ * a buffer sized for a mode that will not run. */
+uint32_t sgx_resource_depth_bytes(uint32_t w, uint32_t h, unsigned samples)
+{
+	uint32_t stride = 4u * ((w + 31u) & ~31u);
+	uint32_t axis = xpsb_msaa_axis(samples ? samples : 1u);
+	uint32_t rows;
+
+	if (!axis || !w || !h)
+		return 0;
+	/* The raster pass writes past the last row, so the same 32 rows of
+	 * slack the target gets - at the sample resolution the ISP stores. */
+	rows = (h + 32u) * axis;
+	if (stride * axis > SGX_RESOURCE_MAX_BYTES / rows)
+		return 0;
+	return stride * axis * rows;
+}
+
 enum sgx_resource_status
-sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
-		    enum sgx_format fmt, uint32_t w, uint32_t h, unsigned bind)
+sgx_resource_create_ms(struct sgx_resource *r, struct sgx_winsys *ws,
+		       enum sgx_format fmt, uint32_t w, uint32_t h,
+		       unsigned bind, unsigned samples)
 {
 	int window;
 	int ret;
 
 	if (!r || !ws || !w || !h)
+		return SGX_RESOURCE_BAD_SIZE;
+	if (!xpsb_msaa_axis(samples))
 		return SGX_RESOURCE_BAD_SIZE;
 	window = sgx_resource_window(bind);
 	if (window < 0)
@@ -704,6 +735,7 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 	r->format = fmt;
 	r->width = w;
 	r->height = h;
+	r->samples = samples;
 	r->bind = bind;
 
 	if (bind & SGX_BIND_DEPTH_STENCIL) {
@@ -711,7 +743,9 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 		    h > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE))
 			return SGX_RESOURCE_BAD_SIZE;
 		r->stride = 4u * ((w + 31u) & ~31u);
-		r->size = r->stride * (h + 32u);
+		r->size = sgx_resource_depth_bytes(w, h, samples);
+		if (!r->size)
+			return SGX_RESOURCE_BAD_SIZE;
 	} else if (fmt == SGX_FMT_NONE) {
 		/* A plain buffer. Nothing reads it through a surface
 		 * descriptor, so the row padding does not apply. */
@@ -791,6 +825,13 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 	}
 	r->bound = 1;
 	return SGX_RESOURCE_OK;
+}
+
+enum sgx_resource_status
+sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
+		    enum sgx_format fmt, uint32_t w, uint32_t h, unsigned bind)
+{
+	return sgx_resource_create_ms(r, ws, fmt, w, h, bind, 1u);
 }
 
 void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)

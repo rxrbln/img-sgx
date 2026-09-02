@@ -74,8 +74,8 @@ enum sgx_format {
 
 /* pipe_screen::get_param, the subset with a measured answer. */
 enum sgx_cap {
-	SGX_CAP_MAX_RENDER_WIDTH,	/* encoding: cookie[6] bits [11:0] */
-	SGX_CAP_MAX_RENDER_HEIGHT,	/* encoding: cookie[6] bits [23:12] */
+	SGX_CAP_MAX_RENDER_WIDTH,	/* EURASIA_RENDERSIZE_MAXX */
+	SGX_CAP_MAX_RENDER_HEIGHT,	/* EURASIA_RENDERSIZE_MAXY */
 	SGX_CAP_MAX_TEXTURE_SIZE,
 	SGX_CAP_MAX_TEXTURE_UNITS,
 	SGX_CAP_MAX_VERTEX_ATTRIBS,	/* measured: the 32-dword PA bank */
@@ -83,6 +83,7 @@ enum sgx_cap {
 	SGX_CAP_MAX_RENDER_TARGETS,
 	SGX_CAP_NPOT_TEXTURES,
 	SGX_CAP_OCCLUSION_QUERY,
+	SGX_CAP_MAX_SAMPLES,		/* 2x2, and nothing between it and one */
 	SGX_CAP_TILE_SIZE,		/* measured: the extent controls step in 16s */
 	SGX_CAP_CORE_CLOCK_MHZ,		/* measured: off the message bus */
 	SGX_CAP_COUNT

@@ -7,6 +7,7 @@
 #include "sgx_screen.h"
 #include "sgx_sampler.h"
 #include "usse_ir.h"
+#include "xpsb_frame.h"
 
 /* The vertex primary-attribute bank is 32 dwords per instance, measured by
  * walking a DOUTD past the end until the frame changed. Four dwords per
@@ -16,8 +17,18 @@
 #define SGX_UNIFORM_DWORDS	18	/* the lit vertex program's block */
 
 static const int sgx_caps[SGX_CAP_COUNT] = {
-	[SGX_CAP_MAX_RENDER_WIDTH]	= 4096,
-	[SGX_CAP_MAX_RENDER_HEIGHT]	= 4096,
+	/* EURASIA_RENDERSIZE_MAXX and MAXY. sgxdefs.h:389-425 gives 8192 for
+	 * SGX545, 4096 for the SGX543 family and 2048 for everything else -
+	 * which is the arm this part takes - and SGXAddRenderTarget() refuses
+	 * anything larger outright (sgxrender_targets.c:701-708). This said
+	 * 4096, which was the scene cookie's twelve-bit extent field rather
+	 * than a rendering limit: the cookie could describe a target the ISP
+	 * will not render. The kernel already refused past 2048
+	 * (psb_sgx_render.c, the submit's size check), so the over-claim was
+	 * a failed allocation somewhere above rather than a bad picture -
+	 * but it was still a claim the driver could not honour. */
+	[SGX_CAP_MAX_RENDER_WIDTH]	= XPSB_RENDER_SIZE_MAX,
+	[SGX_CAP_MAX_RENDER_HEIGHT]	= XPSB_RENDER_SIZE_MAX,
 	[SGX_CAP_MAX_TEXTURE_SIZE]	= 2048,
 	/* Two: the context has a buffer for each and sgx_use_texture()
 	 * refuses a third. Advertising eight let a caller bind views the
@@ -35,6 +46,12 @@ static const int sgx_caps[SGX_CAP_COUNT] = {
 	[SGX_CAP_MAX_RENDER_TARGETS]	= 1,
 	[SGX_CAP_NPOT_TEXTURES]		= 1,
 	[SGX_CAP_OCCLUSION_QUERY]	= 1,	/* VISTEST_RESULT, eight dwords */
+	/* Four, as 2x2. SGXAddRenderTarget() takes 1x1, 2x1, 1x2 and 2x2
+	 * (sgxrender_targets.c:738-753), but the two-sample forms need
+	 * SGX_FEATURE_MSAA_2X_IN_X or _IN_Y and the SGX535 block of
+	 * sgxfeaturedefs.h (189-232) defines neither, so two samples a pixel
+	 * is not reachable on this part and is refused rather than rounded. */
+	[SGX_CAP_MAX_SAMPLES]		= XPSB_MSAA_4X,
 	[SGX_CAP_TILE_SIZE]		= 16,
 	[SGX_CAP_CORE_CLOCK_MHZ]	= 200,
 };
@@ -49,6 +66,7 @@ static const char *const sgx_cap_names[SGX_CAP_COUNT] = {
 	[SGX_CAP_MAX_RENDER_TARGETS]	= "max render targets",
 	[SGX_CAP_NPOT_TEXTURES]		= "npot textures",
 	[SGX_CAP_OCCLUSION_QUERY]	= "occlusion query",
+	[SGX_CAP_MAX_SAMPLES]		= "max samples",
 	[SGX_CAP_TILE_SIZE]		= "tile size",
 	[SGX_CAP_CORE_CLOCK_MHZ]	= "core clock MHz",
 };

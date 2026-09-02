@@ -47,6 +47,10 @@ struct sgx_framebuffer {
 	uint32_t width, height;
 	uint32_t cbuf_format;
 	int has_zsbuf;
+	/* Samples a pixel: 1, or 4 for the part's 2x2 mode. Zero is read as
+	 * one, so a caller that does not know about multisampling gets what
+	 * it always got. */
+	uint32_t samples;
 };
 
 /* The DPM parameter heap, not the scene. sgx_ta_mem_info() holds back
