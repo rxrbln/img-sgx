@@ -1441,8 +1441,13 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			     sgx_vbuf_set_is_sprite(v, s))) {
 				ve[n].src_offset = off * 4;
 				ve[n].vb_index = 0;
+				/* A sampled set's third float is the 1.0 the
+				 * record already holds - but a volume's
+				 * coordinate set is iterated, not sampled,
+				 * and every float of it is coordinate. */
 				ve[n].ncomp = (unsigned char)
-					(v->attribs->set[s].sampled ? 2 : w);
+					(v->attribs->set[s].sampled &&
+					 !v->attribs->set[s].volume ? 2 : w);
 				ve[n].stride = v->vertex_size;
 				ve[n].slot = (unsigned char)off;
 				n++;

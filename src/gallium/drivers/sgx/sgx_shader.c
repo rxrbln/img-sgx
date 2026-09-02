@@ -1807,6 +1807,13 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
 		unsigned tex_base[XPSB_MAX_TEX] = { 0 }, i, ntex = 0, nvary = 0;
 		unsigned pass;
+		/* The set a volume's sample must read its coordinate from,
+		 * and the input it belongs to. That set is an ordinary
+		 * iterated varying rather than the sampled one, so the
+		 * mapping below cannot find it by set_varying - the sampled
+		 * set names the same input and comes first. -1 for every
+		 * program that is not a volume or a cube. */
+		int vol_iter_set = -1, vol_iter_in = -1;
 		/* SGX_NO_PACKED_COLOUR carries a pass-through colour as an
 		 * ordinary coordinate set instead of the record's packed
 		 * colour dword, which is the shape a shader-written varying
@@ -2177,6 +2184,54 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 						(sw && *sw == '3') ? 3 : 4;
 					sh->attribs.set[set].volume = 1;
 				}
+				/* And the coordinate the program will read.
+				 *
+				 * Three shapes of sampled set have now been
+				 * measured on the part and none of them
+				 * delivers a third component to the USE:
+				 * three floats as UVS, four as UVST, and the
+				 * three-float form as a control - all three
+				 * gave u and v and one constant slice
+				 * (work/feat-texunit/hw, hw2, hw3, hw4).
+				 * Since the four- and three-float forms are
+				 * indistinguishable in the result, the
+				 * iterator is not truncating at a declared
+				 * width: a sampled set carries the TAG's
+				 * coordinate pair and nothing more.
+				 *
+				 * The one construction on this part measured
+				 * to deliver more than two components is an
+				 * ordinary iterated varying - glmark2's
+				 * untextured scenes iterate four apiece - so
+				 * the coordinate takes a set of its own,
+				 * iterated and not sampled, fed from the same
+				 * varying. It gets its own DOUTI issue with
+				 * texissue NONE, and the sample reads its
+				 * registers. The sampled set stays, and stays
+				 * first, so the texture issue still leads the
+				 * primary program the way every capture has
+				 * it. SGX_3D_COORD=samp goes back to reading
+				 * the sampled set's registers. */
+				if (sh->attribs.set[set].volume && issue &&
+				    set + 1u < XPSB_NSET_MAX &&
+				    !getenv("SGX_NO_3D_ITERSET")) {
+					const char *cs = getenv("SGX_3D_COORD");
+
+					set++;
+					nvary++;
+					sh->attribs.set[set] =
+						sh->attribs.set[set - 1];
+					sh->attribs.set[set].sampled = 0;
+					sh->attribs.set[set].iterated = 1;
+					sh->set_varying[set] = (uint8_t)i;
+					sh->set_c0[set] = 0;
+					sh->set_c1[set] = 1;
+					sh->attribs.nset = set + 1;
+					if (!(cs && !strcmp(cs, "samp"))) {
+						vol_iter_set = (int)set;
+						vol_iter_in = (int)i;
+					}
+				}
 			}
 			}
 			/* gl_FragCoord: an input with the position semantic,
@@ -2330,6 +2385,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 					}
 				if (sh->sets_swapped)
 					st ^= 1u;
+				/* A volume's coordinate is the iterated set,
+				 * not the sampled one that names the same
+				 * varying and comes first. */
+				if (vol_iter_in == (int)i && vol_iter_set >= 0)
+					st = (unsigned)vol_iter_set;
 				opts.frag_in_base[i] = (unsigned char)
 					set_base[st < XPSB_NSET_MAX ? st : 0];
 			}
