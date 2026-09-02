@@ -5694,10 +5694,22 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 			cerr[0] ? " - " : "", cerr);
 		return -1;
 	}
+	/* Over budget, and still the program every draw after this one will
+	 * use: the key was set by the compile above, so nothing rebuilds
+	 * again and the caller stops asking. Skipping only the draw that
+	 * happened to trigger the rebuild is not a budget being enforced, it
+	 * is one quad missing from the picture - which is what
+	 * "front facing, GL_CW" was: the counter-clockwise quad, the draw
+	 * glFrontFace changed the winding for, came back black while the
+	 * clockwise one drawn with the very same program came back right.
+	 * So it is reported, once, and drawn. */
 	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
-		fprintf(sgx_log(), "sgx: rebuilding for the front face no longer "
-			"fits: %s - the draw is skipped\n", cerr);
-		return -1;
+		static int said;
+
+		if (!said++)
+			fprintf(sgx_log(), "sgx: the program rebuilt for the "
+				"front face is past a budget: %s - it is drawn "
+				"with anyway, as every later draw is\n", cerr);
 	}
 	return 0;
 }
@@ -7388,9 +7400,16 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 				sgx_dbg("draw_vbo: sent %u draw(s) before "
 					"rebuilding for the front face\n", nd);
 			}
+			/* Only when there is no program left to draw with:
+			 * a failed compile clears the object in place. A
+			 * rebuild that merely came out over budget keeps a
+			 * valid program and returns 0, because dropping the
+			 * one draw that triggered it - and no other - loses
+			 * a quad rather than enforcing anything. */
 			if (sgx_shader_retarget_face(fs, want)) {
-				sgx_dbg("draw_vbo: no program for the front "
-					"face\n");
+				fprintf(sgx_log(), "sgx: the front face "
+					"rebuild left no program; this draw "
+					"cannot be made\n");
 				return;
 			}
 			sgx_bind_fs(&c->ctx, fs);
