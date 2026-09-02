@@ -1128,6 +1128,9 @@ static bool sgx_pipe_resource_get_handle(struct pipe_screen *ps,
 	(void)pc; (void)usage;
 	if (!r || !r->r.bo.handle)
 		return false;
+	/* The buffer is about to be named outside this driver, where nothing
+	 * of ours will flush the job that still owes it pixels. */
+	sgx_twod_flush(s->ws);
 	/* One plane, one layer. A request for anything else is not something
 	 * this driver can answer, and answering it with plane zero would be
 	 * worse than refusing. */
@@ -3487,9 +3490,14 @@ static void sgx_pipe_submit_pending(struct sgx_pipe_context *c)
 static void sgx_pipe_flush_resource(struct pipe_context *pc,
 				    struct pipe_resource *r)
 {
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
 	sgx_xfer_flushres++;
 	(void)r;
-	sgx_pipe_submit_pending((struct sgx_pipe_context *)pc);
+	sgx_pipe_submit_pending(c);
+	/* Whoever asked is about to hand this resource to something outside
+	 * this driver, so a blit that has only been promised has to run. */
+	sgx_twod_flush(c->ctx.ws);
 }
 
 static void sgx_pipe_set_debug_callback(struct pipe_context *pc,
@@ -3605,11 +3613,16 @@ static int sgx_twod_surf_of(struct pipe_resource *pres, unsigned level,
 	return 1;
 }
 
-/* Below this many bytes a copy stays on the CPU. Measured on the part: a job
- * is one synchronous ioctl of about 48 us, the engine then moves 420 MB/s and
- * the CPU 36 MB/s over the write-combining mapping, so the two cost the same
- * near 2 KiB; core-font glyphs (a few hundred bytes each) ran 25x slower on
- * the engine. SGX_2D_MIN overrides, in bytes. */
+/* Below this many bytes a copy stays on the CPU.
+ *
+ * It was 4096, because a job was one synchronous ioctl of about 48 us against
+ * the engine's 420 MB/s and the CPU's 36 MB/s over the write-combining
+ * mapping - so a glyph, a few hundred bytes, measured 25x slower on the
+ * engine. A copy no longer costs an ioctl of its own: it is appended to the
+ * job the winsys keeps open, and one ioctl carries the whole string. What is
+ * left is the engine's own per-blit cost against a short memcpy, which is why
+ * there is still a floor and why it is small. SGX_2D_MIN overrides, in bytes;
+ * 0 puts everything on the engine. */
 static uint64_t sgx_twod_min_bytes(void)
 {
 	static uint64_t min;
@@ -3618,7 +3631,7 @@ static uint64_t sgx_twod_min_bytes(void)
 	if (!set) {
 		const char *e = getenv("SGX_2D_MIN");
 
-		min = e && *e ? strtoull(e, NULL, 0) : 4096u;
+		min = e && *e ? strtoull(e, NULL, 0) : 256u;
 		set = 1;
 	}
 	return min;
@@ -3634,7 +3647,6 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 			      const struct pipe_box *box)
 {
 	struct sgx_twod_surf d, s;
-	struct sgx_twod *t;
 	unsigned dw, dh, sw, sh;
 	int ret;
 
@@ -3657,21 +3669,21 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 	 * copy, and the kernel drains the render they become before it runs
 	 * the job - so nothing here waits on its own. */
 	sgx_pipe_submit_pending(c);
-	t = sgx_twod_begin(c->ctx.ws);
-	if (!t)
-		return 0;
-	ret = sgx_twod_copy(t, &d, (int)dstx, (int)dsty, &s, box->x, box->y,
-			    box->width, box->height);
+	/* Appended, not run: the winsys hands the job over when something has
+	 * to see it. Refused here means the caller takes its usual path, so
+	 * everything that could refuse the job is tested at this point - once
+	 * it is in the job there is no falling back. */
+	ret = sgx_twod_queue_copy(c->ctx.ws, &d, (int)dstx, (int)dsty, &s,
+				  box->x, box->y, box->width, box->height);
 	if (ret) {
-		sgx_twod_abort(t);
 		sgx_dbg("2D copy not offered: %d\n", ret);
 		return 0;
 	}
-	ret = sgx_twod_end(t);
-	sgx_dbg("2D copy: %dx%d from %d,%d to %u,%u, level %u->%u -> %d\n",
-		box->width, box->height, box->x, box->y, dstx, dsty, src_level,
-		dst_level, ret);
-	return ret == 0;
+	sgx_dbg("2D copy: %dx%d from %d,%d to %u,%u, level %u->%u queued "
+		"(%u pending)\n", box->width, box->height, box->x, box->y,
+		dstx, dsty, src_level, dst_level,
+		sgx_twod_pending(c->ctx.ws));
+	return 1;
 }
 
 /* The engine takes its colour as ARGB8888 and converts to the destination's
@@ -3695,7 +3707,6 @@ static int sgx_pipe_twod_fill(struct sgx_pipe_context *c,
 {
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)dst->texture;
 	struct sgx_twod_surf d;
-	struct sgx_twod *t;
 	unsigned dw, dh;
 	int ret;
 
@@ -3706,18 +3717,13 @@ static int sgx_pipe_twod_fill(struct sgx_pipe_context *c,
 	if (x + w > dw || y + h > dh || dst->first_layer)
 		return 0;
 	sgx_pipe_submit_pending(c);
-	t = sgx_twod_begin(c->ctx.ws);
-	if (!t)
+	ret = sgx_twod_queue_fill(c->ctx.ws, &d, (int)x, (int)y, (int)w,
+				  (int)h, sgx_twod_colour(r->r.format, color));
+	if (ret)
 		return 0;
-	ret = sgx_twod_fill(t, &d, (int)x, (int)y, (int)w, (int)h,
-			    sgx_twod_colour(r->r.format, color));
-	if (ret) {
-		sgx_twod_abort(t);
-		return 0;
-	}
-	ret = sgx_twod_end(t);
-	sgx_dbg("2D fill: %ux%u at %u,%u -> %d\n", w, h, x, y, ret);
-	return ret == 0;
+	sgx_dbg("2D fill: %ux%u at %u,%u queued (%u pending)\n", w, h, x, y,
+		sgx_twod_pending(c->ctx.ws));
+	return 1;
 }
 
 /* pipe_context::clear_render_target. The engine when it can; otherwise the
@@ -4290,6 +4296,12 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 	} else {
 		sgx_dbg("flush: nothing to submit\n");
 	}
+	/* After the frame, because the frame path flushes the job itself and
+	 * the order is blits first; this catches a flush with no draws behind
+	 * it, which is what a display server's copy-only frame is. The fence
+	 * below is handed out signalled, so it must not be handed out with a
+	 * blit still promised. */
+	sgx_twod_flush(c->ctx.ws);
 	if (fence)
 		*fence = (struct pipe_fence_handle *)&sgx_the_fence;
 	if (SGX_ENVS("SGX_XFER_STATS")) {
