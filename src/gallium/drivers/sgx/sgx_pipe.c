@@ -6497,7 +6497,17 @@ static void sgx_pipe_bind_vs(struct pipe_context *pc, void *state)
 	 * programs do - and every rule guarding that was on the fragment side
 	 * only, so a scene that changes vertex program with the fragment one
 	 * held was never covered. SGX_NO_VS_SPLIT turns it off. */
-	if (c->ctx.draws && state && c->vs && state != c->vs &&
+	/* Only when the part is running the transform. The hazard this guards
+	 * is the record layout, and the vertex program writes that only on the
+	 * hardware path; on the draw module's path the record comes from the
+	 * fragment program's attributes, so two vertex programs in one frame
+	 * describe the same record and there is nothing to split for.
+	 *
+	 * Splitting anyway cost glxgears two of its three gears: fixed
+	 * function makes a vertex program per material, so each gear ended the
+	 * frame, and only the first survived to be seen. Off the hardware path
+	 * it renders all three at 60 fps against 39. */
+	if (c->ctx.draws && state && c->vs && state != c->vs && c->ctx.hwtcl &&
 	    !SGX_ENVS("SGX_NO_VS_SPLIT")) {
 		unsigned nd = c->ctx.draws;
 
