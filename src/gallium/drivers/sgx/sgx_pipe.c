@@ -89,6 +89,17 @@ struct sgx_pipe_screen {
 
 struct sgx_pipe_velems;
 
+/* Where one vertex element's data is, for the length of a draw. None of it
+ * can change within one, so the fetch below resolves it once rather than for
+ * every corner of every triangle. */
+struct sgx_hwtcl_elem {
+	const char *base;
+	size_t off;			/* to the element's first vertex */
+	unsigned stride;
+	unsigned ncomp;
+	size_t limit;			/* 0 when the buffer carries no size */
+};
+
 struct sgx_pipe_context {
 	/* First: every pipe_context pointer the state tracker hands back is
 	 * cast straight to this. */
@@ -109,6 +120,11 @@ struct sgx_pipe_context {
 	 * paid the fault and the kernel's zeroing for them. */
 	float *hwrec;
 	size_t hwrec_floats;
+	/* Each vertex element of the current draw, resolved once. Grown with
+	 * the element count rather than fixed, so a draw is never silently
+	 * truncated to a compile-time maximum. */
+	struct sgx_hwtcl_elem *hwel;
+	unsigned hwel_n;
 
 	struct pipe_framebuffer_state fb;
 	struct pipe_viewport_state viewport;
@@ -1393,6 +1409,9 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 	free(c->hwrec);
 	c->hwrec = NULL;
 	c->hwrec_floats = 0;
+	free(c->hwel);
+	c->hwel = NULL;
+	c->hwel_n = 0;
 	free(c->swz);
 	c->swz = NULL;
 	c->nswz = 0;
@@ -6720,6 +6739,33 @@ static unsigned sgx_hwtcl_index(const void *p, unsigned size, unsigned at)
 /* Build the record the hardware fetches and hand it to the context. Nothing
  * here computes: every float is copied from the caller's buffer to the slot
  * the compiled program reads it from. */
+/* Returns 0, or -EINVAL for a buffer the fetch cannot be bounded against.
+ * sgx_pipe_resource_cpu_cached() maps the resource and re-checks its cached
+ * copy, which is why calling this per corner cost what it did: glmark2's model
+ * is twenty-one thousand corners, and every element of every one of them came
+ * through here. */
+static int hwtcl_resolve_elem(struct sgx_pipe_context *c, unsigned e,
+			      struct sgx_hwtcl_elem *o)
+{
+	const struct pipe_vertex_element *el = &c->velems->el[e];
+	const struct pipe_vertex_buffer *vb = &c->vb[el->vertex_buffer_index];
+	const char *p = vb->is_user_buffer ? vb->buffer.user :
+		sgx_pipe_resource_cpu_cached(&c->base, vb->buffer.resource);
+
+	if (!p || !el->src_stride)
+		return -EINVAL;
+	if (!vb->is_user_buffer && !vb->buffer.resource)
+		return -EINVAL;
+	o->base = p;
+	o->off = vb->buffer_offset + el->src_offset;
+	o->stride = el->src_stride;
+	o->ncomp = sgx_pipe_float_comps((uint8_t)el->src_format);
+	/* A resource knows its size; a user buffer does not carry one, and the
+	 * draw module bounds its own fetch, so those go unbounded. */
+	o->limit = vb->is_user_buffer ? 0 : vb->buffer.resource->width0;
+	return 0;
+}
+
 static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			  const struct pipe_draw_info *info,
 			  const struct pipe_draw_start_count_bias *d)
@@ -6730,9 +6776,14 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 	unsigned ntri = nout / 3, t, k, e;
 	struct sgx_vertex_buffer sv;
 	struct sgx_vertex_element se[SGX_MAX_VERTEX_ELEMENTS];
+	static int hoist_off = -1;
+	int no_hoist;
 	float *rec;
 	int ret;
 
+	if (hoist_off < 0)
+		hoist_off = SGX_ENVS("SGX_NO_ELEM_HOIST") != NULL;
+	no_hoist = hoist_off;
 	sgx_dbg("hwtcl: mode %u, %u vertices -> %u corners\n", info->mode,
 		d->count, nout);
 	if (!nout)
@@ -6769,6 +6820,19 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			c->hwrec = n;
 			c->hwrec_floats = want;
 		}
+		if (c->velems->n > c->hwel_n) {
+			struct sgx_hwtcl_elem *q = realloc(c->hwel,
+				c->velems->n * sizeof *q);
+
+			if (!q)
+				return -ENOMEM;
+			c->hwel = q;
+			c->hwel_n = c->velems->n;
+		}
+		if (!no_hoist)
+			for (e = 0; e < c->velems->n; e++)
+				if (hwtcl_resolve_elem(c, e, &c->hwel[e]))
+					return -EINVAL;
 		rec = c->hwrec;
 		/* Still cleared: the loop below writes the attributes, the
 		 * viewport and the uniforms, and whatever the record's width
@@ -6834,45 +6898,31 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			o[SGX_HWTCL_VP_AO + 5] = c->viewport.translate[2];
 attribs:
 			for (e = 0; e < c->velems->n; e++) {
-				const struct pipe_vertex_element *el =
-					&c->velems->el[e];
-				const struct pipe_vertex_buffer *vb =
-					&c->vb[el->vertex_buffer_index];
-				unsigned nc = sgx_pipe_float_comps(
-					(uint8_t)el->src_format);
-				unsigned stride = el->src_stride;
-				const char *p = vb->is_user_buffer ?
-					vb->buffer.user :
-					sgx_pipe_resource_cpu_cached(
-						&c->base,
-						vb->buffer.resource);
+				const struct sgx_hwtcl_elem *le = &c->hwel[e];
+				struct sgx_hwtcl_elem per_corner;
+				size_t at;
 
-				size_t at, end;
-
-				if (!p || !stride)
-					return -EINVAL;
-				at = vb->buffer_offset + el->src_offset +
-				     (size_t)src * stride;
-				end = at + nc * sizeof(float);
+				/* The old shape, kept so one binary can be
+				 * measured against itself. */
+				if (no_hoist) {
+					if (hwtcl_resolve_elem(c, e,
+							       &per_corner))
+						return -EINVAL;
+					le = &per_corner;
+				}
+				at = le->off + (size_t)src * le->stride;
 				/* The index comes from the caller's buffer, so
 				 * it names any vertex it likes; without this
 				 * the fetch reads outside the vertex buffer
-				 * and the record it builds locks the part. A
-				 * resource knows its size; a user buffer does
-				 * not carry one, and the draw module - which
-				 * bounds its own fetch - takes those. */
-				if (!vb->is_user_buffer) {
-					const struct pipe_resource *res =
-						vb->buffer.resource;
-
-					if (!res || end > res->width0)
-						return -EINVAL;
-				}
-				p += at;
-				memcpy(o + 4 * e, p, nc * sizeof(float));
+				 * and the record it builds locks the part. */
+				if (le->limit &&
+				    at + le->ncomp * sizeof(float) > le->limit)
+					return -EINVAL;
+				memcpy(o + 4 * e, le->base + at,
+				       le->ncomp * sizeof(float));
 				/* A three-component position still needs its
 				 * w, and the program reads all four. */
-				if (nc < 4)
+				if (le->ncomp < 4)
 					o[4 * e + 3] = 1.0f;
 			}
 		}
