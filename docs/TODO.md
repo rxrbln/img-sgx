@@ -164,11 +164,18 @@ genuinely remains.
 
 ### Rasterization / per-fragment
 
-- **Native points and lines.** The patch exists, ran, and fails: a point
-  reaches the ISP with the right object type and renders nothing
-  (`work/hw-features/NATIVE-PRIMS.md`). Every point and line is still widened
-  into triangles on the CPU, which is why the `points` case stands and why
-  core-font text is a triangle pair per glyph.
+- **Native points and lines.** Behind `SGX_NATIVE_PRIM`, and still needing
+  `SGX_NO_FRAME_STRIDE=1`. A width-one line goes to the ISP as a line and a
+  point as a sprite; the sprite drew one pixel at every `gl_PointSize`, which
+  was the vertex element list naming no element for the size dword, so the
+  record kept the 1.0f the upload initialises it with - fixed in
+  `work/feat-nativeprims/`, not yet run on hardware. What is left: a *wide*
+  line never reaches the ISP at all, because `draw_wide_line_threshold()` is
+  0.0f and Mesa widens anything but width one before the vbuf sees it, so
+  `EURASIA_ISPA_PLWIDTH` is still unexercised; and the frame-stride knob has
+  to go before either can be on by default. The default path still widens
+  every point and line on the CPU, which is why core-font text is a triangle
+  pair per glyph.
 - **Occlusion queries.** The counter is there and unused - `VISTEST_RESULT`,
   `EUR_CR_ISP_VISTEST_CTRL`, and the per-object bits in ISP word B, which the
   state block now carries. No query entry point is implemented. This is the
