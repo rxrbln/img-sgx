@@ -3951,7 +3951,14 @@ static void sgx_core_reinit(struct sgx_device *sgx)
 	sgx_mmu_enable_requestors(sgx);
 	sgx_set_vopt(&e, sgx->vopt);
 	sgx->use_ctrl = sgx_hw_init(&e, sgx->vopt);
-	sgx->alloc_mode0 = sgx->scene.alloc_mode;
+	/* sgx_hw_init() has just written the DPM's context id register to
+	 * zero. The shadow has to follow it: sgx_dpm_reset() below writes
+	 * alloc_mode0 back to the register, and taking that from a shadow the
+	 * failed frame left put the DPM's allocation, deallocation and
+	 * store/load sides on whichever context that frame used - including
+	 * for the heap load that follows, which is once per power-on. */
+	sgx->scene.alloc_mode = 0;
+	sgx->alloc_mode0 = 0;
 	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
 	sgx_dpm_reset(sgx);
 	sgx->dpm_loaded = false;
@@ -4044,7 +4051,8 @@ static void sgx_core_restart(struct sgx_device *sgx)
 	sgx_mmu_enable_requestors(sgx);
 	sgx_set_vopt(&e, sgx->vopt);
 	sgx->use_ctrl = sgx_hw_init(&e, sgx->vopt);
-	sgx->alloc_mode0 = sgx->scene.alloc_mode;
+	sgx->scene.alloc_mode = 0;
+	sgx->alloc_mode0 = 0;
 	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
 	sgx->stalls = 0;
 	sgx_ctx_pool_reset(&sgx->ctx);
@@ -4113,7 +4121,8 @@ int psb_sgx_init(struct drm_device *dev)
 		sgx_mmu_enable_requestors(sgx);
 		sgx_set_vopt(&e, sgx->vopt);
 		sgx->use_ctrl = sgx_hw_init(&e, sgx->vopt);
-		sgx->alloc_mode0 = sgx->scene.alloc_mode;
+		sgx->scene.alloc_mode = 0;
+		sgx->alloc_mode0 = 0;
 		sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
 		sgx->core_rev = readl(sgx->regs + SGX_I_CORE_REVISION);
 		sgx->hw_up = true;
