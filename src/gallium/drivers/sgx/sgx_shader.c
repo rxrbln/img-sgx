@@ -2491,15 +2491,49 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * already right. */
 		opts.frag_out_reverse = 1;
 	}
+		/* Half-float delivery for the sets that can take it. The
+		 * iterator's USEFORMAT field says F16 and the set arrives in
+		 * half as many primary attribute registers - four components
+		 * in two - which is what the pixel data-master word sizes a
+		 * task from, so it is the same lever the packed colour is
+		 * without the packed colour's eight bits a channel.
+		 *
+		 * Only a set nothing samples. A sampled set's coordinate goes
+		 * to the TAG, whose own format is the texture descriptor's,
+		 * and the register a texture issue puts its texel in sits
+		 * inside the set - so narrowing the set would move it. An
+		 * iterated set has no such passenger.
+		 *
+		 * Off by default: the encoding is the DDK's and the register
+		 * accounting follows it, but neither has run on the part, and
+		 * a varying that arrives at the wrong width is a wrong picture
+		 * with nothing said. SGX_F16_VARY=1 turns it on. */
+		if (getenv("SGX_F16_VARY")) {
+			unsigned q;
+
+			for (q = 0; q < sh->attribs.nset &&
+				    q < XPSB_NSET_MAX; q++) {
+				unsigned in = sh->set_varying[q];
+
+				if (sh->attribs.set[q].sampled ||
+				    !sh->attribs.set[q].iterated)
+					continue;
+				if (in >= 16 ||
+				    (opts.frag_in_packed & (1u << in)))
+					continue;
+				sh->attribs.set[q].f16 = 1;
+				opts.frag_in_f16 |= 1u << in;
+			}
+		}
 		sh->attribs.colour = in_packed || opts.frag_in_packed ? 1u : 0u;
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
 		if (getenv("SGX_DEBUG")) {
 			unsigned q;
 
 			fprintf(sgx_log(), "sgx: bases: nin %u texin 0x%x "
-				"packed 0x%x colour %u", io->nin,
+				"packed 0x%x f16 0x%x colour %u", io->nin,
 				(unsigned)sh->tex_inputs,
-				opts.frag_in_packed, colour);
+				opts.frag_in_packed, opts.frag_in_f16, colour);
 			for (q = 0; q < sh->attribs.nset &&
 				    q < XPSB_NSET_MAX; q++)
 				fprintf(sgx_log(), ", set %u at %u (w %u samp %u "
