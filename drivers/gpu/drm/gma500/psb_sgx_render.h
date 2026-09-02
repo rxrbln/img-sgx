@@ -20,6 +20,7 @@
 #include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
 
+#include "msvdx_drm.h"
 #include "sgx_init.h"
 #include "sgx_scene.h"
 #include "sgx_scenectx.h"
@@ -185,8 +186,13 @@ void psb_sgx_suspend(struct sgx_device *sgx);
 extern const struct drm_ioctl_desc psb_sgx_ioctls[];
 
 /* drm_driver is const, so the count has to be a constant too. The definition
- * carries a BUILD_BUG_ON against ARRAY_SIZE, so the two cannot drift. */
-#define PSB_SGX_NUM_IOCTLS	11
+ * carries a BUILD_BUG_ON against ARRAY_SIZE, so the two cannot drift.
+ *
+ * DRM_IOCTL_DEF_DRV indexes by command number, so this is one past the highest
+ * one defined, not the number of entries: the SGX's own run to the visibility
+ * test at 0x0a, the video decoder's start at 0x10, and the slots between are
+ * NULL, which drm_ioctl() refuses with -EINVAL. */
+#define PSB_SGX_NUM_IOCTLS	(DRM_MSVDX_DECODE + 1)
 int psb_sgx_open(struct drm_device *dev, struct drm_file *file);
 void psb_sgx_postclose(struct drm_device *dev, struct drm_file *file);
 

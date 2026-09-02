@@ -39,6 +39,8 @@
 #include <drm/drm_managed.h>
 
 #include "sgx_drm.h"
+#include "msvdx.h"
+#include "msvdx_drm.h"
 #include <asm/cacheflush.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
@@ -3738,6 +3740,12 @@ const struct drm_ioctl_desc psb_sgx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SGX_WAIT,      sgx_ioctl_wait,      DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_BLIT,      sgx_ioctl_blit,      DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_VISTEST,   sgx_ioctl_vistest,   DRM_RENDER_ALLOW),
+	/* The video decoder shares the render node; nothing in msvdx.c touches
+	 * the display either. */
+	DRM_IOCTL_DEF_DRV(MSVDX_GET_PARAM, msvdx_ioctl_get_param, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSVDX_VM_BIND,   msvdx_ioctl_vm_bind,   DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSVDX_PING,      msvdx_ioctl_ping,      DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSVDX_DECODE,    msvdx_ioctl_decode,    DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(sgx_fops);
@@ -4186,4 +4194,5 @@ int psb_sgx_open(struct drm_device *dev, struct drm_file *file)
 void psb_sgx_postclose(struct drm_device *dev, struct drm_file *file)
 {
 	sgx_postclose(dev, file);
+	msvdx_file_release(dev, file);
 }
