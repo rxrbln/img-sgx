@@ -5100,6 +5100,20 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	 * vertex PDS program rather than to the frame's own. */
 	if (!v || !ctx->nrange)
 		return 0;
+	/* Dword 4 of the user record is the DDK's index list word 2, and
+	 * [26:25] of it is the vertex data master's own flat-shade selector.
+	 * It has to name the corner the record's MTE shade model does - the
+	 * vendor writes the two from one model
+	 * (opengles1/validate.c:5013-5025) - and it stayed at the template's
+	 * VERTEX0 for every draw this driver has ever made. Written on the
+	 * frame's own record here so the single-record shortcut below carries
+	 * it as well as the per-record path. */
+	{
+		uint32_t *iw = (uint32_t *)((char *)v + ctx->draw_cmd_off) + 2;
+
+		*iw = xpsb_vdm_idx_word(*iw,
+			sgx_raster_flat_corner(ctx->range[0].cull));
+	}
 	/* One record can still need the treatment: the frame's own state block
 	 * names its texture through the captured relocation, which points at
 	 * the context's own buffer. A record whose texture is somewhere else
@@ -5236,6 +5250,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		 * whose attributes widened the record left every draw
 		 * describing the narrower one. */
 		r[6] = XPSB_DRAW_KIND((ctx->vtx_floats + 3u) / 4u);
+		/* And this record's own corner, which a frame of several
+		 * rasterizer states does not share. */
+		r[XPSB_DRAW_IDX_WORD] = xpsb_vdm_idx_word(
+			tmpl[XPSB_DRAW_IDX_WORD],
+			sgx_raster_flat_corner(ctx->range[k].cull));
 
 		/* SGX_VTX_COPY0 binds every record, the first included, to a
 		 * copy of the vertex PDS program rather than to the frame's

@@ -269,6 +269,16 @@ void sgx_isp_sets(const struct sgx_dsa_state *dsa,
 uint32_t sgx_isp_objtype(uint32_t word0, unsigned objtype, unsigned width);
 uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r);
 
+/* The MTE control word's shade model, [18:17], as the DDK's
+ * EURASIA_MTE_SHADE_* on this core (sgxdefs.h:2361-2366): 0 gouraud, then
+ * 1 + the corner a flat value comes from. Three units read the same corner -
+ * the MTE here, the iterator's own DOUTI FLATSHADE field and the vertex data
+ * master's index list - and the vendor writes all three together, so this is
+ * what the other two are derived from. */
+#define SGX_MTE_SHADE_SHIFT	17
+#define SGX_MTE_SHADE_MASK	(3u << SGX_MTE_SHADE_SHIFT)
+unsigned sgx_raster_flat_corner(uint32_t raster_word);
+
 /* Does this state need the second ISP word emitted? */
 int sgx_isp_has_stencil(const struct sgx_dsa_state *dsa);
 

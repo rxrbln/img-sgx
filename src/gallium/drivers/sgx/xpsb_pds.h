@@ -94,12 +94,33 @@ struct xpsb_pds_tex {
 #define XPSB_DOUTI_USEEN	(1u << 24)	/* USEPERSPECTIVE            */
 #define XPSB_DOUTI_USELAST	(1u << 25)
 #define XPSB_DOUTI_UNPACKED	(1u << 20)	/* USECOLFLOAT               */
-/* [27:26] is EURASIA_PDS_DOUTI_FLATSHADE: 0..2 take the value from vertex
- * 0, 1 or 2 of the triangle and 3 interpolates it. The vendor gives a
- * colour-carrying iterator VTX2 whenever the MTE's shade model is
- * EURASIA_MTE_SHADE_VERTEX2 and leaves every texture coordinate gouraud -
+/* [27:26] is EURASIA_PDS_DOUTI_FLATSHADE (sgxdefs.h:3750-3755, the
+ * !defined(SGX545) branch this core takes): 0..2 take the value from vertex
+ * 0, 1 or 2 of the triangle and 3 interpolates it. Note which end is which -
+ * an all-zero field is flat from vertex 0, not gouraud, so GOURAUD is a value
+ * that has to be written, which is why XPSB_DOUTI_FMT_DEFAULT carries it.
+ *
+ * The field belongs to the USE half of the word. The TAG fields are [11:0]
+ * and every USE field is above them, this one among them; and where the
+ * vendor's own generator folds a sampling iterator into the issue before it,
+ * it copies EURASIA_DOUTI_TAG_MASK only - TEXISSUE, TEXCENTROID, TEXWRAP,
+ * TEXPROJ and TEXLASTISSUE, not FLATSHADE (codegen/pds/pds.c:152-157,
+ * 1176-1177). So a merged word keeps the corner its USE issue asked for, and
+ * a word that both samples and iterates may be flat: the vendor produces
+ * exactly that for a flat-shaded textured draw. What the hardware does not
+ * support is the other direction - the TAG cannot sample a coordinate set the
+ * program wants flat, "the hardware doesn't support non-dependent texture
+ * samples with flat shaded texture coordinates"
+ * (tools/intern/usc2/regpack.c:5722-5726, icvt_core.c:6112-6115) - and a
+ * texture coordinate delivered to the USE can be flat like any other varying
+ * (usc.h:1053-1055).
+ *
+ * The vendor gives an iterator VTX2 when the MTE's shade model is
+ * EURASIA_MTE_SHADE_VERTEX2 and the issue does not sample, gouraud otherwise:
  * "colours are affected by colour-interpolation, texcoords are always gouraud
- * shaded", opengles1/usegles.c:2240-2252. */
+ * shaded", opengles1/usegles.c:2240-2252. That test is on the sampler, not on
+ * the slot, so it covers a colour routed onto a coordinate set under
+ * FIX_HW_BRN_25211 as well as one on USEISSUE_V0. */
 #define XPSB_DOUTI_FLAT_SHIFT	26
 #define XPSB_DOUTI_FLAT_MASK	(3u << XPSB_DOUTI_FLAT_SHIFT)
 #define XPSB_DOUTI_FMT_DEFAULT	(3u << 26)	/* FLATSHADE_GOURAUD         */
@@ -166,9 +187,10 @@ struct xpsb_pds_issue {
 	uint8_t useissue;	/* what to iterate, or 15                */
 	uint8_t usedim;		/* components iterated                   */
 	uint8_t unpacked;	/* delivered as floats rather than packed */
-	/* Zero interpolates; 1..3 take the value from vertex 0, 1 or 2. Only a
-	 * colour is ever flat: a texture coordinate is always interpolated
-	 * (usegles.c:2240-2252). */
+	/* Zero interpolates; 1..3 take the value from vertex 0, 1 or 2 - the
+	 * hardware field offset by one, so it shares an encoding with the
+	 * MTE's shade model. Only the USE side of the issue is affected; what
+	 * the issue samples is iterated gouraud whatever this says. */
 	uint8_t flatshade;
 	/* Delivered as half floats: usedim still counts components, but two
 	 * of them share a register, so the issue claims half as many. Only

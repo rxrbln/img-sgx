@@ -247,7 +247,7 @@ uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 		w |= v & 3u;
 	}
 	if (r->flatshade)
-		w |= (r->flatshade_first ? 1u : 3u) << 17;
+		w |= (r->flatshade_first ? 1u : 3u) << SGX_MTE_SHADE_SHIFT;
 	/* Bit 16 says the vertices arrived already transformed, which on this
 	 * driver's ordinary path they did: the draw module transforms on the
 	 * CPU and the frame's vertex program is a pass-through. The only
@@ -265,6 +265,16 @@ uint32_t sgx_raster_word(const struct sgx_rasterizer_state *r)
 	if (w && !r->hw_transform)
 		w |= 1u << 16;
 	return w;
+}
+
+/* 1 + the corner a flat value comes from, or 0 when the draw is gouraud. The
+ * MTE names it here, the iterator's DOUTI FLATSHADE field and the vertex data
+ * master's index list word each name it in their own encoding, and the vendor
+ * writes all three from the one shade model (opengles1/usegles.c:2240-2252,
+ * validate.c:4476-4482, validate.c:5013-5025). */
+unsigned sgx_raster_flat_corner(uint32_t raster_word)
+{
+	return (raster_word & SGX_MTE_SHADE_MASK) >> SGX_MTE_SHADE_SHIFT;
 }
 
 /* Blending, from the factors rather than from a table of named operators.

@@ -1891,17 +1891,20 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 }
 
 /* The corner a flat-shaded colour comes from, for the iterator that carries
- * it. The MTE's shade model names a corner of the *base* colour, so a colour
- * routed through a coordinate set under FIX_HW_BRN_25211 needs the DOUTI
- * FLATSHADE field as well - the vendor writes the two together
- * (opengles1/usegles.c:2240-2252). The decomposition already puts GL's
- * provoking vertex at the corner sgx_raster_word() names, so both name the
- * same one. */
+ * it. The MTE's shade model is not enough on its own: the vendor writes the
+ * iterator's own DOUTI FLATSHADE field from the same model, on whichever
+ * issue delivers a colour, and gouraud there is a written value rather than
+ * the reset one (opengles1/usegles.c:2240-2252). That holds for the base
+ * colour on USEISSUE_V0 as much as for a colour routed through a coordinate
+ * set under FIX_HW_BRN_25211 - the vendor's test is on whether the issue
+ * samples, not on which slot the colour arrived in - so both shapes settle
+ * here. The decomposition already puts GL's provoking vertex at the corner
+ * sgx_raster_word() names, so every unit names the same one. */
 static void sgx_pipe_settle_flatshade(struct sgx_pipe_context *c)
 {
 	struct sgx_shader *fs = (struct sgx_shader *)c->cur_fs;
 
-	if (!fs || !fs->attribs.colour_set)
+	if (!fs || !(fs->attribs.colour_set || fs->attribs.colour))
 		return;
 	fs->attribs.flatshade = c->ctx.rast.flatshade ?
 		(c->ctx.rast.flatshade_first ? 1u : 3u) : 0u;

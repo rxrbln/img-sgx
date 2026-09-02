@@ -72,6 +72,33 @@
 #define XPSB_VDM_POINTS     2u
 #define XPSB_VDM_TYPE(t)    ((uint32_t)(t) << XPSB_VDM_TYPE_SHIFT)
 #define XPSB_DRAW_TERM_CMD 0xc0000000u	/* word 2 of the terminator record */
+
+/* Dword 4 of a draw record is the DDK's index list word 2 - the block is
+ * header, list 1, list 2, list 4, list 5, list 3 being absent because the
+ * captured tag leaves EURASIA_VDM_IDXPRES3 clear. [26:25] of it is
+ * EURASIA_VDM_FLATSHADE, the corner the vertex data master takes a flat value
+ * from: 0 vertex 0, 1 vertex 1, 2 vertex 2, 3 reserved
+ * (sgxdefs.h:1042-1047). There is no gouraud code - the field is the default
+ * VERTEX0 when nothing is flat, which is what
+ * EURASIA_VDM_WORD2_DEFAULT carries (sgxdefs.h:1056-1059) - so it is written
+ * only for a flat-shaded draw, as the vendor writes it
+ * (opengles1/validate.c:5013-5025). */
+#define XPSB_DRAW_IDX_WORD 4
+#define XPSB_VDM_FLAT_SHIFT 25
+#define XPSB_VDM_FLAT_MASK  (3u << XPSB_VDM_FLAT_SHIFT)
+
+/* The index list word for a triangle corner named as 1 + the corner, or 0 to
+ * leave the record gouraud - the encoding struct xpsb_attribs::flatshade uses,
+ * so one value drives the MTE, the iterator and the vertex data master. */
+static inline uint32_t xpsb_vdm_idx_word(uint32_t w, unsigned flatshade)
+{
+	w &= ~XPSB_VDM_FLAT_MASK;
+	if (flatshade)
+		w |= ((flatshade - 1u) << XPSB_VDM_FLAT_SHIFT) &
+		     XPSB_VDM_FLAT_MASK;
+	return w;
+}
+
 #define XPSB_DRAW_STRIDE  7		/* dwords per draw record */
 #define XPSB_NUM_DRAW     3		/* real records, terminator excluded */
 #define XPSB_USER_DRAW    2		/* the one carrying caller geometry */

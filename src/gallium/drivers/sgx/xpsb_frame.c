@@ -635,11 +635,18 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 				  struct xpsb_pds_issue *out);
 
 /* The list, with the flat-shade corner stamped on whichever issue carries the
- * colour. The MTE's shade model selects a base colour, so it says nothing
- * about a colour delivered through a coordinate set - the iterator's own
- * FLATSHADE field is what does, and the vendor writes both together
- * (opengles1/usegles.c:2240-2252, validate.c:4476-4482). A texture coordinate
- * is never flat. */
+ * colour - the packed one on USEISSUE_V0, or the coordinate set it rides in
+ * under FIX_HW_BRN_25211. The MTE's shade model is not enough on its own: the
+ * vendor writes the iterator's own FLATSHADE field from the same model
+ * (opengles1/usegles.c:2240-2252, validate.c:4476-4482), and gouraud there is
+ * a written value, not the reset one.
+ *
+ * Stamping it on an issue that also samples is legal - the field is the USE
+ * half's, and the vendor's generator merges a sampling issue onto a flat one
+ * without disturbing it (codegen/pds/pds.c:1176-1177). What is not supported
+ * is a TAG sampling the very set the program wants flat
+ * (usc2/regpack.c:5722-5726), which cannot arise here: a->colour_set is only
+ * ever a set nothing samples. */
 static unsigned attrib_issues(const struct xpsb_attribs *a,
 			      struct xpsb_pds_issue *out)
 {
