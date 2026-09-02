@@ -142,8 +142,14 @@ genuinely remains.
 
 ### Shaders / compiler
 
-- **`gl_FragCoord`'s pixel-coordinate case** still fails; the rest of
-  FragCoord works.
+- **`gl_FragCoord` works.** The entry that used to stand here was a
+  misattribution: the case it named, `pixfan`, is a triangle fan with
+  pixel-unit vertex positions and a uniform colour, which exercises the
+  vertex path and never mentions FragCoord, and its intermittent failures
+  were the documented run-to-run alternation of the hardware transform path.
+  Measured twice each on 2026-09-02: `pixfan`, `ndcfan`, `winfan`, `fan` and
+  `alphafc` - the last of which samples with a coordinate derived from
+  gl_FragCoord - all pass.
 - **EFO selection.** Zero references in the backend; the fused multiply-add is
   about 30% of vendor output and ours is roughly twice the size for the same
   shader. Not a peephole: an EFO writes the internal registers, which are lost
