@@ -6138,7 +6138,7 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 		 * begins at eight plus the widths before it, not at a quad
 		 * per slot. */
 		if (at >= 0) {
-			unsigned w = SGX_VTX_SET_DW, q2;
+			unsigned w = sgx_vtx_set_dw(), q2;
 
 			for (q2 = 0; q2 < (unsigned)at &&
 				     q2 < XPSB_NSET_MAX; q2++)

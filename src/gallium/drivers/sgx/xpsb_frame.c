@@ -1006,6 +1006,9 @@ unsigned xpsb_attrib_stride(const struct xpsb_attribs *a)
 {
 	unsigned i, n = 8;
 
+	if (XPSB_ENVS("SGX_SET_BASE"))
+		n = (unsigned)atoi(XPSB_ENVS("SGX_SET_BASE"));
+
 	for (i = 0; i < a->nset; i++)
 		n += a->set[i].width;
 	/* Experiment: trailing floats no set names, so the record widens
@@ -1633,6 +1636,20 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	if (xpsb_heap_set_record_width(h, nfloat))
 		return -1;
 	h[xpsb_heap_state_off(h, XPSB_STATE_TEXSIZE)] = attrib_tcset_word(a);
+	/* The TA's per-set coordinate float format, beside the widths that
+	 * name them. The vendor emits the two together
+	 * (opengles2/shader.c:SetupProgramOutputSelects, its
+	 * ui32TexCoordPrecision); a frame that emits only the widths runs on
+	 * whatever that register last held. Every set this driver writes is
+	 * 32-bit, so the word is zero - but it has to be said, not assumed. */
+	if (!XPSB_ENVS("SGX_NO_TEXFLOAT")) {
+		uint32_t tf = 0;
+		const char *e = XPSB_ENVS("SGX_TEXFLOAT_WORD");
+
+		if (e && *e)
+			tf = (uint32_t)strtoul(e, NULL, 0);
+		xpsb_heap_state_set(h, XPSB_STATE_TEXFLOAT, 1, &tf);
+	}
 	return 0;
 }
 

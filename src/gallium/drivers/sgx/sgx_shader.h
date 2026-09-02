@@ -26,6 +26,7 @@
 #define SGX_SHADER_MAX_TEMPS		96
 
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "tgsi_to_uir.h"
 #include "xpsb_frame.h"
@@ -44,6 +45,16 @@
 #define SGX_VTX_POS_DW		0u
 #define SGX_VTX_COLOUR_DW	4u
 #define SGX_VTX_SET_DW		8u
+
+/* Experiment: where the coordinate sets begin in the record. The prefix is a
+ * position quad and a colour quad; SGX_SET_BASE moves that boundary so the
+ * offset a set starts at can be varied apart from its width. */
+static inline unsigned sgx_vtx_set_dw(void)
+{
+	const char *e = getenv("SGX_SET_BASE");
+
+	return e && *e ? (unsigned)atoi(e) : SGX_VTX_SET_DW;
+}
 
 /* Gallium's semantic for a colour input, which is the one the layout has to
  * tell apart from a coordinate set. */
