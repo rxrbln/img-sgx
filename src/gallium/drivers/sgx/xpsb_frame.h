@@ -474,7 +474,12 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
  * address, and this core has three texture words and not the four later
  * cores use (EURASIA_TAG_TEXTURE_STATE_SIZE, sgxdefs.h:5047-5053) - whose
  * fourth word is a swizzle and a LOD adjust, not a colour. A hardware
- * constant is what is left; work/fix-border/ measures it. */
+ * constant was what was left - and the part does not supply one: measured
+ * 2026-09-03, a frame with CLAMPBDR selected and no map comes back with
+ * neither the draw nor the clear in it, which is what code 7 does too. Either
+ * those codes are unimplemented, or all four of 4 to 7 read the map and both
+ * measurements gave them none. work/fix-border/ has the run that separates
+ * them. */
 #define XPSB_WRAP_CLAMP_BORDER      5
 #define XPSB_WRAP_CLAMP_BORDER_MAP  6
 #define XPSB_WRAP_REPEAT_BORDER_MAP 7

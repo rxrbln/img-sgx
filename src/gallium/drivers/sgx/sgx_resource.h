@@ -212,21 +212,27 @@ uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
 /* What GL_CLAMP_TO_BORDER is given on this part, from SGX_BORDER:
  *
  *   unset, 0	clamp to edge, reported as an approximation - the default
- *   fixed	CLAMPBDR (5), the one border mode that reads no map. It is
- *		offered only for the colour the part clamps to, which the DDK
- *		does not name; work/fix-border/ says what is inferred and what
- *		measures it
+ *   fixed	CLAMPBDR (5) on a texture with no map. Measured 2026-09-03:
+ *		the part returns no frame at all for it. Kept as the probe
+ *		that said so
  *   1		CLAMPBDRMEM (6), the map's base as the texture address
  *   2		CLAMPBDRMEM (6), the texels' address
+ *   bdr1	CLAMPBDR (5) with a map, the map's base as the address
+ *   bdr2	CLAMPBDR (5) with a map, the texels' address
  *
  * 1 and 2 are the two readings of the DDK's "offset to first map face": it
- * gives the map's size and not which end of it the unit is handed. One run
- * separates them - work/fix-border/TESTPLAN.md. */
+ * gives the map's size and not which end of it the unit is handed. bdr1 and
+ * bdr2 ask the other question the measurement left - whether code 5 is
+ * unimplemented, or reads a map like its two MEM siblings and had none.
+ * work/fix-border/TESTPLAN.md is the order to ask them in. */
 enum sgx_border_policy {
 	SGX_BORDER_EDGE,
 	SGX_BORDER_FIXED,
+	/* Everything from here lays a map out. */
 	SGX_BORDER_MAP_BASE,
-	SGX_BORDER_MAP_TEXELS
+	SGX_BORDER_MAP_TEXELS,
+	SGX_BORDER_BDR_BASE,
+	SGX_BORDER_BDR_TEXELS
 };
 enum sgx_border_policy sgx_border_policy(void);
 

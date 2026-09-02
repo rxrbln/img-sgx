@@ -269,6 +269,10 @@ enum sgx_border_policy sgx_border_policy(void)
 		return SGX_BORDER_EDGE;
 	if (!strcmp(e, "fixed"))
 		return SGX_BORDER_FIXED;
+	if (!strcmp(e, "bdr1"))
+		return SGX_BORDER_BDR_BASE;
+	if (!strcmp(e, "bdr2"))
+		return SGX_BORDER_BDR_TEXELS;
 	if (*e == '2')
 		return SGX_BORDER_MAP_TEXELS;
 	return SGX_BORDER_MAP_BASE;

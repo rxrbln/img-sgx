@@ -2785,14 +2785,17 @@ static enum sgx_border_policy sgx_border(void)
 	return (enum sgx_border_policy)p;
 }
 
-/* Whether a border colour is the one CLAMPBDR is believed to clamp to. The
+/* Whether a border colour is the one CLAMPBDR was expected to clamp to. The
  * part has no border-colour state of any kind - DOUTT0 is allocated bit for
  * bit, DOUTT2 is the address, and this core has three texture words where
- * later cores have four, whose fourth is a swizzle - so what mode 5 supplies
- * is a constant in the hardware, and transparent black is both GL's default
- * and the only value a constant would sensibly be. Inferred, not established:
- * work/fix-border/TESTPLAN.md case 1 measures it, and a different answer is
- * this one comparison. */
+ * later cores have four, whose fourth is a swizzle - so a constant in the
+ * hardware was all that was left, and transparent black was both GL's default
+ * and the only value a constant would sensibly be.
+ *
+ * Measured 2026-09-03, and the part does not do it: with mode 5 selected and
+ * no map, the frame comes back with neither the draw nor the clear in it. So
+ * this comparison no longer decides a mode, it only decides which colour the
+ * probe asks for; see sgx_wrap_of(). */
 static int sgx_border_is_fixed_colour(const float rgba[4])
 {
 	return rgba[0] == 0.0f && rgba[1] == 0.0f &&
@@ -3136,7 +3139,8 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			v.nchunks = r->r.nchunks;
 			v.chunk_size = r->r.chunk_size;
 			v.border_map = r->r.border_map;
-			v.border_base = sgx_border() == SGX_BORDER_MAP_TEXELS;
+			v.border_base = sgx_border() == SGX_BORDER_MAP_TEXELS ||
+					sgx_border() == SGX_BORDER_BDR_TEXELS;
 			v.srgb = sgx_srgb_in_unit(pv);
 			v.chanrep = r->r.format == SGX_FMT_AL88 &&
 				    sgx_al88_replicate();
@@ -3331,14 +3335,24 @@ static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap, int fixed_colour)
 	case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER:
 						return SGX_WRAP_MIRROR_CLAMP;
 	case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
-		/* The map-free mode serves only the colour it clamps to; any
-		 * other colour takes the map, and without a map the edge. */
-		if (sgx_border() == SGX_BORDER_FIXED)
+		switch (sgx_border()) {
+		/* The map-free mode, which renders nothing on this part: the
+		 * probe that measured that, still asking for the colour it
+		 * was expected to supply. */
+		case SGX_BORDER_FIXED:
 			return fixed_colour ? SGX_WRAP_CLAMP_TO_BORDER_FIXED :
 					      SGX_WRAP_CLAMP_TO_EDGE;
-		if (sgx_border() >= SGX_BORDER_MAP_BASE)
+		/* The same mode with a map in front of the texture: whether
+		 * that is what it was missing is the open question. */
+		case SGX_BORDER_BDR_BASE:
+		case SGX_BORDER_BDR_TEXELS:
+			return SGX_WRAP_CLAMP_TO_BORDER_FIXED_MAP;
+		case SGX_BORDER_MAP_BASE:
+		case SGX_BORDER_MAP_TEXELS:
 			return SGX_WRAP_CLAMP_TO_BORDER;
-		return SGX_WRAP_CLAMP_TO_EDGE;
+		default:
+			return SGX_WRAP_CLAMP_TO_EDGE;
+		}
 	default:				return SGX_WRAP_CLAMP_TO_EDGE;
 	}
 }
@@ -3376,11 +3390,18 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 	     st->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER))
 		sgx_unsupported(sgx_border() == SGX_BORDER_EDGE ?
 				"a border-colour wrap mode is sampled as clamp "
-				"to edge (SGX_BORDER=fixed gives the part's "
-				"own border colour, 1 lays out a map)" :
-				"a border colour the part does not clamp to "
-				"needs the border map, and is sampled as "
-				"clamp to edge");
+				"to edge (SGX_BORDER=1 lays out the map)" :
+				"a border colour the map-free mode cannot "
+				"supply is sampled as clamp to edge");
+	/* The one mode measured to produce no frame at all. It stays
+	 * reachable because it is the probe, but never silently. */
+	if (sgx_border() == SGX_BORDER_FIXED && fixed &&
+	    (st->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+	     st->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+	     st->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER))
+		sgx_unsupported("SGX_BORDER=fixed selects CLAMPBDR without a "
+				"map, which was measured returning no frame at "
+				"all on this part - it is a probe, not a mode");
 	if (st->wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ||
 	    st->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ||
 	    st->wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER)

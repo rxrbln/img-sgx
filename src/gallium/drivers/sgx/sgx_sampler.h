@@ -68,11 +68,18 @@ enum sgx_wrap {
 	/* GL_CLAMP_TO_BORDER: EURASIA_PDS_DOUTT0_ADDRMODE_CLAMPBDRMEM (6),
 	 * the border texel read from the map. */
 	SGX_WRAP_CLAMP_TO_BORDER,
-	/* CLAMPBDR (5), the form without the MEM suffix. What it clamps to
-	 * with no map is not stated by the DDK; it is here so the question
-	 * can be put to the hardware, and sgx_pipe.c selects it only under
-	 * SGX_BORDER=fixed. */
+	/* CLAMPBDR (5), the form without the MEM suffix, on a texture that
+	 * has no map. Measured 2026-09-03: the part renders no frame at all
+	 * for it - not the draw and not even the clear - which is what code 7
+	 * does too. Kept because it is the probe that produced that, and
+	 * sgx_pipe.c selects it only under SGX_BORDER=fixed and says so. */
 	SGX_WRAP_CLAMP_TO_BORDER_FIXED,
+	/* CLAMPBDR (5) again, on a texture that does have one. The two
+	 * explanations of the result above are that code 5 is unimplemented,
+	 * or that it reads a border map like its two MEM siblings and was
+	 * given none; this is the one that separates them, under
+	 * SGX_BORDER=bdr1 and bdr2. */
+	SGX_WRAP_CLAMP_TO_BORDER_FIXED_MAP,
 	/* REPEATBDRMEM (4): repeat, with the border map's texels at the
 	 * seams. No GL wrap mode is this; it is reachable for the same
 	 * experiment. */
@@ -82,7 +89,8 @@ enum sgx_wrap {
 /* Whether a mode reads the border map, and so needs a view that has one. */
 static inline int sgx_wrap_needs_map(enum sgx_wrap w)
 {
-	return w == SGX_WRAP_CLAMP_TO_BORDER || w == SGX_WRAP_REPEAT_BORDER;
+	return w == SGX_WRAP_CLAMP_TO_BORDER || w == SGX_WRAP_REPEAT_BORDER ||
+	       w == SGX_WRAP_CLAMP_TO_BORDER_FIXED_MAP;
 }
 
 enum sgx_filter {
