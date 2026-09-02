@@ -1502,6 +1502,19 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	 * loses the whole frame. A converted issue goes back to iterating
 	 * only; a tail issue comes off the list. A list the generator refuses
 	 * outright - four issues overrun its data array - is the same case. */
+	if (XPSB_ENVS("SGX_PDS_LIST")) {
+		unsigned q;
+
+		fprintf(stderr, "xpsb: pds: %u issue(s):\n", n);
+		for (q = 0; q < n; q++)
+			fprintf(stderr, "xpsb: pds:   %u: texissue %d useissue "
+				"%d usedim %u unpacked %u dummy %d word %08x\n",
+				q, (int)(int8_t)issue[q].texissue,
+				(int)(int8_t)issue[q].useissue,
+				(unsigned)issue[q].usedim,
+				(unsigned)issue[q].unpacked,
+				(int)issue[q].dummy, issue[q].word);
+	}
 	if (xpsb_pds_gen_primary_issues(n, issue, use, data, &nd, code, &nc,
 					&off) ||
 	    XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF) {
