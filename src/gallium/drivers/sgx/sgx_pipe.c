@@ -221,6 +221,25 @@ struct sgx_pipe_context {
 static unsigned sgx_xfer_texmap, sgx_xfer_bufmap, sgx_xfer_texsub;
 static unsigned sgx_xfer_bufsub, sgx_xfer_copy, sgx_xfer_flushres;
 
+/* Why a copy did not reach the engine. Silence is not an answer: a run where
+ * the 2D path is enabled and never once used looks exactly like a run where
+ * it is used and gets the pixels wrong, and telling those apart took a
+ * hardware round trip that this makes unnecessary. */
+enum sgx_twod_why {
+	SGX_TWOD_TOOK, SGX_TWOD_OFF, SGX_TWOD_FORMAT, SGX_TWOD_SURF,
+	SGX_TWOD_BOUNDS, SGX_TWOD_SMALL, SGX_TWOD_REFUSED, SGX_TWOD_WHY_N
+};
+static const char * const sgx_twod_why_name[SGX_TWOD_WHY_N] = {
+	"took", "off", "format", "surface", "bounds", "small", "refused"
+};
+static unsigned sgx_twod_why[SGX_TWOD_WHY_N];
+
+static int sgx_twod_no(enum sgx_twod_why why)
+{
+	sgx_twod_why[why]++;
+	return 0;
+}
+
 /* A resource is a Gallium object in front of one of ours. The layout - and in
  * particular the stride, which the hardware derives from the width rather than
  * being told - is entirely the layer below's business. */
@@ -3693,20 +3712,20 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 	int ret;
 
 	if (SGX_ENVS("SGX_NO_2D") || !sgx_twod_available(c->ctx.ws))
-		return 0;
+		return sgx_twod_no(SGX_TWOD_OFF);
 	if (dst->format != src->format || box->depth != 1 || box->z ||
 	    box->width <= 0 || box->height <= 0 || box->x < 0 || box->y < 0)
-		return 0;
+		return sgx_twod_no(SGX_TWOD_FORMAT);
 	if (!sgx_twod_surf_of(dst, dst_level, 0, &d, &dw, &dh) ||
 	    !sgx_twod_surf_of(src, src_level, 0, &s, &sw, &sh))
-		return 0;
+		return sgx_twod_no(SGX_TWOD_SURF);
 	if (dstx + box->width > dw || dsty + box->height > dh ||
 	    (unsigned)box->x + box->width > sw ||
 	    (unsigned)box->y + box->height > sh)
-		return 0;
+		return sgx_twod_no(SGX_TWOD_BOUNDS);
 	if ((uint64_t)box->width * box->height *
 	    util_format_get_blocksize(dst->format) < sgx_twod_min_bytes())
-		return 0;
+		return sgx_twod_no(SGX_TWOD_SMALL);
 	/* The draws accumulated so far are meant to have happened before this
 	 * copy, and the kernel drains the render they become before it runs
 	 * the job - so nothing here waits on its own. */
@@ -3719,8 +3738,9 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 				  box->x, box->y, box->width, box->height);
 	if (ret) {
 		sgx_dbg("2D copy not offered: %d\n", ret);
-		return 0;
+		return sgx_twod_no(SGX_TWOD_REFUSED);
 	}
+	sgx_twod_why[SGX_TWOD_TOOK]++;
 	sgx_dbg("2D copy: %dx%d from %d,%d to %u,%u, level %u->%u queued "
 		"(%u pending)\n", box->width, box->height, box->x, box->y,
 		dstx, dsty, src_level, dst_level,
@@ -4350,13 +4370,21 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 	if (SGX_ENVS("SGX_XFER_STATS")) {
 		static unsigned n;
 
-		if (!(++n % 32u))
+		if (!(++n % 32u)) {
+			unsigned q;
+
 			fprintf(sgx_log(), "sgx: xfer over %u flush(es): "
 				"texmap %u bufmap %u texsub %u bufsub %u "
 				"copy %u flushres %u\n", n, sgx_xfer_texmap,
 				sgx_xfer_bufmap, sgx_xfer_texsub,
 				sgx_xfer_bufsub, sgx_xfer_copy,
 				sgx_xfer_flushres);
+			fprintf(sgx_log(), "sgx: 2D copies:");
+			for (q = 0; q < SGX_TWOD_WHY_N; q++)
+				fprintf(sgx_log(), " %s %u",
+					sgx_twod_why_name[q], sgx_twod_why[q]);
+			fprintf(sgx_log(), "\n");
+		}
 	}
 	sgx_perf_swap();
 }
