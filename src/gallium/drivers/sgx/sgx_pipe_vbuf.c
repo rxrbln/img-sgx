@@ -501,6 +501,15 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 		return;
 	for (s = 0; s < at->nset; s++) {
 		unsigned w = at->set[s].width & 7u;
+		/* The float the iterator divides by, which is the set's last
+		 * one and not a fixed third: TEXPROJ_T divides by T, and a
+		 * four-float set names T fourth (xpsb_attrib_proj_float).
+		 * Written at the third, a four-float set was divided by the
+		 * varying's own fourth component - zero for a coordinate pair
+		 * Mesa packed into one varying - and the unit sampled one
+		 * texel for the whole surface. */
+		int pf = xpsb_attrib_proj_float(at, s);
+		unsigned dv = pf >= 0 ? (unsigned)pf : 2u;
 
 		if (at->set[s].projected && w >= 4 &&
 		    off + 4u <= v->vertex_size / 4u) {
@@ -522,7 +531,7 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 					o[0] /= q;
 					o[1] /= q;
 				}
-				o[2] = 1.0f;
+				o[dv] = 1.0f;
 			}
 		} else if (at->set[s].volume && w >= 3 &&
 			   off + 3u <= v->vertex_size / 4u) {
@@ -537,20 +546,20 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 						    (size_t)i * v->vertex_size) +
 					  off + 2u) -= bias / (float)depth;
 		} else if (at->set[s].sampled && w >= 3 && preiter &&
-			   off + 3u <= v->vertex_size / 4u) {
+			   off + dv + 1u <= v->vertex_size / 4u) {
 			/* Only when the texture unit iterates the coordinate:
-			 * it reads three components and waits for the third,
-			 * so it is given one. A program that samples for
-			 * itself takes the coordinate from the register, and
-			 * a four wide set then carries two of them - Mesa
-			 * packs two vec2 varyings into one vec4 - so writing
-			 * the third component would destroy the second
-			 * coordinate's u. That is what left every two
-			 * coordinate composite black on that path. */
+			 * it divides by the set's T and waits for it, so it
+			 * is given one. A program that samples for itself
+			 * takes the coordinate from the register, and a four
+			 * wide set then carries two of them - Mesa packs two
+			 * vec2 varyings into one vec4 - so writing a divisor
+			 * over one of them would destroy the second
+			 * coordinate. That is what left every two coordinate
+			 * composite black on that path. */
 			for (i = min; i <= max; i++)
 				*((float *)((char *)v->verts +
 					    (size_t)i * v->vertex_size) +
-				  off + 2u) = 1.0f;
+				  off + dv) = 1.0f;
 		}
 		off += w;
 	}
@@ -583,6 +592,11 @@ static void sgx_vbuf_pair_coords(struct sgx_vbuf *v, uint16_t min,
 			off += w;
 			continue;
 		}
+		/* The coordinate only. Where the divisor goes depends on the
+		 * dimension the set is declared with, so
+		 * sgx_vbuf_sampled_divisor() places it - it runs after this,
+		 * which it has to: for the second set the divisor's float is
+		 * one of the two this reads. */
 		for (i = min; i <= max; i++) {
 			float *o = (float *)((char *)v->verts +
 					     (size_t)i * v->vertex_size) + off;
@@ -590,7 +604,6 @@ static void sgx_vbuf_pair_coords(struct sgx_vbuf *v, uint16_t min,
 
 			o[0] = a;
 			o[1] = b;
-			o[2] = 1.0f;
 		}
 		off += w;
 	}

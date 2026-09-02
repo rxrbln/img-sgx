@@ -976,6 +976,12 @@ unsigned xpsb_attrib_stride(const struct xpsb_attribs *a);
  * 3 S) the given sampled unit's issue carries. */
 unsigned xpsb_attrib_texproj(const struct xpsb_attribs *a, unsigned unit);
 
+/* Which float of a set the TAG's projection divides the coordinate by, or -1
+ * for a set it does not project. TEXPROJ_T divides by T, and the declared
+ * dimension says which float that is - the third of a UVT set, the fourth of
+ * a UVST one - so whoever fills the record must put the divisor there. */
+int xpsb_attrib_proj_float(const struct xpsb_attribs *a, unsigned set);
+
 /* Issues the primary program carries, and where each sampled unit's issue is.
  * Returns the number of sampled units; issue_of may be NULL. */
 unsigned xpsb_attrib_issues(const struct xpsb_attribs *a, unsigned *nissue,

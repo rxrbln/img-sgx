@@ -1137,6 +1137,59 @@ unsigned xpsb_attrib_texproj(const struct xpsb_attribs *a, unsigned unit)
  * four. The captured word is 0x00000005, one projected set. The DDK names
  * them EURASIA_MTE_TEXDIM_UV, UVS, UVT and UVST (sgxdefs.h:2061-2065): the
  * three-float form is S present, so it is also a volume's slice coordinate. */
+/* One set's three-bit code, which is also what says where its projection
+ * divisor is: T is the last component the code names. */
+static unsigned tcset_code(const struct xpsb_attribs *a, unsigned i)
+{
+	/* Four floats when the set is that wide, sampled or not: a
+	 * three-float sampled set is projected, so its third component
+	 * is the divisor and nothing else fits there. A varying the
+	 * program reads as well as samples needs a fourth. */
+	/* Four floats, not three-floats-projected: the record carries
+	 * a coordinate the driver has already divided, so the
+	 * iterator has nothing to divide and the set is an ordinary
+	 * one. Encoding it as three left the record packing four and
+	 * the two disagreeing about the vertex. */
+	if (a->set[i].projected)
+		return 7;
+	if (a->set[i].volume && a->set[i].sampled && a->set[i].width == 3)
+		return 3;
+	if (a->set[i].sampled && a->set[i].width < 4)
+		return 5;
+	if (a->set[i].width >= 4)
+		return 7;
+	if (a->set[i].width == 3)
+		return 3;
+	return 1;
+}
+
+/* Which float of a set the TAG divides the coordinate by, or -1 for a set it
+ * does not project.
+ *
+ * TEXPROJ_T divides by T, and the declared dimension says which float that
+ * is: UVT names three components and T is the third, UVST names four and T is
+ * the fourth (EURASIA_MTE_TEXDIM_*, sgxdefs.h:2061-2065). So it is always the
+ * set's last float, and a record that writes the divisor at a fixed third one
+ * hands a four-float set a divisor of whatever the varying's fourth component
+ * held - zero, for a coordinate pair Mesa packed into one varying, which
+ * leaves the unit sampling one texel for every pixel. */
+int xpsb_attrib_proj_float(const struct xpsb_attribs *a, unsigned set)
+{
+	unsigned code;
+
+	if (!a || set >= a->nset || !a->set[set].sampled)
+		return -1;
+	code = tcset_code(a, set);
+	if (!(code & 4u))		/* no T, so nothing is divided by it */
+		return -1;
+	return (int)(a->set[set].width & 7u) - 1;
+}
+
+/* Group 14 holds three bits per coordinate set: 1 for two floats, 3 for three,
+ * 5 for three delivered projected - which is what a sampled set is - and 7 for
+ * four. The captured word is 0x00000005, one projected set. The DDK names
+ * them EURASIA_MTE_TEXDIM_UV, UVS, UVT and UVST (sgxdefs.h:2061-2065): the
+ * three-float form is S present, so it is also a volume's slice coordinate. */
 static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 {
 	/* SGX_TCSET_WORD overrides group 14 outright. The codes below past
@@ -1153,33 +1206,8 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 	uint32_t w = 0;
 	unsigned i;
 
-	for (i = 0; i < a->nset; i++) {
-		unsigned v;
-
-		/* Four floats when the set is that wide, sampled or not: a
-		 * three-float sampled set is projected, so its third component
-		 * is the divisor and nothing else fits there. A varying the
-		 * program reads as well as samples needs a fourth. */
-		/* Four floats, not three-floats-projected: the record carries
-		 * a coordinate the driver has already divided, so the
-		 * iterator has nothing to divide and the set is an ordinary
-		 * one. Encoding it as three left the record packing four and
-		 * the two disagreeing about the vertex. */
-		if (a->set[i].projected)
-			v = 7;
-		else if (a->set[i].volume && a->set[i].sampled &&
-			 a->set[i].width == 3)
-			v = 3;
-		else if (a->set[i].sampled && a->set[i].width < 4)
-			v = 5;
-		else if (a->set[i].width >= 4)
-			v = 7;
-		else if (a->set[i].width == 3)
-			v = 3;
-		else
-			v = 1;
-		w |= v << (3 * i);
-	}
+	for (i = 0; i < a->nset; i++)
+		w |= tcset_code(a, i) << (3 * i);
 	return w;
 }
 
