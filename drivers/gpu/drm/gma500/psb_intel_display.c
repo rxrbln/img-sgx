@@ -199,6 +199,32 @@ static int psb_intel_crtc_mode_set(struct drm_crtc *crtc,
 	/* setup pipeconf */
 	pipeconf = REG_READ(map->conf);
 
+	/*
+	 * Pipe A takes two pixels per core clock above nine tenths of the
+	 * display core speed; it cannot fetch one per clock beyond that, and
+	 * beyond twice the core clock not even a doubled pipe can. Pipe B has
+	 * no such mode. Same rule and threshold as the vendor's driver, at
+	 * xserver-xorg-video-psb-0.32.1/src/psb_crtc.c:1072. The pipe runs at
+	 * the unmultiplied clock, so this is mode->clock and not the
+	 * SDVO-multiplied adjusted_mode->clock. Nothing has been written yet.
+	 */
+	if (pipe == 0 && dev_priv->core_freq) {
+		pipeconf &= ~PIPEACONF_DOUBLE_WIDE;
+		if (mode->clock > dev_priv->core_freq * 900) {
+			if (mode->clock > dev_priv->core_freq * 2000) {
+				DRM_ERROR("%d kHz is past twice the %u MHz core clock\n",
+					  mode->clock, dev_priv->core_freq);
+				return -EINVAL;
+			}
+			if (mode->hdisplay & 1) {
+				DRM_ERROR("odd width %d cannot go on a double wide pipe\n",
+					  mode->hdisplay);
+				return -EINVAL;
+			}
+			pipeconf |= PIPEACONF_DOUBLE_WIDE;
+		}
+	}
+
 	/* Set up the display plane register */
 	dspcntr = DISPPLANE_GAMMA_ENABLE;
 
