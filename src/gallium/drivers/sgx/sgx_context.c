@@ -3363,7 +3363,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			int is_pos = v->slot == 0;
 			const unsigned char *p;
 			uint64_t at;
-			unsigned i;
+			unsigned i, csz;
 
 			unsigned stride = v->stride ? v->stride : s->stride;
 
@@ -3371,11 +3371,20 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				return -EINVAL;
 			at = (uint64_t)s->offset + (uint64_t)k * stride +
 			     v->src_offset;
-			if (at + (uint64_t)v->ncomp * 4 > s->size)
+			csz = sgx_vertex_comp_size(v);
+			if (at + (uint64_t)v->ncomp * csz > s->size)
 				return -EINVAL;
 			p = (const unsigned char *)s->data + at;
-			for (i = 0; i < v->ncomp; i++)
-				memcpy(&o[v->slot + i], p + i * 4, 4);
+			for (i = 0; i < v->ncomp; i++) {
+				uint16_t h;
+
+				if (!v->half) {
+					memcpy(&o[v->slot + i], p + i * 4, 4);
+					continue;
+				}
+				memcpy(&h, p + i * 2, 2);
+				o[v->slot + i] = sgx_half_to_float(h);
+			}
 			/* The software path uploads window coordinates, so
 			 * the damage origin comes straight off them. */
 			if (is_pos && ctx->dmg_on > 0 && !ctx->hwtcl) {

@@ -359,6 +359,34 @@ int main(void)
 					 PIPE_TEXTURE_2D, 1, 1,
 					 PIPE_BIND_SAMPLER_VIEW), 0); checks++;
 
+	/* Vertex data: u_vbuf_get_caps() asks with exactly this bind and
+	 * translates on the CPU for every format that answers no. */
+	ok("three floats are a vertex format",
+	   (long)ps->is_format_supported(ps, PIPE_FORMAT_R32G32B32_FLOAT,
+					 PIPE_BUFFER, 0, 0,
+					 PIPE_BIND_VERTEX_BUFFER), 1); checks++;
+	ok("and so are two half floats",
+	   (long)ps->is_format_supported(ps, PIPE_FORMAT_R16G16_FLOAT,
+					 PIPE_BUFFER, 0, 0,
+					 PIPE_BIND_VERTEX_BUFFER), 1); checks++;
+	ok("four half floats too",
+	   (long)ps->is_format_supported(ps, PIPE_FORMAT_R16G16B16A16_FLOAT,
+					 PIPE_BUFFER, 0, 0,
+					 PIPE_BIND_VERTEX_BUFFER), 1); checks++;
+	ok("a normalised byte vertex is not - it is translated",
+	   (long)ps->is_format_supported(ps, PIPE_FORMAT_R8G8B8A8_UNORM,
+					 PIPE_BUFFER, 0, 0,
+					 PIPE_BIND_VERTEX_BUFFER), 0); checks++;
+	ok("a one-byte index buffer is read as it stands",
+	   (long)ps->is_format_supported(ps, PIPE_FORMAT_R8_UINT,
+					 PIPE_BUFFER, 0, 0,
+					 PIPE_BIND_INDEX_BUFFER), 1); checks++;
+	ok("a vertex format is not thereby a texture",
+	   (long)ps->is_format_supported(ps, PIPE_FORMAT_R16G16_FLOAT,
+					 PIPE_BUFFER, 0, 0,
+					 PIPE_BIND_VERTEX_BUFFER |
+					 PIPE_BIND_SAMPLER_VIEW), 0); checks++;
+
 	/* --- the context vtable --- */
 	{
 		struct pipe_context *pc;

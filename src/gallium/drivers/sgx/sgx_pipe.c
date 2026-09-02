@@ -104,6 +104,7 @@ struct sgx_hwtcl_elem {
 	size_t off;			/* to the element's first vertex */
 	unsigned stride;
 	unsigned ncomp;
+	unsigned char half;		/* components are half floats */
 	size_t limit;			/* 0 when the buffer carries no size */
 };
 
@@ -550,6 +551,8 @@ static enum sgx_stencil_op sgx_stencil_op_of(unsigned op)
 	}
 }
 
+static unsigned sgx_pipe_float_comps_fmt(unsigned f, int *half);
+
 /* pipe_screen::is_format_supported */
 static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 					 enum pipe_format format,
@@ -640,6 +643,30 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 		       (format == PIPE_FORMAT_Z24X8_UNORM ||
 			format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
 			format == PIPE_FORMAT_Z16_UNORM);
+	/* Vertex and index data, which nothing here used to answer for: every
+	 * bind reaching this point without a sampler or render bit fell out
+	 * with need == 0 and a flat false. That is not "the part cannot read
+	 * it" but "nobody was asked" - u_vbuf_get_caps() takes a false here
+	 * as "translate this array before every draw", and one false is
+	 * enough to set fallback_always, so the driver was paying a CPU
+	 * rewrite of every vertex array in every frame including the plain
+	 * float ones. The formats named are the ones the vertex path decodes:
+	 * one to four floats at 32 or 16 bits. SGX_NO_VTX_FORMATS restores
+	 * the blanket refusal. */
+	if (bind & (PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER)) {
+		if (bind & ~(unsigned)(PIPE_BIND_VERTEX_BUFFER |
+				       PIPE_BIND_INDEX_BUFFER))
+			return false;
+		if (SGX_ENVS("SGX_NO_VTX_FORMATS"))
+			return false;
+		if (bind & PIPE_BIND_INDEX_BUFFER)
+			/* One, two and four bytes, which is what both the
+			 * draw module and sgx_hwtcl_index() already read. */
+			return format == PIPE_FORMAT_R8_UINT ||
+			       format == PIPE_FORMAT_R16_UINT ||
+			       format == PIPE_FORMAT_R32_UINT;
+		return sgx_pipe_float_comps_fmt((unsigned)format, NULL) != 0;
+	}
 	if (f == SGX_FMT_NONE)
 		return false;
 
@@ -6905,15 +6932,40 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
  * Gallium describes a vertex any way the application likes; the hardware's
  * record is eleven floats. The conversion is by element index: the first is
  * the position, the second the colour, the third a coordinate set. */
-/* Only 32-bit float vertex data, and the component count with it. */
+/* Float vertex data, at 32 or 16 bits a component, and the component count
+ * with it. *half, when given, says which.
+ *
+ * Half floats are a vertex format this part reads without help: the fetch is
+ * a byte DMA that rounds only to whole dwords (codegen/pds/pds.c:1730,
+ * "Size is in bytes - round up to nearest 32 bit word") and carries no format
+ * field at all (EURASIA_PDS_DOUTD0/1, sgxdefs.h:4212-4258 - a source address,
+ * a burst size, a line count, an attribute offset and a stride), and the
+ * expansion is one UNPCKF32F16 a component, which the vendor emits for
+ * exactly this case (opengles2/use.c:1512-1530, GLES2_STREAMTYPE_HALFFLOAT ->
+ * EURASIA_USE1_PCK_FMT_F16). */
+/* Takes either a whole enum pipe_format or the low byte a
+ * pipe_vertex_element carries: every format named here is below 256, so the
+ * two are the same value. */
+static unsigned sgx_pipe_float_comps_fmt(unsigned f, int *half)
+{
+	unsigned n = 0, h = 0;
+
+	if (f == PIPE_FORMAT_R32_FLOAT)               n = 1;
+	else if (f == PIPE_FORMAT_R32G32_FLOAT)       n = 2;
+	else if (f == PIPE_FORMAT_R32G32B32_FLOAT)    n = 3;
+	else if (f == PIPE_FORMAT_R32G32B32A32_FLOAT) n = 4;
+	else if (f == PIPE_FORMAT_R16_FLOAT)          { n = 1; h = 1; }
+	else if (f == PIPE_FORMAT_R16G16_FLOAT)       { n = 2; h = 1; }
+	else if (f == PIPE_FORMAT_R16G16B16_FLOAT)    { n = 3; h = 1; }
+	else if (f == PIPE_FORMAT_R16G16B16A16_FLOAT) { n = 4; h = 1; }
+	if (half)
+		*half = (int)h;
+	return n;
+}
+
 static unsigned sgx_pipe_float_comps(uint8_t f)
 {
-	/* pipe_vertex_element stores only the low eight bits of the format. */
-	if (f == (uint8_t)PIPE_FORMAT_R32_FLOAT)          return 1;
-	if (f == (uint8_t)PIPE_FORMAT_R32G32_FLOAT)       return 2;
-	if (f == (uint8_t)PIPE_FORMAT_R32G32B32_FLOAT)    return 3;
-	if (f == (uint8_t)PIPE_FORMAT_R32G32B32A32_FLOAT) return 4;
-	return 0;
+	return sgx_pipe_float_comps_fmt(f, NULL);
 }
 
 /* The vertex elements and buffers go to the draw module, which is what reads
@@ -7341,7 +7393,13 @@ static int hwtcl_resolve_elem(struct sgx_pipe_context *c, unsigned e,
 	o->base = p;
 	o->off = vb->buffer_offset + el->src_offset;
 	o->stride = el->src_stride;
-	o->ncomp = sgx_pipe_float_comps((uint8_t)el->src_format);
+	{
+		int h = 0;
+
+		o->ncomp = sgx_pipe_float_comps_fmt((uint8_t)el->src_format,
+						    &h);
+		o->half = (unsigned char)h;
+	}
 	/* A resource knows its size; a user buffer does not carry one, and the
 	 * draw module bounds its own fetch, so those go unbounded. */
 	o->limit = vb->is_user_buffer ? 0 : vb->buffer.resource->width0;
@@ -7498,7 +7556,8 @@ attribs:
 				 * the fetch reads outside the vertex buffer
 				 * and the record it builds locks the part. */
 				if (le->limit &&
-				    at + le->ncomp * sizeof(float) > le->limit)
+				    at + le->ncomp * (le->half ? 2u : 4u) >
+				    le->limit)
 					return -EINVAL;
 				/* Four floats at most, and the count is not a
 				 * constant, so memcpy() here expanded to a
@@ -7510,11 +7569,15 @@ attribs:
 				{
 					const float *sv = (const float *)
 						(le->base + at);
+					const uint16_t *hv = (const uint16_t *)
+						(le->base + at);
 					float *dv = o + 4 * e;
 					unsigned q;
 
 					for (q = 0; q < le->ncomp; q++)
-						dv[q] = sv[q];
+						dv[q] = le->half ?
+							sgx_half_to_float(hv[q]) :
+							sv[q];
 				}
 				/* A three-component position still needs its
 				 * w, and the program reads all four. */

@@ -132,7 +132,52 @@ struct sgx_vertex_element {
 	 * is the vendor's own convention (Mesa vf_generic's viewport emit
 	 * writes it the same way). 1.0 there iterates everything affine. */
 	unsigned char rhw;
+	/* The source's components are half floats, two bytes each, and are
+	 * widened on the way into the record. The record itself stays f32:
+	 * the MTE reads a vertex as floats and its coordinate-set group names
+	 * a component count and no format (EURASIA_MTE_TEXDIM_*,
+	 * sgxdefs.h:2061-2065), so a narrow record is only reachable on the
+	 * transform path, where the fetch lands in the vertex program's
+	 * primary attributes instead. */
+	unsigned char half;
 };
+
+/* IEEE binary16 to binary32, denormals and infinities included. The suite
+ * feeds values a wrong width or a wrong byte offset cannot round to, so this
+ * has to be exact rather than a fast approximation. */
+static inline float sgx_half_to_float(uint16_t h)
+{
+	union { uint32_t u; float f; } o;
+	uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+	uint32_t e = ((uint32_t)h >> 10) & 0x1fu, m = (uint32_t)h & 0x3ffu;
+
+	if (!e) {
+		int ex = -1;
+
+		if (!m) {
+			o.u = s;
+			return o.f;
+		}
+		do {
+			ex++;
+			m <<= 1;
+		} while (!(m & 0x400u));
+		o.u = s | ((uint32_t)(112 - ex) << 23) | ((m & 0x3ffu) << 13);
+		return o.f;
+	}
+	if (e == 31u) {
+		o.u = s | 0x7f800000u | (m << 13);
+		return o.f;
+	}
+	o.u = s | ((e + 112u) << 23) | (m << 13);
+	return o.f;
+}
+
+/* Bytes one component of an element occupies. */
+static inline unsigned sgx_vertex_comp_size(const struct sgx_vertex_element *v)
+{
+	return v->half ? 2u : 4u;
+}
 
 struct sgx_vertex_buffer {
 	const void *data;	/* the mapped resource */
