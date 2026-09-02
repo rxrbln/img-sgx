@@ -463,7 +463,18 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
  * CLAMPBDRMEM (6) and REPEATBDRMEM (4), sgxdefs.h:4411-4413. The two MEM
  * forms read a border map laid out in front of the texture -
  * xpsb_border_map_texels() - and are refused without one; CLAMPBDR carries no
- * MEM suffix and what it clamps to without a map is not stated anywhere. */
+ * MEM suffix, reads no map, and what it clamps to is not stated anywhere.
+ *
+ * Nowhere in the DDK is any of the three selected: the constants above are
+ * the only lines in the whole tree that name them, and the ES1 and ES2
+ * drivers translate every GL wrap into REPEAT, FLIP or CLAMP
+ * (opengles2/tex.c:1755-1815). So the colour CLAMPBDR supplies has no source
+ * in the DDK, and neither does which end of the map the unit is handed. It
+ * cannot come from state: DOUTT0 is allocated bit for bit, DOUTT2 is the
+ * address, and this core has three texture words and not the four later
+ * cores use (EURASIA_TAG_TEXTURE_STATE_SIZE, sgxdefs.h:5047-5053) - whose
+ * fourth word is a swizzle and a LOD adjust, not a colour. A hardware
+ * constant is what is left; work/fix-border/ measures it. */
 #define XPSB_WRAP_CLAMP_BORDER      5
 #define XPSB_WRAP_CLAMP_BORDER_MAP  6
 #define XPSB_WRAP_REPEAT_BORDER_MAP 7
