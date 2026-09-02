@@ -1006,14 +1006,24 @@ struct sgx_twod {
 	struct sgx_winsys *ws;
 	uint32_t *w;			/* the stream, grown as blits are added */
 	unsigned n, cap;
-	/* Every object the stream names: the handle for the kernel, and the
-	 * buffer itself so twod_flush_named() can recognise it. */
-	struct { uint32_t handle; const struct sgx_bo *bo; } *named;
+	/* Every object the stream names, by GEM handle. Not by struct address:
+	 * the driver above holds one object through several struct sgx_bo of
+	 * its own - the context copies the render target and each texture slot
+	 * by value, and the buffer cache parks and hands back copies - so a
+	 * pointer match misses the very rebind and free twod_flush_named() is
+	 * there to catch, and can match a struct that has since been reused
+	 * for a different handle. The handle is what the kernel is given and
+	 * what identifies the object. */
+	struct { uint32_t handle; } *named;
 	unsigned nh, hcap;
 	unsigned blits;
 	/* What the engine currently has bound, so a surface is described once
-	 * per run of blits into it rather than once per blit. */
+	 * per run of blits into it rather than once per blit, and the offset
+	 * each was described at - the address is what the stream carries, and
+	 * an object that moved between two blits of one job needs describing
+	 * again however alike the two surfaces look. */
 	struct sgx_twod_surf dst, src;
+	uint32_t dst_off, src_off;
 	int dst_set, src_set;
 	/* Blits per job before it is submitted on its own: SGX_2D_BATCH, and
 	 * unlimited by default. Multi-blit streams are the vendor's shape;
@@ -1095,8 +1105,10 @@ static int twod_name(struct sgx_twod *t, const struct sgx_bo *bo)
 {
 	unsigned i;
 
+	if (!bo || !bo->handle)
+		return -EINVAL;
 	for (i = 0; i < t->nh; i++)
-		if (t->named[i].bo == bo)
+		if (t->named[i].handle == bo->handle)
 			return 0;
 	if (t->nh == t->hcap) {
 		unsigned cap = t->hcap ? t->hcap * 2u : 8u;
@@ -1108,7 +1120,6 @@ static int twod_name(struct sgx_twod *t, const struct sgx_bo *bo)
 		t->hcap = cap;
 	}
 	t->named[t->nh].handle = bo->handle;
-	t->named[t->nh].bo = bo;
 	t->nh++;
 	return 0;
 }
@@ -1117,8 +1128,10 @@ static int twod_names(const struct sgx_twod *t, const struct sgx_bo *bo)
 {
 	unsigned i;
 
+	if (!bo || !bo->handle)
+		return 0;
 	for (i = 0; t && i < t->nh; i++)
-		if (t->named[i].bo == bo)
+		if (t->named[i].handle == bo->handle)
 			return 1;
 	return 0;
 }
@@ -1164,19 +1177,26 @@ static int twod_bind(struct sgx_twod *t, unsigned bh,
 		     const struct sgx_twod_surf *s, uint32_t off)
 {
 	struct sgx_twod_surf *cur = bh == SGX_2D_DST_SURF_BH ? &t->dst : &t->src;
+	uint32_t *curoff = bh == SGX_2D_DST_SURF_BH ? &t->dst_off : &t->src_off;
 	int *set = bh == SGX_2D_DST_SURF_BH ? &t->dst_set : &t->src_set;
 	int ret;
 
-	if (*set && twod_same_surf(cur, s))
+	if (*set && *curoff == off && twod_same_surf(cur, s))
 		return 0;
 	ret = twod_room(t, 2);
+	if (ret)
+		return ret;
+	/* Named before it is described, so a job that cannot record the object
+	 * has not already written the block that reaches its memory. */
+	ret = twod_name(t, s->bo);
 	if (ret)
 		return ret;
 	t->w[t->n++] = sgx_2d_surf_word(bh, s->format, s->stride);
 	t->w[t->n++] = off & SGX_2D_ADDR_MASK;
 	*cur = *s;
+	*curoff = off;
 	*set = 1;
-	return twod_name(t, s->bo);
+	return 0;
 }
 
 /* A job that has grown to the kernel's limit, or to the batch size, goes on
