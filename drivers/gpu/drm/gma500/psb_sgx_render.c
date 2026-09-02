@@ -356,6 +356,8 @@ static void sgx_dpm_reset(struct sgx_device *sgx);
 static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 			      const char *what);
 static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx);
+static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx);
+static int sgx_twod_drain(struct drm_device *dev, struct sgx_device *sgx);
 
 static bool sgx_recover = true;
 module_param_named(sgx_recover, sgx_recover, bool, 0644);
@@ -392,6 +394,15 @@ MODULE_PARM_DESC(sgx_async,
 static bool sgx_twod = true;
 module_param_named(sgx_twod, sgx_twod, bool, 0644);
 MODULE_PARM_DESC(sgx_twod, "accept 2D blits (default on)");
+
+/* Whether a 2D job may come back once the stream is on the engine instead of
+ * once it has run. The master switch: userspace asks per job with
+ * SGX_BLIT_DEFER_WAIT and clearing this refuses every such request, the same
+ * way sgx_async governs a deferred render. */
+static bool sgx_twod_async = true;
+module_param_named(sgx_twod_async, sgx_twod_async, bool, 0644);
+MODULE_PARM_DESC(sgx_twod_async,
+	"let a 2D job return once the stream is on the engine (default on)");
 
 /* A 2D job has no progress signature - BLIT_STATUS counts fences, not
  * pixels - so this is a plain bound. A 2048x2048 copy is 16 MiB. */
@@ -1298,8 +1309,11 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 
 		mutex_lock(&sgx->fire_lock);
 		/* A render still on the core reads this file's page tables and
-		 * the objects below, and both go away here. */
+		 * the objects below, and both go away here - and so does a 2D
+		 * job, whose sequence page is one of them. */
 		(void)sgx_render_wait(dev, sgx);
+		if (sgx->twod_pend.sf == sf)
+			sgx->twod_pend.active = false;
 		list_del(&sf->node);
 		/* The directory the BIF holds is this file's, and it is freed
 		 * below. Until the next submit re-arms, anything the core
@@ -1914,7 +1928,21 @@ static int sgx_signalled_fence_fd(struct sgx_device *sgx, __s32 *out)
  * takes the same ones the fire path does. Every path that can touch what the
  * render is still reading goes through here first - the next submit before it
  * reprograms anything, a rebind, the wait ioctl, close. */
+/* Drain the device: a 2D job that was fired and not waited for, then a render
+ * that was. Every path that has to see memory settled goes through here.
+ *
+ * The 2D job first, and not because the two can both be outstanding - they
+ * cannot, since a submit drains both before it fires and a job drains the
+ * render before it pushes - but because it is the cheaper test. */
 static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx)
+{
+	int t = sgx_twod_drain(dev, sgx);
+	int r = sgx_render_wait_only(dev, sgx);
+
+	return r ? r : t;
+}
+
+static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 {
 	struct sgx_file *sf = sgx->pend.sf;
 	struct sgx_scene *sc = sgx->pend.sc;
@@ -2970,6 +2998,35 @@ static int sgx_twod_wait(struct drm_device *dev, struct sgx_device *sgx,
 	}
 }
 
+/* Wait out a job the ioctl pushed and did not stay for. Nothing but register
+ * and memory reads, so it is safe from any of the drain sites; a job that
+ * never lands is reported and recovered the way a render that does not finish
+ * is. Called with fire_lock held. */
+static int sgx_twod_drain(struct drm_device *dev, struct sgx_device *sgx)
+{
+	struct sgx_file *sf = sgx->twod_pend.sf;
+	u32 seq = sgx->twod_pend.seq;
+	int ret;
+
+	if (!sgx->twod_pend.active)
+		return 0;
+	sgx->twod_pend.active = false;
+	if (!sgx->regs || !sf || !sf->twod_fence_cpu)
+		return -ENODEV;
+	ret = sgx_twod_wait(dev, sgx, sf, seq);
+	if (sgx_timing)
+		sgx->twod_us += ktime_us_delta(ktime_get(), sgx->twod_pend.t0);
+	if (ret) {
+		sgx_twod_report(sgx, "deferred job failed");
+		sgx->twod_stalls++;
+		sgx_stall_recover(sgx, sf, "a 2D job that did not finish");
+		drm_err(dev, "2D block after recovery: %s\n",
+			sgx_twod_idle(sgx) ? "idle" : "still busy");
+		return -EIO;
+	}
+	return 0;
+}
+
 static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 			  struct drm_file *file)
 {
@@ -2988,8 +3045,14 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 		return -ENODEV;
 	if (!sf)
 		return -EINVAL;
-	if (!sgx_flags_ok(args->flags, SGX_BLIT_FENCE_OUT) ||
+	if (!sgx_flags_ok(args->flags, SGX_BLIT_FENCE_OUT |
+				       SGX_BLIT_DEFER_WAIT) ||
 	    !sgx_pad_ok(args->pad))
+		return -EINVAL;
+	/* The fence is created signalled, so a job that hands one out has to
+	 * have run. Asking for both is a caller that has misunderstood. */
+	if ((args->flags & SGX_BLIT_DEFER_WAIT) &&
+	    (args->flags & SGX_BLIT_FENCE_OUT))
 		return -EINVAL;
 	if (args->in_sync_fd >= 0)
 		return -EINVAL;
@@ -3016,7 +3079,11 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 		ret = -ENODEV;
 		goto unlock;
 	}
-	ret = sgx_render_wait(dev, sgx);
+	/* The render, not a job of our own: the engine consumes streams in
+	 * the order they are pushed, so a job still running is a job this one
+	 * follows. What may not run under it is a render, which shares the
+	 * page-directory register this is about to arm. */
+	ret = sgx_render_wait_only(dev, sgx);
 	if (ret)
 		goto unlock;
 	ret = sgx_twod_fence_ensure(dev, sf);
@@ -3074,10 +3141,22 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 	sgx_event_arm(sgx, SGX_2D_EV_COMPLETE);
 	t0 = ktime_get();
 	ret = sgx_twod_push(sgx, stream, n + SGX_2D_TRAILER_DWORDS);
-	if (ret)
+	if (ret) {
 		drm_err(dev, "2D job %u: the input FIFO never drained\n", seq);
-	else
+	} else if (sgx_twod_async && (args->flags & SGX_BLIT_DEFER_WAIT)) {
+		/* On the engine. What the wait needs goes with it, because
+		 * whoever comes back for it is whichever thread takes
+		 * fire_lock next - and that may be another client. */
+		sgx->twod_pend.active = true;
+		sgx->twod_pend.sf = sf;
+		sgx->twod_pend.seq = seq;
+		sgx->twod_pend.t0 = t0;
+		sgx->twod_jobs++;
+		sgx->twod_dwords += n;
+		goto unlock;
+	} else {
 		ret = sgx_twod_wait(dev, sgx, sf, seq);
+	}
 	if (ret) {
 		sgx_twod_report(sgx, "job failed");
 		sgx->twod_stalls++;

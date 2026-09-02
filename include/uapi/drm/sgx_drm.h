@@ -248,6 +248,15 @@ struct drm_sgx_blit {
 	__u32 stream_count;			/* in dwords */
 	__u32 flags;
 #define SGX_BLIT_FENCE_OUT	(1 << 0)
+/* Come back once the stream is on the engine rather than once the engine has
+ * run it, so the caller can carry on while it works. The wait is not skipped,
+ * it is moved: the kernel drains it wherever it drains a deferred render - at
+ * the head of the next submit, in VM_BIND before an address can change under
+ * the engine, in GEM_WAIT and in DRM_IOCTL_SGX_WAIT, which is where userspace
+ * drains it before reading a surface. A caller that sets this and then reads
+ * or rebinds without waiting is racing the engine. Refused together with
+ * SGX_BLIT_FENCE_OUT: that fence is handed out signalled. */
+#define SGX_BLIT_DEFER_WAIT	(1 << 1)
 	__u64 bo_handles;			/* every object the stream touches */
 	__u32 bo_count;
 	__u32 pad;

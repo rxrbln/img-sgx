@@ -157,6 +157,16 @@ struct sgx_device {
 	/* The 2D block: the sequence number its last job wrote, and counts. */
 	u32 twod_seq;
 	u64 twod_jobs, twod_dwords, twod_us, twod_stalls;
+	/* A job that was pushed and not waited for. One record, because the
+	 * engine consumes streams in order: waiting for the newest sequence
+	 * is waiting for every job behind it. The file is here because the
+	 * page the sequence lands in is that file's. */
+	struct {
+		bool active;
+		struct sgx_file *sf;
+		u32 seq;
+		ktime_t t0;
+	} twod_pend;
 };
 
 int psb_sgx_init(struct drm_device *dev);
