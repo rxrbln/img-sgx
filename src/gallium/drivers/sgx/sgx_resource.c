@@ -413,6 +413,14 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 		return SGX_RESOURCE_NOMEM;
 	}
 	r->bound = 1;
+	/* The layout a border run is measured against. An MMU fault names an
+	 * address and nothing else, so without this line it cannot be turned
+	 * into a displacement - which is what the first fault cost. */
+	if (r->border_map)
+		sgx_dbg("border: %ux%u at 0x%08x, guard %u, map %u, "
+			"level 0 0x%08x, %u bytes\n", w, h,
+			(uint32_t)r->bo.gpu_va, r->border_guard, r->border_map,
+			(uint32_t)r->bo.gpu_va + r->level[0].offset, r->size);
 	return SGX_RESOURCE_OK;
 }
 
