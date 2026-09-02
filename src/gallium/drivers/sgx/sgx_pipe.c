@@ -4380,14 +4380,23 @@ static int sgx_fs_is_cf(unsigned op)
 	       op == 96u || op == 99u || op == 101u;
 }
 
-/* lod_form says the instruction is a TXB or TXL, whose fourth channel is a
- * level or a bias rather than part of the coordinate. Only then may a write
- * that touches none of the coordinate's channels be stepped over: for a TXP
- * the fourth channel is the projector, and folding the coordinate onto its
- * varying without it left every pixel reading one texel - the projective
- * cases came back a flat corner colour. */
+/* skip_unread says the sample has channels of the temporary it does not
+ * read, so a write to those is none of the coordinate's business and the
+ * search may step over it. A TEX reads its target's components and nothing
+ * else; a TXB or TXL reads the level or bias from w, which sgx_fs_lod_src()
+ * takes separately. A TXP is the exception - w is its projector, so it has
+ * no spare channel at all, and folding one onto its varying without the
+ * projector left every pixel reading a single texel and the projective
+ * cases came back a flat corner colour.
+ *
+ * Getting this too narrow costs as much as too wide: a plain sample whose
+ * temporary has a third channel written stays unfolded, and an unfolded
+ * coordinate is packed to f16 in a temporary - the form measured to leave
+ * the sampler at texel (0,0), which is a flat fill that looks like a
+ * render. That is what a shadow map came back as. */
 static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
-			    unsigned char *c0, unsigned char *c1, int lod_form)
+			    unsigned char *c0, unsigned char *c1,
+			    int skip_unread)
 {
 	const struct tgsi_src *c = &insns[at].src[0];
 	unsigned char s0, s1, s2;
@@ -4432,7 +4441,7 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 			continue;
 		/* A write to the other channels - the level or bias a TXB
 		 * or TXL carries in w - is not the coordinate's. */
-		if (lod_form &&
+		if (skip_unread &&
 		    !(w->dst.writemask & ((1u << s0) | (1u << s1) |
 					  (three ? 1u << s2 : 0u))))
 			continue;
@@ -4675,6 +4684,9 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 		unsigned char c0 = 0, c1 = 0;
 		struct tgsi_src lod;
 		int in, lodop = insns[i].opcode == 68 || insns[i].opcode == 72;
+		/* Every form but the projective one has channels the sample
+		 * does not read. */
+		int spare = insns[i].opcode != 54;
 
 		/* A projected sample too. Its coordinate reaches the sample
 		 * the same way, and naming the varying is what lets the
@@ -4692,7 +4704,7 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 			continue;
 		if (lodop && sgx_fs_lod_src(insns, i, &lod))
 			continue;
-		in = sgx_fs_coord_src(insns, i, &c0, &c1, lodop);
+		in = sgx_fs_coord_src(insns, i, &c0, &c1, spare);
 		if (in < 0)
 			continue;
 		if (lodop) {

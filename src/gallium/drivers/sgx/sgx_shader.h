@@ -111,6 +111,11 @@ struct sgx_shader {
 	/* Ends by selecting against o0's incoming value (it discards), so the
 	 * draw needs the read-modify-write object type. */
 	unsigned uses_kill;
+	/* A sample in this program packs its coordinate to f16 in a
+	 * temporary, which the unit ignores - every pixel reads texel
+	 * (0,0). Reported so a flat fill is a line in the log rather than
+	 * a picture to be puzzled over. */
+	unsigned coord_f16;
 	/* What the frame must iterate for this program: which coordinate sets
 	 * the record carries, how wide they are, and which are sampled. */
 	struct xpsb_attribs attribs;

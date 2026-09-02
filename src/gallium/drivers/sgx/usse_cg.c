@@ -87,6 +87,7 @@ struct cg {
 	uint32_t nvirt;
 
 	uint32_t nin, ntc, nuni, nout, nsamp;
+	uint32_t coord_f16;	/* a sample took the packed-f16 coordinate */
 	uint32_t tc_base;		/* pa base of the first texcoord set */
 	uint32_t smp_base;		/* sa base of sampler 0's block */
 	/* Quad of temporaries each packed input is unpacked into, or NOREG. */
@@ -3343,6 +3344,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			 * fraction is exact is zero, so one axis was pinned to
 			 * zero and only two texels of a four-texel image were
 			 * ever reached. */
+			c->coord_f16 = 1;
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_PCKF16F32;
 			proto.mask = 1;
@@ -4041,6 +4043,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);
 		res->nlimm = c.nlimm;
 		res->uses_kill = (uint32_t)c.uses_kill;
+		res->coord_f16 = c.coord_f16;
 	}
 	if (lay) {
 		for (i = 0; i < c.npool; i++) {
