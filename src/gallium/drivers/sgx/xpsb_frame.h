@@ -959,6 +959,19 @@ struct xpsb_attribs {
 	 * type that already knows about it - and a punch-through object is
 	 * shaded in two passes, so the task has to be told which it is. */
 	unsigned uses_kill;
+	/* Which triangle corner a flat-shaded colour comes from, as 1 + the
+	 * corner, or 0 to interpolate. It reaches the DOUTI FLATSHADE field of
+	 * whichever issue carries the colour - the packed one, or the
+	 * coordinate set it rides in under FIX_HW_BRN_25211 - because the
+	 * MTE's own shade model only selects a base colour, and the routed
+	 * form has none. */
+	unsigned flatshade;
+	/* 1 + the set carrying the vertex colour under the FIX_HW_BRN_25211
+	 * routing, or 0 when the colour is on the base slot. SGX535 rev 1.2.1
+	 * carries that erratum (hwdefs/sgxerrata.h:785) and the vendor's
+	 * workaround takes the colour off EURASIA_MTE_BASE and onto a texture
+	 * coordinate set (opengles1/fftnlgles.c:900-975). */
+	unsigned colour_set;
 };
 
 /* Install an attribute configuration: the primary PDS program's issue list,

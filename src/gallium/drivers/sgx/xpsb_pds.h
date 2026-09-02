@@ -93,7 +93,15 @@ struct xpsb_pds_tex {
 #define XPSB_DOUTI_TEXLAST	(1u << 11)
 #define XPSB_DOUTI_USEEN	(1u << 24)	/* USEPERSPECTIVE            */
 #define XPSB_DOUTI_USELAST	(1u << 25)
-#define XPSB_DOUTI_UNPACKED	(1u << 20)	/* format is not packed 8888 */
+#define XPSB_DOUTI_UNPACKED	(1u << 20)	/* USECOLFLOAT               */
+/* [27:26] is EURASIA_PDS_DOUTI_FLATSHADE: 0..2 take the value from vertex
+ * 0, 1 or 2 of the triangle and 3 interpolates it. The vendor gives a
+ * colour-carrying iterator VTX2 whenever the MTE's shade model is
+ * EURASIA_MTE_SHADE_VERTEX2 and leaves every texture coordinate gouraud -
+ * "colours are affected by colour-interpolation, texcoords are always gouraud
+ * shaded", opengles1/usegles.c:2240-2252. */
+#define XPSB_DOUTI_FLAT_SHIFT	26
+#define XPSB_DOUTI_FLAT_MASK	(3u << XPSB_DOUTI_FLAT_SHIFT)
 #define XPSB_DOUTI_FMT_DEFAULT	(3u << 26)	/* FLATSHADE_GOURAUD         */
 
 /* DOUTU word 0's dependency bits: the task waits for the issues it is told to
@@ -131,6 +139,10 @@ struct xpsb_pds_issue {
 	uint8_t useissue;	/* what to iterate, or 15                */
 	uint8_t usedim;		/* components iterated                   */
 	uint8_t unpacked;	/* delivered as floats rather than packed */
+	/* Zero interpolates; 1..3 take the value from vertex 0, 1 or 2. Only a
+	 * colour is ever flat: a texture coordinate is always interpolated
+	 * (usegles.c:2240-2252). */
+	uint8_t flatshade;
 	/* A texture issue added only so the frame has one - a pixel task with
 	 * no TAG issue runs an order of magnitude slower on this part, and the
 	 * vendor driver never submits one - so it is the first thing dropped

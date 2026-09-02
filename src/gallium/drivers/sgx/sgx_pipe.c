@@ -1817,6 +1817,23 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
 	return r;
 }
 
+/* The corner a flat-shaded colour comes from, for the iterator that carries
+ * it. The MTE's shade model names a corner of the *base* colour, so a colour
+ * routed through a coordinate set under FIX_HW_BRN_25211 needs the DOUTI
+ * FLATSHADE field as well - the vendor writes the two together
+ * (opengles1/usegles.c:2240-2252). The decomposition already puts GL's
+ * provoking vertex at the corner sgx_raster_word() names, so both name the
+ * same one. */
+static void sgx_pipe_settle_flatshade(struct sgx_pipe_context *c)
+{
+	struct sgx_shader *fs = (struct sgx_shader *)c->cur_fs;
+
+	if (!fs || !fs->attribs.colour_set)
+		return;
+	fs->attribs.flatshade = c->ctx.rast.flatshade ?
+		(c->ctx.rast.flatshade_first ? 1u : 3u) : 0u;
+}
+
 static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
@@ -1843,6 +1860,10 @@ static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 	} else {
 		c->ctx.scissor_enable = 0;
 	}
+	/* The shade model reaches the iterator as well as the MTE once a
+	 * colour rides in a coordinate set, so this bind has to reach the
+	 * fragment program's attributes. */
+	sgx_pipe_settle_flatshade(c);
 }
 
 static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
@@ -6548,30 +6569,26 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		 (!(fs && fs->nprimattr && sampled) || SGX_ENVS("SGX_SAMPITER")) &&
 		 (sgx_mte_viewport() || !(fs && fs->attribs.nset));
 
-	/* A fixed-function draw: the fragment program passes an interpolated
-	 * colour straight out and declares no coordinate set of its own. Given
-	 * to the part this stops it - the tiling engine halts mid-scene with
-	 * no MMU fault and the frame is lost, about nine frames in ten, and
-	 * the kernel recovers the core each time. Reduced to twenty seconds by
-	 * driver/test/sgx_ff_quads.c, which needs only a transform and a
-	 * per-vertex colour; the primitive, the geometry, the program's size
-	 * and the lighting arithmetic are all beside the point.
+	/* A fixed-function draw - a fragment program that passes an
+	 * interpolated colour straight out and declares no coordinate set of
+	 * its own - used to be refused here: given to the part it stopped the
+	 * tiling engine mid-scene, about nine frames in ten, with no MMU
+	 * fault, and the kernel recovered the core each time.
 	 *
-	 * What it is has not been found: the frame is byte-identical to a
-	 * shader-written one that runs, the program decodes clean on the
-	 * vendor's own decoder, and the record, the issues, the emitted output
-	 * slots and the packed colour have each been ruled out by measurement.
-	 * So it is refused here, where the answer is that the draw module runs
-	 * it - glxgears goes from 8 fps with nine frames in ten lost to 45 fps
-	 * with none - rather than discovered by the part, which costs a core
-	 * recovery every time. SGX_FF_COLOUR_HWTCL runs it anyway, which is
-	 * how the defect is reproduced. */
-	if (on && fs && fs->colour_passthrough && !fs->attribs.nset &&
-	    !SGX_ENVS("SGX_FF_COLOUR_HWTCL")) {
-		sgx_dbg("settle hwtcl: a fixed-function colour pass-through "
-			"stops the part\n");
-		on = 0;
-	}
+	 * That shape carried the colour on the MTE's base slot, iterated as
+	 * the packed dword on USEISSUE_V0. FIX_HW_BRN_25211 is on this
+	 * revision's errata list (hwdefs/sgxerrata.h:785) and its whole
+	 * workaround is to stop using that slot: the vendor routes the vertex
+	 * colour through a texture coordinate set instead
+	 * (opengles1/fftnlgles.c:900-975, usegles.c:2077-2118). The fragment
+	 * program is compiled that way now - see sgx_shader.c's
+	 * ff_colour_set - so the shape this refused no longer reaches the
+	 * part, and the refusal is gone with it. SGX_FF_COLOUR_PACKED=1 puts
+	 * the colour back on the base slot, which is how the defect is
+	 * reproduced; driver/test/sgx_ff_quads.c is the twenty-second
+	 * reproducer. */
+
+	sgx_pipe_settle_flatshade(c);
 
 	/* Not while anything is clipped. The scissor is enforced by cutting
 	 * the triangles up in sgx_vbuf_emit(), which is the draw module's

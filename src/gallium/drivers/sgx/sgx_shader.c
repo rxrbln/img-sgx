@@ -1902,7 +1902,29 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * ordinary coordinate set instead of the record's packed
 		 * colour dword, which is the shape a shader-written varying
 		 * takes and the one measured to run on the part. */
+		/* And a fixed-function draw always does, which is
+		 * FIX_HW_BRN_25211: the erratum is on SGX535 rev 1.2.1's list
+		 * (hwdefs/sgxerrata.h:785) and the vendor's workaround takes
+		 * the vertex colour off the MTE's base slot and delivers it
+		 * through a texture coordinate set - EURASIA_MTE_BASE is not
+		 * set and EURASIA_MTE_TEXDIM_UVST goes in the coordinate
+		 * selects instead (opengles1/fftnlgles.c:900-975), the
+		 * iterator names that set rather than USEISSUE_V0
+		 * (opengles1/usegles.c:2077-2118), and the colour is clamped
+		 * to [0,1] because that path does not clamp where the base
+		 * colour's iterator did (codegen.c:1369-1446). The clamp is
+		 * the fragment output's saturating U8 pack here, which is
+		 * where this driver's colour ends up.
+		 *
+		 * This is the shape a fixed-function colour pass-through
+		 * stopped the tiler in: nine frames in ten lost, no MMU
+		 * fault, with the record's colour already four F32 as the MTE
+		 * reads it. SGX_FF_COLOUR_PACKED=1 puts it back on the base
+		 * slot, which is how the defect is reproduced. */
+		int ff_colour_set = !getenv("SGX_FF_COLOUR_PACKED") &&
+				    !sh->tex_inputs;
 		int in_packed = !getenv("SGX_NO_PACKED_COLOUR") &&
+				!ff_colour_set &&
 				frag_in_is_packed_colour(insns, n);
 		/* A varying the program computes with can come over packed as
 		 * well, and be unpacked at entry. Iterating one as a
@@ -2219,8 +2241,23 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				    !getenv("SGX_NO_VALUE_GATE") &&
 				    frag_in_outside(insns, n, i, sampled))
 					sh->attribs.set[set].values = 1;
+				/* A program that reads past the coordinate
+				 * needs those registers in the set, so it
+				 * keeps the floats it had. */
+				if (sh->attribs.set[set].values &&
+				    sh->attribs.set[set].width < 3)
+					sh->attribs.set[set].width = 3;
 				sh->attribs.set[set].iterated |=
 					(uint8_t)!issue;
+				/* Which set carries the vertex colour under
+				 * the FIX_HW_BRN_25211 routing: the iterator
+				 * flat-shades from that set, since the MTE's
+				 * shade model only selects a base colour and
+				 * this colour is not on it. */
+				if (ff_colour_set && !issue &&
+				    !sh->attribs.colour_set &&
+				    io->in_semantic[i] == SGX_SEM_COLOR)
+					sh->attribs.colour_set = set + 1u;
 				/* The record carries the coordinate and then
 				 * the divisor the iterator applies, so it is
 				 * four floats wide however the set is read. */

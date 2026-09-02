@@ -144,6 +144,10 @@ int xpsb_pds_gen_primary_issues(unsigned nissue,
 					    ((int)i == lastuse ?
 					     XPSB_DOUTI_USELAST : 0u));
 
+		if (issue[i].flatshade && !issue[i].word)
+			w = (w & ~XPSB_DOUTI_FLAT_MASK) |
+			    ((uint32_t)(issue[i].flatshade - 1u) <<
+			     XPSB_DOUTI_FLAT_SHIFT);
 		put(data, &n, 0, 2 + 2 * i, issue[i].ctl);
 		put(data, &n, 0, 3 + 2 * i, issue[i].fmt);
 		put(data, &n, 1, 1 + 2 * i, w);

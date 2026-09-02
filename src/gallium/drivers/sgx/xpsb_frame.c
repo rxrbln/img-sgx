@@ -616,8 +616,34 @@ static unsigned pri_pds_dwords(unsigned ntex)
  * order - which is also the order they claim primary attribute registers in. */
 static unsigned volume_texproj(void);
 
+static unsigned attrib_issue_list(const struct xpsb_attribs *a,
+				  struct xpsb_pds_issue *out);
+
+/* The list, with the flat-shade corner stamped on whichever issue carries the
+ * colour. The MTE's shade model selects a base colour, so it says nothing
+ * about a colour delivered through a coordinate set - the iterator's own
+ * FLATSHADE field is what does, and the vendor writes both together
+ * (opengles1/usegles.c:2240-2252, validate.c:4476-4482). A texture coordinate
+ * is never flat. */
 static unsigned attrib_issues(const struct xpsb_attribs *a,
 			      struct xpsb_pds_issue *out)
+{
+	unsigned n = attrib_issue_list(a, out), i;
+
+	if (!a->flatshade)
+		return n;
+	for (i = 0; i < n; i++) {
+		unsigned u = out[i].useissue;
+
+		if (u == XPSB_DOUTI_COLOUR0 ||
+		    (a->colour_set && u == a->colour_set - 1u))
+			out[i].flatshade = (uint8_t)a->flatshade;
+	}
+	return n;
+}
+
+static unsigned attrib_issue_list(const struct xpsb_attribs *a,
+				  struct xpsb_pds_issue *out)
 {
 	unsigned i, n = 0, j, carried = 0;
 	/* The frame carries XPSB_NSET_MAX sets and a->set[] holds that
