@@ -1220,11 +1220,47 @@ static int twod_fence(struct sgx_twod *t)
 	return 0;
 }
 
+/* Where a job stood before a blit started appending to it, so a blit that
+ * cannot be completed leaves nothing behind. A surface block with no blit
+ * after it is not inert: it describes what the engine draws into next, and
+ * the job carries it into whatever is appended after. */
+struct twod_mark {
+	unsigned n, nh;
+	struct sgx_twod_surf dst, src;
+	uint32_t dst_off, src_off;
+	int dst_set, src_set;
+};
+
+static void twod_mark_take(const struct sgx_twod *t, struct twod_mark *m)
+{
+	m->n = t->n;
+	m->nh = t->nh;
+	m->dst = t->dst;
+	m->src = t->src;
+	m->dst_off = t->dst_off;
+	m->src_off = t->src_off;
+	m->dst_set = t->dst_set;
+	m->src_set = t->src_set;
+}
+
+static void twod_rewind(struct sgx_twod *t, const struct twod_mark *m)
+{
+	t->n = m->n;
+	t->nh = m->nh;
+	t->dst = m->dst;
+	t->src = m->src;
+	t->dst_off = m->dst_off;
+	t->src_off = m->src_off;
+	t->dst_set = m->dst_set;
+	t->src_set = m->src_set;
+}
+
 int sgx_twod_copy(struct sgx_twod *t, const struct sgx_twod_surf *dst,
 		  int dx, int dy, const struct sgx_twod_surf *src,
 		  int sx, int sy, int w, int h)
 {
 	uint32_t doff, soff, order;
+	struct twod_mark mark;
 	int ret;
 
 	if (!t || !dst || !src || w <= 0 || h <= 0 || dx < 0 || dy < 0 ||
@@ -1246,6 +1282,7 @@ int sgx_twod_copy(struct sgx_twod *t, const struct sgx_twod_surf *dst,
 	ret = twod_make_room(t, 2 + 2 + 1 + 4);
 	if (ret)
 		return ret;
+	twod_mark_take(t, &mark);
 	/* Within one surface the walk has to start at the far corner when the
 	 * destination is below or to the right of the source, or the copy
 	 * reads what it has already written - psbAccelCopyDirection() at
@@ -1275,8 +1312,10 @@ int sgx_twod_copy(struct sgx_twod *t, const struct sgx_twod_surf *dst,
 		ret = twod_bind(t, SGX_2D_SRC_SURF_BH, src, soff);
 	if (!ret)
 		ret = twod_room(t, 5);
-	if (ret)
+	if (ret) {
+		twod_rewind(t, &mark);
 		return ret;
+	}
 	t->w[t->n++] = SGX_2D_SRC_OFF_BH | SGX_2D_XY(sx, sy);
 	t->w[t->n++] = SGX_2D_BLIT_BH | SGX_2D_ROT_NONE | order |
 		       SGX_2D_USE_FILL | SGX_2D_ROP3(SGX_2D_ROP_SRCCOPY);
@@ -1291,6 +1330,7 @@ int sgx_twod_fill(struct sgx_twod *t, const struct sgx_twod_surf *dst,
 		  int x, int y, int w, int h, uint32_t argb)
 {
 	uint32_t doff;
+	struct twod_mark mark;
 	int ret;
 
 	if (!t || !dst || w <= 0 || h <= 0 || x < 0 || y < 0)
@@ -1303,13 +1343,16 @@ int sgx_twod_fill(struct sgx_twod *t, const struct sgx_twod_surf *dst,
 	ret = twod_make_room(t, 2 + 4);
 	if (ret)
 		return ret;
+	twod_mark_take(t, &mark);
 	ret = twod_fence(t);
 	if (!ret)
 		ret = twod_bind(t, SGX_2D_DST_SURF_BH, dst, doff);
 	if (!ret)
 		ret = twod_room(t, 4);
-	if (ret)
+	if (ret) {
+		twod_rewind(t, &mark);
 		return ret;
+	}
 	t->w[t->n++] = SGX_2D_BLIT_BH | SGX_2D_ROT_NONE |
 		       SGX_2D_COPYORDER_TL2BR | SGX_2D_USE_FILL |
 		       SGX_2D_ROP3(SGX_2D_ROP_PATCOPY);
@@ -1334,8 +1377,15 @@ static int twod_submit(struct sgx_twod *t)
 	unsigned i;
 	int ret;
 
-	if (!t->blits)
+	/* Nothing to run, and nothing may be left behind either: dwords with
+	 * no blit among them are a surface description the next job would
+	 * open with, naming an address that is a flush old. */
+	if (!t->blits) {
+		t->n = 0;
+		t->nh = 0;
+		t->dst_set = t->src_set = 0;
 		return 0;
+	}
 	handles = calloc(t->nh ? t->nh : 1u, sizeof *handles);
 	if (!handles)
 		return -ENOMEM;
