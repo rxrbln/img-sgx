@@ -135,6 +135,16 @@ struct sgx_vbuf {
 	/* Which dword of the record carries gl_PointSize, or -1. The widening
 	 * reads it per vertex; the ISP reads it for a native point. */
 	int psize_dw;
+	/* Whether that dword is the vertex program's own output. It is not
+	 * when a native point carries the rasterizer's constant instead, and
+	 * reading a placeholder as a size drew a one pixel point sixteen
+	 * wide once already. */
+	int psize_from_vs;
+	/* Whether the frame prepends the ISP's own coordinate set - the UV a
+	 * sprite object produces, which sgx_context.c puts ahead of the
+	 * program's sets. The record's sets begin behind it, so the element
+	 * list has to start there too. */
+	int sprite_set;
 	/* Point sprites, from the rasterizer state: the TEXCOORD indices
 	 * GL_COORD_REPLACE rewrites and whether t runs from the top. */
 	unsigned sprite_enable;
@@ -203,6 +213,8 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 
 	v->ctx->point_size_in_record = 0;
 	v->psize_dw = -1;
+	v->psize_from_vs = 0;
+	v->sprite_set = 0;
 	pos = draw_find_shader_output(v->draw, TGSI_SEMANTIC_POSITION, 0);
 
 	/* The vertex output each fragment input reads, looked up by the
@@ -315,6 +327,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	sprite_uv = v->ctx->prim_objtype != SGX_ISP_OBJ_TRI &&
 		    v->ctx->prim_objtype != SGX_ISP_OBJ_LINE &&
 		    !SGX_ENVS("SGX_NO_SPRITE_UV");
+	v->sprite_set = sprite_uv;
 	if (sprite_uv)
 		draw_emit_vertex_attr(vi, EMIT_2F, pos < 0 ? 0 : pos);
 	if (at) {
@@ -383,14 +396,22 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	/* Only when the state says the program's size is the one to use: the
 	 * draw module runs the whole program either way, so the output holds
 	 * what the shader wrote whether or not GL_VERTEX_PROGRAM_POINT_SIZE is
-	 * on, and reading it regardless drew glPointSize(3) nine wide. */
+	 * on, and reading it regardless drew glPointSize(3) nine wide.
+	 *
+	 * A native point needs the dword whether or not the program writes
+	 * one: without it the frame cannot set the MTE's size bit and the
+	 * sprite rasterises nothing at all. Where the program has no size the
+	 * dword is a placeholder the emit fills with the rasterizer's
+	 * constant, and psize_from_vs says which of the two it is. */
 	if (!SGX_ENVS("SGX_NO_PT_PER_VERTEX") &&
-	    !SGX_ENVS("SGX_POINT_SIZE_FIRST") && v->psize_per_vertex) {
-		int psz = draw_find_shader_output(v->draw,
-						  TGSI_SEMANTIC_PSIZE, 0);
+	    !SGX_ENVS("SGX_POINT_SIZE_FIRST") &&
+	    (v->psize_per_vertex || sprite_uv)) {
+		int psz = v->psize_per_vertex ?
+			  draw_find_shader_output(v->draw,
+						  TGSI_SEMANTIC_PSIZE, 0) : -1;
 
 		sgx_dbg("layout: point size output %d\n", psz);
-		if (psz >= 0) {
+		if (psz >= 0 || sprite_uv) {
 			/* SGX_PT_SIZE_DW pads the record so the size lands at
 			 * a chosen dword. The MTE reads it from somewhere the
 			 * record has to match, and with a sprite that now
@@ -407,7 +428,10 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 						      pos < 0 ? 0 : pos);
 			v->psize_dw = (int)(sgx_vbuf_emit_off(v,
 						vi->num_attribs) / 4u);
-			draw_emit_vertex_attr(vi, EMIT_1F, psz);
+			v->psize_from_vs = psz >= 0;
+			draw_emit_vertex_attr(vi, EMIT_1F,
+					      psz >= 0 ? psz :
+					      (pos < 0 ? 0 : pos));
 			v->ctx->point_size_in_record = 1;
 		}
 	}
@@ -1058,6 +1082,26 @@ static unsigned sgx_vbuf_sprite_sets(const struct sgx_vbuf *v,
 	return n;
 }
 
+/* SGX_PT_MIN raises a point's half-width, to tell a point that is too small
+ * for the tiler from one the tiler simply will not take. It is the knob that
+ * answers "does this path draw with points" of anything on screen - at six,
+ * a core-font glyph comes back as a block - so it has to mean the same thing
+ * whether the square is built here or the ISP rasterises the sprite. Read and
+ * converted once: this runs for every batch of points. */
+static float sgx_vbuf_pt_min(void)
+{
+	static float mn = -1.0f;
+
+	if (mn < 0.0f) {
+		const char *e = SGX_ENVS("SGX_PT_MIN");
+
+		mn = e && *e ? (float)atof(e) : 0.0f;
+		if (mn < 0.0f)
+			mn = 0.0f;
+	}
+	return mn;
+}
+
 /* Widen points into triangles, the way lines are widened just above and for
  * the same reason: the part has no point rasteriser, and the position has
  * already been through the viewport, so the square is built here in window
@@ -1082,18 +1126,8 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 	 * against a viewport this driver's epilogue has already applied, so
 	 * the per-vertex size has to be read out of the record instead. */
 	float hw = v->ctx->point_size * 0.5f;
-	/* SGX_PT_MIN raises the square's half-width, to tell a square that is
-	 * too small for the tiler from one the tiler simply will not take.
-	 * Read and converted once: this runs for every batch of points. */
-	static float mn = -1.0f;
+	float mn = sgx_vbuf_pt_min();
 
-	if (mn < 0.0f) {
-		const char *e = SGX_ENVS("SGX_PT_MIN");
-
-		mn = e && *e ? (float)atof(e) : 0.0f;
-		if (mn < 0.0f)
-			mn = 0.0f;
-	}
 	if (!nverts)
 		return 0;
 	if (mn > hw)
@@ -1125,8 +1159,8 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 
 		/* Unless the draw module computed one, in which case the slot
 		 * holds the size the shader wrote. */
-		if (!SGX_ENVS("SGX_NO_PT_PER_VERTEX") && v->psize_dw >= 0 &&
-		    (unsigned)v->psize_dw < floats) {
+		if (!SGX_ENVS("SGX_NO_PT_PER_VERTEX") && v->psize_from_vs &&
+		    v->psize_dw >= 0 && (unsigned)v->psize_dw < floats) {
 			phw = a[v->psize_dw] * 0.5f;
 			if (mn > phw)
 				phw = mn;
@@ -1169,6 +1203,59 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 	}
 	*out = v->line;
 	return m;
+}
+
+/* Write the size a native point is to be drawn at into each vertex.
+ *
+ * The MTE reads the size out of the record, so the record has to hold one.
+ * The vertex program supplies it wherever it writes gl_PointSize and the
+ * layout emitted that output; where it does not, the dword is a placeholder
+ * and the size is the rasterizer's constant, which is what desktop GL and
+ * every core-font glyph the X server draws use. SGX_PT_MIN raises it here as
+ * it raises the widened square, so the knob means one thing on both paths.
+ *
+ * Returns the vertices to draw, which is the caller's own array when nothing
+ * had to be written, or 0 if the scratch could not be grown.
+ */
+static unsigned sgx_vbuf_point_sizes(struct sgx_vbuf *v, const float *in,
+				     unsigned nverts, float **out)
+{
+	unsigned floats = v->vertex_size / 4;
+	float mn = sgx_vbuf_pt_min() * 2.0f;
+	float sz = v->ctx->point_size;
+	unsigned k;
+
+	*out = NULL;
+	if (!nverts || v->psize_dw < 0 || (unsigned)v->psize_dw >= floats)
+		return nverts;
+	if (v->psize_from_vs && !(mn > 0.0f))
+		return nverts;			/* the record already holds it */
+	if (sz < mn)
+		sz = mn;
+	if (sz < 1.0f)
+		sz = 1.0f;
+	if (nverts > v->line_cap || v->vertex_size > v->line_stride) {
+		float *p = realloc(v->line, (size_t)nverts * v->vertex_size);
+
+		if (!p)
+			return 0;
+		v->line = p;
+		v->line_cap = nverts;
+		v->line_stride = v->vertex_size;
+	}
+	memcpy(v->line, in, (size_t)nverts * v->vertex_size);
+	for (k = 0; k < nverts; k++) {
+		float *o = v->line + (size_t)k * floats;
+
+		if (v->psize_from_vs) {
+			if (o[v->psize_dw] < mn)
+				o[v->psize_dw] = mn;
+		} else {
+			o[v->psize_dw] = sz;
+		}
+	}
+	*out = v->line;
+	return nverts;
 }
 
 void sgx_vbuf_set_sprite(struct vbuf_render *r, unsigned coord_enable,
@@ -1266,6 +1353,20 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 	 * the frame keeps a scissor it cannot apply - which is why the native
 	 * path is refused while one is in force, in sgx_vbuf_native_prim(). */
 	if (sgx_vbuf_native_prim(v)) {
+		/* A native point's size lives in the record, and the vertex
+		 * program does not always write one. */
+		if (v->prim == MESA_PRIM_POINTS && count) {
+			float *sized = NULL;
+
+			if (!sgx_vbuf_point_sizes(v, data, count, &sized)) {
+				sgx_dbg("draw: no room to size %u native "
+					"point(s), so the draw is lost\n",
+					count);
+				return;
+			}
+			if (sized)
+				data = sized;
+		}
 		sgx_vbuf_emit_raw(v, data, count);
 		return;
 	}
@@ -1427,7 +1528,11 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		 * declaration order. A sampled set keeps the old rule that
 		 * only two of its three floats are written, because the third
 		 * is the 1.0 the record already holds. */
-		unsigned s, off = 8;
+		/* Behind the ISP's own coordinate set when the frame carries
+		 * one: sgx_context.c puts the sprite's UV ahead of the
+		 * program's sets, and the record has to be read the same way
+		 * or every set lands two dwords early. */
+		unsigned s, off = v->sprite_set ? 10u : 8u;
 
 		for (s = 0; s < v->attribs->nset && n < SGX_MAX_VERTEX_ELEMENTS;
 		     s++) {
@@ -1454,6 +1559,26 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			}
 			off += w;
 		}
+	}
+	/* The point size, which nothing here used to copy. The layout appends
+	 * the dword and the frame declares it - group 10's size bit and the
+	 * record's width both follow it - but no element named it, so
+	 * ctx_upload_vertices() left the slot at the 1.0f it initialises the
+	 * record with and every gl_PointSize drew one pixel. Its record dword
+	 * is behind the sets, which is where the layout emitted it. */
+	if (v->psize_dw >= 0 && v->ctx->point_size_in_record &&
+	    n < SGX_MAX_VERTEX_ELEMENTS) {
+		/* Source dword and record dword are the same one: the layout
+		 * above builds the draw module's vertex in the record's own
+		 * shape, which is what lets the sets be copied at their own
+		 * offsets. A record too narrow for it is refused by
+		 * sgx_set_vertex_elements() rather than written short. */
+		ve[n].src_offset = (unsigned)v->psize_dw * 4u;
+		ve[n].vb_index = 0;
+		ve[n].ncomp = 1;
+		ve[n].stride = v->vertex_size;
+		ve[n].slot = (unsigned char)v->psize_dw;
+		n++;
 	}
 	if (v->have_tex) {
 		/* Two components, not three: the record's third coordinate
