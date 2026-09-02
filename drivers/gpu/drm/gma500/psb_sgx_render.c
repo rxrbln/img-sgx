@@ -404,6 +404,46 @@ module_param_named(sgx_twod_async, sgx_twod_async, bool, 0644);
 MODULE_PARM_DESC(sgx_twod_async,
 	"let a 2D job return once the stream is on the engine (default on)");
 
+/* How the BIF is flushed before a 2D job reads.
+ *
+ * sgx_mmu_invalidate() pulses INVALDC and FLUSH in one write, and its comment
+ * says psb_mmu_flush() does the same - which it does not: the vendor writes
+ * one bit or the other, never both (mmu.c, psb_mmu_flush()). A combination
+ * the vendor never issues is not one this part is known to honour, and if
+ * FLUSH is the bit that pushes the BIF's data cache out then a 2D requestor
+ * reading what the 3D core just wrote is reading stale memory.
+ *
+ * 1 pulses FLUSH on its own and then INVALDC on its own, the vendor's shape,
+ * before every job; 0 leaves the job with the combined pulse sgx_mmu_arm()
+ * already does. A parameter rather than a change to sgx_mmu_invalidate(),
+ * because the 3D path works as it is and this is the path that does not.
+ */
+static unsigned int sgx_twod_bif = 1;
+module_param_named(sgx_twod_bif, sgx_twod_bif, uint, 0644);
+MODULE_PARM_DESC(sgx_twod_bif,
+	"flush the BIF the vendor's way before a 2D job: 1 separate pulses, 0 off");
+
+/* Flush the CPU's caches over every extent the stream reads or writes before
+ * the job is pushed. A surface written through a write-combining mapping
+ * needs a store fence rather than this, and the caller now does that; a
+ * surface that was ever mapped cached needs this. Off by default because it
+ * costs a walk of the object's pages per job; on, it is the strongest thing
+ * the kernel can do about a source that is not in memory yet. */
+static bool sgx_twod_flush_src;
+module_param_named(sgx_twod_flush_src, sgx_twod_flush_src, bool, 0644);
+MODULE_PARM_DESC(sgx_twod_flush_src,
+	"clflush every surface a 2D job names before pushing the stream");
+
+/* Report what the CPU can see at the extents the job reads, at the moment the
+ * job is pushed: the address, the page table entry it resolves through, and
+ * the first dwords of that page. If the page holds the pixels and the blit
+ * still comes out blank, the defect is not that the source is missing from
+ * memory - and that is worth knowing in one run rather than three. */
+static bool sgx_twod_probe;
+module_param_named(sgx_twod_probe, sgx_twod_probe, bool, 0644);
+MODULE_PARM_DESC(sgx_twod_probe,
+	"log what the CPU sees at a 2D job's surfaces as it is pushed");
+
 /* A 2D job has no progress signature - BLIT_STATUS counts fences, not
  * pixels - so this is a plain bound. A 2048x2048 copy is 16 MiB. */
 static unsigned int sgx_twod_timeout_ms = 1000;
@@ -2889,9 +2929,16 @@ static u32 sgx_twod_fence_read(struct sgx_file *sf)
 /* What the checker asks: does this file have [va, va + size) bound in the
  * surface window, whole and inside one binding? The sequence page is the
  * kernel's and is refused whatever the tree says. */
+/* The extents the checker approved, which are exactly the ones the engine
+ * will touch: the range callback sees every one of them. Kept so the flush
+ * and the probe below can act on them without parsing the stream again. */
+#define SGX_TWOD_MAX_RANGES	16u
+
 struct sgx_twod_ranges {
 	struct sgx_file *sf;
 	u64 fence_va;
+	struct { u64 va, size; } r[SGX_TWOD_MAX_RANGES];
+	unsigned int n;
 };
 
 static int sgx_twod_range_ok(void *priv, unsigned long long va,
@@ -2905,7 +2952,84 @@ static int sgx_twod_range_ok(void *priv, unsigned long long va,
 	if (sgx_overlaps(va, size, r->fence_va, PAGE_SIZE))
 		return 0;
 	b = sgx_vm_find(&r->sf->vm[SGX_VM_SURFACE], va, size);
-	return b && b->gpu_va <= va && va + size <= b->gpu_va + b->size;
+	if (!b || b->gpu_va > va || va + size > b->gpu_va + b->size)
+		return 0;
+	if (r->n < SGX_TWOD_MAX_RANGES) {
+		r->r[r->n].va = va;
+		r->r[r->n].size = size;
+		r->n++;
+	}
+	return 1;
+}
+
+/* Push whatever the CPU holds for an extent out to memory. The pages are the
+ * object's, found through the binding the checker already matched. */
+static void sgx_twod_flush_range(struct sgx_file *sf, u64 va, u64 size)
+{
+	struct sgx_binding *b = sgx_vm_find(&sf->vm[SGX_VM_SURFACE], va, size);
+	struct page **pages;
+	u64 first, n;
+
+	if (!b || !b->obj)
+		return;
+	pages = sgx_obj_pages(b->obj);
+	if (!pages)
+		return;
+	first = (va - b->gpu_va) >> SGX_PTE_SHIFT;
+	n = (((va - b->gpu_va) & ~PAGE_MASK) + size + PAGE_SIZE - 1) >>
+	    SGX_PTE_SHIFT;
+	if ((first + n) << SGX_PTE_SHIFT > b->size)
+		return;
+	drm_clflush_pages(&pages[first], n);
+}
+
+/* What the CPU can read at an address the engine is about to read, through
+ * the file's own page tables - so a page the engine cannot reach reports as
+ * much rather than reporting the object's. */
+static void sgx_twod_probe_at(struct drm_device *dev, struct sgx_file *sf,
+			      u64 va)
+{
+	unsigned int pde = sgx_mmu_pde_of(va);
+	u32 *pt = sf->mmu.pt[pde];
+	u32 pte = pt ? pt[sgx_mmu_pte_of(va)] : 0;
+	u32 w[4] = { 0, 0, 0, 0 };
+	void *k;
+
+	if (!(pte & SGX_PTE_VALID)) {
+		drm_info(dev,
+			 "2D probe: va 0x%08llx pde 0x%08x pte 0x%08x - not mapped\n",
+			 va, sf->mmu.pd[pde], pte);
+		return;
+	}
+	k = kmap_local_page(pfn_to_page(pte >> SGX_PTE_SHIFT));
+	if (k) {
+		char *at = (char *)k + (va & ~PAGE_MASK);
+
+		clflush_cache_range(at, sizeof w);
+		memcpy(w, at, sizeof w);
+		kunmap_local(k);
+	}
+	drm_info(dev,
+		 "2D probe: va 0x%08llx pte 0x%08x -> %08x %08x %08x %08x\n",
+		 va, pte, w[0], w[1], w[2], w[3]);
+}
+
+/* The BIF, the vendor's way: one bit per pulse. psb_mmu_flush() writes FLUSH
+ * or INVALDC and never both, and the combined write sgx_mmu_invalidate()
+ * makes is a shape no vendor code issues. */
+static void sgx_twod_bif_flush(struct sgx_device *sgx)
+{
+	u32 ctrl = readl(sgx->regs + SGX_CR_BIF_CTRL);
+
+	writel(ctrl | SGX_CB_CTRL_FLUSH, sgx->regs + SGX_CR_BIF_CTRL);
+	wmb();
+	writel(ctrl & ~SGX_CB_CTRL_FLUSH, sgx->regs + SGX_CR_BIF_CTRL);
+	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
+
+	writel(ctrl | SGX_CB_CTRL_INVALDC, sgx->regs + SGX_CR_BIF_CTRL);
+	wmb();
+	writel(ctrl & ~SGX_CB_CTRL_INVALDC, sgx->regs + SGX_CR_BIF_CTRL);
+	(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
 }
 
 /* psb_sgx.c:130-191: wait for the input FIFO to have room for a chunk, write
@@ -3089,6 +3213,7 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 	ret = sgx_twod_fence_ensure(dev, sf);
 	if (ret)
 		goto unlock;
+	memset(&ranges, 0, sizeof ranges);
 	ranges.sf = sf;
 	ranges.fence_va = sf->twod_fence_va;
 	chk = sgx_2d_check(stream, n, base, sgx_twod_range_ok, &ranges, &rep);
@@ -3135,8 +3260,31 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 
 	/* The stream and the surfaces were written through write-combining
 	 * mappings; the fault register latches; the event record must be
-	 * empty before the event that fills it can be raised. */
+	 * empty before the event that fills it can be raised.
+	 *
+	 * This fence drains this CPU's write-combining buffers, which is not
+	 * the whole of it: a buffer filled by a thread that has since been
+	 * scheduled elsewhere is drained by a fence on the CPU it left, and
+	 * only the caller can issue that. sgx_twod_flush() does, the way
+	 * sgx_flush() does before a frame. */
 	wmb();
+	{
+		unsigned int i;
+
+		if (sgx_twod_flush_src)
+			for (i = 0; i < ranges.n; i++)
+				sgx_twod_flush_range(sf, ranges.r[i].va,
+						     ranges.r[i].size);
+		if (sgx_twod_probe)
+			for (i = 0; i < ranges.n && i < 2u; i++)
+				sgx_twod_probe_at(dev, sf, ranges.r[i].va);
+	}
+	/* Between the render's writes and the engine's reads. The two go
+	 * through the same BIF but not through the same requestor, and a job
+	 * that reads what a render wrote is what all four of the display
+	 * server's blank copies had in common. */
+	if (sgx_twod_bif)
+		sgx_twod_bif_flush(sgx);
 	sgx_fault_clear(sgx);
 	sgx_event_arm(sgx, SGX_2D_EV_COMPLETE);
 	t0 = ktime_get();
