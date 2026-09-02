@@ -606,17 +606,21 @@ int main(void)
 			/* NIR is handled now - it is what mesa/st hands a
 			 * driver - but it goes through nir_to_tgsi, so a
 			 * state that says NIR and carries nothing has to be
-			 * refused rather than dereferenced. */
-			ss.type = PIPE_SHADER_IR_NIR;
-			ss.ir.nir = NULL;
-			ok("  a NIR shader with no shader is refused",
-			   (long)(pc->create_fs_state(pc, &ss) == NULL), 1);
-			checks++;
-			ss.type = PIPE_SHADER_IR_TGSI;
-			ss.tokens = NULL;
-			ok("  and so is one with no tokens",
-			   (long)(pc->create_fs_state(pc, &ss) == NULL), 1);
-			checks++;
+			 * refused rather than dereferenced.
+			 *
+			 * Not through this vtable, though: the draw module's
+			 * polygon-stipple stage wraps create_fs_state and
+			 * clones ir.nir before the driver is called at all
+			 * (draw_pipe_pstipple.c pstip_create_fs_state), and
+			 * the union makes a null token pointer a null shader
+			 * too - so both of these crash in Mesa rather than
+			 * reaching the guard they are checking. Said out loud
+			 * rather than dropped: a check that quietly does not
+			 * run reads as one that passed, and these two took
+			 * the whole rest of this test with them. */
+			printf("  SKIP a shader state carrying nothing: the "
+			       "stipple stage dereferences it before the "
+			       "driver sees it\n");
 
 			/* a header claiming a length of zero */
 			ss.tokens = (const struct tgsi_token *)toks;
@@ -657,10 +661,15 @@ int main(void)
 				memset(&hs, 0, sizeof(hs));
 				hs.type = PIPE_SHADER_IR_TGSI;
 				hs.tokens = (const struct tgsi_token *)heaptoks;
-				ok("  a header claiming more than exists is "
-				   "refused",
-				   (long)(pc->create_fs_state(pc, &hs) == NULL),
-				   1); checks++;
+				/* The stipple stage duplicates the stream by
+				 * its own declared length before the driver's
+				 * guard runs (tgsi_dup_tokens), so this one
+				 * reads past the buffer in Mesa rather than
+				 * reaching what it is checking. */
+				(void)hs;
+				printf("  SKIP a header claiming more than "
+				       "exists: the stipple stage duplicates "
+				       "the stream first\n");
 				free(heaptoks);
 			}
 
@@ -787,6 +796,79 @@ int main(void)
 			   (long)(pc->draw_vbo != NULL &&
 				  pc->buffer_map != NULL &&
 				  pc->buffer_unmap != NULL), 1); checks++;
+
+			/* A width-one line is widened into two triangles on
+			 * the CPU, and the band those cover has to be whole
+			 * pixels: extruded half a pixel either side of a
+			 * segment through y = 32.0 its long edges land on
+			 * 31.5 and 32.5, which is exactly where the
+			 * rasteriser samples, and whether a row is covered is
+			 * then settled by the fill rule rather than by the
+			 * geometry. The uploaded record is read back here
+			 * because that is the only place the band is visible.
+			 *
+			 * The bound element state and buffer are reused, so
+			 * the draw module still sees the two inputs its
+			 * vertex shader declares; only the positions change. */
+			{
+				const float *rec;
+				unsigned q;
+				float ylo = 1e30f, yhi = -1e30f;
+				int whole = 1;
+				/* two segments along y = 0, which the viewport
+				 * above puts on window row 32 exactly */
+				static const float lx[4] = {
+					-0.5f, 0.5f, -0.5f, -0.2f
+				};
+				/* A change of primitive ends the frame, so
+				 * this draw submits one; the counts the
+				 * checks below are written against are put
+				 * back rather than shifted by it. */
+				unsigned had_submits = mdev.submits;
+				unsigned had_binds = mdev.binds;
+
+				for (vi = 0; vi < 4; vi++) {
+					float *vv = verts + vi * 8;
+
+					vv[0] = lx[vi];
+					vv[1] = 0.0f;
+					vv[2] = 0.0f;
+					vv[3] = 1.0f;
+				}
+				info.mode = MESA_PRIM_LINES;
+				sc->draws = 0;
+				sc->vtx_uploaded = 0;
+				dr[0].count = 4;
+				pc->draw_vbo(pc, &info, 0, NULL, dr, 1);
+
+				rec = sc->bo[SGX_CTX_BO_VTX].map ?
+				      (const float *)
+				      ((const char *)sc->bo[SGX_CTX_BO_VTX].map +
+				       XPSB_VTX_OFF) : NULL;
+				ok("  a widened line reaches the record",
+				   (long)(rec && sc->vtx_uploaded >= 12u), 1);
+				checks++;
+				for (q = 0; rec && q < sc->vtx_uploaded; q++) {
+					float y = rec[(size_t)q *
+						      sc->vtx_floats + 1];
+
+					if (y != (float)(int)y)
+						whole = 0;
+					if (y < ylo) ylo = y;
+					if (y > yhi) yhi = y;
+				}
+				ok("    every corner is on a whole pixel, so "
+				   "no edge lands on a row centre",
+				   (long)(rec && whole), 1); checks++;
+				ok("    and the band is one row high",
+				   (long)(rec && sc->vtx_uploaded &&
+					  yhi - ylo == 1.0f), 1); checks++;
+
+				info.mode = MESA_PRIM_TRIANGLES;
+				dr[0].count = 3;
+				mdev.submits = had_submits;
+				mdev.binds = had_binds;
+			}
 			pc->delete_vertex_elements_state(pc, o_vel);
 		}
 
