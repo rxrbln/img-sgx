@@ -482,7 +482,10 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 	if (in->opcode == T_TXL || in->opcode == T_TXB) {
 		unsigned w;
 
-		if (in->nsrc != 2)
+		/* Two sources as Mesa writes it; three when the driver has
+		 * folded the coordinate onto its varying and moved the value
+		 * out of the temporary's w into a source of its own. */
+		if (in->nsrc != 2 && in->nsrc != 3)
 			return TGSI_XLAT_BAD_OPERANDS;
 		out = uir_emit(s, in->opcode == T_TXL ? UIR_TEXLOD : UIR_TEXBIAS);
 		if (!out)
@@ -493,11 +496,13 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		if (map_dst(s, &in->dst, &out->dst) ||
 		    map_src(s, &in->src[0], &out->src[0]) ||
 		    map_src(s, &in->src[1], &out->src[1]) ||
-		    map_src(s, &in->src[0], &out->src[2]))
+		    map_src(s, &in->src[in->nsrc == 3 ? 2 : 0], &out->src[2]))
 			return TGSI_XLAT_UNSUPPORTED_FILE;
-		w = (in->src[0].swizzle >> 6) & 3u;
-		out->src[2].swizzle = (unsigned char)(w | (w << 2) | (w << 4) |
-						      (w << 6));
+		if (in->nsrc == 2) {
+			w = (in->src[0].swizzle >> 6) & 3u;
+			out->src[2].swizzle = (unsigned char)(w | (w << 2) |
+							      (w << 4) | (w << 6));
+		}
 		out->nsrc = 3;
 		out->tex_dim = (uint8_t)tgsi_tex_coord_dim(in->tex_target);
 		return TGSI_XLAT_OK;

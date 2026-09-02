@@ -4289,6 +4289,11 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 		if (w->dst.file != TGSI_F_TEMPORARY ||
 		    w->dst.index != c->index)
 			continue;
+		/* A write to the other channels - the level or bias a TXB
+		 * or TXL carries in w - is not the coordinate's. */
+		if (!(w->dst.writemask & ((1u << s0) | (1u << s1) |
+					  (three ? 1u << s2 : 0u))))
+			continue;
 		/* It has to define both components the sample reads. */
 		if ((w->dst.writemask & ((1u << s0) | (1u << s1))) !=
 		    ((1u << s0) | (1u << s1)))
@@ -4480,6 +4485,44 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 	return out;
 }
 
+/* The value a TXB or TXL carries in its coordinate's w: the move that wrote
+ * that channel of the temporary, so the level or bias can be read from its
+ * source once the coordinate itself has been folded onto the varying. Fails
+ * across a branch, or on anything but a plain move of a uniform, an
+ * immediate, an input or another temporary. */
+static int sgx_fs_lod_src(const struct tgsi_insn *insns, unsigned at,
+			  struct tgsi_src *out)
+{
+	const struct tgsi_src *c = &insns[at].src[0];
+	unsigned char sw = (unsigned char)((c->swizzle >> 6) & 3u), ch;
+	unsigned i = at;
+
+	if (c->file != TGSI_F_TEMPORARY)
+		return -1;
+	while (i--) {
+		const struct tgsi_insn *w = &insns[i];
+
+		if (sgx_fs_is_cf(w->opcode))
+			return -1;
+		if (w->dst.file != TGSI_F_TEMPORARY ||
+		    w->dst.index != c->index ||
+		    !(w->dst.writemask & (1u << sw)))
+			continue;
+		if (w->opcode != 1 || w->nsrc != 1 ||
+		    (w->src[0].file != TGSI_F_CONSTANT &&
+		     w->src[0].file != TGSI_F_IMMEDIATE &&
+		     w->src[0].file != TGSI_F_INPUT &&
+		     w->src[0].file != TGSI_F_TEMPORARY))
+			return -1;
+		*out = w->src[0];
+		ch = (unsigned char)((w->src[0].swizzle >> (2u * sw)) & 3u);
+		out->swizzle = (unsigned char)(ch | (ch << 2) | (ch << 4) |
+					       (ch << 6));
+		return 0;
+	}
+	return -1;
+}
+
 static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 {
 	unsigned i;
@@ -4488,20 +4531,32 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 		return;
 	for (i = 0; i < n; i++) {
 		unsigned char c0 = 0, c1 = 0;
-		int in;
+		struct tgsi_src lod;
+		int in, lodop = insns[i].opcode == 68 || insns[i].opcode == 72;
 
 		/* A projected sample too. Its coordinate reaches the sample
 		 * the same way, and naming the varying is what lets the
 		 * iterator deliver it - which is the only way this part
 		 * samples at all, and the only way a projected one can be
-		 * done, because the divide happens on the way in. */
-		if ((insns[i].opcode != 52 && insns[i].opcode != 54) ||
-		    !insns[i].nsrc ||
+		 * done, because the divide happens on the way in. A biased
+		 * sample and one at a level (TXB, TXL) likewise: the SMP
+		 * takes the coordinate from the iterator and the level from
+		 * a register, so the two halves of the temporary Mesa built
+		 * go their separate ways - measured, the packed-temporary
+		 * form read the wrong level for every bias. */
+		if ((insns[i].opcode != 52 && insns[i].opcode != 54 &&
+		     !lodop) || !insns[i].nsrc ||
 		    insns[i].src[0].file != TGSI_F_TEMPORARY)
+			continue;
+		if (lodop && sgx_fs_lod_src(insns, i, &lod))
 			continue;
 		in = sgx_fs_coord_src(insns, i, &c0, &c1);
 		if (in < 0)
 			continue;
+		if (lodop) {
+			insns[i].src[2] = lod;
+			insns[i].nsrc = 3;
+		}
 		/* Only a coordinate that leads its varying. One Mesa packed
 		 * behind a scalar has been laid out to lead by
 		 * sgx_fs_lay_coord() already; one that has not cannot be
@@ -5240,6 +5295,7 @@ int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 {
 	char cerr[256] = "";
 	enum sgx_shader_status st;
+	int preiter;
 
 	if (!sh || sh->stage != UIR_STAGE_FRAGMENT)
 		return 0;
@@ -5247,19 +5303,23 @@ int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 		return 0;
 	if (!sh->src_insns || !sh->src_io)
 		return -1;
+	/* Read before the compile: a failed one leaves the object cleared,
+	 * and the retry below was deciding on that cleared flag - so the
+	 * float texture cases rebuilt once, failed, and drew nothing. */
+	preiter = sh->tex_preiterated ? 1 : 0;
 	sgx_shader_compile_lock();
 	sgx_shader_cls_units(cls, n);
 	sgx_shader_face_swap((int)sh->face_key);
 	sgx_shader_srgb_units(sh->srgb_key);
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
-	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	sgx_shader_prefer_preiterated(preiter);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	/* A program the iterator served cannot deliver a float texel; it
 	 * samples for itself from here on, as the create path would have
 	 * had the view been bound then. */
-	if (st != SGX_SHADER_OK && sh->tex_preiterated) {
+	if (st != SGX_SHADER_OK && preiter) {
 		sgx_shader_prefer_preiterated(0);
 		st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT,
 					     sh->src_insns, sh->src_n, NULL,
