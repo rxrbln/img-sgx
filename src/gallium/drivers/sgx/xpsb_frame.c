@@ -2270,6 +2270,61 @@ int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d)
 #define FIX124(v) ((uint32_t)(((int)((v) * 16.0f)) + 0x4000))
 #define XY(x, y)  ((FIX124(x) << 16) | FIX124(y))
 
+/* The largest coordinate the vertex format holds: 12.4 fixed point biased by
+ * 1024, so -1024..3071.9375 - EURASIA_PARAM_VF_X_OFFSET 1024,
+ * EURASIA_PARAM_VF_X_FRAC 4, EURASIA_PARAM_VF_X_MAXIMUM 3071
+ * (sgxdefs.h:8055-8057). */
+#define RAST_XY_MAX 3071.0f
+
+static uint32_t f32_bits(float v)
+{
+	uint32_t u;
+
+	memcpy(&u, &v, sizeof u);
+	return u;
+}
+
+/* The legs of a triangle at (ox,oy) that contains the whole w by h render.
+ *
+ * The background object paints the area its own triangle covers, so the
+ * captured record - (0,0), (w,0), (0,h) - leaves everything past its
+ * hypotenuse unpainted, which is half the surface. The vendor never covers a
+ * surface with that triangle: it doubles both legs and the texture
+ * coordinates with them ("Use double sized triangle for performance",
+ * opengles2/accum.c:229-245), and falls back to four vertices only when the
+ * doubled coordinate would not fit the vertex format (accum.c:194-204).
+ *
+ * This record's three-vertex slot is fixed, so where doubling does not fit the
+ * leg is capped and the other one stretched until the far corner lies on the
+ * hypotenuse again. -1 when no triangle in range contains the render, so the
+ * caller can refuse rather than paint half of it. */
+static int rast_cover(float ox, float oy, float w, float h,
+		      float *ax, float *by)
+{
+	float lx = RAST_XY_MAX - ox, ly = RAST_XY_MAX - oy;
+	float a = 2.0f * w, b = 2.0f * h;
+
+	if (!(w > 0.0f) || !(h > 0.0f))
+		return -1;
+	if (a > lx) {
+		a = lx;
+		if (a <= w)
+			return -1;
+		b = h / (1.0f - w / a);
+	}
+	if (b > ly) {
+		b = ly;
+		if (b <= h)
+			return -1;
+		a = w / (1.0f - h / b);
+		if (a > lx)
+			return -1;
+	}
+	*ax = a;
+	*by = b;
+	return 0;
+}
+
 /* Records 0 and 1 clear the target; record 2 is the present blit. The two
  * header words are heap addresses, so off0/offc are both the placeholder the
  * record carries and the pre_add of the relocation that overwrites it. */
@@ -2283,30 +2338,43 @@ rast_rec[3] = {
 
 #define RAST_H0(o) (((XPSB_HEAP_ADDR + (o)) >> 4) & 0x00ffffffu)
 
-void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
+int xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 {
 	unsigned r;
+	int ret = 0;
 
 	for (r = first; r < 3; r++) {
 		uint32_t *p = b + rast_rec[r].at;
 		float ox = (float)rast_rec[r].ox, oy = (float)rast_rec[r].oy;
 		float fw = (float)w, fh = (float)h;
+		float a, c;
+
+		if (rast_cover(ox, oy, fw, fh, &a, &c)) {
+			/* Refused, not silently halved: the caller decides. */
+			a = fw; c = fh;
+			ret = -1;
+		}
 		p[0] = RAST_H0(rast_rec[r].off0);
 		p[1] = rast_rec[r].h1;
 		p[2] = 0x0c000000u | RAST_H0(rast_rec[r].offc);
-		b[rast_rec[r].vtx - 2] = 0x00000002;	/* three vertices */
+		/* The vertex format word: TSP size 2, one (u,v) pair a vertex
+		 * (2 << EURASIA_PARAM_VF_TSP_SIZE_SHIFT, sgxdefs.h:8075). */
+		b[rast_rec[r].vtx - 2] = 0x00000002;
 		p = b + rast_rec[r].vtx;
-		/* The captured triangle. Its (u,v) at +3..+8 is (0,0) (1,0)
-		 * (0,1), so positions and coordinates are one affine map and
-		 * moving one without the other leaves every pixel sampling a
-		 * clamped corner. */
-		p[0] = XY(ox, oy);              p[1] = 0x3f800000;
-		p[2] = XY(ox + fw, oy);         p[3] = 0x3f800000;
-		p[4] = XY(ox, oy + fh);         p[5] = 0x3f800000;
+		/* Positions and (u,v) at +3..+8 are one affine map - moving
+		 * one without the other leaves every pixel sampling a clamped
+		 * corner - so the legs and the coordinates scale together. */
+		p[0] = XY(ox, oy);         p[1] = 0x3f800000;
+		p[2] = XY(ox + a, oy);     p[3] = 0x3f800000;
+		p[4] = XY(ox, oy + c);     p[5] = 0x3f800000;
+		/* Record 0 samples nothing, so its coordinate slot stays as
+		 * the capture left it. */
+		if (r >= 1) {
+			b[rast_rec[r].at + 5] = f32_bits(a / fw);
+			b[rast_rec[r].at + 8] = f32_bits(c / fh);
+		}
 	}
-	/* records 1 and 2 carry two extra 1.0f words the first one does not */
-	if (first < 2) { b[0x019] = 0x3f800000; b[0x01c] = 0x3f800000; }
-	b[0x405] = 0x3f800000; b[0x408] = 0x3f800000;
+	return ret;
 }
 
 void xpsb_rastgeom_clear_none(uint32_t *b)
@@ -2321,9 +2389,9 @@ void xpsb_rastgeom_clear_none(uint32_t *b)
 	}
 }
 
-void xpsb_gen_rastgeom(uint32_t *b, int w, int h)
+int xpsb_gen_rastgeom(uint32_t *b, int w, int h)
 {
-	xpsb_gen_rastgeom_from(b, w, h, 0);
+	return xpsb_gen_rastgeom_from(b, w, h, 0);
 }
 
 /* Buffer 5 opens with the draw-record array: four records describing the
