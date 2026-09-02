@@ -6566,6 +6566,21 @@ int sgx_flush(struct sgx_context *ctx)
 	}
 
 	ret = ctx_emit_draw_records(ctx);
+	/* The primary PDS region as the hardware will read it, not as it was
+	 * built: the two are not the same if anything patches it later. */
+	if (SGX_ENV("SGX_PDS_WROTE")) {
+		const uint32_t *h = ctx->bo[SGX_CTX_BO_HEAP].map;
+		unsigned q;
+
+		if (h) {
+			fprintf(sgx_log(), "sgx: pds at submit:");
+			for (q = 0; q < 24; q++)
+				fprintf(sgx_log(), "%s %08x",
+					q % 8 ? "" : " |",
+					h[XPSB_PRI_PDS_OFF / 4 + q]);
+			fprintf(sgx_log(), "\n");
+		}
+	}
 	if (!ret && SGX_ENV("SGX_DUMP_RECORDS")) {
 		const uint32_t *dv = ctx->bo[SGX_CTX_BO_VTX].map;
 		unsigned r, q;

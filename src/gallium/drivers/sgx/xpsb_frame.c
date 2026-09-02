@@ -742,6 +742,11 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 		out[n].texdim = 3;
 		out[n].useissue = (uint8_t)i;
 		out[n].usedim = a->set[i].width;
+		/* Experiment: the issue's iterated width alone, leaving the
+		 * record's stride as it is. */
+		if (XPSB_ENVS("SGX_USEDIM"))
+			out[n].usedim =
+				(uint8_t)atoi(XPSB_ENVS("SGX_USEDIM"));
 		out[n].unpacked = 1;
 		n++;
 	}
@@ -1008,6 +1013,10 @@ unsigned xpsb_attrib_stride(const struct xpsb_attribs *a)
 
 	for (i = 0; i < a->nset; i++)
 		n += a->set[i].width;
+	/* Experiment: trailing floats no set names, so the record widens
+	 * without the frame iterating any more components. */
+	if (XPSB_ENVS("SGX_STRIDE_PAD"))
+		n += (unsigned)atoi(XPSB_ENVS("SGX_STRIDE_PAD"));
 	return n;
 }
 
@@ -1578,6 +1587,11 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	memcpy(h + XPSB_PRI_PDS_DW + off / 4, code, nc * 4);
 	if (XPSB_PRI_PDS_OFF + off + nc * 4 <= XPSB_SEC_PDS_NULL)
 		h[XPSB_SEC_PDS_NULL / 4] = XPSB_PDS_HALT;
+	if (XPSB_ENVS("SGX_PDS_WROTE"))
+		fprintf(stderr, "xpsb: pds wrote: %u issue(s), data %u dword(s)"
+			", code %u at 0x%x, first code word %08x, 0x380 now "
+			"%08x\n", n, nd, nc, XPSB_PRI_PDS_OFF + off, code[0],
+			h[XPSB_SEC_PDS_NULL / 4]);
 
 	/* SGX_DMS_CALC computes the task sizes rather than inheriting the
 	 * capture's - see xpsb_pds_dms_word(). It is off because it is not
@@ -1593,6 +1607,12 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	else
 		*ctl = (*ctl & ~XPSB_VARYING_MASK) |
 		       (xpsb_pds_issue_regs(n, issue) & XPSB_VARYING_MASK);
+	/* Experiment: the pixel size alone, leaving the record stride and the
+	 * issues' usedim as they are, to tell the two apart. */
+	if (XPSB_ENVS("SGX_PIXELSIZE"))
+		*ctl = (*ctl & ~XPSB_VARYING_MASK) |
+		       ((unsigned)atoi(XPSB_ENVS("SGX_PIXELSIZE")) &
+			XPSB_VARYING_MASK);
 	if (XPSB_ENVS("SGX_DMS_PROBE"))
 		fprintf(stderr, "sgx: dms %08x: pixelsize %u, usetask %u, "
 			"pdstask %u, secattr %u (issue regs %u)\n",
