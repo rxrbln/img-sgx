@@ -276,7 +276,9 @@ struct sgx_pipe_rast {
  * word is built from (sgx_raster_word()). */
 static unsigned sgx_face_swap_of(const struct sgx_rasterizer_state *r)
 {
-	return !((r->front_ccw ^ r->target_y_flipped) & 1u);
+	/* Measured: the unflipped sense drew ccw red and cw green under
+	 * both winding conventions, so the part's bit reads the other way. */
+	return (r->front_ccw ^ r->target_y_flipped) & 1u;
 }
 
 struct sgx_pipe_velems {
