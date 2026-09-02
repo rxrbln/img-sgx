@@ -877,7 +877,49 @@ static u32 sgx_progress_sig(struct sgx_device *sgx)
 /* psb_reset.c:66-100 decodes these two registers. Reported when something
  * times out, because "did not finish" on its own says nothing about why - and
  * an MMU fault names the address and the requestor that asked for it. */
-static void sgx_report_faults(struct sgx_device *sgx, const char *where)
+/* What the file's own address space says about an address, which is the
+ * question a fault asks and the registers cannot answer: is it inside a
+ * binding this client made, and does its page table entry resolve?
+ *
+ * A render that faults inside its own render target's slot has had that
+ * target unbound out from under it, and nothing in the register dump says so -
+ * "MMU fault at 0x80002000" reads like a stray address until this line says
+ * that nothing is bound within a megabyte of it. */
+static void sgx_report_address(struct sgx_device *sgx, struct sgx_file *sf,
+			       u32 addr)
+{
+	unsigned int w, pde = sgx_mmu_pde_of(addr);
+	u32 *pt;
+	u32 pte;
+
+	if (!sf)
+		return;
+	pt = sf->mmu.pt[pde];
+	pte = pt ? pt[sgx_mmu_pte_of(addr)] : 0;
+	for (w = 0; w < SGX_VM_COUNT; w++) {
+		struct sgx_binding *b;
+
+		if (!sgx_in_window(addr, 1, sgx_windows[w].start,
+				   sgx_windows[w].size))
+			continue;
+		b = sgx_vm_find(&sf->vm[w], addr, 1);
+		if (b)
+			drm_err(sgx->ddev,
+				"  0x%08x is %llu byte(s) into the %s binding at 0x%08llx (%llu bytes), pte 0x%08x\n",
+				addr, (u64)addr - b->gpu_va, sgx_windows[w].name,
+				b->gpu_va, b->size, pte);
+		else
+			drm_err(sgx->ddev,
+				"  0x%08x is in the %s window and NOTHING IS BOUND THERE, pte 0x%08x\n",
+				addr, sgx_windows[w].name, pte);
+		return;
+	}
+	drm_err(sgx->ddev, "  0x%08x is outside every window, pte 0x%08x\n",
+		addr, pte);
+}
+
+static void sgx_report_faults_for(struct sgx_device *sgx, struct sgx_file *sf,
+				  const char *where)
 {
 	static const char * const req[] = {
 		NULL, "cache", "TA", "VDM", "2D", "PBE", "TSP", "ISP",
@@ -900,6 +942,11 @@ static void sgx_report_faults(struct sgx_device *sgx, const char *where)
 	drm_err(sgx->ddev,
 		"%s: MMU fault at 0x%08x, requestors: %s(BIF_INT_STAT 0x%08x)\n",
 		where, addr & ~0xfffu, who, stat);
+	sgx_report_address(sgx, sf, addr & ~0xfffu);
+	/* Whether the 2D block has run at all, and how recently: a fault that
+	 * only appears with the engine enabled wants that number beside it. */
+	drm_err(sgx->ddev, "  2D: %llu job(s), %llu blit dword(s), %llu stall(s)\n",
+		sgx->twod_jobs, sgx->twod_dwords, sgx->twod_stalls);
 	/* The status latches: leaving it set made every later stall report
 	 * this same fault again, so a count of reports was not a count of
 	 * faults. BRN 23944 also wants the page fault cleared before the BIF
@@ -914,6 +961,11 @@ static void sgx_report_faults(struct sgx_device *sgx, const char *where)
 		       sgx->regs + SGX_CR_BIF_CTRL);
 		(void)readl(sgx->regs + SGX_CR_BIF_CTRL);
 	}
+}
+
+static void sgx_report_faults(struct sgx_device *sgx, const char *where)
+{
+	sgx_report_faults_for(sgx, NULL, where);
 }
 
 static void sgx_mmu_invalidate(struct sgx_device *sgx)
@@ -2178,7 +2230,7 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 			readl(sgx->regs + SGX_CR_PDS_PC_BASE),
 			readl(sgx->regs + SGX_S_3D_STATUS),
 			readl(sgx->regs + SGX_CR_2D_BLIT_STATUS));
-		sgx_report_faults(sgx, "render");
+		sgx_report_faults_for(sgx, sf, "render");
 		sgx_stall_recover(sgx, sf,
 				  "a render that did not finish");
 		goto done;
@@ -2205,7 +2257,7 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 		if (ret) {
 			drm_err(dev,
 				"the 3D core never freed its parameter memory\n");
-			sgx_report_faults(sgx, "dealloc");
+			sgx_report_faults_for(sgx, sf, "dealloc");
 			sgx_stall_recover(sgx, sf,
 					  "a deallocation that did not finish");
 			goto done;
@@ -2701,7 +2753,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		else
 			drm_err(dev, "tiler did not finish (events 0x%08x)\n",
 				ev);
-		sgx_report_faults(sgx, "tiler");
+		sgx_report_faults_for(sgx, sf, "tiler");
 		sgx_stall_recover(sgx, sf, "a tiler that did not finish");
 		goto unlock;
 	}
