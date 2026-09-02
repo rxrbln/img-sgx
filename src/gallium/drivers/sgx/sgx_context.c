@@ -711,9 +711,20 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 			ctx->fb.height, ctx->target_is_scanout,
 			ctx->scanout_pitch);
 	target_size = (uint64_t)ctx->stride * (ctx->fb.height + 32u) * 4;
-	ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
-	if (ret)
-		return ret;
+	/* Not over the caller's own depth attachment, which holds the slot
+	 * the way a caller's colour buffer holds the target's. */
+	if (!ctx->depth_bo) {
+		ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
+		if (ret)
+			return ret;
+	} else if (ctx->bo[SGX_CTX_BO_DEPTH].size < target_size) {
+		/* It was big enough for the framebuffer it was attached to
+		 * and is not for this one; the frame would write past it. */
+		sgx_release_depth(ctx);
+		ret = ctx_alloc(ctx, SGX_CTX_BO_DEPTH, target_size);
+		if (ret)
+			return ret;
+	}
 	if (!ctx->target_is_scanout && !ctx->target_bo) {
 		ret = ctx_alloc(ctx, SGX_CTX_BO_TARGET, target_size);
 		if (ret)
@@ -2211,6 +2222,101 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
  * depth-only target over a 1280x720 window and the pixel back end then wrote
  * colour past the end of it: an MMU fault named at the PBE, the frame lost and
  * the core recovered, forty times in a five second run. */
+/* The frame's depth buffer is the caller's object. The relocations read the
+ * address out of ctx->bo[SGX_CTX_BO_DEPTH], the same way the target's is
+ * read out of its slot, so taking the slot is all this has to do.
+ *
+ * Rendering into a depth texture had no path at all before: set_framebuffer
+ * recorded that a depth attachment existed and nothing else, so the render
+ * wrote the context's own buffer at the depth window's address while the
+ * sample read the caller's resource somewhere else entirely. The measured
+ * shape of that is a depth texture that reads as zero everywhere - a shadow
+ * compare that answers the same thing for every pixel, whatever the
+ * comparison. */
+int sgx_use_depth(struct sgx_context *ctx, struct sgx_bo *bo, uint64_t need)
+{
+	struct sgx_bo *prev = NULL;
+	uint64_t prev_va = 0;
+	int ret;
+
+	if (!ctx || !bo)
+		return -EINVAL;
+	if (ctx->depth_bo == bo)
+		return 0;
+	/* The raster pass writes the padded surface, so an object that only
+	 * covers the visible rows is not one the frame may be pointed at. */
+	if (bo->size < need)
+		return -ENOSPC;
+	if (ctx->bound[SGX_CTX_BO_DEPTH]) {
+		sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_DEPTH]);
+		ctx->bound[SGX_CTX_BO_DEPTH] = 0;
+	} else if (ctx->depth_bo &&
+		   ctx->depth_bo->gpu_va == sgx_ctx_va[SGX_CTX_BO_DEPTH]) {
+		prev = ctx->depth_bo;
+		prev_va = ctx->depth_prev_va;
+		if (sgx_bo_is_busy(ctx->ws, prev))
+			sgx_wait_idle(ctx->ws);
+		sgx_bo_unbind(ctx->ws, prev);
+	}
+	if (sgx_bo_is_busy(ctx->ws, bo))
+		sgx_wait_idle(ctx->ws);
+	ctx->depth_prev_va = bo->gpu_va;
+	if (bo->gpu_va)
+		sgx_bo_unbind(ctx->ws, bo);
+	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_DEPTH],
+			     sgx_ctx_va[SGX_CTX_BO_DEPTH]);
+	/* The one it displaced goes back where it was, because a buffer that
+	 * was a depth attachment is usually about to be sampled. */
+	if (prev &&
+	    (!prev_va || sgx_bo_bind_at(ctx->ws, prev,
+					sgx_ctx_window[SGX_CTX_BO_DEPTH],
+					prev_va)))
+		sgx_bo_bind(ctx->ws, prev, sgx_ctx_window[SGX_CTX_BO_DEPTH]);
+	if (ret) {
+		ctx->depth_prev_va = 0;
+		return ret;
+	}
+	ctx->depth_bo = bo;
+	ctx->bo[SGX_CTX_BO_DEPTH] = *bo;
+	if (SGX_ENV("SGX_DEBUG"))
+		fprintf(sgx_log(), "sgx: bind depth bo %p -> 0x%llx, %llu "
+			"byte(s) for %llu\n", (void *)bo,
+			(unsigned long long)bo->gpu_va,
+			(unsigned long long)bo->size,
+			(unsigned long long)need);
+	return 0;
+}
+
+int sgx_release_depth(struct sgx_context *ctx)
+{
+	struct sgx_bo *prev;
+	uint64_t prev_va;
+
+	if (!ctx || !ctx->depth_bo)
+		return 0;
+	prev = ctx->depth_bo;
+	prev_va = ctx->depth_prev_va;
+	if (prev->gpu_va == sgx_ctx_va[SGX_CTX_BO_DEPTH]) {
+		if (sgx_bo_is_busy(ctx->ws, prev))
+			sgx_wait_idle(ctx->ws);
+		sgx_bo_unbind(ctx->ws, prev);
+		if (prev_va &&
+		    sgx_bo_bind_at(ctx->ws, prev,
+				   sgx_ctx_window[SGX_CTX_BO_DEPTH], prev_va))
+			sgx_bo_bind(ctx->ws, prev,
+				    sgx_ctx_window[SGX_CTX_BO_DEPTH]);
+	}
+	ctx->bound[SGX_CTX_BO_DEPTH] = 0;
+	memset(&ctx->bo[SGX_CTX_BO_DEPTH], 0,
+	       sizeof ctx->bo[SGX_CTX_BO_DEPTH]);
+	ctx->depth_bo = NULL;
+	ctx->depth_prev_va = 0;
+	/* The depth the frame had is not this object's, so nothing may be
+	 * loaded back into the next pass from it. */
+	ctx->depth_stored = 0;
+	return 0;
+}
+
 int sgx_release_target(struct sgx_context *ctx)
 {
 	struct sgx_bo *prev;

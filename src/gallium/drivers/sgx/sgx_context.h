@@ -336,6 +336,13 @@ struct sgx_context {
 	int target_is_scanout;	/* the display owns it; do not allocate */
 	unsigned dumped_cmd;	/* SGX_DUMP_CMD frame counter */
 	struct sgx_bo *target_bo;	/* the caller's, if it owns the target */
+	/* The caller's depth attachment, when a framebuffer has one that is
+	 * a resource rather than the context's own buffer: rendering into a
+	 * depth texture is what a shadow map is, and without this the render
+	 * wrote the context's own buffer while the sample read the caller's,
+	 * which had never been written at all. */
+	struct sgx_bo *depth_bo;
+	uint64_t depth_prev_va;
 	uint64_t target_prev_va;	/* where it was before it became one   */
 	/* The caller's textures, one per unit the frame relocates: each is
 	 * rebound at the address that unit's relocation names. */
@@ -448,6 +455,13 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo);
 /* Drop the caller's colour target, so the next framebuffer gets one of the
  * context's own at the size it asks for. */
 int sgx_release_target(struct sgx_context *ctx);
+
+/* Render depth into the caller's object rather than the context's own. need
+ * is what the frame will write - the padded target size - and an object
+ * smaller than that is refused, because the raster pass writes past the
+ * framebuffer's last row. */
+int sgx_use_depth(struct sgx_context *ctx, struct sgx_bo *bo, uint64_t need);
+int sgx_release_depth(struct sgx_context *ctx);
 
 /* Sample from an object the caller owns. The frame relocates the texture
  * address out of its own object, so a caller's texture has to be at that

@@ -1778,6 +1778,36 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 		if (fb->width && fb->height)
 			sgx_release_target(&c->ctx);
 	}
+	/* And the depth attachment, for the same reason: rendering into a
+	 * depth texture is what a shadow map is, and the frame writes the
+	 * object whose address sits in the depth slot. The size the raster
+	 * pass writes is the padded one - the stride rounded to 32 and 32
+	 * rows past the height, four bytes a pixel - which is what
+	 * sgx_resource_create() gives a depth resource, so a matching
+	 * attachment fits exactly. One that does not is left alone and the
+	 * frame keeps its own buffer; the caller then samples an unwritten
+	 * texture, so it is said rather than left to the picture. */
+	if (fb->zsbuf.texture) {
+		struct sgx_pipe_resource *z =
+			(struct sgx_pipe_resource *)fb->zsbuf.texture;
+		uint64_t need = (uint64_t)(((fb->width + 31u) & ~31u)) *
+				(fb->height + 32u) * 4u;
+		int ret = z->r.bo.handle ?
+			  sgx_use_depth(&c->ctx, &z->r.bo, need) : -EINVAL;
+
+		if (ret) {
+			fprintf(sgx_log(), "sgx: the depth attachment (%ux%u, "
+				"%llu byte(s), needs %llu) will not hold the "
+				"frame's depth: %d - it is rendered into the "
+				"context's own buffer and reads unwritten\n",
+				z->r.width, z->r.height,
+				(unsigned long long)z->r.bo.size,
+				(unsigned long long)need, ret);
+			sgx_release_depth(&c->ctx);
+		}
+	} else {
+		sgx_release_depth(&c->ctx);
+	}
 	{
 		int ret = sgx_set_framebuffer(&c->ctx, &f);
 

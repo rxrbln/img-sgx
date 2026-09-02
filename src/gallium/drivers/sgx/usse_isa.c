@@ -443,6 +443,29 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 			*err = "an f16 pack destination takes bytemask 1111, 1100 or 0011";
 			return -1;
 		}
+		/* The component is a byte offset into the source register and
+		 * the source format bounds it: any byte for the 8-bit forms,
+		 * 0 or 2 for a 16-bit one, 0 for a 32-bit one. The vendor's
+		 * encoder refuses the rest outright (usp/hwinst.c
+		 * HWInstEncodePCKUNPCKInstNonVec) and the part reads the
+		 * wrong bytes, which is a channel that comes back zero
+		 * rather than an error. */
+		{
+			unsigned sf = in->op == USSE_PCKU8F32 ||
+				      in->op == USSE_PCKF16F32 ? 6u :
+				      unpck_src_fmt(in->op);
+			unsigned c1 = in->src[1].comp, c2 = in->src[2].comp;
+
+			if ((sf == 3u || sf == 4u || sf == 5u) &&
+			    ((c1 != 0 && c1 != 2) || (c2 != 0 && c2 != 2))) {
+				*err = "a 16-bit pack source is at byte 0 or 2";
+				return -1;
+			}
+			if (sf == 6u && (c1 || c2)) {
+				*err = "a 32-bit pack source is at byte 0";
+				return -1;
+			}
+		}
 		putf(&w1, 31, 27, 0x08);
 		/* The two format fields name the destination and the source;
 		 * unpacking is the same instruction with them swapped.

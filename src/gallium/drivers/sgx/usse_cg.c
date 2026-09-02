@@ -2742,13 +2742,20 @@ static void smp_unpack_class(struct cg *c, struct opnd d, struct opnd raw,
 	case UIR_TEXCLASS_S16: case UIR_TEXCLASS_S1616:
 		op = USSE_UNPCKF32S16;
 halves:
-		/* Channel j is half j % per of chunk j / per, low half first. */
+		/* Channel j is half j % per of chunk j / per, low half first.
+		 * The component a pack names is a BYTE offset into the source
+		 * register, so the halves of a 16-bit format are 0 and 2 -
+		 * the vendor's own encoder refuses anything else for U16, S16
+		 * and F16 (usp/hwinst.c HWInstEncodePCKUNPCKInstNonVec,
+		 * "Byte-offset must be 0 or 2"). Naming them 0 and 1 read the
+		 * low half correctly and the high half as zero: RGBA16F came
+		 * back with red and blue right and green zero. */
 		for (k = 0; k < chans; k++) {
 			unsigned per = tex_class_chans(cls);
 
 			emit_unpack(c, op, (uint8_t)(d.base + k), raw.bank,
-				    (uint8_t)(raw.base + k / per), k % per,
-				    (int)scale);
+				    (uint8_t)(raw.base + k / per),
+				    2u * (k % per), (int)scale);
 		}
 		break;
 	default:
