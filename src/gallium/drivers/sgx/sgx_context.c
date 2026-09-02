@@ -471,11 +471,9 @@ static int ctx_build_frame(struct sgx_context *ctx)
 		 * clearing ones cover anything. */
 		unsigned first = 0u;
 
-		ctx->bg_covers =
-			xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
-					       (int)ctx->fb.width,
-					       (int)ctx->fb.height,
-					       first) == 0;
+		xpsb_gen_rastgeom_from(ctx->bo[SGX_CTX_BO_RASTGEOM].map,
+				       (int)ctx->fb.width, (int)ctx->fb.height,
+				       first);
 		xpsb_rastgeom_set_z(ctx->bo[SGX_CTX_BO_RASTGEOM].map, first,
 				    ctx->clear_depth);
 		/* Record 1 is the background object for a frame that does not
@@ -545,12 +543,23 @@ static int ctx_build_frame(struct sgx_context *ctx)
 
 	/* One triangle from the quad generator's four vertices, the index
 	 * count cut to three. Until set_vertex_buffers is wired this is the
-	 * geometry every draw gets. */
+	 * geometry every draw gets.
+	 *
+	 * The eight-pixel inset is the capture's and it is measurable in the
+	 * picture: on a 64x64 surface this triangle is (8,8)-(56,8)-(8,56),
+	 * which rasterises to exactly the 1128 pixels in the box 8,8..54,54
+	 * that a clear leaves black. SGX_TMPL_INSET moves it, so a region of a
+	 * picture can be identified as this triangle rather than guessed at. */
 	memset(&q, 0, sizeof q);
-	q.x0 = 8.0f;
-	q.y0 = 8.0f;
-	q.x1 = (float)ctx->fb.width - 8.0f;
-	q.y1 = (float)ctx->fb.height - 8.0f;
+	{
+		const char *e = SGX_ENVS("SGX_TMPL_INSET");
+		float in = e ? (float)strtod(e, NULL) : 8.0f;
+
+		q.x0 = in;
+		q.y0 = in;
+		q.x1 = (float)ctx->fb.width - in;
+		q.y1 = (float)ctx->fb.height - in;
+	}
 	q.u1 = 1.0f; q.v1 = 1.0f;
 	q.r = 1.0f; q.g = 1.0f; q.b = 1.0f; q.a = 1.0f;
 	/* One width for both: generated at eleven floats and copied at
@@ -6346,22 +6355,10 @@ int sgx_flush(struct sgx_context *ctx)
 	 * that draws over an existing picture loads each tile back instead of
 	 * clearing it.
 	 *
-	 * The object paints the area its own triangle covers, and that
-	 * triangle now contains the whole render - the captured one spanned
-	 * (0,0)-(w,0)-(0,h) and left everything past its hypotenuse holding
-	 * whatever the tile buffer started at, which is half the surface. A
-	 * render too large for a covering triangle to fit the vertex format
-	 * still loses that half, so it is reported rather than passed off as
-	 * a load-back. */
-	if (!ctx->clear_on && !ctx->bg_covers) {
-		static int said;
-
-		if (!said++)
-			fprintf(sgx_log(), "sgx: %ux%u is too large for the "
-				"background object's triangle; the load-back "
-				"reaches part of the surface only\n",
-				ctx->fb.width, ctx->fb.height);
-	}
+	 * The object's extent decides nothing: measured on the part, a
+	 * triangle covering the surface four times over paints exactly what
+	 * the captured one does, and collapsing it to a point changes the
+	 * picture completely. Its presence is what matters, not its shape. */
 	xpsb_ta_raster_set_bg_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 				   !ctx->clear_on);
 	/* And the same for depth, or a pass that continues a frame starts every
@@ -6660,9 +6657,8 @@ int sgx_flush(struct sgx_context *ctx)
 		 * not, and this is what says which without guessing. */
 		if (SGX_ENV("SGX_BG_DUMP")) {
 			fprintf(sgx_log(), "sgx: frame %ux%u, clear %d, "
-				"bg_load %d, covers %d\n", ctx->fb.width,
-				ctx->fb.height, ctx->clear_on, !ctx->clear_on,
-				ctx->bg_covers);
+				"bg_load %d\n", ctx->fb.width, ctx->fb.height,
+				ctx->clear_on, !ctx->clear_on);
 			xpsb_rastgeom_dump(sgx_log(),
 					   ctx->bo[SGX_CTX_BO_RASTGEOM].map);
 		}

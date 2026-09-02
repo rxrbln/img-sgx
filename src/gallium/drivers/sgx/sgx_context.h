@@ -425,11 +425,6 @@ struct sgx_context {
 	 * frame split restarts depth at the far plane, which is ioquake3's
 	 * dynamic lights shining through walls. */
 	int depth_stored;
-	/* Whether the background objects' triangle contains the whole render.
-	 * It paints its own coverage, so a render too large for a triangle the
-	 * vertex format can hold gets a load-back over part of the surface,
-	 * which is a loss the caller has to be told about. */
-	int bg_covers;
 	/* A clear with no draw behind it is still a frame that has to reach
 	 * the hardware. Without this a glClear that nothing follows is simply
 	 * lost, which is most of what a display server asks for. */

@@ -814,12 +814,7 @@ int xpsb_frame_readback(struct xpsb_frame *f, void *dst, uint32_t dst_stride);
 /* Generators. Pure functions of the geometry, so they can be checked against
  * drmcube's originals without a device. Counts are returned in dwords. */
 void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test);
-/* The two background objects and the present blit, as triangles that contain
- * the whole render rather than half of it. 0, or -1 when no triangle the
- * vertex format can hold covers a render this large - the records are still
- * written, at the shape that covers half, so the caller must refuse the load
- * back rather than paint with them. */
-int xpsb_gen_rastgeom(uint32_t *b, int w, int h);
+void xpsb_gen_rastgeom(uint32_t *b, int w, int h);
 /* Collapse the two clearing records to zero area. The frame keeps its shape -
  * the state blocks the records carry are still walked, which the user draw
  * turns out to need - but they cover no pixel, so what is already in the
@@ -1154,7 +1149,7 @@ void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords);
 unsigned xpsb_gen_draw_records_from(uint32_t *b, unsigned first_draw);
 unsigned xpsb_gen_draw_records_n(uint32_t *b, unsigned first_draw,
 				 unsigned ntex);
-int xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first_draw);
+void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first_draw);
 unsigned xpsb_draw_cmd_off(unsigned first_draw);
 
 /* Four vertices of XPSB_VTX_STRIDE floats and six indices. Returns the index

@@ -2270,12 +2270,6 @@ int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d)
 #define FIX124(v) ((uint32_t)(((int)((v) * 16.0f)) + 0x4000))
 #define XY(x, y)  ((FIX124(x) << 16) | FIX124(y))
 
-/* The largest coordinate the vertex format holds: 12.4 fixed point biased by
- * 1024, so -1024..3071.9375 - EURASIA_PARAM_VF_X_OFFSET 1024,
- * EURASIA_PARAM_VF_X_FRAC 4, EURASIA_PARAM_VF_X_MAXIMUM 3071
- * (sgxdefs.h:8055-8057). */
-#define RAST_XY_MAX 3071.0f
-
 static uint32_t f32_bits(float v)
 {
 	uint32_t u;
@@ -2284,46 +2278,12 @@ static uint32_t f32_bits(float v)
 	return u;
 }
 
-/* The legs of a triangle at (ox,oy) that contains the whole w by h render.
- *
- * The background object paints the area its own triangle covers, so the
- * captured record - (0,0), (w,0), (0,h) - leaves everything past its
- * hypotenuse unpainted, which is half the surface. The vendor never covers a
- * surface with that triangle: it doubles both legs and the texture
- * coordinates with them ("Use double sized triangle for performance",
- * opengles2/accum.c:229-245), and falls back to four vertices only when the
- * doubled coordinate would not fit the vertex format (accum.c:194-204).
- *
- * This record's three-vertex slot is fixed, so where doubling does not fit the
- * leg is capped and the other one stretched until the far corner lies on the
- * hypotenuse again. -1 when no triangle in range contains the render, so the
- * caller can refuse rather than paint half of it. */
-static int rast_cover(float ox, float oy, float w, float h,
-		      float *ax, float *by)
-{
-	float lx = RAST_XY_MAX - ox, ly = RAST_XY_MAX - oy;
-	float a = 2.0f * w, b = 2.0f * h;
-
-	if (!(w > 0.0f) || !(h > 0.0f))
-		return -1;
-	if (a > lx) {
-		a = lx;
-		if (a <= w)
-			return -1;
-		b = h / (1.0f - w / a);
-	}
-	if (b > ly) {
-		b = ly;
-		if (b <= h)
-			return -1;
-		a = w / (1.0f - h / b);
-		if (a > lx)
-			return -1;
-	}
-	*ax = a;
-	*by = b;
-	return 0;
-}
+/* The record's own triangle is the capture's: (0,0), (w,0), (0,h) with (u,v)
+ * of (0,0), (1,0), (0,1). Growing it to contain the whole render was tried and
+ * measured on the part - a triangle covering the surface four times over
+ * changes nothing at all, and collapsing it to a point changes everything - so
+ * the object's extent decides nothing here and the capture stands. What moves
+ * it is SGX_BG_SCALE below, kept as an instrument rather than a shape. */
 
 /* Records 0 and 1 clear the target; record 2 is the present blit. The two
  * header words are heap addresses, so off0/offc are both the placeholder the
@@ -2347,8 +2307,8 @@ rast_rec[3] = {
  * and a picture that does not is something else.
  *
  * Diagnostic only: unset, the generator behaves exactly as it does below. */
-static int rast_user_tri(float fw, float fh, float *sx, float *sy,
-			 float *dx, float *dy)
+static void rast_user_tri(float fw, float fh, float *sx, float *sy,
+			  float *dx, float *dy)
 {
 	const char *es = XPSB_ENVS("SGX_BG_SCALE"), *eo = XPSB_ENVS("SGX_BG_OFF");
 
@@ -2356,30 +2316,22 @@ static int rast_user_tri(float fw, float fh, float *sx, float *sy,
 	if (eo)
 		sscanf(eo, "%f,%f", dx, dy);
 	if (!es)
-		return eo != NULL ? 1 : 0;
+		return;
 	*sx = (float)strtod(es, NULL) * fw;
 	*sy = (float)strtod(es, NULL) * fh;
-	return 2;
 }
 
-int xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
+void xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 {
 	unsigned r;
-	int ret = 0;
 
 	for (r = first; r < 3; r++) {
 		uint32_t *p = b + rast_rec[r].at;
 		float ox = (float)rast_rec[r].ox, oy = (float)rast_rec[r].oy;
 		float fw = (float)w, fh = (float)h;
-		float a, c, dx, dy;
-		int user;
+		float a = fw, c = fh, dx, dy;
 
-		if (rast_cover(ox, oy, fw, fh, &a, &c)) {
-			/* Refused, not silently halved: the caller decides. */
-			a = fw; c = fh;
-			ret = -1;
-		}
-		user = rast_user_tri(fw, fh, &a, &c, &dx, &dy);
+		rast_user_tri(fw, fh, &a, &c, &dx, &dy);
 		ox += dx;
 		oy += dy;
 		p[0] = RAST_H0(rast_rec[r].off0);
@@ -2406,10 +2358,7 @@ int xpsb_gen_rastgeom_from(uint32_t *b, int w, int h, unsigned first)
 			t[2] = f32_bits((dx + a) / fw); t[3] = f32_bits(dy / fh);
 			t[4] = f32_bits(dx / fw);       t[5] = f32_bits((dy + c) / fh);
 		}
-		if (user)
-			ret = 0;
 	}
-	return ret;
 }
 
 /* The three records as the hardware will read them, decoded. Called at submit
@@ -2456,9 +2405,9 @@ void xpsb_rastgeom_clear_none(uint32_t *b)
 	}
 }
 
-int xpsb_gen_rastgeom(uint32_t *b, int w, int h)
+void xpsb_gen_rastgeom(uint32_t *b, int w, int h)
 {
-	return xpsb_gen_rastgeom_from(b, w, h, 0);
+	xpsb_gen_rastgeom_from(b, w, h, 0);
 }
 
 /* Buffer 5 opens with the draw-record array: four records describing the
