@@ -1,31 +1,73 @@
 # What the driver does not do yet
 
-*Rewritten against `933de2d`, after five source audits against the vendor DDK
-(`work/audit-kernel`, `-compiler`, `-state`, `-frame`, `-conformance`; each has
-a README with file:line evidence and a TESTPLAN). Every entry was re-checked
-in the source on this date, not carried forward. Hardware support is cited
-from the DDK (`gfx_linux_ddk`) where established, and a measurement is cited
-only where one was taken.*
+*Rewritten against `1615b6d`. Every entry was re-checked in the source or on
+the part on this date, not carried forward. Hardware support is cited from the
+DDK (`gfx_linux_ddk`) where established; a measurement is cited only where one
+was taken, and a reading that has not been measured says so.*
 
 Copyright (C) 2026 René Rebe <rene@exactco.de>
 
-## Closed since the last revision
+Feature suite: **142 cases, 131 pass**, no stalls and no faults
+(`driver/test/sgx_egl_feat.c`, one process per case). The desktop-GL suite is
+`driver/test/sgx_gl_feat.c`, 7 of 8. Host suites are all green:
+`make -C driver all`, `make -C tools/xpsb-open test`, `make -C tools/usse-cc
+check`.
+
+## Closed today
+
+Beyond the five vendor audits and their fixes, all of these were found and
+fixed against the part rather than by reading:
 
 | What | Where |
 |------|-------|
-| `REVERSE_SUBTRACT` mis-encoded (selects not mirrored under the bank swap, register in SRC1) - black on the part, now `bf8040`/`400040` | `253420c`, cases `blendrsub`, `blendrsubfac` |
-| Provoking vertex: `flatshade_first` ignored, flat quads two-coloured | `5a5481c`, `e67e552` |
-| Stencil reference never carried (word A [7:0] was 0); face a cull leaves | `4fb9422`, case `stencilref` (green once word C is carried, below - not yet run on hardware) |
-| `glClearDepth`/`glClearStencil` values ignored | `3475177`, case `cleardepth` |
-| `glCullFace(GL_FRONT_AND_BACK)` culled the back only | `e043545`, case `cullboth` |
-| Polygon offset, polygon mode, two-sided lighting, clip planes dropped under hardware transform | `e043545` - kept on the draw module until the block carries word B |
-| 1D textures refused; luminance/intensity stored 32bpp; 4444; texture swizzle cap | `b9afca7`, `3fea25e`, `933de2d`, cases `lum8`, `rgba4` |
-| Compiler: opcode tables two rows short (DSX lost its second source, operands uncounted), SGE strict at equality (`step(x, x)` was 0 - measured `0000ff`, now `ff00ff`), unpack byte mask, MOE before an iterated-coordinate sample, gradient banks, useasm-rule refusals | `f05317a`..`7210e45`, case `stepeq` |
-| Frame: four-issue PDS lists overran the stack, secondary PDS data segment declared as size 0 + DEBUG, USETASK budget from 1024 temps where the vendor uses 192, vertex colour under hwtcl written as one packed dword where the MTE reads four floats | `715f102`..`623f15b` |
-| Kernel: VM_BIND offset+size wrap, highmem pages into `set_pages_array_wc`, ABBA `vm_lock`/`fire_lock` deadlock, ISP kick in the whitelist, no drain before suspend, `CORE_ID` constant with the wrong layout (now read: `0x00010201`), shmem `_locked` helpers without the reservation, BIF on a freed directory after close, fixed addresses reservable by a client | `d9c2a22`..`a3b39ad` |
+| The cull word was written once per frame, so a frame mixing cull faces rendered every record with the last draw's cull - ioquake3's normal case | `270ec04` |
+| The state block was only ever carried to the MTE at fifteen dwords, so the cull group never arrived and no larger block could work | `09a768f` |
+| A program with no coordinate set inherited the previous program's attribute configuration, punch-through issue included, and stalled the core | `f6fb4f1` |
+| The no-alpha upload fill overwrote the top byte of every four-byte float texel | `5328937` |
+| One rule for where a sampler's state block goes; the two definitions had drifted and the unit read zeros or a control word as an address | `b76c23c` |
+| The half of a packed 16-bit texel is a byte offset, so the halves are at 0 and 2 - the vendor's encoder refuses anything else, and now ours does | `ee9e6dc` |
+| A computed sample coordinate was packed to f16, which the unit ignores while reading texel (0,0); it now goes as f32 registers, two instructions cheaper | `1615b6d` |
+| A released render target could keep no address at all, so a frame rendered into unmapped memory | `44f50cd` |
+| A 2D fill was queued, reported done and never performed; Mesa has no fallback behind that entry point | `dd12359` |
+| The 2D request base aliased the address the context binds render targets at | `fd5e0e2` |
+| Volume textures: the record truncated a sampled set to two components, so the slice coordinate was never written | `bee1198` |
+| Stencil, two-sided stencil, the stencil-only clear, depth bias on both paths, the colour-mask pass key | `80d14c1`, `3cca202`, `09a768f` |
+| Blend: constant colour, separate equations in every combination, separate alpha under a write mask | `bc7f2b4` |
+| The vendor's two mip-chain layouts, and generate_mipmap | `f163c69`..`cdb5687` |
+| Point sprites, polygon stipple, gl_FrontFacing, PSIZE/FOG/BCOLOR | `feat-points` series |
+| Shadow sampling, texture bias, ETC1, single and half float texel formats, 1D textures | `feat-sampling` series |
+| The 2D blitter: a validated job ioctl, the winsys builder, engine-backed copies and fills, 420 MB/s against 36 MB/s over the CPU's write-combining mapping | `f79b06a`..`33cb5a3` |
 
-Suite: 103 cases, 97 pass; the six that fail (`tricol`, `lumswz`, `linestrip`,
-`compvary`, `itersmp`, `compa8v`) fail on the pre-audit driver as well.
+## Open, with the evidence that localises each
+
+- **A packed colour from a vertex attribute renders black.** Five cases
+  (`tricol`, `packcol4`, `packcol2`, `packcollist`, `packcolone`,
+  `packcolcalc`) and the third draw of `linestrip`. Dated to two commits two
+  days apart that are each correct alone: `c01da8b` made a pass-through
+  forward the packed dword, `0cd2838` then unpacked every packed input for
+  the general case, so the tail forwards a float where the pixel back end
+  reads four bytes. A fix is in hand at the time of writing.
+- **A one-byte texture two texels wide loses its second row.** Widths 1 and 2
+  fail, width 3 and up are correct, and two- and four-byte formats are correct
+  at every width, so it is neither a pitch nor a byte-count rule. The vendor's
+  own `FIX_HW_BRN_23054` refuses a region under three texels wide on this
+  silicon. `narrowtex`, `lumrows`, `lumwidth`, `lumrowmap`.
+- **The X primitives whose source is an off-screen pixmap draw black** when
+  submits are deferred and the 2D block is available - and the block is never
+  entered in that run (`0 call(s), 0 refused, 0 job(s) run`), so it is not the
+  engine. What the availability changes is that both 2D entry points flush the
+  frame before their refusals. A render then faults with its target unbound.
+- **`gl_FrontFacing` under `glFrontFace(GL_CW)`**: the counter-clockwise quad
+  renders black rather than the other colour, while the clockwise one is right.
+  Black is "nothing drawn", so the suspect is the cull word or the flip
+  predicate rather than the face bit.
+- **The two composite cases** (`compvary`, `compa8v`): the mask reads one
+  texel everywhere, which is the computed-coordinate defect and may be closed
+  by `1615b6d`; and `compvary`'s blue is arithmetically impossible for its
+  program, so a tile's worth of load-back did not return. That second half is
+  a real load-back defect with a proof.
+- **Volume textures** are withdrawn behind `SGX_TEX3D` and **half floats**
+  render correctly; the volume gate can go once the cases are re-run.
 
 ## Done: the MTE state block layout
 
