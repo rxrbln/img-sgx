@@ -545,20 +545,28 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * count cut to three. Until set_vertex_buffers is wired this is the
 	 * geometry every draw gets.
 	 *
-	 * The eight-pixel inset is the capture's and it is measurable in the
-	 * picture: on a 64x64 surface this triangle is (8,8)-(56,8)-(8,56),
-	 * which rasterises to exactly the 1128 pixels in the box 8,8..54,54
-	 * that a clear leaves black. SGX_TMPL_INSET moves it, so a region of a
-	 * picture can be identified as this triangle rather than guessed at. */
+	 * It covers nothing, because it was being rasterised. The capture's
+	 * eight-pixel inset makes a triangle that on a 64x64 surface is
+	 * (8,8)-(56,8)-(8,56), and that is exactly the 1128 pixels in the box
+	 * 8,8..54,54 a clear used to leave black - measured at four insets,
+	 * 2016 / 1128 / 496 / 120 pixels, each the triangle's own area, and 0
+	 * once it is collapsed. Nothing else needs it: every real draw brings
+	 * its own geometry, and the four load-back cases pass with the whole
+	 * suite otherwise unchanged. SGX_TMPL_INSET restores it. */
 	memset(&q, 0, sizeof q);
 	{
 		const char *e = SGX_ENVS("SGX_TMPL_INSET");
-		float in = e ? (float)strtod(e, NULL) : 8.0f;
 
-		q.x0 = in;
-		q.y0 = in;
-		q.x1 = (float)ctx->fb.width - in;
-		q.y1 = (float)ctx->fb.height - in;
+		if (e) {
+			float in = (float)strtod(e, NULL);
+
+			q.x0 = in;
+			q.y0 = in;
+			q.x1 = (float)ctx->fb.width - in;
+			q.y1 = (float)ctx->fb.height - in;
+		} else {
+			q.x0 = q.x1 = q.y0 = q.y1 = 0.0f;
+		}
 	}
 	q.u1 = 1.0f; q.v1 = 1.0f;
 	q.r = 1.0f; q.g = 1.0f; q.b = 1.0f; q.a = 1.0f;
