@@ -3492,6 +3492,25 @@ static int sgx_twod_surf_of(struct pipe_resource *pres, unsigned level,
 	return 1;
 }
 
+/* Below this many bytes a copy stays on the CPU. Measured on the part: a job
+ * is one synchronous ioctl of about 48 us, the engine then moves 420 MB/s and
+ * the CPU 36 MB/s over the write-combining mapping, so the two cost the same
+ * near 2 KiB; core-font glyphs (a few hundred bytes each) ran 25x slower on
+ * the engine. SGX_2D_MIN overrides, in bytes. */
+static uint64_t sgx_twod_min_bytes(void)
+{
+	static uint64_t min;
+	static int set;
+
+	if (!set) {
+		const char *e = getenv("SGX_2D_MIN");
+
+		min = e && *e ? strtoull(e, NULL, 0) : 4096u;
+		set = 1;
+	}
+	return min;
+}
+
 /* Nonzero once the copy is done on the engine. Zero means the caller takes
  * its usual path; a job the kernel refused or lost also lands there, since
  * the CPU copy that follows writes the whole rectangle again. */
@@ -3517,6 +3536,9 @@ static int sgx_pipe_twod_copy(struct sgx_pipe_context *c,
 	if (dstx + box->width > dw || dsty + box->height > dh ||
 	    (unsigned)box->x + box->width > sw ||
 	    (unsigned)box->y + box->height > sh)
+		return 0;
+	if ((uint64_t)box->width * box->height *
+	    util_format_get_blocksize(dst->format) < sgx_twod_min_bytes())
 		return 0;
 	/* The draws accumulated so far are meant to have happened before this
 	 * copy, and the kernel drains the render they become before it runs

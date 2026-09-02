@@ -72,6 +72,26 @@ static int sgx_ws_env(const char *name, signed char *cache)
 	sgx_ws_env(n, &sgx_ws_env_cached_);				\
 })
 
+/* Where the winsys writes: SGX_LOG's file when set, since a display server
+ * closes stderr; the same sink the driver's sgx_log() uses. */
+static FILE *sgx_ws_log(void)
+{
+	static FILE *f;
+	static int tried;
+
+	if (!tried) {
+		const char *e = getenv("SGX_LOG");
+
+		tried = 1;
+		if (e && *e) {
+			f = fopen(e, "ae");
+			if (f)
+				setvbuf(f, NULL, _IOLBF, 0);
+		}
+	}
+	return f ? f : stderr;
+}
+
 static int sgx_ws_debug(void)
 {
 	static int on = -1;
@@ -188,7 +208,7 @@ void sgx_winsys_set_async(struct sgx_winsys *ws, int on)
 	memset(&a, 0, sizeof a);
 	if (ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_WAIT, &a)) {
 		if (getenv("SGX_DEBUG"))
-			fprintf(stderr, "sgx: the kernel has no drain; the "
+			fprintf(sgx_ws_log(), "sgx: the kernel has no drain; the "
 				"submit stays synchronous\n");
 		return;
 	}
@@ -237,7 +257,7 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
 		 * behind SGX_DEBUG a locked core looked like a slow one. */
 		ws->lost = 1;
 		ws->lost_gen++;
-		fprintf(stderr, "sgx: the render did not finish: %d - the "
+		fprintf(sgx_ws_log(), "sgx: the render did not finish: %d - the "
 			"frame is lost\n", ret);
 	}
 	return ret;
@@ -314,10 +334,10 @@ void sgx_winsys_destroy(struct sgx_winsys *ws)
 	if (getenv("SGX_ASYNC_STATS") && ws->deferred) {
 		const struct sgx_wait_site *s;
 
-		fprintf(stderr, "sgx: %u deferred submit(s); the waits landed "
+		fprintf(sgx_ws_log(), "sgx: %u deferred submit(s); the waits landed "
 			"at:\n", ws->deferred);
 		for (s = ws->sites; s; s = s->next)
-			fprintf(stderr, "sgx:   %-28s %u\n", s->where, s->n);
+			fprintf(sgx_ws_log(), "sgx:   %-28s %u\n", s->where, s->n);
 	}
 	while (ws->sites) {
 		struct sgx_wait_site *d = ws->sites;
@@ -462,7 +482,7 @@ int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,
 	if (ret)
 		return ret;
 	if (sgx_ws_debug())
-		fprintf(stderr, "sgx: use base: va 0x%llx size %u dm %u -> "
+		fprintf(sgx_ws_log(), "sgx: use base: va 0x%llx size %u dm %u -> "
 			"reg %u offset 0x%x\n", (unsigned long long)gpu_va,
 			size, data_master, a.reg, a.offset);
 	/* Record the window the kernel granted. Its base is what the address
@@ -508,7 +528,7 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	a.window = window;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
 	if (getenv("SGX_DEBUG"))
-		fprintf(stderr, "sgx: bind fd %d win %u handle %u at 0x%llx "
+		fprintf(sgx_ws_log(), "sgx: bind fd %d win %u handle %u at 0x%llx "
 			"+0x%llx -> %d\n", ws->fd, window, bo->handle,
 			(unsigned long long)va, (unsigned long long)bo->size,
 			ret);
@@ -821,7 +841,7 @@ int sgx_twod_available(struct sgx_winsys *ws)
 			 * derived from the window start; a base elsewhere
 			 * would put the kernel's page somewhere else. */
 			if (sgx_ws_debug())
-				fprintf(stderr, "sgx: 2D base 0x%llx is not "
+				fprintf(sgx_ws_log(), "sgx: 2D base 0x%llx is not "
 					"the surface window; 2D off\n",
 					(unsigned long long)ws->twod_base);
 			ws->twod = 0;
@@ -1083,7 +1103,7 @@ static int twod_submit(struct sgx_twod *t)
 	a.out_sync_fd = -1;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_BLIT, &a);
 	if (sgx_ws_debug())
-		fprintf(stderr, "sgx: 2D job: %u blit(s), %u dword(s), %u "
+		fprintf(sgx_ws_log(), "sgx: 2D job: %u blit(s), %u dword(s), %u "
 			"object(s) -> %d\n", t->blits, t->n, t->nh, ret);
 	/* The kernel drained the deferred render before the job, whether or
 	 * not the job itself was accepted, so what was outstanding is done. */
