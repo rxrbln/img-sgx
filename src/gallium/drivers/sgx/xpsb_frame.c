@@ -2959,10 +2959,10 @@ int xpsb_ta_raster_set_msaa(uint32_t *p, unsigned n, int w, int h,
 	uint32_t pos = xpsb_msaa_positions(samples);
 	/* Absolute, from the geometry, not scaled from what is in the stream:
 	 * a setter that multiplied in place could not be applied twice and
-	 * could not go back to one sample. Both expressions are the ones
-	 * xpsb_gen_ta_raster_stream() wrote, times the axis count. */
-	uint32_t tx = (uint32_t)((w + 15) / 16) * axis;
-	uint32_t ty = (uint32_t)((h + 15) / 16) * axis;
+	 * could not go back to one sample. RENDBOX2 takes the last tile
+	 * inclusive, so the sample-tile count carries the same less one. */
+	uint32_t tx = (uint32_t)((w + 15) / 16) * axis - 1u;
+	uint32_t ty = (uint32_t)((h + 15) / 16) * axis - 1u;
 	uint32_t ext = ((((uint32_t)(w - 3)) >> 4) + 1u) * axis - 1u;
 	unsigned i;
 
@@ -2975,8 +2975,8 @@ int xpsb_ta_raster_set_msaa(uint32_t *p, unsigned n, int w, int h,
 		const char *e = XPSB_ENVS("XPSB_MSAA_RENDBOX");
 
 		if (e && *e && strtoul(e, NULL, 0) == 0) {
-			tx = (uint32_t)((w + 15) / 16);
-			ty = (uint32_t)((h + 15) / 16);
+			tx = (uint32_t)XPSB_LAST_TILE(w);
+			ty = (uint32_t)XPSB_LAST_TILE(h);
 		}
 	}
 	/* Eight bits a side, so 2x2 cannot reach the 2048 one sample can. */
