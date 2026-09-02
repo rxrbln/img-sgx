@@ -1413,10 +1413,11 @@ static int ctx_emit_state(struct sgx_context *ctx)
 			   xpsb_heap_state_base(heap) * 4u);
 	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(sgx_log(), "sgx: state block at %04x, mask %08x, %u "
-			"dwords; isp %08x/%08x/%08x bf %08x/%08x/%08x\n",
+			"dwords, ctl %08x; isp %08x/%08x/%08x bf %08x/%08x/%08x\n",
 			xpsb_heap_state_base(heap),
 			heap[xpsb_heap_state_base(heap)],
 			xpsb_state_dwords(heap[xpsb_heap_state_base(heap)]),
+			heap[XPSB_HEAP_STATE_DESC + 1],
 			ff.a, ff.b, ff.c, bf.a, bf.b, bf.c);
 	return 0;
 }
@@ -4290,13 +4291,14 @@ _Static_assert(SGX_HWTCL_VPDS_COPY_OFF +
 
 /* The PDS data word that names a fragment program, built the way the frame's
  * relocations build it. */
-static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *out)
+static int ctx_use_word_for(struct sgx_context *ctx, uint32_t usse_off,
+			    unsigned size, unsigned dm, uint32_t background,
+			    uint32_t *out)
 {
-	const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	uint32_t reg = 0, off = 0, w;
 	int ret = sgx_use_base(ctx->ws,
 			       ctx->bo[SGX_CTX_BO_USSE].gpu_va + usse_off,
-			       SGX_USE_SIZE, SGX_USE_DM, &reg, &off);
+			       size, dm, &reg, &off);
 
 	if (ret)
 		return ret;
@@ -4307,11 +4309,39 @@ static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *ou
 	 * window. The high bits are the iterator, texture and DMA dependency
 	 * flags. All three address fields are recomputed together, because
 	 * they describe one address. */
-	w = SGX_USE_REG_BG;
+	w = background;
 	w = (w & ~0x0000000fu) | (reg & 0x0000000fu);
 	w = (w & ~0x000000f0u) | (((off >> 0xf) << 4) & 0x000000f0u);
 	w = (w & ~0x0007ff00u) | (((off >> 4) << 8) & 0x0007ff00u);
 	*out = w;
+	return 0;
+}
+
+static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off, uint32_t *out)
+{
+	return ctx_use_word_for(ctx, usse_off, SGX_USE_SIZE, SGX_USE_DM,
+				SGX_USE_REG_BG, out);
+}
+
+/* The DOUTU at the state descriptor names the USE program that copies the
+ * block to the MTE, and that program is the block's size: one that copies
+ * fifteen hands a longer block over short. The frame's own is relocated
+ * from cfg.state_use_off; a record's copy is built here, on the vertex data
+ * master (the relocation's arg1), keeping the word's dependency bits. */
+static int ctx_state_use_word(struct sgx_context *ctx, uint32_t *win)
+{
+	unsigned n = xpsb_state_dwords(win[xpsb_heap_state_base(win)]);
+	uint32_t w;
+	int ret;
+
+	if (!n || n > XPSB_USSE_STATE_MAX)
+		return -EINVAL;
+	ret = ctx_use_word_for(ctx, xpsb_usse_state_copy_off(n),
+			       xpsb_usse_state_copy_size(n), 0u,
+			       win[XPSB_HEAP_STATE_USE], &w);
+	if (ret)
+		return ret;
+	win[XPSB_HEAP_STATE_USE] = w;
 	return 0;
 }
 
@@ -5026,6 +5056,23 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				win[XPSB_HEAP_STATE_DESC] =
 					(uint32_t)(va + off - SGX_STATE_WINDOW_OFF +
 						   xpsb_heap_state_base(win) * 4u);
+				ret = ctx_state_use_word(ctx, win);
+				if (ret)
+					return ret;
+				if (SGX_ENV("SGX_DEBUG"))
+					fprintf(sgx_log(), "sgx: record %u: state "
+						"block at %04x (heap +0x%x), mask "
+						"%08x, %u dwords, desc %08x ctl "
+						"%08x, doutu %08x\n", k,
+						xpsb_heap_state_base(win),
+						off - SGX_STATE_WINDOW_OFF +
+						xpsb_heap_state_base(win) * 4u,
+						win[xpsb_heap_state_base(win)],
+						xpsb_state_dwords(
+							win[xpsb_heap_state_base(win)]),
+						win[XPSB_HEAP_STATE_DESC],
+						win[XPSB_HEAP_STATE_DESC + 1],
+						win[XPSB_HEAP_STATE_USE]);
 			}
 
 			/* And its own copy of the PDS data, so the texture the
@@ -6049,8 +6096,15 @@ int sgx_flush(struct sgx_context *ctx)
 		{
 			const uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 
+			unsigned n = xpsb_state_dwords(heap[xpsb_heap_state_base(heap)]);
+
 			cfg.state_off = xpsb_heap_state_base(heap) * 4u;
 			cfg.pds_dw = xpsb_heap_pds_dw(heap, 0);
+			if (!n || n > XPSB_USSE_STATE_MAX)
+				{ step = "sizing the state block";
+				  ret = -EINVAL; goto drop; }
+			cfg.state_use_off = xpsb_usse_state_copy_off(n);
+			cfg.state_use_size = xpsb_usse_state_copy_size(n);
 		}
 		cfg.sec_pds_dwords = ctx_sec_pds(ctx);
 		ctx->sec_pds_dwords = cfg.sec_pds_dwords;

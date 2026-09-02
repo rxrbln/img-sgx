@@ -150,7 +150,8 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
  * from the descriptor's own dword count. */
 #define XPSB_HEAP_STATE      0x1147	/* the captured position          */
 #define XPSB_HEAP_STATE_ALT  0x1167	/* where it goes when it outgrows */
-#define XPSB_HEAP_STATE_DESC 0x1158	/* address, then XPSB_DMA_CTL(n)  */
+#define XPSB_HEAP_STATE_DESC 0x1158	/* address, then the DMA control  */
+#define XPSB_HEAP_STATE_USE  0x115a	/* the DOUTU of the copy program  */
 #define XPSB_HEAP_STATE_END  0x1180	/* the window's end               */
 #define XPSB_STATE_HOME_ROOM (XPSB_HEAP_STATE_DESC - XPSB_HEAP_STATE)
 #define XPSB_STATE_ALT_ROOM  (XPSB_HEAP_STATE_END - XPSB_HEAP_STATE_ALT)
@@ -184,9 +185,20 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
 unsigned xpsb_state_size(unsigned group);
 /* Dwords a block with this mask takes, the mask dword included. */
 unsigned xpsb_state_dwords(uint32_t mask);
-/* Heap dword of the block's presence mask: home, or the alternate once the
- * descriptor's count says the block has outgrown home. */
+/* Heap dword of the block's presence mask: home while a mask is there, else
+ * the alternate - a move zeroes the dwords it leaves, and a mask is never
+ * zero (ISP word A is always present). */
 unsigned xpsb_heap_state_base(const uint32_t *h);
+/* The DOUTD control word that carries a block of n dwords into the primary
+ * attributes. A burst is at most sixteen dwords and a transfer at most
+ * sixteen bursts (EURASIA_PDS_DOUTD1_BSIZE_MAX, BLINES_MAX, sgxdefs.h:4226-
+ * 4235), so a count without a factor of sixteen or less - 17, 19, 23 - is
+ * carried as the next count that has one, and *carried says how many that
+ * is. The vendor's EncodeDmaBurst() (opengles2/validate.c:255-300) splits
+ * such a count into a second transfer instead; the state descriptor here
+ * has room for one, and the extra dword lands in an attribute the copy
+ * program never reads. */
+uint32_t xpsb_state_dma_ctl(unsigned n, unsigned *carried);
 /* Heap dword of a group's first word, or -1 when the mask does not name it. */
 int xpsb_heap_state_off(const uint32_t *h, unsigned group);
 /* Put a group in (on, from words[]) or take it out, moving every later group,
@@ -205,6 +217,27 @@ int xpsb_heap_state_set(uint32_t *h, unsigned group, int on,
 #define XPSB_ISP_2SIDED   (1u << 11)	/* EURASIA_ISPA_2SIDED, :1375 */
 #define XPSB_ISP_BPRES    (1u << 9)	/* EURASIA_ISPA_BPRES, :1377  */
 #define XPSB_ISP_CPRES    (1u << 8)	/* EURASIA_ISPA_CPRES, :1378  */
+
+/* The USE program the vertex data master runs to hand the block to the MTE:
+ * "mov o0, pa0" repeated for the block's dwords - a second one from o16 past
+ * sixteen, the repeat's limit (EURASIA_USE_MAXIMUM_REPEAT) - then "emitst
+ * #n" naming the count, as the vendor's USEGenWriteStateEmitProgram() writes
+ * it (codegen/usegen/usegen.c:109-150, 592-700). The count is exact: the
+ * captured program copies and emits the captured fifteen, and a block one
+ * dword longer was handed over one dword short. One program per count lives
+ * in the USSE image from XPSB_USSE_STATE_OFF, a slot each; the frame's and
+ * each record's DOUTU name the one their block needs. */
+#define XPSB_USSE_STATE_OFF  0x2060
+#define XPSB_USSE_STATE_SLOT 0x20
+#define XPSB_USSE_STATE_MAX  XPSB_STATE_MAX_DWORDS
+#define XPSB_USSE_STATE_END  (XPSB_USSE_STATE_OFF + \
+			      XPSB_USSE_STATE_MAX * XPSB_USSE_STATE_SLOT)
+/* Write the program for n dwords at slot; returns its size in bytes, 0 for
+ * a count the block cannot have. */
+unsigned xpsb_usse_state_copy(uint32_t *slot, unsigned n);
+/* Where the program for n dwords is in the USSE image, and its size. */
+unsigned xpsb_usse_state_copy_off(unsigned n);
+unsigned xpsb_usse_state_copy_size(unsigned n);
 
 /* Install one ISP state: ff[0..2] are words A, B and C of the front set, bf
  * the back set's, read only under 2SIDED. B goes in under BPRES and C under
@@ -241,7 +274,7 @@ unsigned xpsb_heap_pds_dw(const uint32_t *h, unsigned w);
 #define XPSB_USSE_SLOT_DW    8
 /* What xpsb_composite_shader() builds: two instructions. */
 #define XPSB_COMPOSITE_DW    4
-#define XPSB_USSE_DW         (0x2060 / 4)
+#define XPSB_USSE_DW         (0x2360 / 4)	/* the slots, then the state copies */
 #define XPSB_USSE_NSLOT      16
 #define XPSB_FRAG_DEFAULT_LO 0xa0000080u
 #define XPSB_FRAG_DEFAULT_HI 0x81840005u
@@ -591,6 +624,11 @@ struct xpsb_reloc_cfg {
 	 * the captured positions. */
 	uint32_t state_off;
 	unsigned pds_dw;
+	/* The state-copy program the block's size calls for: its byte offset
+	 * in the USSE image and its size, for the DOUTU's three relocations.
+	 * Zero keeps the captured fifteen-dword program. */
+	uint32_t state_use_off;
+	unsigned state_use_size;
 	/* Heap offset the secondary program's DOUTD reads its constants from,
 	 * 0 when it carries none. Like every other heap-internal address in the
 	 * heap it is a placeholder the kernel relocates. */

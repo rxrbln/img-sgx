@@ -373,15 +373,74 @@ unsigned xpsb_state_dwords(uint32_t mask)
 }
 
 /* Home while the block fits between the mask and the descriptor, else the
- * run past it; the descriptor's count is the one fact that survives a move. */
+ * run past it. */
 static unsigned state_base_for(unsigned n)
 {
 	return n <= XPSB_STATE_HOME_ROOM ? XPSB_HEAP_STATE : XPSB_HEAP_STATE_ALT;
 }
 
+/* By the mask's presence, not by the descriptor's count: the count is the
+ * DMA's, which carries a dword more than a block of 17, 19 or 23. */
 unsigned xpsb_heap_state_base(const uint32_t *h)
 {
-	return state_base_for((h[XPSB_HEAP_STATE_DESC + 1] & 0xffu) + 1u);
+	return h[XPSB_HEAP_STATE] ? XPSB_HEAP_STATE : XPSB_HEAP_STATE_ALT;
+}
+
+uint32_t xpsb_state_dma_ctl(unsigned n, unsigned *carried)
+{
+	unsigned m;
+
+	for (m = n; m <= XPSB_STATE_MAX_DWORDS + 1u; m++) {
+		uint32_t ctl = xpsb_dma_ctl(m, 0);
+
+		if (ctl) {
+			if (carried)
+				*carried = m;
+			return ctl;
+		}
+	}
+	return 0;
+}
+
+/* The copy program's two instruction forms, from the captured fifteen-dword
+ * one (xpsb_gen_usse() slot 0x1a0, "mov.skipinv.repeat15 o0, pa0" and
+ * "emitst.end.freep #0, #15"): the repeat count is USE1 [15:12], one less
+ * than the copies (EURASIA_USE1_RMSKCNT_SHIFT, sgxdefs.h:5207), the
+ * destination USE0 [27:21] and the source [13:7] (EURASIA_USE0_DST_SHIFT
+ * :5295, SRC1_SHIFT :5301), and the emit's count is its source 1 immediate
+ * in the same [13:7] (BuildEMIT, usecodegen.h:1458-1490). The captured
+ * slots at 0x80, 0xe0 and 0x180 - two, eleven and six - read the same way. */
+#define STATE_COPY_MOV_W1	0x28a10001u
+#define STATE_COPY_MOV_W0	0xa0000000u
+#define STATE_COPY_EMIT_W1	0xfb274000u
+#define STATE_COPY_EMIT_W0	0xa0200000u
+
+unsigned xpsb_usse_state_copy(uint32_t *slot, unsigned n)
+{
+	unsigned at = 0, from = 0;
+
+	if (!slot || !n || n > XPSB_USSE_STATE_MAX)
+		return 0;
+	while (from < n) {
+		unsigned k = n - from > 16u ? 16u : n - from;
+
+		slot[at++] = STATE_COPY_MOV_W0 | (from << 21) | (from << 7);
+		slot[at++] = STATE_COPY_MOV_W1 | ((k - 1u) << 12);
+		from += k;
+	}
+	slot[at++] = STATE_COPY_EMIT_W0 | (n << 7);
+	slot[at++] = STATE_COPY_EMIT_W1;
+	return at * 4u;
+}
+
+unsigned xpsb_usse_state_copy_off(unsigned n)
+{
+	return XPSB_USSE_STATE_OFF + (n - 1u) * XPSB_USSE_STATE_SLOT;
+}
+
+unsigned xpsb_usse_state_copy_size(unsigned n)
+{
+	return n > 16u ? 24u : 16u;
 }
 
 int xpsb_heap_state_off(const uint32_t *h, unsigned group)
@@ -411,8 +470,8 @@ int xpsb_heap_state_set(uint32_t *h, unsigned group, int on,
 			const uint32_t *words)
 {
 	uint32_t blk[XPSB_STATE_MAX_DWORDS];
-	unsigned base, nbase, n, nn, size, at, g, i;
-	uint32_t mask, nmask;
+	unsigned base, nbase, n, nn, size, at, g, i, carried;
+	uint32_t mask, nmask, ctl;
 
 	if (group >= XPSB_STATE_NGROUPS || (on && !words))
 		return -EINVAL;
@@ -433,8 +492,10 @@ int xpsb_heap_state_set(uint32_t *h, unsigned group, int on,
 	}
 	nn = xpsb_state_dwords(nmask);
 	nbase = state_base_for(nn);
-	if (nn > (nbase == XPSB_HEAP_STATE ? XPSB_STATE_HOME_ROOM :
-					      XPSB_STATE_ALT_ROOM))
+	ctl = xpsb_state_dma_ctl(nn, &carried);
+	/* The DMA may read a dword past the block; the window has it. */
+	if (!ctl || carried > (nbase == XPSB_HEAP_STATE ? XPSB_STATE_HOME_ROOM + 1u :
+						   XPSB_STATE_ALT_ROOM))
 		return -ENOSPC;
 	/* Rebuilt group by group rather than shifted: the two blocks may not
 	 * even overlap. */
@@ -453,7 +514,7 @@ int xpsb_heap_state_set(uint32_t *h, unsigned group, int on,
 	for (i = 0; i < n; i++)
 		h[base + i] = 0;
 	memcpy(h + nbase, blk, nn * 4);
-	h[XPSB_HEAP_STATE_DESC + 1] = XPSB_DMA_CTL(nn);
+	h[XPSB_HEAP_STATE_DESC + 1] = ctl;
 	/* The descriptor's address follows the block. Its low byte is the
 	 * block's offset in the 0x100-byte window, wherever the window is: the
 	 * frame's at heap+0x4500, a record's copy at a multiple of 0x100. */
@@ -2061,6 +2122,8 @@ unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 	unsigned k, j;
 
 	memset(u, 0, XPSB_USSE_DW * 4);
+	for (k = 1; k <= XPSB_USSE_STATE_MAX; k++)
+		xpsb_usse_state_copy(u + xpsb_usse_state_copy_off(k) / 4, k);
 	for (k = 0; k < XPSB_USSE_NSLOT; k++) {
 		uint32_t *w = u + slots[k].off / 4;
 		uint64_t i0 = slots[k].insn[0];
@@ -2241,6 +2304,8 @@ int xpsb_usse_composite(uint32_t *slot, int op,
 /* The state block's descriptor names the block by address, and the block
  * moves once it outgrows its home - see xpsb_heap_state_base(). */
 #define RC_STATE 11
+/* Its DOUTU, three records: the copy program follows the block's size. */
+#define RC_STATE_USE 12
 
 static const struct { unsigned at, cls, arg; } ta_reloc_class[] = {
 	{  0, RC_DEST,  0 },
@@ -2254,6 +2319,7 @@ static const struct { unsigned at, cls, arg; } ta_reloc_class[] = {
 	{ 64, RC_DRAW,  1 }, { 65, RC_SKIP, 0 }, { 66, RC_SKIP, 0 },
 	{ 67, RC_SEC,   0 }, { 68, RC_PRI, 0 },
 	{ 69, RC_STATE, 0 },
+	{ 70, RC_STATE_USE, 0 }, { 71, RC_STATE_USE, 0 }, { 72, RC_STATE_USE, 0 },
 	{ 73, RC_DRAW,  2 }, { 74, RC_SKIP, 0 }, { 75, RC_SKIP, 0 },
 	{ 76, RC_TERM,  0 },
 };
@@ -2381,6 +2447,14 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			out[n] = xpsb_ta_relocs[i];
 			if (c->state_off)
 				out[n].pre_add = c->state_off;
+			n++;
+			break;
+		case RC_STATE_USE:
+			out[n] = xpsb_ta_relocs[i];
+			if (c->state_use_off) {
+				out[n].pre_add = c->state_use_off;
+				out[n].arg0 = c->state_use_size;
+			}
 			n++;
 			break;
 		case RC_PRI:
