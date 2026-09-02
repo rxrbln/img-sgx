@@ -352,6 +352,42 @@ core-font glyphs are below that.
   outside the surface and are discarded for free, which is why this has been
   in every frame ever built and only shows when the address moves.
 
+## Display and modesetting
+
+The display files were byte-identical to upstream before this round, so every
+defect here is an upstream defect too. Poulsbo has exactly two outputs - LVDS
+on pipe B and SDVO port B on pipe A - and no HDMI port block: HDMI is an
+SDVO-attached TMDS device, which is the path the driver already takes. The
+port carries 100-200 MHz, so 1920x1200 reduced-blanking at 154.0 MHz and
+1920x1080 at 148.5 MHz both fit, and 1920x1200 at standard blanking fits the
+port but needs the pipe driven double wide.
+
+Four things stood between a plugged monitor and a picture, all now patched and
+none yet run on hardware:
+
+- **No hot-plug detection at all** - the connector's poll flags have been
+  commented out since the driver was merged and there is no hot-plug hook, so
+  the interrupt stays masked. The vendor's X driver polls rather than taking
+  the interrupt, which is what the patch does.
+- **The FIFO watermarks were never programmed.** Poulsbo's are not the
+  register block the save and restore path carries, so every mode has run on
+  whatever firmware left for the boot panel.
+- **Double wide was defined and written nowhere**, so anything above 180 MHz
+  on a 200 MHz part scanned out corrupt.
+- **A mode the PLL could not serve returned success**, and the helper
+  committed the previous mode's registers.
+
+The 3D side does not bound 1920x1200: it is inside the 2048 per axis ceiling,
+the twelve-bit cookie extents, the eight-bit inclusive render box at 119 by 74
+tiles, and the parameter heap. Two heads side by side at 2944 wide is past it.
+Gallium still advertises 4096, which fails closed at submit.
+
+Open: Intel's own X driver deletes 1920x1200 from every HDMI sink's mode list
+while treating 1920x1080 as first class, and does not record why. If 1920x1200
+is black on the part where 1920x1080 is clean, that quirk is real and this
+driver should carry it - with the measurement as the citation the vendor's
+source lacks.
+
 ## Kernel, from the audit (patched, not yet run on the part)
 
 - **BRN 27251 was never in conflict with our measurement - our comment
