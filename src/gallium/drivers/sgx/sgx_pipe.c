@@ -1684,6 +1684,12 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 			(uint32_t)sgx_format_of(fb->cbufs[0].format);
 
 	util_copy_framebuffer_state(&c->fb, fb);
+	/* The draw module's polygon offset stage scales glPolygonOffset's
+	 * units by the depth format's minimum resolvable difference, which
+	 * it takes from here - and starts at zero, so without this every
+	 * offset it applied was nothing. */
+	if (fb->zsbuf.texture)
+		draw_set_zs_format(c->draw, fb->zsbuf.format);
 	/* The hardware renders into the caller's colour buffer, so the object
 	 * behind it takes the target's address before the frame around it is
 	 * built. */
