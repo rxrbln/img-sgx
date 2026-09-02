@@ -3769,6 +3769,42 @@ static int sgx_ioctl_get_param(struct drm_device *dev, void *data,
 	}
 }
 
+/* Who may take the console framebuffer as a render target.
+ *
+ * The mapping is read-write and it is the memory the display is scanning out,
+ * so whoever holds it can read every pixel on the screen and write any pixel
+ * on it. That is not a render-node privilege: a render node exists to be
+ * opened by any local process, and it was DRM_RENDER_ALLOW.
+ *
+ *   0  nobody - the ioctl is refused and no caller can reach the framebuffer
+ *   1  the DRM master alone, which is the display server that owns the screen
+ *   2  an authenticated client of the master (default). This is the bar the
+ *      X server already sets for reading the screen through XGetImage, so it
+ *      grants nothing the session did not already have
+ *   3  any render-node client, which is what this used to be
+ *
+ * It fails closed: an unknown value is treated as 0. */
+static unsigned int sgx_scanout_policy = 2;
+module_param_named(sgx_scanout_policy, sgx_scanout_policy, uint, 0644);
+MODULE_PARM_DESC(sgx_scanout_policy,
+	"who may map the console framebuffer: 0 nobody, 1 the DRM master, 2 an authenticated client (default), 3 any render client");
+
+static int sgx_scanout_permitted(struct drm_file *file)
+{
+	switch (sgx_scanout_policy) {
+	case 3:
+		return 0;
+	case 2:
+		if (!drm_is_render_client(file))
+			return 0;	/* DRM_AUTH already checked by the core */
+		return -EACCES;
+	case 1:
+		return drm_is_current_master(file) ? 0 : -EACCES;
+	default:
+		return -EACCES;
+	}
+}
+
 /* Hand the caller the console framebuffer as a render target.
  *
  * The buffer is gma500's and stays gma500's: this maps it into the caller's
@@ -3786,6 +3822,9 @@ static int sgx_ioctl_scanout(struct drm_device *dev, void *data,
 	u64 size;
 	int ret;
 
+	ret = sgx_scanout_permitted(file);
+	if (ret)
+		return ret;
 	if (!sf || !sgx_pad_ok(args->pad))
 		return -EINVAL;
 	if (!dev_priv->scanout.valid)
@@ -3826,7 +3865,11 @@ const struct drm_ioctl_desc psb_sgx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SGX_SUBMIT,    sgx_ioctl_submit,    DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_GET_PARAM, sgx_ioctl_get_param, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_USE_BASE,  sgx_ioctl_use_base,  DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(SGX_SCANOUT,   sgx_ioctl_scanout,   DRM_RENDER_ALLOW),
+	/* DRM_AUTH is what makes policy 2 mean anything: the core checks it
+	 * for a primary-node caller and skips it for a render-node one, which
+	 * sgx_scanout_permitted() then refuses. */
+	DRM_IOCTL_DEF_DRV(SGX_SCANOUT,   sgx_ioctl_scanout,
+			  DRM_RENDER_ALLOW | DRM_AUTH),
 	DRM_IOCTL_DEF_DRV(SGX_WAIT,      sgx_ioctl_wait,      DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_BLIT,      sgx_ioctl_blit,      DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SGX_VISTEST,   sgx_ioctl_vistest,   DRM_RENDER_ALLOW),
