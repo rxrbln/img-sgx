@@ -6728,12 +6728,18 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * workaround is to stop using that slot: the vendor routes the vertex
 	 * colour through a texture coordinate set instead
 	 * (opengles1/fftnlgles.c:900-975, usegles.c:2077-2118). The fragment
-	 * program is compiled that way now - see sgx_shader.c's
-	 * ff_colour_set - so the shape this refused no longer reaches the
-	 * part, and the refusal is gone with it. SGX_FF_COLOUR_PACKED=1 puts
-	 * the colour back on the base slot, which is how the defect is
-	 * reproduced; driver/test/sgx_ff_quads.c is the twenty-second
-	 * reproducer. */
+	 * program can be compiled that way under SGX_FF_COLOUR_SET=1 - see
+	 * sgx_shader.c's ff_colour_set - but not by default: the routing
+	 * loses the triangle, the five packed-colour cases and the line strip
+	 * on the part, so it costs more than the stall it avoids until that
+	 * is understood. driver/test/sgx_ff_quads.c is the twenty-second
+	 * reproducer of the stall itself. */
+	if (on && fs && fs->colour_passthrough && !fs->attribs.nset &&
+	    !SGX_ENVS("SGX_FF_COLOUR_HWTCL")) {
+		sgx_dbg("settle hwtcl: a fixed-function colour pass-through "
+			"stops the part\n");
+		on = 0;
+	}
 
 	sgx_pipe_settle_flatshade(c);
 

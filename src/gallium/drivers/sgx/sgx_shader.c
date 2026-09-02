@@ -1919,9 +1919,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * This is the shape a fixed-function colour pass-through
 		 * stopped the tiler in: nine frames in ten lost, no MMU
 		 * fault, with the record's colour already four F32 as the MTE
-		 * reads it. SGX_FF_COLOUR_PACKED=1 puts it back on the base
-		 * slot, which is how the defect is reproduced. */
-		int ff_colour_set = !getenv("SGX_FF_COLOUR_PACKED") &&
+		 * reads it.
+		 *
+		 * Opt-in, because routing it costs more than the stall it is
+		 * meant to avoid: measured on the part, with the colour on a
+		 * coordinate set the triangle and the five packed-colour cases
+		 * all render the clear colour and the line strip draws nothing
+		 * at all, where every one of them passes on the base slot.
+		 * SGX_FF_COLOUR_SET=1 turns it on. */
+		int ff_colour_set = getenv("SGX_FF_COLOUR_SET") &&
 				    !sh->tex_inputs;
 		int in_packed = !getenv("SGX_NO_PACKED_COLOUR") &&
 				!ff_colour_set &&
