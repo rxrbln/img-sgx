@@ -334,6 +334,21 @@ void xpsb_gen_heap(uint32_t *h, int w, int hgt, uint32_t stride, int depth_test)
 	}
 }
 
+uint32_t xpsb_heap_extent(const uint32_t *h)
+{
+	return h ? h[XPSB_HEAP_EXTENT] : 0u;
+}
+
+/* Inclusive, so a rectangle of w by h pixels writes w-1 and h-1. The stride at
+ * 0x000 is not touched: the rectangle sits inside a surface whose rows are
+ * still the surface's rows apart. */
+void xpsb_heap_set_extent(uint32_t *h, unsigned w, unsigned hgt)
+{
+	if (!h || !w || !hgt)
+		return;
+	h[XPSB_HEAP_EXTENT] = ((hgt - 1u) << 12) | (w - 1u);
+}
+
 /* The enable is the whole of blending in the heap: captures with ONE/ONE,
  * SRC_ALPHA and equation MIN differ by no dwords at all, because the factors
  * and the equation are compiled into the pixel program. */
@@ -2818,11 +2833,22 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 		0x0800, 0x00000000,  0x0a5c, 0x20010020,	/* relocated: buffer 0 */
 		0x0a60, 0x00000004,  0x0a64, 0x00004fff,
 	};
-	/* Rounded up, as the heap's own tile shadow at 0x05a is: a height that
-	 * is not a multiple of sixteen needs the partial tile row too, and the
-	 * two disagreed for exactly those sizes - 600 gave 37 here against 38
-	 * there. A target whose height divides by sixteen never showed it. */
-	s[7] = ((uint32_t)((w + 15) / 16) << 16) | (uint32_t)((h + 15) / 16);
+	/* The last tile, not how many there are. 0x0410 is
+	 * EUR_CR_ISP_RENDBOX2 (sgx535defs.h:1189-1194) and the vendor writes
+	 * it as ceil(x1 / 16) - 1 - "round down for left and top, round up for
+	 * bottom and right", SGXTQ_SetupTransferRenderBox
+	 * (sgxtransfer_utils.c:3259-3273). The present chunk below already
+	 * writes an inclusive last tile from a capture, and the captured
+	 * ta-raster values are the same arithmetic: 100 gave 6, 200 gave 12,
+	 * 33 gave 2.
+	 *
+	 * It was a count here, which renders one tile column and one tile row
+	 * past the surface. On a whole-surface render the extent clip at heap
+	 * dword 0x003 discards them and they cost only work; move the surface
+	 * address to a damage rectangle's origin and they land in the picture.
+	 * The heap's tile shadow at 0x05a is a count and is not this. */
+	s[7] = ((uint32_t)XPSB_LAST_TILE(w) << 16) |
+	       (uint32_t)XPSB_LAST_TILE(h);
 	/* 0x480 is the ISP's Z load/store control - see
 	 * xpsb_ta_raster_set_z_load() for the decode. [17:16] is the load
 	 * format and [19:18] the store format, both 1 (I24ZI8S) here; [15:8]

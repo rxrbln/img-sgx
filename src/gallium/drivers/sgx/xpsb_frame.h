@@ -839,9 +839,15 @@ void xpsb_rastgeom_set_z(uint32_t *b, unsigned first, uint32_t z);
  * there is nothing here to patch. It follows the width and height the submit
  * carries. */
 
-/* Narrow the tiler and the ISP to a rectangle of tiles, first and last. */
+/* Narrow the tiler and the ISP to a rectangle of tiles, first and last. Both
+ * ends are inclusive tile indices - registers 0x040c and 0x0410 are
+ * EUR_CR_ISP_RENDBOX1 and RENDBOX2 (sgx535defs.h:1180-1194), and the vendor
+ * writes the last as ceil(x1 / 16) - 1 (sgxtransfer_utils.c:3259-3273). */
 void xpsb_ta_raster_set_range(uint32_t *p, unsigned n, unsigned tx0,
 			      unsigned ty0, unsigned tx1, unsigned ty1);
+/* The last tile a dimension of dim pixels reaches, which is what RENDBOX2
+ * takes. */
+#define XPSB_LAST_TILE(dim)	((((unsigned)(dim) + 15u) / 16u) - 1u)
 unsigned xpsb_gen_oom_stream(uint32_t *p);
 unsigned xpsb_gen_raster_stream(uint32_t *p, int w, int h);
 
@@ -895,6 +901,18 @@ void xpsb_heap_set_sec_pds(uint32_t *h, uint32_t off, unsigned dsize,
 
 /* Blend enable, the only part of blending that lives in the heap. */
 void xpsb_heap_set_blend(uint32_t *h, int on);
+
+/* The extent the pixel back end is allowed to write, heap dword 0x003: the
+ * pixel-emit clip, XMAX in [11:0] and YMAX in [23:12], inclusive
+ * (EURASIA_PIXELBE1S1_XMAX_SHIFT 0, _YMAX_SHIFT 12, sgxdefs.h:7159-7164). The
+ * line stride is a separate word at 0x000 and always the surface's, so a frame
+ * built for a sub-rectangle names the rectangle here and leaves the stride
+ * alone - the vendor's own sub-rectangle render does exactly that
+ * (sgx_render_flip_test.c:1771-1785 against :4410-4412). Read it before
+ * narrowing it; put back what was read. */
+#define XPSB_HEAP_EXTENT	0x003u
+uint32_t xpsb_heap_extent(const uint32_t *h);
+void xpsb_heap_set_extent(uint32_t *h, unsigned w, unsigned hgt);
 /* Put the cull/front-face/shade-model group into the per-draw state block, or
  * take it back out. With on == 0 the block is left exactly as captured. */
 void xpsb_heap_set_cull(uint32_t *h, uint32_t word, int on);
