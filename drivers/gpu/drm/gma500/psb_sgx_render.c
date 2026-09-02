@@ -2174,7 +2174,12 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 	 * this render's and the next fire has to start from zero. A render
 	 * that did not finish is harvested too - the count is then partial,
 	 * which the caller learns from the lost-render report, but leaving the
-	 * registers loaded would add this frame to the next one's. */
+	 * registers loaded would add this frame to the next one's.
+	 *
+	 * Nothing clears the counters during a partial render, so a query that
+	 * spans one keeps its count. The vendor loses it: without
+	 * SGX_FEATURE_VISTEST_IN_MEMORY its partial render clears all eight
+	 * (spm.asm:2276-2287). Do not copy that here. */
 	if (vistest)
 		sgx_vistest_harvest(sgx, sf);
 	if (sgx_timing) {

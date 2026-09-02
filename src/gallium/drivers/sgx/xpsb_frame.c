@@ -2994,8 +2994,12 @@ unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
  * stencil|0x200 here, and 0x200 is what was captured - but on this frame the
  * bit has to stay set, or every recovery drops geometry. With it set, three
  * scenes over three heap sizes all come back byte-identical to the same scene
- * rendered without a recovery; with it clear, all of them lose. What bit 8
- * selects is NOT established - that it is required is measured. */
+ * rendered without a recovery; with it clear, all of them lose.
+ *
+ * Bit 8 is EUR_CR_ISP_BGOBJ_MASK (sgx535defs.h:1427-1428), the background
+ * object's participation in the mask plane, which is what a partial render
+ * builds. That is why a recovery needs it set and a plain depth load needs it
+ * clear: the first is accumulating a plane, the second has none. */
 unsigned xpsb_gen_oom_stream(uint32_t *p)
 {
 	static const uint32_t s[] = {
