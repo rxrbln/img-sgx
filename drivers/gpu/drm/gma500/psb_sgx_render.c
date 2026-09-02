@@ -562,6 +562,12 @@ MODULE_PARM_DESC(sgx_bind_check,
 
 static bool sgx_reset = true;
 module_param_named(sgx_reset, sgx_reset, bool, 0644);
+
+/* Bring the BIF up the way SGXReset() does: its registers written while it is
+ * still held in reset, the BIF released on its own, and the rest of the
+ * pipeline last. 0 is the order this driver used before. */
+static bool sgx_reset_order = true;
+module_param_named(sgx_reset_order, sgx_reset_order, bool, 0644);
 MODULE_PARM_DESC(reset,
 	"reset the core through D3hot at probe and when the last client closes");
 
@@ -4083,13 +4089,31 @@ static void sgx_cold_init(struct sgx_device *sgx)
 	writel(val, sgx->regs + SGX_CR_SOFT_RESET);
 	(void)readl(sgx->regs + SGX_CR_SOFT_RESET);
 	usleep_range(1000, 2000);
-	writel(0, sgx->regs + SGX_CR_SOFT_RESET);
-	(void)readl(sgx->regs + SGX_CR_SOFT_RESET);
-	sgx_fault_clear(sgx);
 
-	writel(0, sgx->regs + SGX_CR_BIF_BANK0);
-	writel(0, sgx->regs + SGX_CR_BIF_BANK1);
-	(void)readl(sgx->regs + SGX_CR_BIF_BANK1);
+	/* SGXReset()'s order, which is not the one this had. The vendor holds
+	 * the BIF in reset while it clears BIF_CTRL, the bank registers and
+	 * every directory-list base (sgxreset.c:374-386, :58-98), releases the
+	 * BIF alone (:493), then writes the real bases (:500-511) and
+	 * invalidates (:514) before letting the rest of the pipeline go
+	 * (:519). Here everything came out of reset first and the bases were
+	 * written to a BIF that was already arbitrating - so a request in
+	 * flight could be answered from the base it was about to be given, and
+	 * the state that answered it was whatever the last frame left.
+	 *
+	 * sgx_reset_order=0 restores the old sequence, which is the way to
+	 * tell a bring-up failure caused by this from one that is not. */
+	if (sgx_reset_order) {
+		writel(0, sgx->regs + SGX_CR_BIF_BANK0);
+		writel(0, sgx->regs + SGX_CR_BIF_BANK1);
+		writel(0, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE0);
+		writel(0, sgx->regs + SGX_CR_BIF_DIR_LIST_BASE1 + 4);
+		(void)readl(sgx->regs + SGX_CR_BIF_BANK1);
+
+		/* Release the BIF and nothing else. */
+		writel(val & ~SGX_CS_RESET_BIF, sgx->regs + SGX_CR_SOFT_RESET);
+		(void)readl(sgx->regs + SGX_CR_SOFT_RESET);
+		usleep_range(100, 200);
+	}
 
 	/* psb_sgx.c:306-307, psb_drv.c:665-666 - the 2D, PDS and 3D data
 	 * masters each offset their requests by one of these. */
@@ -4097,6 +4121,18 @@ static void sgx_cold_init(struct sgx_device *sgx)
 	writel(SGX_PDS_EXEC_VA, sgx->regs + SGX_CR_PDS_EXEC_BASE);
 	writel((u32)sgx_windows[SGX_VM_RASTGEOM].start,
 	       sgx->regs + SGX_CR_BIF_3D_REQ_BASE);
+	(void)readl(sgx->regs + SGX_CR_BIF_3D_REQ_BASE);
+
+	/* Everything out of reset, and only now. */
+	writel(0, sgx->regs + SGX_CR_SOFT_RESET);
+	(void)readl(sgx->regs + SGX_CR_SOFT_RESET);
+	sgx_fault_clear(sgx);
+
+	if (!sgx_reset_order) {
+		writel(0, sgx->regs + SGX_CR_BIF_BANK0);
+		writel(0, sgx->regs + SGX_CR_BIF_BANK1);
+		(void)readl(sgx->regs + SGX_CR_BIF_BANK1);
+	}
 
 	/* The visibility counters survive the block reset above, and nothing
 	 * else zeroes them, so the first armed render would carry whatever the
