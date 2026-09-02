@@ -7741,6 +7741,17 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 		d->count, nout);
 	if (!nout)
 		return 0;
+	/* This path decomposes into triangle corners, and nothing else sets
+	 * the frame's ISP object type - the vbuf owns it, and it is not on
+	 * this path. A frame the draw module left on a sprite object would
+	 * rasterise each corner as a point, which is what a native point
+	 * followed by a transformed triangle would have done. */
+	if (c->ctx.prim_objtype != SGX_ISP_OBJ_TRI) {
+		sgx_perf_note("primitive type");
+		if (c->ctx.draws && !sgx_flush(&c->ctx))
+			sgx_set_clear_enable(&c->ctx, 0);
+		c->ctx.prim_objtype = SGX_ISP_OBJ_TRI;
+	}
 	if (info->index_size) {
 		ib = info->has_user_indices ? info->index.user :
 		     sgx_pipe_resource_cpu_cached(&c->base,

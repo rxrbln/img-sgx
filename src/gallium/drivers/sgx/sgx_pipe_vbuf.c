@@ -155,6 +155,7 @@ struct sgx_vbuf {
 };
 
 static int sgx_vbuf_env_native_prim(void);
+static int sgx_vbuf_scissoring(const struct sgx_vbuf *v);
 
 static unsigned sgx_point_objtype(void)
 {
@@ -773,8 +774,15 @@ static void sgx_vbuf_set_primitive(struct vbuf_render *r, enum mesa_prim prim)
 	want = prim == MESA_PRIM_POINTS ? sgx_point_objtype() :
 	       sgx_vbuf_is_line(v)      ? SGX_ISP_OBJ_LINE :
 					  SGX_ISP_OBJ_TRI;
-	if (!sgx_vbuf_env_native_prim())
-		want = SGX_ISP_OBJ_TRI;	/* widened on the CPU instead */
+	/* Widened on the CPU instead, and the object type has to say so here:
+	 * the widening produces triangles, and a frame whose ISP word still
+	 * named a sprite would rasterise each of the six corners as one. The
+	 * scissor belongs with it - the clipper only cuts triangles, so a
+	 * scissored point or line cannot go over as itself, and the test that
+	 * refused it in the emit came too late to keep the object type
+	 * honest. */
+	if (!sgx_vbuf_env_native_prim() || sgx_vbuf_scissoring(v))
+		want = SGX_ISP_OBJ_TRI;
 	if (want != v->ctx->prim_objtype) {
 		sgx_perf_note("primitive type");
 		if (v->ctx->draws && !sgx_flush(v->ctx))
@@ -1341,12 +1349,11 @@ static int sgx_vbuf_env_native_prim(void)
 	return sgx_vbuf_env_set("SGX_NATIVE_PRIM", &on);
 }
 
+/* Settled in sgx_vbuf_set_primitive(), which is where the object type the
+ * frame carries is chosen: the two have to agree, or the ISP rasterises one
+ * shape from geometry built as another. */
 static int sgx_vbuf_native_prim(const struct sgx_vbuf *v)
 {
-	if (!sgx_vbuf_env_native_prim())
-		return 0;
-	if (sgx_vbuf_scissoring(v))
-		return 0;
 	return v->ctx->prim_objtype != SGX_ISP_OBJ_TRI;
 }
 
