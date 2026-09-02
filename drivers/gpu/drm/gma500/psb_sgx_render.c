@@ -373,6 +373,7 @@ static u64 sgx_vm_max_object_bytes(void)
 struct sgx_scene {
 	u32 cookie[SGX_C_COOKIE_DWORDS];
 	u32 w, h;
+	u32 samples;			/* along one axis, 1 or 2 */
 	u32 need, clear_start, clear_pages;
 	void *cpu;		/* mapped, so the region array can be cleared */
 	struct drm_gem_object *obj;
@@ -2269,7 +2270,10 @@ static int sgx_wait_render_no_oom(struct sgx_device *sgx, u32 ev,
  * not reachable. */
 static u32 *sgx_scene_regions(struct sgx_scene *sc, const u32 *cookie, u32 *n)
 {
-	u32 count = (cookie[0] ? 16u : 4u) * cookie[1];
+	/* One header per sample tile, so a 2x2 render has four times as many
+	 * as the macro-tile geometry alone would say. */
+	u32 count = (cookie[0] ? 16u : 4u) * cookie[1] *
+		    (sc->samples ? sc->samples * sc->samples : 1u);
 
 	if (!sc->cpu || !count ||
 	    (u64)cookie[7] + (u64)count * SGX_RH_DWORDS * 4u > sc->size)
@@ -2836,6 +2840,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	struct sgx_scene *sc;
 	ktime_t t_in = ktime_get(), t_ta = 0;
 	u32 *cookie;
+	/* Samples along each axis, 1 or 2 - the part has no other mode. */
+	u32 samples = (args->flags & SGX_SUBMIT_MSAA_2X2) ? 2u : 1u;
 	u32 *ta = NULL, *ras = NULL, *oom = NULL;
 	u32 fire_flags = SGX_S_FIRE_FLAG_RASTER_DEALLOC;
 	unsigned int noom = 0;
@@ -2846,7 +2852,8 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	if (!sgx_flags_ok(args->flags, SGX_SUBMIT_NO_PRESENT |
 				       SGX_SUBMIT_FENCE_OUT |
 				       SGX_SUBMIT_DEFER_WAIT |
-				       SGX_SUBMIT_VISTEST))
+				       SGX_SUBMIT_VISTEST |
+				       SGX_SUBMIT_MSAA_2X2))
 		return -EINVAL;
 	/* Nothing here waits on a fence, so a caller handing one over would be
 	 * told its ordering was honoured when it was not. Refused instead. */
@@ -2958,11 +2965,19 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * taken and both writing the same page tables. */
 	sc = &sf->scenes[sf->cur_scene];
 	cookie = sc->cookie;
-	if (sc->w != args->width || sc->h != args->height) {
-		sgx_scene_info(&caps, args->width, args->height, cookie,
-			       &sc->need, &sc->clear_start, &sc->clear_pages);
+	/* The sample count belongs in the key: a scene built for one sample
+	 * has a quarter of the region headers a 2x2 render indexes, and
+	 * reusing it would have the tiler write past the array. */
+	if (sc->w != args->width || sc->h != args->height ||
+	    sc->samples != samples) {
+		ret = sgx_scene_info_ms(&caps, args->width, args->height,
+					samples, samples, cookie, &sc->need,
+					&sc->clear_start, &sc->clear_pages);
+		if (ret)
+			goto unlock_early;
 		sc->w = args->width;
 		sc->h = args->height;
+		sc->samples = samples;
 		sc->cleared = false;
 	}
 	ret = sgx_scene_ensure(dev, sf, sc, sc->need);

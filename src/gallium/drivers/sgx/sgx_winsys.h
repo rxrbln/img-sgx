@@ -163,6 +163,13 @@ unsigned sgx_bo_cache_count(const struct sgx_winsys *ws);
  */
 void sgx_winsys_set_async(struct sgx_winsys *ws, int on);
 
+/* Multisampling for the frames that follow. samples is XPSB_MSAA_1X or
+ * XPSB_MSAA_4X; anything else is refused with -EINVAL rather than rounded,
+ * because the kernel sizes the scene's region-header array from this and a
+ * count it did not expect has the tiler write past the end of it. */
+int sgx_winsys_set_msaa(struct sgx_winsys *ws, unsigned samples);
+unsigned sgx_winsys_msaa(const struct sgx_winsys *ws);
+
 /* Wait for a deferred render to end. A no-op when none is outstanding.
  *
  * The site name is not decoration: how much a frame actually overlaps is

@@ -163,6 +163,18 @@ struct drm_sgx_submit {
  */
 #define SGX_SUBMIT_VISTEST	(1 << 3)
 
+/* Two samples a pixel in each axis - four in all, the only multisample mode
+ * this core has. SGX_FEATURE_MSAA_2X_IN_X and SGX_FEATURE_MSAA_2X_IN_Y are
+ * what would make a two-sample render target legal and the SGX535 block of
+ * the vendor's sgxfeaturedefs.h defines neither, so there is no flag for one.
+ *
+ * The kernel needs this because it, not userspace, builds the scene: the
+ * tail-pointer and region-header arrays hold one entry per sample tile, so a
+ * multisampled scene needs four times as many of each. A frame that programs
+ * EUR_CR_TE_AA without this flag would have the tiler write past the end of
+ * the region array. */
+#define SGX_SUBMIT_MSAA_2X2	(1 << 4)
+
 	/* The render target's geometry, which the kernel needs to size the
 	 * scene and the parameter heap - xpsb_scene_info() and
 	 * dpm_param_pages(). Userspace does not get to pick the heap size:

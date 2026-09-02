@@ -47,26 +47,58 @@ static inline unsigned int sgx_roundup_pow2(unsigned int v)
 	return p;
 }
 
-/* Xpsb_scene_info at 0x3a40. Returns the parameter-buffer size the scene needs
- * and the page range the caller has to clear before the tiler runs. */
-static inline int sgx_scene_info(const struct sgx_cookie_caps *caps,
-				 unsigned int w, unsigned int h,
-				 unsigned int *cookie, unsigned int *size,
-				 unsigned int *clear_p_start,
-				 unsigned int *clear_num_pages)
+/* A macro tile is a multiple of four tiles a side at one sample, and of two
+ * when that axis carries two samples: SetMT4Mode() and SetMT16Mode() in
+ * sgxrender_targets.c:587-666 pick the granularity from
+ * ui16MSAASamplesInX/Y. The vendor binary this file transcribes only ever
+ * built one-sample scenes, so the two-sample arm comes from the DDK. */
+#define SGX_C_ALIGN_MT(v, s)	((s) == 1u ? SGX_C_ALIGN4(v) : \
+				 (((v) + 1u) & ~1u))
+
+/* Xpsb_scene_info at 0x3a40, with the sample count the vendor binary had no
+ * argument for. sx and sy are samples along each axis, 1 or 2: the part
+ * reaches 1x1 and 2x2 and nothing else, and refusing anything here is what
+ * keeps a scene from being described at a size the tiler will overrun.
+ *
+ * What is in sample tiles and what is in pixel tiles:
+ *
+ *   cookie[2], cookie[3], cookie[4] are the macro-tile registers, which stay
+ *   in pixel tiles - the part scales them itself from EUR_CR_TE_AA
+ *   (sgxkick_client.c:1083-1089 hands EUR_CR_TE_MTILE1/2 the unmultiplied
+ *   values while :1067-1077 sets the AA bits).
+ *
+ *   cookie[5] and cookie[6] are the screen and pixel extents, also pixel
+ *   (EUR_CR_TE_SCREEN and EUR_CR_MTE_SCREEN, sgxkick_client.c:1090-1105).
+ *
+ *   The tail-pointer array and the region-header array are one entry per
+ *   *sample* tile, so both grow by sx*sy: sgxrender_targets.c:2408-2409
+ *   multiplies tiles-per-macrotile by the sample counts before :2433-2435
+ *   sizes the region array and :2465-2468 sizes the tail pointers.
+ *
+ * Returns the parameter-buffer size the scene needs and the page range the
+ * caller has to clear before the tiler runs. */
+static inline int sgx_scene_info_ms(const struct sgx_cookie_caps *caps,
+				    unsigned int w, unsigned int h,
+				    unsigned int sx, unsigned int sy,
+				    unsigned int *cookie, unsigned int *size,
+				    unsigned int *clear_p_start,
+				    unsigned int *clear_num_pages)
 {
 	unsigned int tx = (w + 15u) >> 4, ty = (h + 15u) >> 4;
-	unsigned int mx = SGX_C_ALIGN4((tx + 1u) >> 1);
-	unsigned int my = SGX_C_ALIGN4((ty + 1u) >> 1);
-	unsigned int ex, ey, upt, px, py, pow2, base;
+	unsigned int mx, my, ex, ey, upt, px, py, pow2, base;
+
+	if ((sx != 1u && sx != 2u) || (sy != 1u && sy != 2u))
+		return -22;	/* -EINVAL */
+	mx = SGX_C_ALIGN_MT((tx + 1u) >> 1, sx);
+	my = SGX_C_ALIGN_MT((ty + 1u) >> 1, sy);
 
 	if ((w > 0x7ff || h > 0x7ff) && !caps->large_scene) {
 		/* 4x4 macro tiles. Reachable on this part - a render target
 		 * wider or taller than 2047 takes it. */
 		cookie[0] = 0x80000000;
 		upt = 4;
-		mx = SGX_C_ALIGN4((tx + 3u) >> 2);
-		my = SGX_C_ALIGN4((ty + 3u) >> 2);
+		mx = SGX_C_ALIGN_MT((tx + 3u) >> 2, sx);
+		my = SGX_C_ALIGN_MT((ty + 3u) >> 2, sy);
 		ex = mx;
 		ey = my;
 		cookie[2] = 0x80000000u | (mx << 22) | (mx << 13) | (mx * 3u);
@@ -96,8 +128,8 @@ static inline int sgx_scene_info(const struct sgx_cookie_caps *caps,
 	cookie[6] = ((h - 1u) << 12) | (w - 1u);
 	cookie[8] = 0;
 
-	px = upt * mx;
-	py = upt * my;
+	px = upt * mx * sx;
+	py = upt * my * sy;
 	pow2 = sgx_roundup_pow2(px);
 	if (sgx_roundup_pow2(py) > pow2)
 		pow2 = sgx_roundup_pow2(py);
@@ -115,6 +147,18 @@ static inline int sgx_scene_info(const struct sgx_cookie_caps *caps,
 	*clear_p_start = cookie[8] >> 12;
 	*clear_num_pages = ((cookie[7] + 0xfffu) >> 12) - *clear_p_start;
 	return 0;
+}
+
+/* One sample a pixel, which is what everything but a multisampled render
+ * asks for. */
+static inline int sgx_scene_info(const struct sgx_cookie_caps *caps,
+				 unsigned int w, unsigned int h,
+				 unsigned int *cookie, unsigned int *size,
+				 unsigned int *clear_p_start,
+				 unsigned int *clear_num_pages)
+{
+	return sgx_scene_info_ms(caps, w, h, 1u, 1u, cookie, size,
+				 clear_p_start, clear_num_pages);
 }
 
 /* Xpsb_ta_mem_info at 0x3d70. This only validates: psb discards the size and

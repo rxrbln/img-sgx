@@ -128,6 +128,11 @@ struct sgx_winsys {
 	 * builds has an object armed for a visibility counter. Consumed by
 	 * that submit: arming is per frame, not per context. */
 	int vistest_next;
+	/* Samples along one axis, 1 or 2, for the next submit. Here rather
+	 * than a submit argument because the kernel needs it to size the
+	 * scene, and every caller of sgx_submit() would otherwise have to
+	 * carry a parameter that is only ever the framebuffer's. */
+	unsigned msaa_axis;
 	/* A wait that failed means a frame the core never finished. It is
 	 * sticky because that is what GL asks about: a context wants to know
 	 * that it lost work at some point, not whether the last wait failed. */
@@ -227,6 +232,27 @@ void sgx_winsys_set_fd(struct sgx_winsys *ws, int fd)
  * an older module refuses the ioctl, and it would also refuse the submit flag -
  * so without this probe a driver built against a new header and run on an old
  * module would lose every frame instead of a little overlap. */
+/* The sample count the frames that follow are built for. Refuses anything the
+ * part cannot tile rather than rounding it, and reports what is in force. */
+int sgx_winsys_set_msaa(struct sgx_winsys *ws, unsigned samples)
+{
+	/* One sample a pixel or 2x2; the part reaches no other count -
+	 * xpsb_msaa_axis() is the same rule with the citations. */
+	unsigned axis = samples == 1u ? 1u : samples == 4u ? 2u : 0u;
+
+	if (!ws || !axis)
+		return -EINVAL;
+	ws->msaa_axis = axis;
+	return 0;
+}
+
+unsigned sgx_winsys_msaa(const struct sgx_winsys *ws)
+{
+	if (!ws || !ws->msaa_axis)
+		return 1;
+	return ws->msaa_axis * ws->msaa_axis;
+}
+
 void sgx_winsys_set_async(struct sgx_winsys *ws, int on)
 {
 	struct drm_sgx_wait a;
@@ -906,6 +932,8 @@ int sgx_submit_oom(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords
 		a.flags |= SGX_SUBMIT_VISTEST;
 		ws->vistest_next = 0;
 	}
+	if (ws->msaa_axis == 2)
+		a.flags |= SGX_SUBMIT_MSAA_2X2;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_SUBMIT, &a);
 	if (!ret && out_fence)
 		*out_fence = a.out_sync_fd;
