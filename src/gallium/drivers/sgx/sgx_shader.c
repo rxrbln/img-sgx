@@ -482,11 +482,19 @@ static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
 		    !tex_coord_is_input(insns, i, c))
 			return 0;
 		/* Only the two channels a 2D sample reads have to be in
-		 * place - three for a volume; TGSI pads the rest. */
+		 * place; TGSI pads the rest. */
 		if ((c->swizzle & 0x0f) != (0xe4u & 0x0f))
 			return 0;
-		if (tgsi_tex_coord_dim(insns[i].tex_target) == 3 &&
-		    (c->swizzle & 0x3f) != (0xe4u & 0x3f))
+		/* A volume or a cube samples for itself. The iterator hands
+		 * the unit two coordinates and a projection on this core -
+		 * TEXPROJ_S, the form that iterates a third for the TAG, is
+		 * SGX_FEATURE_CEM_S_USES_PROJ and reserved here (sgxdefs.h:
+		 * 3695-3698) - and measured with the set encoded UVS the
+		 * slice never reached the unit: TEXPROJ_T divided it by
+		 * itself and TEXPROJ_RHW dropped it (work/feat-texunit/hw,
+		 * hw2). The USE issue delivers all three floats, and smp3d
+		 * reads them. */
+		if (tgsi_tex_coord_dim(insns[i].tex_target) == 3)
 			return 0;
 	}
 	return 1;
