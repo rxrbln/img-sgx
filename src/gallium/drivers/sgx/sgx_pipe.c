@@ -1067,24 +1067,6 @@ static unsigned sgx_bind_of_pipe(unsigned bind)
 	return out;
 }
 
-/* How narrow a texture has to be before it is twiddled rather than laid out
- * linearly. Three texels by default, which is where narrowtex puts the
- * boundary and where the vendor's own FIX_HW_BRN_23054 guard puts it;
- * SGX_NARROW_TWIDDLE names another, and 0 turns it off. */
-static unsigned sgx_narrow_twiddle_width(void)
-{
-	static int n = -1;
-
-	if (n < 0) {
-		const char *e = SGX_ENVS("SGX_NARROW_TWIDDLE");
-
-		n = e && *e ? atoi(e) : 3;
-		if (n < 0)
-			n = 0;
-	}
-	return (unsigned)n;
-}
-
 static struct pipe_resource *
 sgx_pipe_resource_create(struct pipe_screen *ps,
 			 const struct pipe_resource *templ)
@@ -1185,65 +1167,14 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 					"texture, bind 0x%x\n", w, h,
 					templ->bind);
 		}
-		/* A texture fewer than three texels wide is twiddled whatever
-		 * that knob says.
-		 *
-		 * Measured with the narrowtex sweep: a linear GL_LUMINANCE one
-		 * or two texels wide gets its first row right and its second
-		 * wrong, three and above are right, and the same sweep at two
-		 * and four bytes a texel is right at every width including
-		 * one. So it is neither a pitch nor a byte count - ALIGN(2,32)
-		 * and ALIGN(3,32) are the same 32 texels, and a 565 row of two
-		 * bytes is narrower than a U8 row of three - which leaves the
-		 * width the descriptor carries, for the one-byte formats only.
-		 *
-		 * The vendor's own boundary is the same one. FIX_HW_BRN_23054
-		 * is in this core's errata list (hwdefs/sgxerrata.h:607) and
-		 * its workaround refuses a transfer-queue region with
-		 * i32ClampX1 - i32ClampX0 < 3 (opengles2/texdata.c:375-380).
-		 * Those are a clamped [X0, X1) pair, so that is a width under
-		 * three - widths one and two, exactly what fails here. That
-		 * guard is on the write side and this driver uploads with the
-		 * CPU, so it never bit us; the boundary is the same silicon's.
-		 *
-		 * The vendor also never puts an ordinary texture in a linear
-		 * surface at all. With SGX_FEATURE_TAG_POT_TWIDDLE, which this
-		 * core has, opengles2/texmgmt.c:1585-1590 gives every 2D
-		 * texture EURASIA_PDS_DOUTT1_TEXTYPE_2D - the twiddled type -
-		 * and reserves TEXTYPE_STRIDE for EGLImage, arbitrary-stride
-		 * and YUV surfaces (:1756-1810).
-		 *
-		 * A twiddled surface is addressed by its log2 sizes and
-		 * carries no pitch, so the question does not arise there, and
-		 * it costs nothing on the smallest textures there are. A power
-		 * of two is required, so a narrow texture that is not one
-		 * keeps the linear layout and the defect with it.
-		 * SGX_NARROW_TWIDDLE=0 turns this off, and any other value
-		 * moves the threshold.
-		 *
-		 * Not gated on the bind. mesa/st asks for SAMPLER_VIEW |
-		 * RENDER_TARGET for every ordinary texture whose format the
-		 * screen says can be both (st_cb_texture.c default_bindings),
-		 * and this driver says A8 can - so excluding a render target
-		 * here excluded every texture there is, which is why the first
-		 * version of this rule never fired on the part. A twiddled
-		 * surface the raster pass would have to write is still wrong,
-		 * but that is the arrangement SGX_TWIDDLE_MIPS already lives
-		 * with for a chain, and generate_mipmap is advertised so Mesa
-		 * does not render into levels. Scanout, display and depth are
-		 * kept out, because those really are written. */
-		if (!tw && nl == 1 && templ->target != PIPE_BUFFER &&
-		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
-		    (templ->bind & PIPE_BIND_SAMPLER_VIEW) &&
-		    !(templ->bind & (PIPE_BIND_DEPTH_STENCIL |
-				     PIPE_BIND_SCANOUT |
-				     PIPE_BIND_DISPLAY_TARGET)) &&
-		    w < sgx_narrow_twiddle_width()) {
-			tw = 1;
-			sgx_dbg("twiddling a %ux%u texture, bind 0x%x: %u "
-				"texels is narrower than the part reads a "
-				"linear row\n", w, h, templ->bind, w);
-		}
+		/* A texture fewer than three texels wide was twiddled here,
+		 * against a defect that turned out not to exist: the narrowtex
+		 * and luminance cases were uploading packed rows without
+		 * setting GL_UNPACK_ALIGNMENT, so GL read the second row four
+		 * bytes in and the driver returned exactly what was asked for.
+		 * Twiddling made no difference to any of them, measured, and
+		 * FIX_HW_BRN_23054 is on revision 112 rather than this part's
+		 * 121. */
 		if (SGX_ENVS("SGX_NO_TWIDDLE"))
 			tw = 0;
 		/* A cube is six faces in one object at the stride the texture
