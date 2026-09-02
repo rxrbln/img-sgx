@@ -2757,20 +2757,26 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * texture unit reads stays where it is: the unit takes its coordinate
 	 * from an iterated set and not from a colour. */
 	if (!getenv("SGX_NO_COLOUR_VARY")) {
-		unsigned k, before = 0;
+		unsigned k, tc = sh->attribs.nset;
 		/* V0 only. V1 needs the offset colour declared in group 10,
-		 * and that bit alone stalls the render - measured, and it is
-		 * the only bit of that word which does. Without it V1
-		 * iterates zeroes, so a set is never put there. */
+		 * and that bit alone stalls the render - swept, and it is the
+		 * only bit of that word which does. */
 		unsigned c = sh->attribs.colour ? 1u : 0u;
 
-		for (k = 0; k + 1 < sh->attribs.nset; k++)
-			before += sh->attribs.set[k].width;
-		for (k = 0; k + 1 < sh->attribs.nset && before > 2u; k++) {
-			if (sh->attribs.set[k].sampled || c >= 1u)
-				continue;
+		for (k = 0; k < sh->attribs.nset; k++)
+			if (sh->attribs.set[k].sampled)
+				c = 2u;	/* a sampled frame is left alone */
+		/* Three coordinate sets none of which the texture unit reads never
+		 * draw, and a set carried on V0 is not a coordinate set - which is
+		 * what lets jellyfish render, its samples being shader-issued from
+		 * computed coordinates. Everything else is left alone: two-set
+		 * frames and three-set ones with an iterated texture coordinate
+		 * already work, and moving one of those into the record's colour
+		 * quad collides with the colour the draw module writes there -
+		 * three suite cases went black on it. */
+		for (k = 0; k + 1 < sh->attribs.nset && tc > 2u && c < 1u; k++) {
 			sh->attribs.set[k].on_colour = (uint8_t)++c;
-			before -= sh->attribs.set[k].width;
+			tc--;
 		}
 	}
 	sh->attribs.uses_kill = res.uses_kill;
