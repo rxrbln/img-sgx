@@ -741,6 +741,23 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	 * unchanged at 58 of 63 with no faults, the textured cases among them,
 	 * and the cube's brightness and coverage match the frame it drew
 	 * before. SGX_NO_DUMMY_TEX puts it back. */
+	/* A program with no coordinate set still gets a list of its own: the
+	 * one the tail below would add to any other program, the TAG issue a
+	 * textureless pixel task needs, carrying the packed colour where the
+	 * program reads one. Without it the frame kept whatever list the
+	 * previous program installed - its sets, its texture issue and its
+	 * punch-through dependency (pds_use_for_issues) - against records and
+	 * an ISP word that describe none of them, which stopped the core on a
+	 * plain quad after a discarding one. */
+	if (!nset && !XPSB_ENVS("SGX_NO_EMPTY_ATTRIBS")) {
+		memset(&out[0], 0, sizeof out[0]);
+		out[0].texissue = 0;
+		out[0].texdim = 1;
+		out[0].useissue = XPSB_DOUTI_NONE;
+		out[0].usedim = 1;
+		out[0].dummy = 1;
+		n = 1;
+	}
 	if (n && !XPSB_ENVS("SGX_NO_DUMMY_TEX")) {
 		unsigned q;
 

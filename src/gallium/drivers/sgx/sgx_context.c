@@ -1810,8 +1810,15 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	 * together - and three texture issues do not fit in it, which is what
 	 * caps this driver at two texture units. Said once, with the shape
 	 * that did not fit. */
-	if (a && a->nset &&
-	    xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
+	/* Every program, including one with no coordinate set: the frame
+	 * carries one configuration and it used to be left as the previous
+	 * program installed it when this one had no sets to install. A plain
+	 * quad after the polygon stipple's variant then ran with that
+	 * program's set, its texture issue and its punch-through dependency
+	 * in the primary PDS, against an opaque ISP word and an eleven-float
+	 * record - and the core stalled on it. attrib_issues() gives a setless
+	 * program the TAG issue a textureless task needs and nothing else. */
+	if (a && xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
 		static int said;
 
 		if (!said) {
@@ -1827,10 +1834,16 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				"match what was asked for\n", a->nset, nsamp);
 		}
 	}
-	if (a && a->nset &&
-	    !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
-		ctx->vtx_floats = xpsb_attrib_stride(a) +
-				  sgx_record_extra_dwords(ctx);
+	if (a && !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
+		/* A setless program's record is not the sets' stride: it is
+		 * the eleven floats the vbuf always writes (sgx_update_vtx_
+		 * floats), so that width goes back over the eight the sets
+		 * alone add up to. */
+		if (a->nset)
+			ctx->vtx_floats = xpsb_attrib_stride(a) +
+					  sgx_record_extra_dwords(ctx);
+		else
+			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
 		/* xpsb_heap_set_attribs() programs the stride from the sets
 		 * alone, which know nothing about a point size riding at the
 		 * end. Without this the heap says eleven floats while the
@@ -5016,7 +5029,6 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				fprintf(sgx_log(), "sgx: record %u: no program, "
 					"so it keeps the frame's attribs\n", k);
 			if (ctx->range[k].fs &&
-			    ctx->range[k].fs->attribs.nset &&
 			    !SGX_ENV("SGX_NO_PER_RECORD_ATTRIBS")) {
 				unsigned dw = 0;
 
@@ -6057,7 +6069,10 @@ int sgx_flush(struct sgx_context *ctx)
 		 * units the code never samples and left the frame's own
 		 * texture slot unfilled, which the render then read at
 		 * address zero. */
-		if (!ctx->hwtcl && frame_fs && frame_fs->attribs.nset) {
+		/* A setless program's list too - the TAG issue attrib_issues()
+		 * gives it - so the address slots follow what the primary
+		 * program was actually built with. */
+		if (!ctx->hwtcl && frame_fs) {
 			unsigned nu = xpsb_attrib_issues(&frame_fs->attribs,
 							 &cfg.nissue,
 							 cfg.tex_issue);
