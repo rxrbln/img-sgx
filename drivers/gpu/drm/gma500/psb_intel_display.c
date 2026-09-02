@@ -151,7 +151,9 @@ static int psb_intel_crtc_mode_set(struct drm_crtc *crtc,
 	if (!ok) {
 		DRM_ERROR("Couldn't find PLL settings for mode! target: %d, actual: %d",
 			  adjusted_mode->clock, clock.dot);
-		return 0;
+		/* Nothing below has run, so the pipe still carries the previous
+		 * mode's timings. Reporting success let the helper commit it. */
+		return -EINVAL;
 	}
 
 	fp = clock.n << 16 | clock.m1 << 8 | clock.m2;
