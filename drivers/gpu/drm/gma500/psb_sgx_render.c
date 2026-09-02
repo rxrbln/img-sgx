@@ -950,8 +950,10 @@ static void sgx_report_faults_for(struct sgx_device *sgx, struct sgx_file *sf,
 	sgx_report_address(sgx, sf, addr & ~0xfffu);
 	/* Whether the 2D block has run at all, and how recently: a fault that
 	 * only appears with the engine enabled wants that number beside it. */
-	drm_err(sgx->ddev, "  2D: %llu job(s), %llu blit dword(s), %llu stall(s)\n",
-		sgx->twod_jobs, sgx->twod_dwords, sgx->twod_stalls);
+	drm_err(sgx->ddev,
+		"  2D: %llu call(s), %llu refused, %llu job(s) run, %llu blit dword(s), %llu stall(s)\n",
+		sgx->twod_calls, sgx->twod_refused, sgx->twod_jobs,
+		sgx->twod_dwords, sgx->twod_stalls);
 	/* The status latches: leaving it set made every later stall report
 	 * this same fault again, so a count of reports was not a count of
 	 * faults. BRN 23944 also wants the page fault cleared before the BIF
@@ -3222,10 +3224,15 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 	u32 seq, n = args->stream_count;
 	int ret, chk;
 
-	if (!sgx_twod)
+	sgx->twod_calls++;
+	if (!sgx_twod) {
+		sgx->twod_refused++;
 		return -ENODEV;
-	if (!sf)
+	}
+	if (!sf) {
+		sgx->twod_refused++;
 		return -EINVAL;
+	}
 	if (!sgx_flags_ok(args->flags, SGX_BLIT_FENCE_OUT |
 				       SGX_BLIT_DEFER_WAIT) ||
 	    !sgx_pad_ok(args->pad))
@@ -3277,6 +3284,7 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 	if (chk) {
 		drm_err(dev, "2D stream refused at dword %u (0x%08x): %s\n",
 			rep.at, rep.at < n ? stream[rep.at] : 0, rep.why);
+		sgx->twod_refused++;
 		ret = chk < 0 ? -EINVAL : -EACCES;
 		goto unlock;
 	}
@@ -3380,7 +3388,8 @@ static int sgx_ioctl_blit(struct drm_device *dev, void *data,
 		sgx->twod_us += ktime_us_delta(ktime_get(), t0);
 		if ((sgx->twod_jobs & 255) == 0)
 			drm_info(dev,
-				 "2D: %llu jobs, %llu dwords, %llu us on the engine\n",
+				 "2D: %llu call(s), %llu refused, %llu job(s), %llu dwords, %llu us on the engine\n",
+				 sgx->twod_calls, sgx->twod_refused,
 				 sgx->twod_jobs, sgx->twod_dwords, sgx->twod_us);
 	}
 unlock:

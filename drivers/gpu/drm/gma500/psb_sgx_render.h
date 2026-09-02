@@ -156,6 +156,11 @@ struct sgx_device {
 
 	/* The 2D block: the sequence number its last job wrote, and counts. */
 	u32 twod_seq;
+	/* Calls counts every entry into the ioctl, jobs only the ones the
+	 * engine ran. The two were one number, and a report of "0 jobs" then
+	 * meant either that nothing had asked or that everything asked had
+	 * been refused - which are opposite diagnoses. */
+	u64 twod_calls, twod_refused;
 	u64 twod_jobs, twod_dwords, twod_us, twod_stalls;
 	/* A job that was pushed and not waited for. One record, because the
 	 * engine consumes streams in order: waiting for the newest sequence
