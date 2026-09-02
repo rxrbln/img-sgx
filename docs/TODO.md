@@ -150,11 +150,27 @@ genuinely remains.
   Measured twice each on 2026-09-02: `pixfan`, `ndcfan`, `winfan`, `fan` and
   `alphafc` - the last of which samples with a coordinate derived from
   gl_FragCoord - all pass.
-- **EFO selection.** Zero references in the backend; the fused multiply-add is
-  about 30% of vendor output and ours is roughly twice the size for the same
-  shader. Not a peephole: an EFO writes the internal registers, which are lost
-  at every thread switch between instruction pairs, so it needs the vendor's
-  scheduling discipline and i-register liveness.
+- **EFO selection is implemented and buys nothing yet**, which is the useful
+  result. The encoder, the internal-register operands, the thread-switch rule
+  and the `.nosched` discipline are all in and verified three ways: every form
+  assembles bit-for-bit under the vendor's own `useasm`, Imagination's
+  disassembler decodes 8220 of our instructions with 100% matched intent, and
+  the vendor-output corpus goes from 156 of 313 words modelled to **249, with
+  none mismatched**. The formation pass is behind `SGX_EFO` and off by default.
+  It saves two instructions in 1814 across the GLSL corpus and none at all in
+  the driver's own fixed-function shaders. Of 22176 candidate pairs, the
+  scheduling and encoding checks rejected **zero**; 98.5% were rejected for not
+  being two single-iteration multiply-adds, because an EFO's second result
+  lands in one internal register that no repeat steps and this backend emits
+  vector instructions under MOE repeats.
+- **The size gap is the MOE, not the missing EFOs.** Measured over the same 38
+  shaders, our output is 743 instructions against Imagination's 313 - but 238
+  of ours (32%) are `smlsi` against 14 of theirs (4.5%), so discounting MOE
+  setup the arithmetic ratio is **1.69x, not the 2.4x this entry used to
+  claim**, and on the shaders the vendor fills with EFOs we are at or below
+  parity: 30 against 32 on phong, 17 against 27 on skinning. The ranked work is
+  MOE churn first, then copy propagation of the 391 `mov`s, then FDDP - not
+  more fusion.
 - **Unexplained, carried forward:** a `mov` from the constant bank in a
   fragment program lost every frame once while fragment multiply-adds read the
   same bank fine; live-range splitting miscompiles branchy shaders and stays
