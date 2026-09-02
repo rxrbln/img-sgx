@@ -84,7 +84,7 @@ struct sgx_framebuffer {
 #define SGX_SA_MAX			128u
 /* Registers a sampler's state block takes in the sa bank. Must match
  * SMP_SLOT in the backend (tools/usse-cc/backend/usse_cg.c). */
-#define SGX_SMP_SLOT			3u
+#define SGX_SMP_SLOT			SGX_SMP_SLOT_REGS
 /* The heap is mapped four times the estimate the kernel hands the DPM, as
  * sgxtri's dpm_param_cap() does: the tiler overruns the estimate, and without
  * mapped memory behind it that overrun is an MMU fault with no out-of-memory

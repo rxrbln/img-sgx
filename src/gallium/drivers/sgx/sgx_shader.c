@@ -1068,6 +1068,55 @@ int sgx_shader_cls_differs(const struct sgx_shader *sh,
 	return 0;
 }
 
+/* Which state block a unit's sample reads first, and how many planes the
+ * program was built to sample there. A unit past the ones the program names
+ * - a bound view the program never reads - gets a block of its own behind
+ * the last, so writing its descriptor lands nowhere the code reads from. */
+static unsigned smp_unit_slot(const struct sgx_shader *sh, unsigned unit,
+			      unsigned *nchunks)
+{
+	unsigned n = 1, slot;
+
+	if (sh && sh->smp_slot && unit < sh->nsamp) {
+		slot = sh->smp_slot[unit];
+		n = (unit + 1u < sh->nsamp ? sh->smp_slot[unit + 1] :
+					     sh->nsmp_slots) - slot;
+		if (!n)
+			n = 1;
+	} else {
+		slot = (sh ? sh->nsmp_slots : 0u) +
+		       (unit - (sh ? sh->nsamp : 0u));
+	}
+	if (nchunks)
+		*nchunks = n;
+	return slot;
+}
+
+unsigned sgx_shader_smp_reg(const struct sgx_shader *sh, unsigned unit,
+			    unsigned chunk, unsigned nu, unsigned *nchunks)
+{
+	unsigned base;
+
+	if (nchunks)
+		*nchunks = 1;
+	if (!sh)
+		return 0;
+	/* What the backend reported, which is where its SMP instructions
+	 * actually read. Zero is a base - a program with no uniforms puts
+	 * its first block at sa0 - so what says the backend reported a
+	 * layout is that it laid slots down at all, not that the base is
+	 * non-zero. Deriving it here instead got ioquake3's menu wrong both
+	 * ways, and the float textures four registers wrong. */
+	if (sh->nsmp_slots && !getenv("SGX_NO_SMP_BASE"))
+		base = sh->smp_base;
+	else if (sh->pool_base >= nu * 4u)
+		base = sh->pool_base - nu * 4u;
+	else
+		base = sh->nuniform * 4u;
+	return base + SGX_SMP_SLOT_REGS *
+		      (smp_unit_slot(sh, unit, nchunks) + chunk);
+}
+
 int sgx_shader_cmp_differs(const struct sgx_shader *sh, const uint32_t *cmp,
 			   unsigned n)
 {

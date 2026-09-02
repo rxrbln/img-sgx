@@ -2520,21 +2520,10 @@ void sgx_request_clear(struct sgx_context *ctx)
 static unsigned fs_unit_slot(const struct sgx_shader *fs, unsigned u,
 			     unsigned *nchunks)
 {
-	unsigned n = 1, slot;
-
-	if (fs && fs->smp_slot && u < fs->nsamp) {
-		slot = fs->smp_slot[u];
-		n = (u + 1u < fs->nsamp ? fs->smp_slot[u + 1] :
-					   fs->nsmp_slots) - slot;
-		if (!n)
-			n = 1;
-	} else {
-		slot = (fs ? fs->nsmp_slots : 0u) +
-		       (u - (fs ? fs->nsamp : 0u));
-	}
-	if (nchunks)
-		*nchunks = n;
-	return slot;
+	/* The slot, as the register the shader's rule names less the base. */
+	return (sgx_shader_smp_reg(fs, u, 0, 0, nchunks) -
+		sgx_shader_smp_reg(fs, 0, 0, 0, NULL)) / SGX_SMP_SLOT +
+	       (fs && fs->smp_slot && fs->nsamp ? fs->smp_slot[0] : 0u);
 }
 
 /* How many sampler slots the backend laid out for a program: every unit it
@@ -2590,29 +2579,16 @@ static unsigned ctx_smp_units(const struct sgx_context *ctx,
  * inside the uniforms, where the next constant upload overwrites it. The
  * render then sampled at whatever float it found - 0x3f800000, 0x41401000 -
  * with the texture cache as the requestor. */
+/* Where the code reads sampler 0's first state block. One rule, in
+ * sgx_shader.c, so this and the compiled SMP cannot disagree - they were
+ * four registers apart on a program whose base is sa0, and the part read
+ * the shifted words as an address and faulted at 0 and at the control
+ * word itself. */
 static unsigned fs_smp_base(const struct sgx_shader *fs, unsigned nu)
 {
-	unsigned quads = nu * 4u;
-
-	if (!fs)
-		return 0;
-	/* What the backend reported, which is where its SMP instructions
-	 * actually read. Deriving it here got ioquake3's menu wrong both ways:
-	 * the descriptor went on top of the uniform quad the shader samples
-	 * with, and the sample read zeros from the block the code names, so
-	 * every pixel came back the same and the menu was a flat fill. */
-	/* Zero is a base: a program with no uniforms puts its first sampler
-	 * block at sa0, and treating that as "not reported" sent every
-	 * descriptor to pool_base - 4 * nu instead. The float cases sampled
-	 * from blocks four registers short of where the code reads them and
-	 * faulted the MMU at the address the shifted words made - 0 for the
-	 * four-plane one, the control word 0x03fe0000 for the two-plane.
-	 * nsmp_slots is what says the backend reported a layout at all. */
-	if (fs->nsmp_slots && !SGX_ENV("SGX_NO_SMP_BASE"))
-		return fs->smp_base;
-	if (fs->pool_base >= quads)
-		return fs->pool_base - quads;
-	return fs->nuniform * 4u;
+	return sgx_shader_smp_reg(fs, 0, 0, nu, NULL) -
+	       SGX_SMP_SLOT * (fs && fs->smp_slot && fs->nsamp ?
+			       fs->smp_slot[0] : 0u);
 }
 
 /* The record's own textures when it has them, the bound ones otherwise. The
@@ -2637,8 +2613,7 @@ static void ctx_write_sampler_slots(struct sgx_context *ctx,
 	 * the slot as zero and faulted at address zero. */
 	nu = ctx_smp_units(ctx, fs);
 	for (u = 0; u < nu; u++) {
-		unsigned nch, base = fs_smp_base(fs, nu) +
-				     SGX_SMP_SLOT * fs_unit_slot(fs, u, &nch);
+		unsigned nch, base = sgx_shader_smp_reg(fs, u, 0, nu, &nch);
 		const struct sgx_sampler_view *v = &ctx->views[u];
 		const struct sgx_sampler_state *st = &ctx->samplers[u];
 		struct sgx_sampler_view dv;

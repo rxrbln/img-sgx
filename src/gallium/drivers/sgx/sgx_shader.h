@@ -273,6 +273,24 @@ void sgx_shader_face_swap(int swap);
 	((uint16_t)((r) | ((g) << 3) | ((b) << 6) | ((a) << 9)))
 #define SGX_SWZ_IDENTITY	SGX_SWZ_MAKE(0u, 1u, 2u, 3u)
 
+/* Registers one sampler state block takes in the secondary bank:
+ * {ctl, fmt, addr}. The backend's SMP_SLOT, which sgx_context.h asserts
+ * its own copy against. */
+#define SGX_SMP_SLOT_REGS	3u
+
+/* Where a sample of unit `unit`, plane `chunk`, reads its {ctl, fmt, addr}
+ * block: the layout the backend laid down, so the descriptor writer and the
+ * code cannot disagree about it. nu is how many units the caller means to
+ * describe, which only the fallback for a program that reported no layout
+ * needs. *nchunks, when given, receives the unit's plane count.
+ *
+ * The two numbers this returns and the sa register the compiled SMP names
+ * are checked against each other by the shader host test: they were four
+ * registers apart on the float textures, and the part read the shifted
+ * words as an address and faulted. */
+unsigned sgx_shader_smp_reg(const struct sgx_shader *sh, unsigned unit,
+			    unsigned chunk, unsigned nu, unsigned *nchunks);
+
 void sgx_shader_swz_units(const uint16_t *swz, unsigned n);
 int sgx_shader_swz_differs(const struct sgx_shader *sh, const uint16_t *swz,
 			   unsigned n);

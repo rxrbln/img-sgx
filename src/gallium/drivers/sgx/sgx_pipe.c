@@ -1452,7 +1452,14 @@ struct pipe_screen *sgx_screen_create(int fd)
 		}
 	}
 	ps = sgx_screen_create_ws(ws);
-	sgx_dbg("screen: fd %d -> %s\n", fd, ps ? "created" : "NULL");
+	/* What binary this is. Four fixes were once measured as having no
+	 * effect at all, and the logs of the two runs turned out identical
+	 * but for heap addresses - the driver under test had not been
+	 * replaced. A log that names its own build cannot hide that, and
+	 * the target carries more than one copy of this library
+	 * (/root/sgxmesa/lib against /usr/lib). */
+	sgx_dbg("screen: fd %d -> %s (build " __DATE__ " " __TIME__ ")\n",
+		fd, ps ? "created" : "NULL");
 	return ps;
 }
 
