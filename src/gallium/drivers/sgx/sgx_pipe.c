@@ -135,8 +135,11 @@ struct sgx_pipe_context {
 	unsigned hwel_n;
 
 	struct pipe_framebuffer_state fb;
-	/* Samples a pixel in the bound framebuffer, 1 or 4. */
+	/* Samples a pixel in the bound framebuffer, 1 or 4, and the last mask
+	 * the state tracker set. sgx_sample_mask_blocks() is the decision taken
+	 * from the two - see sgx_pipe_set_sample_mask(). */
 	unsigned fb_samples;
+	unsigned sample_mask;
 	struct pipe_viewport_state viewport;
 	/* Which sampler units carry an sRGB view. The conversion GL requires
 	 * on such a sample is compiled into the fragment program, so a change
@@ -2493,9 +2496,59 @@ static void sgx_pipe_set_stencil_ref(struct pipe_context *pc,
 	sgx_pipe_apply_dsa(c);
 }
 
+/* The sample mask.
+ *
+ * There is no per-sample write mask on this part. The ISP's multisample
+ * registers carry positions and nothing else - EUR_CR_ISP_MULTISAMPLECTL is
+ * four (x, y) pairs and EUR_CR_3D_AA_MODE has one field, ENABLE
+ * (sgx535defs.h:1238-1241, 1441-1465) - and the vendor's own GLES driver
+ * confirms it by omission: glSampleCoverage stores its value and its invert
+ * flag and nothing ever reads them again (opengles2/state.c:908-919 against
+ * every use of gc->sState.sMultisample, which is the two setters and the two
+ * getters).
+ *
+ * So the state is answered rather than approximated:
+ *
+ *   every sample selected - the ordinary case, and the only one a mask of ~0
+ *   produces - is the hardware's own behaviour and costs nothing;
+ *
+ *   no sample selected must draw nothing. That is exact, and it is honoured
+ *   by dropping the draws while the mask stands. A stub let a mask of zero
+ *   draw everything, which is a wrong answer the caller cannot see;
+ *
+ *   some samples selected cannot be expressed. It is refused with a
+ *   diagnostic and the draws are dropped rather than drawn: a partial
+ *   coverage mask asks for less than everything, so drawing everything is
+ *   the one answer that is certainly wrong. Nothing this driver exposes
+ *   reaches it - glSampleMaski needs GL 3.2 and this screen reports 2.1, and
+ *   mesa/st only derives a partial mask from glSampleCoverage at a fraction
+ *   strictly between zero and one (st_atom_msaa.c:117-135) - so it is a
+ *   refusal, not a fallback path.
+ */
 static void sgx_pipe_set_sample_mask(struct pipe_context *pc, unsigned mask)
 {
-	(void)pc; (void)mask;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	unsigned n = c->fb_samples ? c->fb_samples : 1u;
+	unsigned full = n >= 32u ? ~0u : (1u << n) - 1u;
+	unsigned sel = mask & full;
+
+	if (sel && sel != full && c->sample_mask != mask)
+		fprintf(sgx_log(), "sgx: a sample mask of 0x%x over %u "
+			"sample(s) selects some and not all, and this part has "
+			"no per-sample write mask - the draws are dropped "
+			"rather than drawn whole\n", mask, n);
+	c->sample_mask = mask;
+}
+
+/* Whether the mask in force writes no fragment. Computed rather than cached,
+ * so the answer cannot be stale across a framebuffer whose sample count
+ * differs from the one the mask was set against. */
+static int sgx_sample_mask_blocks(const struct sgx_pipe_context *c)
+{
+	unsigned n = c->fb_samples ? c->fb_samples : 1u;
+	unsigned full = n >= 32u ? ~0u : (1u << n) - 1u;
+
+	return (c->sample_mask & full) != full;
 }
 
 /* The scissor rectangle, kept in the screen space the vertex records use.
@@ -7745,6 +7798,16 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 
 	sgx_dbg("draw_vbo: %u draw(s), mode %u, %u vertex buffer(s)\n",
 		num_draws, info ? info->mode : 0, c->nvb);
+	/* A sample mask that selects no sample writes no fragment. The part
+	 * has no per-sample write mask to program, so it is honoured here -
+	 * see sgx_pipe_set_sample_mask() for what the three cases are and why
+	 * a partial mask lands here too. */
+	if (sgx_sample_mask_blocks(c)) {
+		sgx_dbg("draw_vbo: the sample mask 0x%x selects no sample of "
+			"%u, so nothing is drawn\n", c->sample_mask,
+			c->fb_samples ? c->fb_samples : 1u);
+		return;
+	}
 	/* glCullFace(GL_FRONT_AND_BACK) rasterises no polygon - points and
 	 * lines still draw. The part's cull field is three-valued and the
 	 * translation reports both as the back, so this is the one place the
@@ -8295,6 +8358,10 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * frame has not lost anything itself, and starting at zero would have
 	 * it report that earlier loss as its own. */
 	c->reset_gen = sgx_winsys_lost_gen(c->ctx.ws);
+	/* Every sample selected, which is where GL starts and what a state
+	 * tracker that never mentions the mask leaves in force. Zero here
+	 * would have drawn nothing until the first set_sample_mask arrived. */
+	c->sample_mask = ~0u;
 	c->fb_samples = 1;
 	sgx_dbg("context create\n");
 	c->base.destroy = sgx_pipe_context_destroy;
