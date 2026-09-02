@@ -783,6 +783,22 @@ static void sgx_vbuf_set_primitive(struct vbuf_render *r, enum mesa_prim prim)
 	 * honest. */
 	if (!sgx_vbuf_env_native_prim() || sgx_vbuf_scissoring(v))
 		want = SGX_ISP_OBJ_TRI;
+	/* One frame rasterises one shape, so taking the part's own point or
+	 * line into a frame that already holds triangles ends the frame - and
+	 * a submit is a tiler pass and a render that loads every tile back,
+	 * which costs more than widening the handful of points that usually
+	 * follow a triangle. So the native object is taken only where the
+	 * frame is empty or already rasterising that shape; anywhere else the
+	 * point or line is widened as it always was, and no frame ends that
+	 * would not have ended anyway. A triangle cannot be widened into
+	 * anything, so it still ends the frame.
+	 *
+	 * SGX_PRIM_SPLIT takes the native object whatever it costs, which is
+	 * how the two are compared. */
+	if (want != SGX_ISP_OBJ_TRI && v->ctx->draws &&
+	    v->ctx->prim_objtype == SGX_ISP_OBJ_TRI &&
+	    !SGX_ENVS("SGX_PRIM_SPLIT"))
+		want = SGX_ISP_OBJ_TRI;
 	if (want != v->ctx->prim_objtype) {
 		sgx_perf_note("primitive type");
 		if (v->ctx->draws && !sgx_flush(v->ctx))
