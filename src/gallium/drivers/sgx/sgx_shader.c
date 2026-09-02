@@ -413,6 +413,22 @@ static int frag_has_three_coord(const struct tgsi_insn *insns, unsigned n)
 	return 0;
 }
 
+/* Whether any varying is sampled with two different coordinate pairs. Mesa
+ * packs two vec2 texcoords into one vec4, so a masked composite reads its
+ * source from .xy and its mask from .zw of one input, and the iterator has
+ * one coordinate per set. */
+static int frag_has_coord_pairs(const struct tgsi_insn *insns, unsigned n,
+				const struct tgsi_io *io)
+{
+	unsigned char p0[2], p1[2];
+	unsigned i, nin = io ? io->nin : 0u;
+
+	for (i = 0; i < nin && i < 16; i++)
+		if (frag_coord_pairs(insns, n, i, p0, p1) >= 2)
+			return 1;
+	return 0;
+}
+
 static int frag_input_volume(const struct tgsi_insn *insns, unsigned n,
 			     unsigned in)
 {
@@ -1799,6 +1815,39 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			snprintf(err, errn, "a volume or cube sample: the "
 				 "iterator delivers two coordinates on this "
 				 "core");
+		uir_shader_free(s);
+		return SGX_SHADER_TRANSLATE_FAILED;
+	}
+	/* Two coordinate pairs out of one varying is another. The iterator
+	 * carries one coordinate per set, so serving both meant manufacturing
+	 * a second set fed from the same varying, with the record moving each
+	 * pair to its front - and a set that carries a pair has to be four
+	 * floats, which group 14 calls UVST where every set that samples
+	 * correctly is a three-float UVT.
+	 *
+	 * That form does not deliver, and the evidence is a control: "a8
+	 * mask" is the same two units reading one UVT set and it passes,
+	 * while "a8 mask, two varyings" and "composite varyings" are the same
+	 * two units reading two UVST sets and both read their mask as opaque
+	 * at every pixel - texel (0,0), which is a unit that got no
+	 * coordinate. SGX_TEXISSUE_ZERO makes the two frames' iterator words
+	 * byte-identical and the mask stays flat, so what differs is the
+	 * record, not the DOUTI.
+	 *
+	 * So it fails the iterated form and the program samples for itself,
+	 * where each sample carries its own coordinate and neither needs a
+	 * set. That path takes two units by default, and it delivers a
+	 * computed coordinate as f32 registers since de65e69 - before that it
+	 * packed it to f16 and the unit ignored it, which is the same flat
+	 * texel and is why this could not have been the answer earlier.
+	 * SGX_NO_COORD_PAIRS keeps the manufactured second set. */
+	if (stage == UIR_STAGE_FRAGMENT && opts.frag_tex_preiterated &&
+	    !getenv("SGX_NO_SMP") && !getenv("SGX_NO_COORD_PAIRS") &&
+	    frag_has_coord_pairs(insns, n, io)) {
+		if (err && errn)
+			snprintf(err, errn, "one varying carries two "
+				 "coordinate pairs, and the iterator has one "
+				 "coordinate per set");
 		uir_shader_free(s);
 		return SGX_SHADER_TRANSLATE_FAILED;
 	}
