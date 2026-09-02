@@ -132,15 +132,18 @@ int sgx_submit(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
 uint64_t sgx_window_start(uint32_t window);
 uint64_t sgx_window_size(uint32_t window);
 
-/* Release a buffer object: unbind it if it is bound, then close the handle.
- *
- * Note what this does *not* do. The address allocator is a bump allocator, so
- * freeing an object does not return its address range - a workload that
- * creates and destroys objects in a loop will exhaust a window even though
- * nothing is bound. That is a real limitation and it is written down rather
- * than left to be discovered; a free list is the fix when something needs it.
+/* Release a buffer object: unbind it if it is bound, then either park it in
+ * the winsys' cache for the next allocation of its size or, when the cache is
+ * full or SGX_NO_BO_CACHE is set, close the handle. A parked object is still
+ * the winsys' to close: the drain does that for every entry, and destroying
+ * the winsys drains it, so nothing outlives the winsys but what a caller
+ * still holds. The count is for callers that want to account for what is
+ * parked - a test that checks nothing leaked asks it, or drains and counts
+ * the closes.
  */
 void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo);
+void sgx_bo_cache_drain(struct sgx_winsys *ws);
+unsigned sgx_bo_cache_count(const struct sgx_winsys *ws);
 
 /*
  * Deferred waiting.

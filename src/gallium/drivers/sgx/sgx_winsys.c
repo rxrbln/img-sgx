@@ -345,6 +345,7 @@ void sgx_winsys_destroy(struct sgx_winsys *ws)
 		ws->sites = d->next;
 		free(d);
 	}
+	sgx_bo_cache_drain(ws);
 	for (w = 0; w < SGX_VM_COUNT; w++)
 		while (ws->live[w]) {
 			struct sgx_vm_range *d = ws->live[w];
@@ -669,9 +670,25 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 	return 0;
 }
 
-void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
+/* Give an unbound buffer back to the kernel. The mapping goes with it:
+ * nothing else drops it, so a client that allocates and frees - a display
+ * server does it per pixmap - exhausts its address space rather than its
+ * memory. */
+static void bo_close(struct sgx_winsys *ws, struct sgx_bo *bo)
 {
 	struct drm_gem_close c;
+
+	if (bo->map && ws->ops.munmap)
+		ws->ops.munmap(ws->ops.dev, bo->map, (size_t)bo->size);
+
+	memset(&c, 0, sizeof c);
+	c.handle = bo->handle;
+	(void)ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_GEM_CLOSE, &c);
+	memset(bo, 0, sizeof(*bo));
+}
+
+void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
+{
 	unsigned i;
 
 	if (!ws || !bo || !bo->handle)
@@ -720,16 +737,37 @@ void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 				return;
 			}
 
-	/* The mapping outlives the handle otherwise: nothing else drops it,
-	 * so a client that allocates and frees - a display server does it per
-	 * pixmap - exhausts its address space rather than its memory. */
-	if (bo->map && ws->ops.munmap)
-		ws->ops.munmap(ws->ops.dev, bo->map, (size_t)bo->size);
+	bo_close(ws, bo);
+}
 
-	memset(&c, 0, sizeof c);
-	c.handle = bo->handle;
-	(void)ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_GEM_CLOSE, &c);
-	memset(bo, 0, sizeof(*bo));
+/* Hand back what the cache holds. The kernel closes handles only when the
+ * file descriptor goes, so a winsys destroyed with entries parked leaked
+ * their objects and mappings for the rest of the process: destroy calls
+ * this, and so may a caller under memory pressure. */
+void sgx_bo_cache_drain(struct sgx_winsys *ws)
+{
+	unsigned i;
+
+	if (!ws)
+		return;
+	for (i = 0; i < SGX_BO_CACHE_NUM; i++) {
+		if (!ws->cache[i].valid)
+			continue;
+		ws->cached_bytes -= ws->cache[i].bo.size;
+		ws->cache[i].valid = 0;
+		bo_close(ws, &ws->cache[i].bo);
+	}
+}
+
+unsigned sgx_bo_cache_count(const struct sgx_winsys *ws)
+{
+	unsigned i, n = 0;
+
+	if (!ws)
+		return 0;
+	for (i = 0; i < SGX_BO_CACHE_NUM; i++)
+		n += ws->cache[i].valid;
+	return n;
 }
 
 int sgx_submit_oom(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords,
