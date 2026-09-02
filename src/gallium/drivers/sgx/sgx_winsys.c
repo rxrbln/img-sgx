@@ -543,16 +543,15 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	if (va < win[window].start ||
 	    va + bo->size > win[window].start + win[window].size)
 		return -ENOSPC;
-	/* What this layer already knows is taken - the kernel's reserved
-	 * pages among it - is refused here, where the caller can be told,
-	 * rather than by the kernel after the object was pinned. */
-	{
-		const struct sgx_vm_range *r;
-
-		for (r = ws->live[window]; r && r->va < va + bo->size; r = r->next)
-			if (r->va + r->size > va)
-				return -EEXIST;
-	}
+	/* The kernel decides whether an address is free, and it is the only
+	 * one that can: this layer's list of live ranges is a mirror, and a
+	 * mirror that has drifted refuses a bind the kernel would have taken.
+	 * There used to be a check here that did exactly that. It was added
+	 * to give a nicer error for a page the kernel reserved inside this
+	 * window, which the 2D block no longer has - and what it cost was
+	 * that any disagreement between the two became a render target that
+	 * did not get bound at all, which the part reports as a fault inside
+	 * the target's own address. */
 
 	/* The job's stream carries this object at the address it has now. */
 	twod_flush_named(ws, bo, "bind");
