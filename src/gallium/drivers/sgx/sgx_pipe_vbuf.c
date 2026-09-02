@@ -319,6 +319,12 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * try the other one rather than argue about it. */
 	if (sgx_vbuf_env_native_prim() && SGX_ENVS("SGX_POINT_SIZE_FIRST") &&
 	    draw_find_shader_output(v->draw, TGSI_SEMANTIC_PSIZE, 0) >= 0) {
+		/* psize_dw as well as the attribute: the emit copies the size
+		 * into the record by that index, and without it the probe
+		 * moved a dword nothing filled - which is how the offset
+		 * sweeps came to answer nothing at all. */
+		v->psize_dw = (int)(sgx_vbuf_emit_off(v, vi->num_attribs) / 4u);
+		v->psize_from_vs = 1;
 		draw_emit_vertex_attr(vi, EMIT_1F,
 			draw_find_shader_output(v->draw,
 						TGSI_SEMANTIC_PSIZE, 0));
@@ -403,10 +409,14 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * sprite rasterises nothing at all. Where the program has no size the
 	 * dword is a placeholder the emit fills with the rasterizer's
 	 * constant, and psize_from_vs says which of the two it is. */
-	if (!SGX_ENVS("SGX_NO_PT_PER_VERTEX") &&
-	    !SGX_ENVS("SGX_POINT_SIZE_FIRST") &&
+	if (!SGX_ENVS("SGX_POINT_SIZE_FIRST") &&
 	    (v->psize_per_vertex || sprite_uv)) {
-		int psz = v->psize_per_vertex ?
+		/* SGX_NO_PT_PER_VERTEX asks for the rasterizer's constant
+		 * rather than the program's output, which is a source for the
+		 * dword and not a reason to leave it out: without the dword a
+		 * native point has no size bit and draws nothing at all. */
+		int psz = (v->psize_per_vertex &&
+			   !SGX_ENVS("SGX_NO_PT_PER_VERTEX")) ?
 			  draw_find_shader_output(v->draw,
 						  TGSI_SEMANTIC_PSIZE, 0) : -1;
 
@@ -1159,8 +1169,8 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
 
 		/* Unless the draw module computed one, in which case the slot
 		 * holds the size the shader wrote. */
-		if (!SGX_ENVS("SGX_NO_PT_PER_VERTEX") && v->psize_from_vs &&
-		    v->psize_dw >= 0 && (unsigned)v->psize_dw < floats) {
+		if (v->psize_from_vs && v->psize_dw >= 0 &&
+		    (unsigned)v->psize_dw < floats) {
 			phw = a[v->psize_dw] * 0.5f;
 			if (mn > phw)
 				phw = mn;
