@@ -79,6 +79,11 @@ struct sgx_shader {
 	 * here so the comparison can be lowered again for another sampler
 	 * state; NULL otherwise. */
 	void *src_nir;
+	/* The sampler units that NIR read through a shadow sampler. Kept
+	 * apart from sampler_mask because the lowering can leave no sample
+	 * at all - a comparison of ALWAYS is a constant, and the program
+	 * that came out had no sampler for the rebuild to key on. */
+	unsigned shadow_mask;
 	/* Which sampler units the program actually reads. A swizzle on a unit
 	 * it never samples changes nothing about it, and comparing those too
 	 * rebuilt every program on every draw. */

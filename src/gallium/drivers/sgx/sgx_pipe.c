@@ -2993,6 +2993,19 @@ static void sgx_pipe_settle_borders(struct sgx_pipe_context *c)
 
 /* --- transfers ---------------------------------------------------------- */
 
+/* Whether the fourth byte of a texel of this resource is the alpha the
+ * missing-alpha fill may write. True for the packed 8888 codes and nothing
+ * else: an F32 or F1616 texel is four bytes as well, and writing 0xff over
+ * its top byte turned 0.5 into -1.7e38 - which is what rendered the
+ * single-plane float textures black. */
+static int sgx_format_has_alpha_byte(const struct sgx_resource *r)
+{
+	return (r->format == SGX_FMT_A8R8G8B8 ||
+		r->format == SGX_FMT_A8B8G8R8) &&
+	       (!r->nchunks || r->nchunks == 1);
+}
+
+
 static void sgx_pipe_submit_pending(struct sgx_pipe_context *c);
 
 /* A texture transfer. The level's own mapping is kept so the unmap can walk
@@ -3178,8 +3191,7 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 			"usage 0x%x box %dx%d\n", r->r.map,
 			xpsb_format_bpp((uint32_t)r->r.format), pt->usage,
 			pt->box.width, pt->box.height);
-	if (r && r->no_alpha && t->level_base &&
-	    xpsb_format_bpp((uint32_t)r->r.format) == 4 &&
+	if (r && r->no_alpha && t->level_base && sgx_format_has_alpha_byte(&r->r) &&
 	    (pt->usage & PIPE_MAP_WRITE)) {
 		/* Every fourth byte of the level that was mapped, before it
 		 * goes back: for a twiddled level that is the staging copy,
@@ -3309,7 +3321,7 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 			 * one, so it is written here rather than left as
 			 * whatever arrived - an RGB texture blended by its
 			 * source alpha vanishes otherwise. */
-			if (r->no_alpha && bpp == 4) {
+			if (r->no_alpha && sgx_format_has_alpha_byte(&r->r)) {
 				int x;
 
 				for (x = 0; x < (int)box->width; x++)
@@ -4267,8 +4279,14 @@ static int sgx_fs_is_cf(unsigned op)
 	       op == 96u || op == 99u || op == 101u;
 }
 
+/* lod_form says the instruction is a TXB or TXL, whose fourth channel is a
+ * level or a bias rather than part of the coordinate. Only then may a write
+ * that touches none of the coordinate's channels be stepped over: for a TXP
+ * the fourth channel is the projector, and folding the coordinate onto its
+ * varying without it left every pixel reading one texel - the projective
+ * cases came back a flat corner colour. */
 static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
-			    unsigned char *c0, unsigned char *c1)
+			    unsigned char *c0, unsigned char *c1, int lod_form)
 {
 	const struct tgsi_src *c = &insns[at].src[0];
 	unsigned char s0, s1, s2;
@@ -4313,7 +4331,8 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 			continue;
 		/* A write to the other channels - the level or bias a TXB
 		 * or TXL carries in w - is not the coordinate's. */
-		if (!(w->dst.writemask & ((1u << s0) | (1u << s1) |
+		if (lod_form &&
+		    !(w->dst.writemask & ((1u << s0) | (1u << s1) |
 					  (three ? 1u << s2 : 0u))))
 			continue;
 		/* It has to define both components the sample reads. */
@@ -4376,7 +4395,7 @@ static int sgx_fs_lay_coord(struct tgsi_insn *insns, unsigned n, int *in_out,
 
 		if (insns[i].opcode != 52 || !insns[i].nsrc)
 			continue;
-		t = sgx_fs_coord_src(insns, i, &a, &b);
+		t = sgx_fs_coord_src(insns, i, &a, &b, 0);
 		if (t < 0)
 			return 0;
 		if (in >= 0 && (in != t || a != c0 || b != c1))
@@ -4572,7 +4591,7 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 			continue;
 		if (lodop && sgx_fs_lod_src(insns, i, &lod))
 			continue;
-		in = sgx_fs_coord_src(insns, i, &c0, &c1);
+		in = sgx_fs_coord_src(insns, i, &c0, &c1, lodop);
 		if (in < 0)
 			continue;
 		if (lodop) {
@@ -4675,6 +4694,7 @@ static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
 	struct sgx_shader *fresh;
 	nir_shader *nir;
 	void *keep_nir = sh->src_nir;
+	unsigned keep_shadow = sh->shadow_mask;
 	uint32_t *key;
 	unsigned n = c->ncmp;
 
@@ -4717,6 +4737,7 @@ static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
 	*sh = *fresh;
 	free(fresh);
 	sh->src_nir = keep_nir;
+	sh->shadow_mask = keep_shadow;
 	sh->cmp_key = key;
 	sh->ncmp_key = n;
 	return 0;
@@ -4749,6 +4770,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		struct pipe_shader_state conv = *st;
 		struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 		nir_shader *keep = NULL;
+		unsigned shadow = 0;
 		void *sh;
 
 		/* The stipple stage's variant of a program samples its
@@ -4792,7 +4814,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 		 * Mesa advertises whatever the driver says, and the ES2
 		 * depth texture with it. */
 		if (stage == UIR_STAGE_FRAGMENT &&
-		    sgx_nir_shadow_samplers(st->ir.nir)) {
+		    (shadow = sgx_nir_shadow_samplers(st->ir.nir)) != 0) {
 			keep = nir_shader_clone(NULL, st->ir.nir);
 			sgx_nir_lower_shadow(c, st->ir.nir);
 		}
@@ -4831,6 +4853,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			struct sgx_shader *fs = sh;
 
 			fs->src_nir = keep;
+			fs->shadow_mask = shadow;
 			fs->cmp_key = c->ncmp ?
 				      malloc(c->ncmp * sizeof *fs->cmp_key) :
 				      NULL;

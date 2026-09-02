@@ -912,7 +912,7 @@ int sgx_shader_cmp_differs(const struct sgx_shader *sh, const uint32_t *cmp,
 		uint32_t a = i < n ? cmp[i] : 0u;
 		uint32_t b = i < sh->ncmp_key ? sh->cmp_key[i] : 0u;
 
-		if (i >= 32 || !((sh->sampler_mask >> i) & 1u))
+		if (i >= 32 || !((sh->shadow_mask >> i) & 1u))
 			continue;
 		if (a != b)
 			return 1;
@@ -1171,6 +1171,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		uint32_t *keep_cmp = sh->cmp_key;
 		unsigned keep_ncmp = sh->ncmp_key;
 		void *keep_nir = sh->src_nir;
+		unsigned keep_shadow = sh->shadow_mask;
 
 		sgx_shader_fini(sh);
 		memset(sh, 0, sizeof(*sh));
@@ -1184,6 +1185,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		sh->cmp_key = keep_cmp;
 		sh->ncmp_key = keep_ncmp;
 		sh->src_nir = keep_nir;
+		sh->shadow_mask = keep_shadow;
 	}
 	sh->srgb_key = sgx_srgb_mask;
 	/* And the texel classes, split into what the backend takes. */

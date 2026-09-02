@@ -2601,7 +2601,14 @@ static unsigned fs_smp_base(const struct sgx_shader *fs, unsigned nu)
 	 * the descriptor went on top of the uniform quad the shader samples
 	 * with, and the sample read zeros from the block the code names, so
 	 * every pixel came back the same and the menu was a flat fill. */
-	if (fs->smp_base && !SGX_ENV("SGX_NO_SMP_BASE"))
+	/* Zero is a base: a program with no uniforms puts its first sampler
+	 * block at sa0, and treating that as "not reported" sent every
+	 * descriptor to pool_base - 4 * nu instead. The float cases sampled
+	 * from blocks four registers short of where the code reads them and
+	 * faulted the MMU at the address the shifted words made - 0 for the
+	 * four-plane one, the control word 0x03fe0000 for the two-plane.
+	 * nsmp_slots is what says the backend reported a layout at all. */
+	if (fs->nsmp_slots && !SGX_ENV("SGX_NO_SMP_BASE"))
 		return fs->smp_base;
 	if (fs->pool_base >= quads)
 		return fs->pool_base - quads;
