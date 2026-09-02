@@ -204,10 +204,31 @@ sgx_resource_create_3d(struct sgx_resource *r, struct sgx_winsys *ws,
 uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
 				  uint32_t face, uint32_t level);
 
+/* What GL_CLAMP_TO_BORDER is given on this part, from SGX_BORDER:
+ *
+ *   unset, 0	clamp to edge, reported as an approximation - the default
+ *   fixed	CLAMPBDR (5), the one border mode that reads no map. It is
+ *		offered only for the colour the part clamps to, which the DDK
+ *		does not name; work/fix-border/ says what is inferred and what
+ *		measures it
+ *   1		CLAMPBDRMEM (6), the map's base as the texture address
+ *   2		CLAMPBDRMEM (6), the texels' address
+ *
+ * 1 and 2 are the two readings of the DDK's "offset to first map face": it
+ * gives the map's size and not which end of it the unit is handed. One run
+ * separates them - work/fix-border/TESTPLAN.md. */
+enum sgx_border_policy {
+	SGX_BORDER_EDGE,
+	SGX_BORDER_FIXED,
+	SGX_BORDER_MAP_BASE,
+	SGX_BORDER_MAP_TEXELS
+};
+enum sgx_border_policy sgx_border_policy(void);
+
 /* Whether a square, twiddled, sampled texture is laid out with a border map
- * in front of it. SGX_BORDER, off by default: the map's size is the DDK's,
- * which end of it the unit is given is not, so this is an experiment until
- * work/feat-texgaps/TESTPLAN.md has run. */
+ * in front of it: only the two map policies. CLAMPBDR reads no map, so
+ * SGX_BORDER=fixed leaves every texture's layout alone - which is what makes
+ * it the cheap experiment. */
 int sgx_resource_border_maps(void);
 /* The 3D twiddle order volumes are laid out in: SGX_3D_LAYOUT=slices for
  * the per-slice form, the three-axis interleave otherwise. */

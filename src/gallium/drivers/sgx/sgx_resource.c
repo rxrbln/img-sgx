@@ -254,11 +254,23 @@ unsigned sgx_resource_slack_rows(void)
 	return (unsigned)rows;
 }
 
-int sgx_resource_border_maps(void)
+/* Not cached: the host suite sets SGX_BORDER around a case. */
+enum sgx_border_policy sgx_border_policy(void)
 {
 	const char *e = getenv("SGX_BORDER");
 
-	return e && *e && *e != '0';
+	if (!e || !*e || *e == '0')
+		return SGX_BORDER_EDGE;
+	if (!strcmp(e, "fixed"))
+		return SGX_BORDER_FIXED;
+	if (*e == '2')
+		return SGX_BORDER_MAP_TEXELS;
+	return SGX_BORDER_MAP_BASE;
+}
+
+int sgx_resource_border_maps(void)
+{
+	return sgx_border_policy() >= SGX_BORDER_MAP_BASE;
 }
 
 enum xpsb_twiddle3 sgx_resource_twiddle3_order(void)

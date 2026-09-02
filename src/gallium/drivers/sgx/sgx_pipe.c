@@ -2774,29 +2774,29 @@ static int sgx_srgb_in_unit(const struct pipe_sampler_view *pv)
 	       pv->format == PIPE_FORMAT_R8G8B8A8_SRGB;
 }
 
-/* GL_CLAMP_TO_BORDER on this part: 0 approximates it as clamp to edge and
- * says so; 1 and 2 lay a border map out in front of every square twiddled
- * texture and select CLAMPBDRMEM, naming the map's base (1) or the texels
- * (2) as the texture address - the DDK gives the map's size and not which
- * end the unit is handed; "fixed" selects CLAMPBDR, the form without a map,
- * to see what it clamps to. */
-static int sgx_border_mode(void)
+/* The border policy, sgx_border_policy() in sgx_resource.c, cached: it is
+ * asked once per draw by sgx_pipe_settle_borders(). */
+static enum sgx_border_policy sgx_border(void)
 {
-	static int mode = -1;
+	static int p = -1;
 
-	if (mode < 0) {
-		const char *e = SGX_ENVS("SGX_BORDER");
+	if (p < 0)
+		p = (int)sgx_border_policy();
+	return (enum sgx_border_policy)p;
+}
 
-		if (!e || !*e || *e == '0')
-			mode = 0;
-		else if (!strcmp(e, "fixed"))
-			mode = 3;
-		else if (*e == '2')
-			mode = 2;
-		else
-			mode = 1;
-	}
-	return mode;
+/* Whether a border colour is the one CLAMPBDR is believed to clamp to. The
+ * part has no border-colour state of any kind - DOUTT0 is allocated bit for
+ * bit, DOUTT2 is the address, and this core has three texture words where
+ * later cores have four, whose fourth is a swizzle - so what mode 5 supplies
+ * is a constant in the hardware, and transparent black is both GL's default
+ * and the only value a constant would sensibly be. Inferred, not established:
+ * work/fix-border/TESTPLAN.md case 1 measures it, and a different answer is
+ * this one comparison. */
+static int sgx_border_is_fixed_colour(const float rgba[4])
+{
+	return rgba[0] == 0.0f && rgba[1] == 0.0f &&
+	       rgba[2] == 0.0f && rgba[3] == 0.0f;
 }
 
 static void sgx_set_unit_swizzle(struct sgx_pipe_context *c, unsigned unit,
@@ -3134,7 +3134,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			v.nchunks = r->r.nchunks;
 			v.chunk_size = r->r.chunk_size;
 			v.border_map = r->r.border_map;
-			v.border_base = sgx_border_mode() == 2;
+			v.border_base = sgx_border() == SGX_BORDER_MAP_TEXELS;
 			v.srgb = sgx_srgb_in_unit(pv);
 			v.chanrep = r->r.format == SGX_FMT_AL88 &&
 				    sgx_al88_replicate();
@@ -3308,16 +3308,14 @@ static int sgx_linear_mips(void)
  * clamp instead. That is what GL_CLAMP degrades to without a border colour,
  * and it is what every driver lacking border support does.
  *
- * The two CLAMP_TO_BORDER forms still approximate, because a border colour on
- * this part is a border map in memory rather than a mode; that is the one wrap
- * this driver still approximates, and it is the one GL_CLAMP_TO_BORDER cap
- * stays false for. */
-/* GL_CLAMP_TO_BORDER is the unit's CLAMPBDRMEM, reading a border map the
- * resource layer lays out in front of a square twiddled texture - under
- * SGX_BORDER, see sgx_border_mode(); a texture with no map is caught at draw
- * time by sgx_pipe_settle_borders(). GL_MIRROR_CLAMP_TO_BORDER has no form
- * on this part at all and stays an approximation. */
-static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap)
+ * GL_CLAMP_TO_BORDER has two forms on this part and neither is free. CLAMPBDR
+ * (5) reads no map, so it costs nothing and works on any shape, but the colour
+ * it clamps to is fixed in the hardware; CLAMPBDRMEM (6) reads a border map
+ * the resource layer lays out in front of a square twiddled texture, which is
+ * any colour but only that shape and only under SGX_BORDER - a texture without
+ * a map is caught at draw time by sgx_pipe_settle_borders().
+ * GL_MIRROR_CLAMP_TO_BORDER has no form at all and stays an approximation. */
+static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap, int fixed_colour)
 {
 	switch (pipe_wrap) {
 	case PIPE_TEX_WRAP_REPEAT:		return SGX_WRAP_REPEAT;
@@ -3331,9 +3329,12 @@ static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap)
 	case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER:
 						return SGX_WRAP_MIRROR_CLAMP;
 	case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
-		if (sgx_border_mode() == 3)
-			return SGX_WRAP_CLAMP_TO_BORDER_FIXED;
-		if (sgx_border_mode())
+		/* The map-free mode serves only the colour it clamps to; any
+		 * other colour takes the map, and without a map the edge. */
+		if (sgx_border() == SGX_BORDER_FIXED)
+			return fixed_colour ? SGX_WRAP_CLAMP_TO_BORDER_FIXED :
+					      SGX_WRAP_CLAMP_TO_EDGE;
+		if (sgx_border() >= SGX_BORDER_MAP_BASE)
 			return SGX_WRAP_CLAMP_TO_BORDER;
 		return SGX_WRAP_CLAMP_TO_EDGE;
 	default:				return SGX_WRAP_CLAMP_TO_EDGE;
@@ -3344,6 +3345,7 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 					   const struct pipe_sampler_state *st)
 {
 	struct sgx_sampler_state *s = CALLOC_STRUCT(sgx_sampler_state);
+	int fixed;
 
 	(void)pc;
 	if (!s)
@@ -3360,16 +3362,23 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 	 * other made CLAMP_TO_EDGE into MIRROR_REPEAT. The part has three
 	 * modes; the ones it does not have are refused by taking the nearest
 	 * it does, which is what every driver without a border colour does. */
-	s->wrap_s = sgx_wrap_of(st->wrap_s);
-	s->wrap_t = sgx_wrap_of(st->wrap_t);
-	s->wrap_r = sgx_wrap_of(st->wrap_r);
+	fixed = sgx_border_is_fixed_colour(st->border_color.f);
+	s->wrap_s = sgx_wrap_of(st->wrap_s, fixed);
+	s->wrap_t = sgx_wrap_of(st->wrap_t, fixed);
+	s->wrap_r = sgx_wrap_of(st->wrap_r, fixed);
 	memcpy(s->border_color, st->border_color.f, sizeof s->border_color);
-	if (!sgx_border_mode() &&
+	if ((sgx_border() == SGX_BORDER_EDGE ||
+	     (sgx_border() == SGX_BORDER_FIXED && !fixed)) &&
 	    (st->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
 	     st->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
 	     st->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER))
-		sgx_unsupported("a border-colour wrap mode is sampled as clamp "
-				"to edge (SGX_BORDER=1 lays out the map)");
+		sgx_unsupported(sgx_border() == SGX_BORDER_EDGE ?
+				"a border-colour wrap mode is sampled as clamp "
+				"to edge (SGX_BORDER=fixed gives the part's "
+				"own border colour, 1 lays out a map)" :
+				"a border colour the part does not clamp to "
+				"needs the border map, and is sampled as "
+				"clamp to edge");
 	if (st->wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ||
 	    st->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ||
 	    st->wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER)
@@ -3442,7 +3451,9 @@ static void sgx_pipe_settle_borders(struct sgx_pipe_context *c)
 {
 	unsigned u;
 
-	if (!sgx_border_mode())
+	/* Only the map modes have anything to settle: CLAMPBDR reads no map,
+	 * so sgx_sampler_uses_border() is false for it and no fill is due. */
+	if (sgx_border() < SGX_BORDER_MAP_BASE)
 		return;
 	for (u = 0; u < c->ncur_samplers && u < SGX_MAX_TEX_UNITS; u++) {
 		const struct sgx_sampler_state *st =
