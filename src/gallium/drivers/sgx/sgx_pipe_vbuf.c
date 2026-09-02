@@ -501,14 +501,22 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 		return;
 	for (s = 0; s < at->nset; s++) {
 		unsigned w = at->set[s].width & 7u;
-		/* The float the iterator divides by, which is the set's last
-		 * one and not a fixed third: TEXPROJ_T divides by T, and a
-		 * four-float set names T fourth (xpsb_attrib_proj_float).
-		 * Written at the third, a four-float set was divided by the
-		 * varying's own fourth component - zero for a coordinate pair
-		 * Mesa packed into one varying - and the unit sampled one
-		 * texel for the whole surface. */
-		int pf = xpsb_attrib_proj_float(at, s);
+		/* The third float, which is where a three-float sampled set's
+		 * divisor belongs and where every set that renders correctly
+		 * has had it.
+		 *
+		 * xpsb_attrib_proj_float() says T is the set's *last* float,
+		 * so a four-float UVST set should divide by the fourth - and
+		 * the record was moved there once. It is not that: a set
+		 * divided by its fourth float would sample along a wrong but
+		 * varying line, and both composite cases measure a mask that
+		 * is the same at every pixel (work/fix-twosets/fixes2). The
+		 * TAG is not dividing by that float at all, so the record
+		 * keeps the placement every passing case uses until a probe
+		 * says which float it really reads. SGX_PROJ_LAST follows the
+		 * declared dimension, which is the experiment. */
+		int pf = SGX_ENVS("SGX_PROJ_LAST") ?
+			 xpsb_attrib_proj_float(at, s) : -1;
 		unsigned dv = pf >= 0 ? (unsigned)pf : 2u;
 
 		if (at->set[s].projected && w >= 4 &&
@@ -592,11 +600,10 @@ static void sgx_vbuf_pair_coords(struct sgx_vbuf *v, uint16_t min,
 			off += w;
 			continue;
 		}
-		/* The coordinate only. Where the divisor goes depends on the
-		 * dimension the set is declared with, so
-		 * sgx_vbuf_sampled_divisor() places it - it runs after this,
-		 * which it has to: for the second set the divisor's float is
-		 * one of the two this reads. */
+		/* The coordinate only. sgx_vbuf_sampled_divisor() places the
+		 * divisor, and it runs after this, which it has to: for the
+		 * second set the divisor's float is one of the two this
+		 * reads. */
 		for (i = min; i <= max; i++) {
 			float *o = (float *)((char *)v->verts +
 					     (size_t)i * v->vertex_size) + off;
