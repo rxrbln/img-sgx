@@ -8574,7 +8574,17 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * that turned each letter into a filled block. Points are widened here
 	 * instead, in the space they are already in. */
 	draw_wide_point_threshold(c->draw, 1e30f);
-	draw_wide_line_threshold(c->draw, 0.0f);
+	/* And lines are widened here too, or by the ISP itself. A zero
+	 * threshold had the draw module turn every line wider than one pixel
+	 * into triangles before the backend saw a line at all, so
+	 * EURASIA_ISPA_PLWIDTH - the one field the part has for a line's
+	 * width, which this driver already computes - was never exercised at
+	 * any setting. The field holds sixteen pixels and the line-width cap
+	 * says so, so nothing should ask for more; whatever does is left to
+	 * the module. sgx_vbuf_widen_lines() widens the rest on the CPU when
+	 * the ISP is not rasterising the line itself, at the same width and
+	 * with the band snapped to whole pixels. */
+	draw_wide_line_threshold(c->draw, (float)SGX_ISP_PLWIDTH_MAX);
 	/* And not for sprites either: the coordinates are written by the same
 	 * widening, see sgx_pipe_create_rast(). */
 	draw_enable_point_sprites(c->draw, false);
