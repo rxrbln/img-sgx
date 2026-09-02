@@ -7637,9 +7637,10 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 	/* SGX_ONE_DRAW ends the frame after every draw, so a defect that only
 	 * shows when several records share a frame can be told from one in the
 	 * record itself. */
-	if (SGX_ENVS("SGX_ONE_DRAW"))
+	if (SGX_ENVS("SGX_ONE_DRAW")) {
 		sgx_perf_note("one draw (debug)");
 		sgx_flush(&c->ctx);
+	}
 }
 
 /* pipe_context::buffer_map and ::texture_map. */
