@@ -159,6 +159,16 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 static bool sgx_scanout_cached = true;
 module_param_named(sgx_scanout_cached, sgx_scanout_cached, bool, 0644);
 
+/* How much graphics translation table a render node's clients may hold in
+ * SGX_BO_SCANOUT objects between them. The GTT is a few megabytes the display
+ * engine has to share, psb_gem_create() takes an object's share of it for the
+ * object's whole life, and an unprivileged client can ask for one per call -
+ * so without a bound a client can starve the display of a framebuffer. */
+static unsigned int sgx_scanout_gtt_mb = 32;
+module_param_named(sgx_scanout_gtt_mb, sgx_scanout_gtt_mb, uint, 0644);
+MODULE_PARM_DESC(sgx_scanout_gtt_mb,
+	"GTT megabytes all render clients together may hold in scanout objects (0 refuses them)");
+
 static bool sgx_isp_reset = true;
 module_param_named(sgx_isp_reset, sgx_isp_reset, bool, 0644);
 
@@ -368,6 +378,9 @@ struct sgx_file {
 	/* Whether the device's shared parameter heap and DPM page table have
 	 * been bound into this client's address space yet. */
 	bool shared_bound;
+
+	/* GTT this file's SGX_BO_SCANOUT objects hold, given back at close. */
+	atomic64_t scanout_gtt;
 
 	struct drm_gem_object *oom_pt_obj;
 	u64 oom_pt_va;
@@ -658,6 +671,29 @@ static int sgx_vm_insert(struct rb_root *root, struct sgx_binding *ins)
  * __cpa_process_fault() - a NULL dereference inside drm_gem_shmem_pin(). It
  * only showed on a full-RAM boot; mem=880M leaves no highmem to hand out.
  * Ask shmem for lowmem, the same way gem.c does for the legacy objects. */
+/* Take this object's share of the scanout GTT budget, or refuse. The file's
+ * own tally is what the close gives back; an object that outlives its file
+ * keeps the GTT but no longer the charge, which errs towards refusing. */
+static int sgx_scanout_gtt_charge(struct sgx_device *sgx, struct sgx_file *sf,
+				  u64 bytes)
+{
+	u64 cap = (u64)sgx_scanout_gtt_mb << 20;
+
+	if (atomic64_add_return(bytes, &sgx->scanout_gtt) > cap) {
+		atomic64_sub(bytes, &sgx->scanout_gtt);
+		return -ENOSPC;
+	}
+	atomic64_add(bytes, &sf->scanout_gtt);
+	return 0;
+}
+
+static void sgx_scanout_gtt_uncharge(struct sgx_device *sgx,
+				     struct sgx_file *sf, u64 bytes)
+{
+	atomic64_sub(bytes, &sf->scanout_gtt);
+	atomic64_sub(bytes, &sgx->scanout_gtt);
+}
+
 static void sgx_shmem_lowmem(struct drm_gem_shmem_object *shmem)
 {
 	if (!IS_ERR_OR_NULL(shmem) && shmem->base.filp)
@@ -669,8 +705,12 @@ static int sgx_ioctl_gem_new(struct drm_device *dev, void *data,
 			     struct drm_file *file)
 {
 	struct drm_sgx_gem_new *args = data;
+	struct sgx_file *sf = file->driver_priv;
 	struct drm_gem_shmem_object *shmem;
 	int ret;
+
+	if (!sf)
+		return -EINVAL;
 
 	if (!args->size || (args->size & ~PAGE_MASK))
 		return -EINVAL;
@@ -692,14 +732,27 @@ static int sgx_ioctl_gem_new(struct drm_device *dev, void *data,
 	 * instead and the fields after the base are reinterpreted, which ends
 	 * as a BUG in psb_gtt_insert_pages() rather than a wrong picture. */
 	if (args->flags & SGX_BO_SCANOUT) {
+		struct sgx_device *sgx = psb_sgx_of(dev);
 		struct psb_gem_object *pobj;
+		u64 want = PAGE_ALIGN(args->size);
 
+		/* The GTT this takes is held until the object is freed, and a
+		 * client can ask again without limit. Charge it before the
+		 * allocation, so nothing is reserved that the budget then
+		 * refuses. */
+		ret = sgx_scanout_gtt_charge(sgx, sf, want);
+		if (ret)
+			return ret;
 		pobj = psb_gem_create(dev, args->size, "sgx-scanout", false,
 				      PAGE_SIZE);
-		if (IS_ERR(pobj))
+		if (IS_ERR(pobj)) {
+			sgx_scanout_gtt_uncharge(sgx, sf, want);
 			return PTR_ERR(pobj);
+		}
 		ret = drm_gem_handle_create(file, &pobj->base, &args->handle);
 		drm_gem_object_put(&pobj->base);
+		if (ret)
+			sgx_scanout_gtt_uncharge(sgx, sf, want);
 		return ret;
 	}
 
@@ -1576,6 +1629,8 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 	sf->twod_fence_cpu = NULL;
 	sgx_drop_object(sf, &sf->twod_fence_obj, SGX_TWOD_BASE_VA, PAGE_SIZE);
 	sgx_mmu_fini(&sf->mmu);
+	atomic64_sub(atomic64_read(&sf->scanout_gtt),
+		     &psb_sgx_of(dev)->scanout_gtt);
 	mutex_destroy(&sf->vm_lock);
 	kfree(sf);
 	file->driver_priv = NULL;

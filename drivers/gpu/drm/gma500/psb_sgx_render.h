@@ -72,6 +72,10 @@ struct sgx_device {
 
 	struct pci_dev *pdev;		/* NULL on the auxiliary path */
 	unsigned int open_count;
+	/* GTT held by every client's SGX_BO_SCANOUT objects together. The GTT
+	 * is the display's, an object holds its share for life, and a render
+	 * client can ask for one per call - so it is budgeted. */
+	atomic64_t scanout_gtt;
 	u64 frames;		/* submits since the core came up */
 	bool dpm_dirty;
 
