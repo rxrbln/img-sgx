@@ -201,6 +201,8 @@ struct sgx_twod;
 
 /* Nonzero if the kernel has the 2D path. Asked once. */
 int sgx_twod_available(struct sgx_winsys *ws);
+/* Where the engine's offsets are based, once available. */
+uint64_t sgx_twod_base(struct sgx_winsys *ws);
 
 /* A job to add copies and fills to. NULL if the kernel has no 2D path. */
 struct sgx_twod *sgx_twod_begin(struct sgx_winsys *ws);

@@ -880,6 +880,11 @@ int sgx_twod_available(struct sgx_winsys *ws)
 	return ws->twod > 0;
 }
 
+uint64_t sgx_twod_base(struct sgx_winsys *ws)
+{
+	return sgx_twod_available(ws) ? ws->twod_base : 0;
+}
+
 struct sgx_twod *sgx_twod_begin(struct sgx_winsys *ws)
 {
 	struct sgx_twod *t;
