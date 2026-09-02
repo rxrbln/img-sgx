@@ -363,17 +363,13 @@ struct sgx_pipe_fence {
 /* Mesa's format enumeration onto the hardware's. Only the formats the
  * hardware has a code for appear; everything else is PIPE_FORMAT_NONE's
  * counterpart, SGX_FMT_NONE, and is refused rather than approximated. */
-/* The float and half-float rows of the table below, which are described
- * correctly and do not render: see is_format_supported(). */
-static int sgx_format_is_float(enum pipe_format f)
+/* The half-float rows of the table below. The single-precision ones render
+ * correctly; a half-float texel comes back with its second channel wrong -
+ * ff0000 for ff8000 - so the two halves of the packed word are not being
+ * taken apart the way the unpack thinks. See is_format_supported(). */
+static int sgx_format_is_half_float(enum pipe_format f)
 {
 	switch (f) {
-	case PIPE_FORMAT_R32_FLOAT:
-	case PIPE_FORMAT_L32_FLOAT:
-	case PIPE_FORMAT_A32_FLOAT:
-	case PIPE_FORMAT_I32_FLOAT:
-	case PIPE_FORMAT_R32G32_FLOAT:
-	case PIPE_FORMAT_R32G32B32A32_FLOAT:
 	case PIPE_FORMAT_R16_FLOAT:
 	case PIPE_FORMAT_L16_FLOAT:
 	case PIPE_FORMAT_A16_FLOAT:
@@ -554,10 +550,10 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	 * SGX_TEX3D=1 exposes it for the work on that. */
 	if (target == PIPE_TEXTURE_3D && !SGX_ENVS("SGX_TEX3D"))
 		return false;
-	/* The same for the float and half-float families: the texel classes
-	 * are built and the descriptors right, and the part renders them
-	 * black with an MMU fault behind it. SGX_TEXFLOAT=1 exposes them. */
-	if (sgx_format_is_float(format) && !SGX_ENVS("SGX_TEXFLOAT"))
+	/* The half-float family loses its second channel on the part, so it is
+	 * withdrawn the same way; the single-precision one renders correctly
+	 * and is not. SGX_TEXFLOAT=1 exposes it for the work on that. */
+	if (sgx_format_is_half_float(format) && !SGX_ENVS("SGX_TEXFLOAT"))
 		return false;
 	/* A volume is sampled and nothing else: every 3D encoding is a
 	 * twiddled one, which the raster pass cannot write, and the packed
