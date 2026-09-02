@@ -189,8 +189,6 @@ genuinely remains.
   sRGB rows the unit unpacks as four unsigned bytes; any other sRGB format
   keeps the program's decode. Whether the bit spares alpha, as GL requires,
   is not stated by the DDK and is an experiment.
-- **A one-byte texture two texels wide loses its second row** - see the open
-  defects above; the vendor's own errata refuses regions under three texels.
 
 ### Rasterization / per-fragment
 
