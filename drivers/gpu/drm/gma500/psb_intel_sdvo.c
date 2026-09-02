@@ -27,6 +27,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/hdmi.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -888,11 +889,114 @@ static void psb_intel_sdvo_dump_hdmi_buf(struct psb_intel_sdvo *psb_intel_sdvo)
 }
 #endif
 
-static bool psb_intel_sdvo_set_avi_infoframe(struct psb_intel_sdvo *psb_intel_sdvo)
+/* The HDMI connector this encoder drives, or NULL when the sink is DVI. */
+static struct drm_connector *
+psb_intel_sdvo_hdmi_connector(struct psb_intel_sdvo *psb_intel_sdvo)
 {
-	DRM_INFO("HDMI is not supported yet");
+	struct drm_device *dev = psb_intel_sdvo->base.base.dev;
+	struct drm_connector_list_iter conn_iter;
+	struct drm_connector *connector, *found = NULL;
 
-	return false;
+	drm_connector_list_iter_begin(dev, &conn_iter);
+	drm_for_each_connector_iter(connector, &conn_iter) {
+		if (connector->encoder != &psb_intel_sdvo->base.base)
+			continue;
+		if (connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)
+			continue;
+		found = connector;
+		break;
+	}
+	drm_connector_list_iter_end(&conn_iter);
+
+	return found;
+}
+
+/* The buffer size the device reports is one based, and zero means zero. */
+static bool psb_intel_sdvo_get_hbuf_size(struct psb_intel_sdvo *psb_intel_sdvo,
+					 u8 *hbuf_size)
+{
+	if (!psb_intel_sdvo_get_value(psb_intel_sdvo, SDVO_CMD_GET_HBUF_INFO,
+				      hbuf_size, 1))
+		return false;
+
+	if (*hbuf_size)
+		(*hbuf_size)++;
+
+	return true;
+}
+
+static bool psb_intel_sdvo_write_infoframe(struct psb_intel_sdvo *psb_intel_sdvo,
+					   unsigned int if_index, u8 tx_rate,
+					   const u8 *data, unsigned int length)
+{
+	u8 set_buf_index[2] = { if_index, 0 };
+	u8 hbuf_size, tmp[8];
+	unsigned int i;
+
+	if (!psb_intel_sdvo_set_value(psb_intel_sdvo, SDVO_CMD_SET_HBUF_INDEX,
+				      set_buf_index, 2))
+		return false;
+
+	if (!psb_intel_sdvo_get_hbuf_size(psb_intel_sdvo, &hbuf_size))
+		return false;
+
+	if (hbuf_size < length)
+		return false;
+
+	/* The whole buffer, so no tail of a previous frame is left in it */
+	for (i = 0; i < hbuf_size; i += 8) {
+		memset(tmp, 0, sizeof tmp);
+		if (i < length)
+			memcpy(tmp, data + i, min_t(unsigned int, 8, length - i));
+
+		if (!psb_intel_sdvo_set_value(psb_intel_sdvo,
+					      SDVO_CMD_SET_HBUF_DATA, tmp, 8))
+			return false;
+	}
+
+	return psb_intel_sdvo_set_value(psb_intel_sdvo, SDVO_CMD_SET_HBUF_TXRATE,
+					&tx_rate, 1);
+}
+
+/* An HDMI sink is told the format, aspect ratio and quantisation range of what
+ * it is being sent; without an AVI infoframe it has to guess, and a television
+ * guessing wrong is what puts a PC desktop out at limited range or stretched.
+ * The colorimetry we set alongside this is SDVO_COLORIMETRY_RGB256, so the
+ * frame has to say full range to match. */
+static bool psb_intel_sdvo_set_avi_infoframe(struct psb_intel_sdvo *psb_intel_sdvo,
+					     const struct drm_display_mode *adjusted_mode)
+{
+	struct drm_device *dev = psb_intel_sdvo->base.base.dev;
+	u8 sdvo_data[HDMI_INFOFRAME_SIZE(AVI)];
+	struct hdmi_avi_infoframe frame;
+	struct drm_connector *connector;
+	ssize_t len;
+	int ret;
+
+	connector = psb_intel_sdvo_hdmi_connector(psb_intel_sdvo);
+	if (!connector)
+		return false;
+
+	ret = drm_hdmi_avi_infoframe_from_display_mode(&frame, connector,
+						       adjusted_mode);
+	if (ret) {
+		drm_dbg_kms(dev, "no AVI infoframe for this mode: %d\n", ret);
+		return false;
+	}
+
+	drm_hdmi_avi_infoframe_quant_range(&frame, connector, adjusted_mode,
+					   HDMI_QUANTIZATION_RANGE_FULL);
+
+	len = hdmi_avi_infoframe_pack(&frame, sdvo_data, sizeof sdvo_data);
+	if (len < 0) {
+		drm_dbg_kms(dev, "AVI infoframe would not pack: %zd\n", len);
+		return false;
+	}
+
+	return psb_intel_sdvo_write_infoframe(psb_intel_sdvo,
+					      SDVO_HBUF_INDEX_AVI_IF,
+					      SDVO_HBUF_TX_VSYNC,
+					      sdvo_data, len);
 }
 
 static bool psb_intel_sdvo_set_tv_format(struct psb_intel_sdvo *psb_intel_sdvo)
@@ -1048,7 +1152,10 @@ static void psb_intel_sdvo_mode_set(struct drm_encoder *encoder,
 		psb_intel_sdvo_set_encode(psb_intel_sdvo, SDVO_ENCODE_HDMI);
 		psb_intel_sdvo_set_colorimetry(psb_intel_sdvo,
 					   SDVO_COLORIMETRY_RGB256);
-		psb_intel_sdvo_set_avi_infoframe(psb_intel_sdvo);
+		if (!psb_intel_sdvo_set_avi_infoframe(psb_intel_sdvo,
+						      adjusted_mode))
+			drm_warn(dev, "%s: the sink gets no AVI infoframe\n",
+				 SDVO_NAME(psb_intel_sdvo));
 	} else
 		psb_intel_sdvo_set_encode(psb_intel_sdvo, SDVO_ENCODE_DVI);
 
