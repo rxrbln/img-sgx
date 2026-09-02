@@ -162,7 +162,8 @@ uint32_t xpsb_dma_ctl(unsigned d, unsigned ao);
 
 /* Describe the vertex record as nfloat floats wide, in every field that says
  * so. */
-int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat);
+int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat,
+			       int offset_colour);
 
 /* The per-draw MTE state block: a EURASIA_TACTLPRES_* presence mask (DDK
  * sgxdefs.h:1240-1255) followed by the groups it names, in bit order. Nothing
@@ -305,6 +306,7 @@ unsigned xpsb_heap_pds_dw(const uint32_t *h, unsigned w);
  * width field above was ever written here, so every presence bit in this
  * word is still whatever the captured frame carried. */
 #define XPSB_STATE_G10_SIZE  (1u << 8)
+#define XPSB_STATE_G10_OFFSET (1u << 10)	/* EURASIA_MTE_OFFSET */
 
 /* USSE programs live in 32-byte slots in buffer 2. Slot 0x0100 is the
  * fragment program - one instruction in the captured frame, four slots' worth
@@ -1061,6 +1063,14 @@ struct xpsb_attribs {
 		 * registers instead of four. The program then reads two
 		 * components per register at byte offsets 0 and 2. */
 		uint8_t f16;
+		/* Carried by a colour iterator rather than a coordinate set:
+		 * 1 for V0, 2 for V1. The group-14 rule reaches only the
+		 * coordinate sets - a frame renders nothing once more than one
+		 * set precedes the last and it is wider than a UV pair - and
+		 * V0/V1 are not named there, so a set moved onto one is
+		 * capacity that rule does not cost. Its floats then live in
+		 * the record's colour quad rather than behind them. */
+		uint8_t on_colour;
 	} set[XPSB_NSET_MAX];
 	/* Temporaries the fragment program needs. Only the pixel data-master
 	 * word reads this - a task holding more temporaries holds fewer
@@ -1105,6 +1115,9 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 
 /* Floats in the record an attribute configuration describes. */
 unsigned xpsb_attrib_stride(const struct xpsb_attribs *a);
+unsigned xpsb_attrib_set_base(const struct xpsb_attribs *a);
+unsigned xpsb_attrib_tc_index(const struct xpsb_attribs *a,
+			      unsigned set);
 
 /* The DOUTI TEXPROJ code (EURASIA_PDS_DOUTI_TEXPROJ_*: 0 none, 1 RHW, 2 T,
  * 3 S) the given sampled unit's issue carries. */

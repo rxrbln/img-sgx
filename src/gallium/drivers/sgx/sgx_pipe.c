@@ -6629,12 +6629,23 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 		 * by their own widths behind position and colour, so set k
 		 * begins at eight plus the widths before it, not at a quad
 		 * per slot. */
-		if (at >= 0) {
+		if (at >= 0 && fs->attribs.set[at].on_colour) {
+			/* A set carried on a colour iterator lives in the
+			 * colour quad the MTE reads it from, not behind
+			 * the coordinate sets. */
+			slot[i] = 1;
+			dw[i] = (unsigned char)
+				(fs->attribs.set[at].on_colour == 2u ?
+				 SGX_VTX_COLOUR_DW + 4u : SGX_VTX_COLOUR_DW);
+		} else if (at >= 0) {
 			unsigned w = sgx_vtx_set_dw(), q2;
 
+			if (!getenv("SGX_SET_BASE"))
+				w = xpsb_attrib_set_base(&fs->attribs);
 			for (q2 = 0; q2 < (unsigned)at &&
 				     q2 < XPSB_NSET_MAX; q2++)
-				w += fs->attribs.set[q2].width;
+				if (!fs->attribs.set[q2].on_colour)
+					w += fs->attribs.set[q2].width;
 			dw[i] = (unsigned char)w;
 		} else if (sem[i] == SGX_SEM_COLOR) {
 			/* A colour the fragment program reads beside a set of

@@ -1543,6 +1543,14 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		 * program's sets, and the record has to be read the same way
 		 * or every set lands two dwords early. */
 		unsigned s, off = v->sprite_set ? 10u : 8u;
+		/* The draw module lays its vertex out in the record's own
+		 * unrouted shape, so a set is read where it would have been
+		 * and written where the frame now expects it: behind both
+		 * colour quads when one of them carries a set. */
+		unsigned src = off;
+
+		if (!v->sprite_set)
+			off = xpsb_attrib_set_base(v->attribs);
 
 		for (s = 0; s < v->attribs->nset && n < SGX_MAX_VERTEX_ELEMENTS;
 		     s++) {
@@ -1554,7 +1562,39 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			    (int)s == sgx_fs_fragcoord_set(v->ctx) ||
 			    (v->prim == MESA_PRIM_POINTS &&
 			     sgx_vbuf_set_is_sprite(v, s))) {
-				ve[n].src_offset = off * 4;
+				unsigned at = v->attribs->set[s].on_colour ?
+					     (v->attribs->set[s].on_colour == 2u ?
+					      8u : 4u) : off;
+
+				/* A set carried on a colour iterator goes into
+				 * a colour quad, and the iterator packs that
+				 * quad z y x w - the same permutation the
+				 * packed colour above is written in. Four
+				 * single-component elements, because the order
+				 * is what is being changed; the components a
+				 * narrower set does not have land in registers
+				 * it never reads. */
+				if (v->attribs->set[s].on_colour) {
+					static const unsigned char ord[4] = {
+						8, 4, 0, 12
+					};
+					unsigned c;
+
+					for (c = 0; c < 4 &&
+					     n < SGX_MAX_VERTEX_ELEMENTS; c++) {
+						ve[n].src_offset =
+							src * 4 + ord[c];
+						ve[n].vb_index = 0;
+						ve[n].ncomp = 1;
+						ve[n].stride = v->vertex_size;
+						ve[n].slot =
+							(unsigned char)(at + c);
+						n++;
+					}
+					src += w;
+					continue;
+				}
+				ve[n].src_offset = src * 4;
 				ve[n].vb_index = 0;
 				/* A sampled set's third float is the 1.0 the
 				 * record already holds - but a volume's
@@ -1564,10 +1604,12 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 					(v->attribs->set[s].sampled &&
 					 !v->attribs->set[s].volume ? 2 : w);
 				ve[n].stride = v->vertex_size;
-				ve[n].slot = (unsigned char)off;
+				ve[n].slot = (unsigned char)at;
 				n++;
 			}
-			off += w;
+			src += w;
+			if (!v->attribs->set[s].on_colour)
+				off += w;
 		}
 	}
 	/* The point size, which nothing here used to copy. The layout appends
@@ -1608,6 +1650,17 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 	{
 		int rb = sgx_set_vertex_buffers(v->ctx, &vb, 1);
 		int re = rb ? 0 : sgx_set_vertex_elements(v->ctx, ve, n);
+
+		if (getenv("SGX_DUMP_ELEMENTS")) {
+			unsigned q;
+
+			for (q = 0; q < n; q++)
+				fprintf(sgx_log(), "sgx: element %u: slot %u "
+					"ncomp %u offset %u\n", q,
+					(unsigned)ve[q].slot,
+					(unsigned)ve[q].ncomp,
+					(unsigned)ve[q].src_offset);
+		}
 
 		if (rb || re) {
 			unsigned q;

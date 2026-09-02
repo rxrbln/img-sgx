@@ -626,6 +626,19 @@ static unsigned pri_pds_dwords(unsigned ntex)
 	return nd;
 }
 
+/* Which coordinate set a set is to the part: a set carried on a colour
+ * iterator is not a coordinate set at all, so the ones that remain number
+ * from TC0 without the gaps they leave. */
+unsigned xpsb_attrib_tc_index(const struct xpsb_attribs *a, unsigned set)
+{
+	unsigned i, n = 0;
+
+	for (i = 0; i < set && i < a->nset; i++)
+		if (!a->set[i].on_colour)
+			n++;
+	return n;
+}
+
 /* The issue list an attribute configuration produces. The colour rides on the
  * first issue and every set that is sampled or iterated gets one, in set
  * order - which is also the order they claim primary attribute registers in. */
@@ -699,6 +712,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 		 * set's iterated value rides on the first of them. */
 		for (u = 0; u < nu && n < XPSB_PDS_MAX_ISSUE; u++) {
 			memset(&out[n], 0, sizeof out[n]);
+		out[n].useset = 0xffu;
 			/* SGX_TEXISSUE_ZERO points every texture issue at
 			 * coordinate set zero. No capture has two texture
 			 * issues naming different sets, so whether the field
@@ -771,8 +785,12 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 							break;
 						}
 				if (it < nset) {
-					out[n].useissue = (uint8_t)it;
+					out[n].useissue = a->set[it].on_colour ?
+					  (uint8_t)(a->set[it].on_colour == 2u ?
+					             XPSB_DOUTI_COLOUR1 : XPSB_DOUTI_COLOUR0) :
+					  (uint8_t)xpsb_attrib_tc_index(a, it);
 					out[n].usedim = a->set[it].width;
+					out[n].useset = (uint8_t)it;
 					out[n].unpacked = 1;
 					out[n].usef16 = a->set[it].f16;
 				}
@@ -787,10 +805,15 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 		if (!a->set[i].iterated || a->set[i].sampled)
 			continue;
 		memset(&out[n], 0, sizeof out[n]);
+		out[n].useset = 0xffu;
 		out[n].texissue = XPSB_DOUTI_NONE;
 		out[n].texdim = 3;
-		out[n].useissue = (uint8_t)i;
+		out[n].useissue = a->set[i].on_colour ?
+					  (uint8_t)(a->set[i].on_colour == 2u ?
+					             XPSB_DOUTI_COLOUR1 : XPSB_DOUTI_COLOUR0) :
+					  (uint8_t)xpsb_attrib_tc_index(a, i);
 		out[n].usedim = a->set[i].width;
+		out[n].useset = (uint8_t)i;
 		out[n].unpacked = 1;
 		out[n].usef16 = a->set[i].f16;
 		n++;
@@ -818,6 +841,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 	 * plain quad after a discarding one. */
 	if (!nset && !XPSB_ENVS("SGX_NO_EMPTY_ATTRIBS")) {
 		memset(&out[0], 0, sizeof out[0]);
+		out[0].useset = 0xffu;
 		out[0].texissue = 0;
 		out[0].texdim = 1;
 		out[0].useissue = XPSB_DOUTI_NONE;
@@ -878,6 +902,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 			if (xpsb_pds_issues_fit(n + 1u) &&
 			    !XPSB_ENVS("SGX_NO_DUMMY_TAIL")) {
 				memset(&out[n], 0, sizeof out[n]);
+		out[n].useset = 0xffu;
 				out[n].texissue = 0;
 				/* No projection. This field is DOUTI[9:8],
 				 * TEXPROJ, written as texdim - 1: a real
@@ -999,6 +1024,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 		if (!a->colour || n >= XPSB_PDS_MAX_ISSUE)
 			return n;	/* no room: the sets still stand */
 		memset(&out[n], 0, sizeof out[n]);
+		out[n].useset = 0xffu;
 		out[n].texissue = XPSB_DOUTI_NONE;
 		out[n].useissue = XPSB_DOUTI_COLOUR0;
 		out[n].usedim = 4;
@@ -1025,6 +1051,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 			return 0;
 		memmove(out + 1, out, n * sizeof *out);
 		memset(&out[0], 0, sizeof out[0]);
+		out[0].useset = 0xffu;
 		out[0].texissue = XPSB_DOUTI_NONE;
 		out[0].usedim = 4;
 		n++;
@@ -1052,15 +1079,29 @@ unsigned xpsb_attrib_issues(const struct xpsb_attribs *a, unsigned *nissue,
 	return u;
 }
 
-unsigned xpsb_attrib_stride(const struct xpsb_attribs *a)
+/* Where the coordinate sets begin in the record: behind the position quad
+ * and the colour quads the MTE emits. The base colour quad is always there;
+ * the offset colour one only when a set is carried on V1. */
+unsigned xpsb_attrib_set_base(const struct xpsb_attribs *a)
 {
 	unsigned i, n = 8;
+
+	for (i = 0; i < a->nset; i++)
+		if (a->set[i].on_colour == 2u)
+			return 12u;
+	return n;
+}
+
+unsigned xpsb_attrib_stride(const struct xpsb_attribs *a)
+{
+	unsigned i, n = xpsb_attrib_set_base(a);
 
 	if (XPSB_ENVS("SGX_SET_BASE"))
 		n = (unsigned)atoi(XPSB_ENVS("SGX_SET_BASE"));
 
 	for (i = 0; i < a->nset; i++)
-		n += a->set[i].width;
+		if (!a->set[i].on_colour)
+			n += a->set[i].width;
 	/* Experiment: trailing floats no set names, so the record widens
 	 * without the frame iterating any more components. */
 	if (XPSB_ENVS("SGX_STRIDE_PAD"))
@@ -1108,9 +1149,8 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 				 * than a wrong picture. The texture bases below
 				 * have carried this guard since three samplers
 				 * on one varying did exactly that. */
-				if (set_base &&
-				    issue[i].useissue < XPSB_NSET_MAX)
-					set_base[issue[i].useissue] = reg;
+				if (set_base && issue[i].useset < XPSB_NSET_MAX)
+					set_base[issue[i].useset] = reg;
 				reg += xpsb_douti_regs(issue[i].usedim,
 						       issue[i].usef16);
 			} else {
@@ -1322,7 +1362,9 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
 	unsigned i;
 
 	for (i = 0; i < a->nset; i++)
-		w |= tcset_code(a, i) << (3 * i);
+		if (!a->set[i].on_colour)
+			w |= tcset_code(a, i) <<
+				     (3 * xpsb_attrib_tc_index(a, i));
 	return w;
 }
 
@@ -1330,7 +1372,8 @@ static uint32_t attrib_tcset_word(const struct xpsb_attribs *a)
  * dword count, the byte stride the fetch walks and the group-10 field the MTE
  * reads. They have to name one width, and a caller that writes its vertices
  * at a wider record than its attributes need says so here. */
-int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
+int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat,
+			       int offset_colour)
 {
 	uint32_t ctl = xpsb_dma_ctl(nfloat, 0);
 	uint32_t *g10;
@@ -1344,6 +1387,10 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat)
 	g10 = h + xpsb_heap_state_off(h, XPSB_STATE_OUTSEL);
 	*g10 = (*g10 & ~XPSB_STATE_G10_DW) |
 	       ((nfloat << XPSB_STATE_G10_SHIFT) & XPSB_STATE_G10_DW);
+	if (offset_colour)
+		*g10 |= XPSB_STATE_G10_OFFSET;
+	else
+		*g10 &= ~XPSB_STATE_G10_OFFSET;
 	return 0;
 }
 
@@ -1699,7 +1746,8 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		*pri_dwords = nd;
 
 	nfloat = xpsb_attrib_stride(a);
-	if (xpsb_heap_set_record_width(h, nfloat))
+	if (xpsb_heap_set_record_width(h, nfloat,
+				       xpsb_attrib_set_base(a) > 8u))
 		return -1;
 	h[xpsb_heap_state_off(h, XPSB_STATE_TEXSIZE)] = attrib_tcset_word(a);
 	/* The TA's per-set coordinate float format, beside the widths that

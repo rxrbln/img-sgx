@@ -2749,6 +2749,30 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * fields above, because the count is not known until codegen has
 	 * run - reading it earlier is reading an uninitialised result. */
 	sh->attribs.ntemps = res.ntemps;
+	/* A frame renders nothing once more than one coordinate set precedes
+	 * the last and that one is wider than a UV pair - the group-14 rule,
+	 * work/iterated-component-limit. V0 and V1 are colour iterators, not
+	 * coordinate sets, and group 14 does not name them, so the leading
+	 * sets move onto them until what is left satisfies the rule. A set a
+	 * texture unit reads stays where it is: the unit takes its coordinate
+	 * from an iterated set and not from a colour. */
+	if (!getenv("SGX_NO_COLOUR_VARY")) {
+		unsigned k, before = 0;
+		/* V0 only. V1 needs the offset colour declared in group 10,
+		 * and that bit alone stalls the render - measured, and it is
+		 * the only bit of that word which does. Without it V1
+		 * iterates zeroes, so a set is never put there. */
+		unsigned c = sh->attribs.colour ? 1u : 0u;
+
+		for (k = 0; k + 1 < sh->attribs.nset; k++)
+			before += sh->attribs.set[k].width;
+		for (k = 0; k + 1 < sh->attribs.nset && before > 2u; k++) {
+			if (sh->attribs.set[k].sampled || c >= 1u)
+				continue;
+			sh->attribs.set[k].on_colour = (uint8_t)++c;
+			before -= sh->attribs.set[k].width;
+		}
+	}
 	sh->attribs.uses_kill = res.uses_kill;
 	sh->nsecattr = res.nsecattr;
 

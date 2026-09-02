@@ -187,6 +187,10 @@ struct xpsb_pds_issue {
 	uint8_t useissue;	/* what to iterate, or 15                */
 	uint8_t usedim;		/* components iterated                   */
 	uint8_t unpacked;	/* delivered as floats rather than packed */
+	/* Which coordinate set this issue iterates, or 0xff. The useissue
+	 * field cannot say: a set carried on a colour iterator names V0 or
+	 * V1 there, and the caller's base array is indexed by set. */
+	uint8_t useset;
 	/* Zero interpolates; 1..3 take the value from vertex 0, 1 or 2 - the
 	 * hardware field offset by one, so it shares an encoding with the
 	 * MTE's shade model. Only the USE side of the issue is affected; what

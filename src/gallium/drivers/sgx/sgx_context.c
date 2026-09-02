@@ -1919,7 +1919,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			ctx->vtx_floats = xpsb_attrib_stride(a) +
 					  sgx_record_extra_dwords(ctx);
 		else
-			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
+			xpsb_heap_set_record_width(heap, ctx->vtx_floats, 0);
 		/* xpsb_heap_set_attribs() programs the stride from the sets
 		 * alone, which know nothing about a point size riding at the
 		 * end. Without this the heap says eleven floats while the
@@ -1927,7 +1927,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * wrong stride - the widened point came out in the corner of
 		 * the target rather than where it was drawn. */
 		if (sgx_record_extra_dwords(ctx))
-			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
+			xpsb_heap_set_record_width(heap, ctx->vtx_floats, 0);
 		/* The width the records were actually written at wins. This
 		 * is computed from whatever program is bound when the frame
 		 * is flushed, which is the last one the caller happened to
@@ -1957,7 +1957,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 					"asks for\n", ctx->frame_vtx_floats,
 					ctx->vtx_floats);
 			ctx->vtx_floats = ctx->frame_vtx_floats;
-			xpsb_heap_set_record_width(heap, ctx->vtx_floats);
+			xpsb_heap_set_record_width(heap, ctx->vtx_floats, 0);
 		}
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: attribs: %u set(s), stride %u, "
@@ -1992,7 +1992,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	if (ctx->point_size_in_record) {
 		heap[xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL)] |=
 			XPSB_STATE_G10_SIZE;
-		xpsb_heap_set_record_width(heap, ctx->vtx_floats);
+		xpsb_heap_set_record_width(heap, ctx->vtx_floats, 0);
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: point size in record: g10 "
 				"%08x, width %u, objtype %u\n",
@@ -5330,7 +5330,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						&dw)) {
 					rec_pri_dwords = dw;
 					xpsb_heap_set_record_width(heap,
-							ctx->vtx_floats);
+							ctx->vtx_floats, 0);
 					if (SGX_ENV("SGX_DEBUG"))
 						fprintf(sgx_log(), "sgx: record "
 							"%u: own attribs, %u "
