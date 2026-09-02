@@ -152,7 +152,11 @@ struct sgx_sampler_view {
 	 * other reading of "offset to the first map face". */
 	uint32_t border_map, border_base;
 	/* The texels are sRGB and the unit is to decode them before it
-	 * filters: DOUTT0 GAMMA. */
+	 * filters: DOUTT0 GAMMA, bit 27 (sgxdefs.h:4344). The DDK calls the
+	 * feature "gamma correction on texture reads"
+	 * (sgxfeaturedefs.h:44-46), which is upstream of the filter and so
+	 * the order GL asks for; set only for the formats the unit unpacks
+	 * as four unsigned bytes - sgx_srgb_in_unit(). */
 	uint32_t srgb;
 	/* DOUTT0 CHANREPLICATE on a format the one-byte rule leaves it off
 	 * for - the AL88 experiment, sgx_pipe.c. */

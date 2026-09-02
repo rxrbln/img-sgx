@@ -2500,10 +2500,16 @@ static void sgx_al88_slots(unsigned *s0, unsigned *s1)
 }
 
 /* Whether the texture unit decodes sRGB before it filters - DOUTT0 GAMMA,
- * bit 27 on this core (sgxdefs.h:4344, SGX_FEATURE_GAMMACORRECT_TEXTURES) -
- * or the fragment program decodes the filtered texel as before.
+ * bit 27 on this core (sgxdefs.h:4344, in the branch that is neither 543/544/
+ * 554 nor 545) - or the fragment program decodes the filtered texel as
+ * before. The DDK says what the bit is for in its own words:
+ * SGX_FEATURE_GAMMACORRECT_TEXTURES, "Gamma correction is supported on
+ * texture reads" (sgxfeaturedefs.h:44-46), and SGX535 has the feature
+ * (:192). A texture read is upstream of the filter, so the bit is the decode
+ * GL asks for and the program's is the approximation.
+ *
  * SGX_SRGB_SHADER=1 keeps the program's decode, which is the control the
- * srgbdecode feature case compares against. */
+ * srgbdec feature case compares against. */
 static int sgx_srgb_hw(void)
 {
 	static int on = -1;
@@ -2514,6 +2520,26 @@ static int sgx_srgb_hw(void)
 		on = !(e && *e && *e != '0');
 	}
 	return on;
+}
+
+/* Whether the unit's decode can serve this view, so that exactly one of the
+ * two decodes runs. The bit is in DOUTT0, not in the format record, so what
+ * it applies the curve to is whatever the TAG unpacked; the DDK's own format
+ * table has no gamma row (sgx535pixfmts.h) and no vendor path sets the bit,
+ * so the only formats claimed for it here are the ones the unit unpacks as
+ * four unsigned bytes - the two sRGB rows sgx_format_of() maps. Anything
+ * else - a block format, a float one - keeps the program's decode rather
+ * than being handed to a bit whose behaviour on it is not established.
+ *
+ * The alpha channel is a separate question the DDK does not answer: GL never
+ * decodes alpha, the program's decode writes rgb only, and whether the bit
+ * spares alpha is an experiment. */
+static int sgx_srgb_in_unit(const struct pipe_sampler_view *pv)
+{
+	if (!pv || !util_format_is_srgb(pv->format) || !sgx_srgb_hw())
+		return 0;
+	return pv->format == PIPE_FORMAT_B8G8R8A8_SRGB ||
+	       pv->format == PIPE_FORMAT_R8G8B8A8_SRGB;
 }
 
 /* GL_CLAMP_TO_BORDER on this part: 0 approximates it as clamp to edge and
@@ -2707,7 +2733,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			unsigned bit = 1u << (start + i);
 
 			if (pv && util_format_is_srgb(pv->format) &&
-			    !sgx_srgb_hw())
+			    !sgx_srgb_in_unit(pv))
 				c->srgb_mask |= bit;
 			else
 				c->srgb_mask &= ~bit;
@@ -2856,7 +2882,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			v.chunk_size = r->r.chunk_size;
 			v.border_map = r->r.border_map;
 			v.border_base = sgx_border_mode() == 2;
-			v.srgb = util_format_is_srgb(pv->format) && sgx_srgb_hw();
+			v.srgb = sgx_srgb_in_unit(pv);
 			v.chanrep = r->r.format == SGX_FMT_AL88 &&
 				    sgx_al88_replicate();
 			/* A twiddled chain is described to the hardware. A

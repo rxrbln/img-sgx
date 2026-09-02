@@ -544,8 +544,12 @@ struct xpsb_surface_desc {
 	uint32_t depth, smode;
 	/* DOUTT0 bit 27, EURASIA_PDS_DOUTT0_GAMMA (sgxdefs.h:4344): the unit
 	 * converts the texel from sRGB before it filters. SGX535 has the
-	 * feature (SGX_FEATURE_GAMMACORRECT_TEXTURES, sgxfeaturedefs.h:192);
-	 * no vendor code path sets the bit on this core. */
+	 * feature (SGX_FEATURE_GAMMACORRECT_TEXTURES, sgxfeaturedefs.h:192),
+	 * whose own description is "Gamma correction is supported on texture
+	 * reads" (:44-46). One bit here; on 543 the same position is a
+	 * two-value field, GAMMA_R and GAMMA_GR (sgxdefs.h:4322-4326), which
+	 * names channels from R upwards and never alpha. No vendor code path
+	 * sets the bit on this core. */
 	uint32_t gamma;
 	/* DOUTT0 bit 30, CHANREPLICATE (sgxdefs.h:4335), on a format the
 	 * one-byte rule below does not already set it for. The vendor sets it
