@@ -6099,12 +6099,28 @@ void sgx_perf_swap(void)
 	sgx_perf_submits = 0;
 }
 
+/* Put back what a damaged frame moved: the surface addresses and the extent
+ * the pixel back end may write. Both belong to the objects, not to the frame,
+ * so every way out of sgx_flush() has to run this. */
+static void ctx_damage_restore(struct sgx_context *ctx, uint64_t dmg_off,
+			       uint32_t dmg_extent)
+{
+	if (dmg_off) {
+		ctx->bo[SGX_CTX_BO_TARGET].gpu_va -= dmg_off;
+		ctx->bo[SGX_CTX_BO_DEPTH].gpu_va -= dmg_off;
+	}
+	if (dmg_extent && ctx->bo[SGX_CTX_BO_HEAP].map)
+		((uint32_t *)ctx->bo[SGX_CTX_BO_HEAP].map)[XPSB_HEAP_EXTENT] =
+			dmg_extent;
+}
+
 int sgx_flush(struct sgx_context *ctx)
 {
 	uint32_t *cmd;
 	unsigned nta, nta_ras, nras, noom;
 	unsigned sub_w, sub_h;
 	uint64_t dmg_off = 0;
+	uint32_t dmg_extent = 0;
 	struct sgx_bo *bos[SGX_SUBMIT_MAX_BO];
 	const struct sgx_shader *frame_fs;
 	const char *step = "building the frame";
@@ -6292,8 +6308,10 @@ int sgx_flush(struct sgx_context *ctx)
 		 * scene cookie - so it follows sub_w/sub_h below, and the
 		 * patcher that used to be called here scanned for an opcode
 		 * the stream never carries and quietly did nothing. */
+		/* Last tile, not tile count: 0x0410 is EUR_CR_ISP_RENDBOX2 and
+		 * both ends of the box are inclusive. */
 		xpsb_ta_raster_set_range(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
-					 0, 0, tw, th);
+					 0, 0, tw - 1u, th - 1u);
 		sub_w = ctx->dmg_w;
 		sub_h = ctx->dmg_h;
 		/* Both surfaces start at the rectangle's origin. Restored
@@ -6302,6 +6320,21 @@ int sgx_flush(struct sgx_context *ctx)
 			   ctx->dmg_x0) * 4u;
 		ctx->bo[SGX_CTX_BO_TARGET].gpu_va += dmg_off;
 		ctx->bo[SGX_CTX_BO_DEPTH].gpu_va += dmg_off;
+		/* And so does the extent the pixel back end may write. It is
+		 * the only word that bounds the render at its far edge, and
+		 * with the address moved the surface's own extent bounds
+		 * nothing: every pixel from the rectangle's origin to the end
+		 * of the surface is inside it. A rectangle whose width or
+		 * height is not a whole number of tiles has an edge tile that
+		 * reaches past it, and that is what wrote outside the
+		 * rectangle. The stride is left alone - the rows are still the
+		 * surface's rows apart. */
+		if (ctx->bo[SGX_CTX_BO_HEAP].map) {
+			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+			dmg_extent = xpsb_heap_extent(heap);
+			xpsb_heap_set_extent(heap, ctx->dmg_w, ctx->dmg_h);
+		}
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(),
 				"sgx: damage: %ux%u at %u,%u of %ux%u\n",
@@ -6807,10 +6840,7 @@ int sgx_flush(struct sgx_context *ctx)
 		 * a frame that was never submitted, and the one after that to
 		 * both - so a single refusal grew without bound until
 		 * something malformed reached the hardware. */
-		if (dmg_off) {
-			ctx->bo[SGX_CTX_BO_TARGET].gpu_va -= dmg_off;
-			ctx->bo[SGX_CTX_BO_DEPTH].gpu_va -= dmg_off;
-		}
+		ctx_damage_restore(ctx, dmg_off, dmg_extent);
 		ctx->dmg_on = 0;
 		/* The frame is gone and the next one is built from scratch,
 		 * which is the whole of what a failed submit means here.
@@ -6832,6 +6862,12 @@ int sgx_flush(struct sgx_context *ctx)
 		 * flush used to append to them - the submit-failure path above
 		 * already drops the frame for exactly that reason. */
 drop:
+		/* The rectangle's origin and extent belong to the frame, not
+		 * to the objects. A step that fails after they were applied
+		 * used to leave the bias on the addresses and the narrowed
+		 * extent in the heap, so every later frame rendered into the
+		 * dead rectangle. */
+		ctx_damage_restore(ctx, dmg_off, dmg_extent);
 		/* Which step, not only that one did: a frame that fails to
 		 * build reaches the caller as one number at the flush, and
 		 * every step below returns the same -EINVAL. */
@@ -6902,10 +6938,7 @@ drop:
 		}
 	}
 	ctx->last_fence = fence;
-	if (dmg_off) {
-		ctx->bo[SGX_CTX_BO_TARGET].gpu_va -= dmg_off;
-		ctx->bo[SGX_CTX_BO_DEPTH].gpu_va -= dmg_off;
-	}
+	ctx_damage_restore(ctx, dmg_off, dmg_extent);
 	ctx->dmg_on = 0;
 	/* A clearing pass covered every region with its background object, so
 	 * every region's depth was stored and the buffer is whole. A damage
