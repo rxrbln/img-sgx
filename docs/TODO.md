@@ -96,144 +96,98 @@ Still owed in the same block: **the visibility test** (`ISPB` bit 3 + register
 over. None of it has run on hardware yet: `work/feat-stateblock/TESTPLAN.md`
 names the first case to run.
 
-## A. GL features missing, where the hardware can do them
+## A. GL features still missing, where the hardware can do them
+
+Everything this section used to list under texturing, blending, stipple,
+sprites and the vertex semantics is done and measured; what follows is what
+genuinely remains.
 
 ### Texturing
 
-- **Mipmapping in practice** - the chain is built but the twiddled layout is
-  not chosen for it. Measured: a ten-level twiddled 512x512 stalls the render
-  outright, "did not finish" with `BIF_INT_STAT` 0 - an address wrong but still
-  inside the buffer, so the MMU has nothing to report and the core never
-  retires. The same scene linear validates. `SGX_TWIDDLE_MIPS` is the switch
-  for whoever fixes the layout. This is the conformance blocker, not cube maps.
-- **PVRTC 2/4bpp** - **blocked upstream, not in this driver.** Gallium has no
-  PVRTC pixel format at all: `u_format_gen.h` carries ASTC, ETC, DXT and BPTC
-  and zero PVRTC, so there is nothing for a driver to map to. The hardware has
-  it (DDK `EURASIA_PDS_DOUTT1_TEXFORMAT_PVRT2BPP` = 23, `PVRT4BPP` = 24, in the
-  non-543 branch, which is ours - cross-checked against our own enum, where
-  YUY2 = 28 and UYVY = 29 match the same table). Doing it means adding the
-  formats to Mesa core and `GL_IMG_texture_compression_pvrtc` plumbing first.
-  Not the cheap win the previous revision called it.
-- **`GL_CLAMP_TO_BORDER` and the border colour** - the one wrap mode `04a0a9e`
-  did not add, because it needs a border map in memory rather than a wrap code.
-- **Depth/shadow texture sampling** - `ARB_shadow` is advertised through
-  Mesa's `texture_shadow_map` default and cannot be declined (it gates GL 1.4
-  and glamor's 2.1), yet no depth view is samplable and the frontend has no
-  shadow target. The part samples depth as raw F32 (code 18, the vendor's
-  `DF32`); the compare is `nir_lower_tex_shadow` with the sampler's function
-  as a shader key, plus an F32 texel path in the backend (every SMP result is
-  unpacked as U8888 today). Two to three days with hardware.
-- **`texture2D(s, uv, bias)` (TXB)** is refused and the draw skipped; the SMP
-  has a LOD-bias mode. GLSL 1.20 core.
-- **3D and array textures** - the 535 has `SGX_FEATURE_VOLUME_TEXTURES`
-  (`TEXTYPE_3D`, `SSIZE` [15:12]); nothing in the driver refers to it. 1D is
-  done (`b9afca7`).
-- **Float, half, 16-bit and snorm texture formats** - the vendor shipped
-  `OES_texture_float/half_float`; none of the rows exist here. **ETC1** (code
-  27) is exposed by the vendor and, unlike PVRTC, has a Mesa pipe format
-  (`PIPE_FORMAT_ETC1_RGB8`), so it is not blocked upstream.
-- **`AL88` without `CHANREPLICATE`** - the vendor sets DOUTT0 bit 30 for
-  A8L8 as well as the one-byte formats; we set it for one-byte only. A
-  difference to test (`work/audit-state/TESTPLAN.md`), not yet a bug.
-- **sRGB decode after filtering** (`sgx_srgb_decode()` converts the filtered
-  texel); the part has `GAMMACORRECT_TEXTURES` and the DOUTT bit for it is not
-  identified.
+- **`GL_CLAMP_TO_BORDER` and the border colour.** The only wrap mode left.
+  The part's border forms (`ADDRMODE_REPEATBDRMEM` 4, `CLAMPBDR` 5,
+  `CLAMPBDRMEM` 6) read a border map laid out in front of the texture, which
+  nothing in the vendor stack builds; the map's size is closed-form from
+  `EURASIA_TAG_BORDERMAP_*` but which end of it the unit is given is not
+  established. `CLAMPBDR`, the one form with no `MEM` suffix, is a cheap
+  experiment nobody has run. Approximated as clamp-to-edge and reported.
+- **PVRTC 2/4bpp - blocked upstream, not here.** Gallium carries no PVRTC
+  pixel format at all, so there is nothing to map to; the hardware has it
+  (codes 23 and 24). Doing it means Mesa core first.
+- **Array textures.** No descriptor and no use of one. 1D, 3D and cube are
+  done.
+- **sRGB is decoded after filtering**, not before as GL requires, so a
+  bilinear fetch across an sRGB edge is slightly wrong. The part has
+  `GAMMACORRECT_TEXTURES` and the DOUTT bit for it is identified but the
+  vendor never sets it; the shader decode is what runs.
+- **A one-byte texture two texels wide loses its second row** - see the open
+  defects above; the vendor's own errata refuses regions under three texels.
 
 ### Rasterization / per-fragment
 
-- **Native points and lines** - no longer a task to start: the patch exists
-  (`work/hw-features/0005-*.patch`), was run on hardware, and **fails**.
-  `c1f4af3` and `work/hw-features/NATIVE-PRIMS.md` record it - neither half
-  works and each fails differently. A point reaches the ISP with the correct
-  object type (`ISPA_OBJTYPE_SPRITEUV`, word A `0x71d18000`) and renders
-  nothing. Until that is understood the suite's `points` failure stands, and
-  every point and line is still widened into triangles on the CPU.
-- **MSAA** - `EUR_CR_ISP_MULTISAMPLECTL` (0x4c8) carries programmable sample
-  positions and the vendor uses it. Nothing in the driver refers to it.
-- **Occlusion queries** - the part has the counter (`VISTEST_RESULT`, eight
-  dwords; `EUR_CR_ISP_VISTEST_CTRL` at 0x494; per-object `ISPA_VISTEST`,
-  `VISBOOL`, `VISREGHI`). The driver implements no query entry points at all,
-  which `sgx_pipe.c:595` already says in as many words.
-- **Stencil, two-sided stencil, depth bias, colour mask** - implemented on
-  the state-block layout above; awaiting the hardware run in
-  `work/feat-stateblock/TESTPLAN.md`.
-- **Blend gaps** - `set_blend_color` is a stub, so constant-colour factors
-  are refused (logged, drawn unblended); `blend_equation_separate` is claimed
-  but MIN/MAX on one equation with ADD/SUB on the other, and SUB with
-  REVERSE_SUBTRACT (`lo[14]`, the alpha-only reverse), draw unblended; the
-  SOPWM (write-masked) path has one select pair, so `glBlendFuncSeparate`
-  under a partial `glColorMask` approximates the alpha. All USSE-side.
-- **`glPolygonStipple`** is a no-op (the draw module's pstipple stage is never
-  installed); **point sprites** produce no `gl_PointCoord` on either path -
-  `sgx_vbuf_widen_points()` copies one vertex to six corners and should write
-  (s,t) per corner; **`set_sample_mask`** is a stub.
-- **`GL_CLAMP_TO_BORDER`** and `MIRROR_CLAMP_TO_BORDER` clamp to the edge,
-  now reported once; the part's border modes 4-6 need a border map
-  (`EURASIA_TAG_BORDERMAP_*`) nothing in the vendor stack builds. `CLAMPBDR`
-  (5, no `MEM` suffix) is a cheap experiment.
-- **Render size cap** 4096 (`sgx_screen.c`) against `EURASIA_RENDERSIZE_MAX`
-  2048 for this core - a plausible over-claim.
+- **Native points and lines.** The patch exists, ran, and fails: a point
+  reaches the ISP with the right object type and renders nothing
+  (`work/hw-features/NATIVE-PRIMS.md`). Every point and line is still widened
+  into triangles on the CPU, which is why the `points` case stands and why
+  core-font text is a triangle pair per glyph.
+- **Occlusion queries.** The counter is there and unused - `VISTEST_RESULT`,
+  `EUR_CR_ISP_VISTEST_CTRL`, and the per-object bits in ISP word B, which the
+  state block now carries. No query entry point is implemented. This is the
+  one remaining feature the block already has room for.
+- **MSAA.** `EUR_CR_ISP_MULTISAMPLECTL` carries programmable sample positions
+  and the vendor uses it; nothing here refers to it. `set_sample_mask` is a
+  stub, so a mask of zero draws everything.
+- **Render size cap** claims 4096 against the core's `RENDERSIZE_MAX` of
+  2048 - a plausible over-claim, untested.
 
 ### Shaders / compiler
 
-- **`gl_FragCoord`** partially wrong (the pixel-coordinate fan still fails);
-  **`gl_FrontFacing`** has no lowering at all, and PSIZE, FOG and BCOLOR
-  vertex semantics are absent.
-- **EFO selection** - zero references in the backend. The fused MAC is about
-  30% of vendor output; ours is roughly twice the size for the same shaders.
-  Not a peephole: an EFO writes i0/i1, which are lost at every thread switch
-  between instruction pairs, so it needs the vendor's `.nosched` discipline
-  (`usc2/finalise.c:256`) and i-register liveness.
-- **Unexplained** - a `mov r3, c52` in a fragment program lost every frame
-  (`56e0c07`) while fragment MADs read c48/c52 fine; the "non-deterministic
-  24-temp shader" was 10/10 on both drivers on 2026-09-02; BRN 27235 (vendor
-  clamps vertex colour outputs to 2^-31 under a flag nothing sets) is
-  speculative; live-range splitting stays off behind `SGX_SPLIT`.
+- **`gl_FragCoord`'s pixel-coordinate case** still fails; the rest of
+  FragCoord works.
+- **EFO selection.** Zero references in the backend; the fused multiply-add is
+  about 30% of vendor output and ours is roughly twice the size for the same
+  shader. Not a peephole: an EFO writes the internal registers, which are lost
+  at every thread switch between instruction pairs, so it needs the vendor's
+  scheduling discipline and i-register liveness.
+- **Unexplained, carried forward:** a `mov` from the constant bank in a
+  fragment program lost every frame once while fragment multiply-adds read the
+  same bank fine; live-range splitting miscompiles branchy shaders and stays
+  behind `SGX_SPLIT`.
 
 ### Hardware transform
 
-- **A fixed-function colour still stops the tiler** - `623f15b` made the
-  record's colour four floats as the MTE reads it, and the peer's `sgx_ff_quads`
-  still loses 22 of 25 frames with `SGX_FF_COLOUR_HWTCL=1`; the guard in
-  `sgx_pipe_settle_hwtcl()` stays. DDK lead: `FIX_HW_BRN_25211` is on the rev
-  121 list and every workaround site is the vertex colour - the vendor routes
-  it through a texcoord slot (`TEXDIM_UVST`, `TATEXFLOAT` 16-bit) and clamps
-  it to [0,1] (`fftnlgles.c:901`, `lighting.c:2122`) under an app hint.
-- **A sampled set could be two floats with `TEXPROJ_RHW`** as the vendor does
-  (`usegles.c:2218`), instead of three with `TEXPROJ_T`; one float a vertex
-  less per set. Speculative, worth one measured try now that the RHW plane is
-  in the record.
-- **The pixel DMS word for a program without constants** is still the
-  captured one; computing it (`xpsb_pds_dms_word()`, now matching `dmscalc.c`)
-  once failed the discard case and wants a measurement.
+- **A fixed-function colour still stops the tiler.** Making the record's
+  colour four floats did not fix it; the guard in `sgx_pipe_settle_hwtcl()`
+  stays and glxgears keeps to the draw module. The DDK lead is unexplored:
+  `FIX_HW_BRN_25211` is on this revision's list and every workaround site is
+  the vertex colour - the vendor routes it through a texture-coordinate slot
+  and clamps it to [0,1] under an app hint.
+- **A sampled set could be two floats** with the projection taken from the
+  RHW plane, as the vendor does, instead of three. One float a vertex per set.
+- **The pixel data-master word for a program without constants** is still the
+  captured one rather than computed.
 
 ## B. Hardware blocks entirely unused
 
-- **The 2D core** - blits, fills, ROPs; being prepared in `work/2d-blitter/`
-  (kernel submit path, winsys stream builder, `resource_copy_region`). PowerVR,
-  not Intel: it lives inside the SGX, reset by bit 1 of `EUR_CR_SOFT_RESET`, completion on bit 27 of
-  `EUR_CR_EVENT_STATUS`, addresses translated by the SGX BIF/MMU under
-  `EUR_CR_BIF_TWOD_REQ_BASE` - all of which this driver already touches. Its
-  command stream is the `PSB_2D_*_BH` block-header format in `psb_reg.h`,
-  documented twice over by the vendor DDX's blit emitters and `work/twod-*`.
-  Known quirks: the 8-pixel blit defect splits on width *and* height, and 16bpp
-  disagrees between 565 and 555.
-- **MSVDX/VXD video decode** - the firmware upload path is open source, the
+The 2D core is no longer on this list: it has a validated kernel submit path,
+a winsys builder and engine-backed copies and fills, measured at 420 MB/s
+against 36 MB/s over the CPU's write-combining mapping. What it still lacks is
+use for small work - copies under 256 bytes stay on the CPU deliberately, and
+core-font glyphs are below that.
+
+- **MSVDX/VXD video decode.** The firmware upload path is open source; the
   per-frame programming is not started.
-- **Two hardware scene contexts** - the part multiplexes scenes; we serialise
-  the whole device per submit. The multi-client and throughput ceiling, and the
-  reason a whole-core wait is the only tool available for buffer hazards
-  (see the per-buffer busy flag wanted by `6563165`).
-- **SPM mask-plane accumulation** - we do out-of-memory recovery, not the
-  mask-accumulated partial renders the ukernel performs. `spm.asm` in the DDK
-  is the specification; the ukernel itself is buildable but not shippable
-  (`work/ukernel535/`).
-- **F16 attribute and varying formats** (`TATEXFLOAT` per coordinate) - halves
-  iteration bandwidth.
-- **The damage rectangle** - built and off by default. Worth twenty times on
-  small fills, but a rectangle whose origin is not 0,0 draws its content at
-  pos minus that origin, so an xterm at +200+300 lands near the top-left.
-  `SGX_DAMAGE=1` turns it on; the surface address is what is not being moved.
+- **Two hardware scene contexts.** The part multiplexes scenes; we serialise
+  the whole device per submit. This is the multi-client and throughput
+  ceiling, and the reason a whole-core wait is the only tool available for
+  buffer hazards.
+- **SPM mask-plane accumulation.** We do out-of-memory recovery, not the
+  mask-accumulated partial renders the ukernel performs; `spm.asm` is the
+  specification and the ukernel builds but is not shippable.
+- **F16 attribute and varying formats**, which halve iteration bandwidth.
+- **The damage rectangle.** Built, off by default, worth twenty times on small
+  fills; a rectangle whose origin is not 0,0 draws its content offset by that
+  origin, and the surface address is what is not being moved.
 
 ## Kernel, from the audit (no patch yet)
 
