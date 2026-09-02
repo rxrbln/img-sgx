@@ -22,18 +22,11 @@
 
 #include "sgx_init.h"
 #include "sgx_scene.h"
+#include "sgx_scenectx.h"
 #include "sgx_use.h"
-
-#define SGX_NUM_HW_SCENES	2
 
 struct sgx_scene;
 struct sgx_file;
-
-struct sgx_hw_scene {
-	struct list_head head;
-	unsigned int context_number;
-	struct sgx_scene *last_scene;
-};
 
 struct sgx_device {
 	struct drm_device *ddev;	/* gma500's, not ours */
@@ -96,16 +89,17 @@ struct sgx_device {
 	 * per submit, so the heap the DPM holds resolves to the submitting
 	 * client's own pages. */
 	bool dpm_loaded;
-	/* Hardware scene contexts are a pair. The first file to submit takes
-	 * one and every later file takes the other, so a client does not
-	 * inherit the state X left behind. */
-	/* The two hardware scene contexts, kept on a least-recently-used list
-	 * the way psb_schedule.c does: a scene keeps the context it last fired
-	 * on if nothing took it in the meantime, and a scene that needs one
-	 * takes the least recently returned. Pinning a context per file put
-	 * the server on one and every client on the other. */
-	struct sgx_hw_scene hs[SGX_NUM_HW_SCENES];
-	struct list_head hw_scenes;
+	/* The part's two hardware scene contexts, least-recently-used the way
+	 * psb_schedule.c does: a scene keeps the context it last fired on if
+	 * nothing took it in the meantime, and a scene that needs one takes
+	 * the least recently returned. Pinning a context per file put the
+	 * server on one and every client on the other.
+	 *
+	 * A context whose render has been fired and not waited for belongs to
+	 * that render until the wait: the DPM is still deallocating that
+	 * scene's parameter pages in it. sgx_scene_ctx says how many of the
+	 * two to use. */
+	struct sgx_ctx_pool ctx;
 	/* Every open file. A recovery resets the core for all of them, so the
 	 * per-file scene state it cannot reach has to be cleared for all of
 	 * them too. */
@@ -126,6 +120,7 @@ struct sgx_device {
 		bool active;
 		struct sgx_file *sf;
 		struct sgx_scene *sc;
+		int ctx;		/* the hardware scene context it holds */
 		u32 rca;
 		u32 w, h;
 		ktime_t t_in, t_ta, t_ras;

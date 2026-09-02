@@ -327,7 +327,7 @@ struct sgx_scene {
 	void *cpu;		/* mapped, so the region array can be cleared */
 	struct drm_gem_object *obj;
 	u64 va, size;
-	struct sgx_hw_scene *hw;	/* the context it last fired on */
+	int ctx;			/* the context it last fired on, or -1 */
 	bool cleared;			/* its region array is already zero */
 };
 
@@ -413,6 +413,40 @@ static bool sgx_async = true;
 module_param_named(sgx_async, sgx_async, bool, 0644);
 MODULE_PARM_DESC(sgx_async,
 	"let a submit return once the render is fired, with the wait deferred");
+
+/* How many of the part's two hardware scene contexts to use.
+ *
+ * EUR_CR_DPM_STATE_CONTEXT_ID selects one of two for each of the DPM's three
+ * sides, so two is what the hardware has; one is the A/B that says whether a
+ * defect follows the context rather than the frame, and is what
+ * driver/kernel/sgx_drv.c does unconditionally.
+ *
+ * SGX_CTX_MODE_TABLES additionally points the DPM's state and control table
+ * bases at the scene about to be bound, before the bind clears them. The
+ * vendor's DPMStateClear "clears the state table only at the address already
+ * setup" (sgx_utils.asm:2018-2019) and nothing on the ordinary path programs
+ * that address, so after an out-of-memory recovery it still names the scene
+ * that recovered - another client's, in another address space. Off by
+ * default: it changes what the hardware is told on every frame and has not
+ * run on the part.
+ *
+ * Refused rather than clamped if it is anything else; a value nobody meant
+ * should not silently become a mode. */
+#define SGX_CTX_MODE_ONE	1
+#define SGX_CTX_MODE_TWO	2
+#define SGX_CTX_MODE_TABLES	3
+static unsigned int sgx_scene_ctx = SGX_CTX_MODE_TWO;
+module_param_named(sgx_scene_ctx, sgx_scene_ctx, uint, 0444);
+MODULE_PARM_DESC(sgx_scene_ctx,
+	"hardware scene contexts: 1 one, 2 both (default), 3 both plus per-scene DPM tables");
+
+/* One line a frame naming the context it took. Two clients alternating is the
+ * only way to see that the second context is reached at all - the register
+ * write is inside the fire and nothing else reports it. */
+static bool sgx_scene_ctx_log;
+module_param_named(sgx_scene_ctx_log, sgx_scene_ctx_log, bool, 0644);
+MODULE_PARM_DESC(sgx_scene_ctx_log,
+	"log the hardware scene context each frame takes");
 
 /* The 2D block. Off refuses the blit ioctl and the parameter that advertises
  * it, so userspace falls back to the paths it has today. */
@@ -1427,6 +1461,8 @@ static int sgx_open(struct drm_device *dev, struct drm_file *file)
 	mutex_init(&sf->vm_lock);
 	for (i = 0; i < ARRAY_SIZE(sf->vm); i++)
 		sf->vm[i] = RB_ROOT;
+	for (i = 0; i < SGX_SCENES_PER_FILE; i++)
+		sf->scenes[i].ctx = -1;
 	if (sgx_mmu_init(&sf->mmu)) {
 		mutex_destroy(&sf->vm_lock);
 		kfree(sf);
@@ -1473,6 +1509,11 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 		 * the objects below, and both go away here - and so does a 2D
 		 * job, whose sequence page is one of them. */
 		(void)sgx_render_wait(dev, sgx);
+		/* A hardware context still naming one of this file's scenes
+		 * would match a later scene that reused the address. Under
+		 * fire_lock, which is what the pool is protected by. */
+		for (i = 0; i < SGX_SCENES_PER_FILE; i++)
+			sgx_ctx_forget(&sgx->ctx, &sf->scenes[i]);
 		if (sgx->twod_pend.sf == sf)
 			sgx->twod_pend.active = false;
 		list_del(&sf->node);
@@ -1488,10 +1529,6 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 	for (i = 0; i < SGX_SCENES_PER_FILE; i++) {
 		struct sgx_scene *sc = &sf->scenes[i];
 
-		/* A hardware context still naming this scene would match a
-		 * later scene that reused the address. */
-		if (sc->hw && sc->hw->last_scene == sc)
-			sc->hw->last_scene = NULL;
 		sgx_scene_unmap(sc);
 		sgx_drop_object(sf, &sc->obj, sc->va, sc->size);
 	}
@@ -1990,7 +2027,7 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 
 	for (pass = 0; pass < 2; pass++) {
 		sgx_event_arm(sgx, SGX_F_EV_END_RENDER);
-		ret = sgx_fire_raster(&sgx->scene, sc->hw->context_number,
+		ret = sgx_fire_raster(&sgx->scene, (unsigned int)sc->ctx,
 				      ras, ras_dwords,
 				      cookie, heap_va, oom, oom_dwords,
 				      *fire_flags, &rca);
@@ -2028,8 +2065,7 @@ static int sgx_oom_cycle(struct drm_device *dev, struct sgx_device *sgx,
 	 * is no TA kick on this path - the tiler is let go by the closing
 	 * DPM_MODE write inside sgx_oom_partial(). */
 	ret = sgx_scene_switch_fire(&sgx->scene, *fire_flags,
-				    sc->hw->context_number,
-				    cookie,
+				    (unsigned int)sc->ctx, cookie,
 				    heap_va, SGX_S_SCENE_ENGINE_TA,
 				    SGX_S_SCENE_FLAG_SETUP |
 				    SGX_S_SCENE_FLAG_SETUP_ONLY |
@@ -2122,6 +2158,8 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 	 * is nothing but register reads. Nothing is recoverable from here, so
 	 * the frame is dropped rather than polled at an unmapped address. */
 	if (!sgx->regs) {
+		sgx_ctx_put(&sgx->ctx, sgx->pend.ctx);
+		sgx->pend.ctx = -1;
 		sgx->pend.active = false;
 		return -ENODEV;
 	}
@@ -2349,6 +2387,11 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 
 	sgx->stalls = 0;
 done:
+	/* The render is over however it ended, so the context it held is free.
+	 * Left held, the next submit would be refused a context rather than
+	 * given the one nothing is using. */
+	sgx_ctx_put(&sgx->ctx, sgx->pend.ctx);
+	sgx->pend.ctx = -1;
 	sgx->pend.active = false;
 	return ret;
 }
@@ -2566,17 +2609,27 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	heap_va = sc->va;
 	/* psb_schedule.c:150-188: a scene keeps the hardware context it last
 	 * fired on if nothing has taken it since, otherwise it takes the least
-	 * recently returned one. The context goes back on the tail when the
-	 * frame is done, so two busy clients alternate rather than one of them
-	 * owning a context for the life of the file. */
-	if (sc->hw && sc->hw->last_scene == sc) {
-		list_del_init(&sc->hw->head);
-	} else {
-		sc->hw = list_first_entry(&sgx->hw_scenes, struct sgx_hw_scene,
-					  head);
-		list_del_init(&sc->hw->head);
-		sc->hw->last_scene = sc;
+	 * recently returned one, so two busy clients alternate rather than one
+	 * of them owning a context for the life of the file.
+	 *
+	 * A refusal here means every context still belongs to a render that
+	 * was never waited for, which the drain above should have settled. It
+	 * is an error rather than a context taken anyway: firing a second
+	 * scene into the DPM context a running render is deallocating from
+	 * locks the part. */
+	ret = sgx_ctx_take(&sgx->ctx, sc);
+	if (ret < 0) {
+		drm_err(dev, "no free hardware scene context\n");
+		goto unlock_early;
 	}
+	sc->ctx = ret;
+	ret = 0;
+	if (sgx_scene_ctx_log)
+		drm_info(dev,
+			 "frame %llu: file %p scene %u on context %d (%lu kept, %lu switched, %lu refused)\n",
+			 sgx->frames, sf, sf->cur_scene, sc->ctx,
+			 sgx->ctx.reuses, sgx->ctx.switches,
+			 sgx->ctx.refusals);
 
 	/* Set before anything is programmed, not after it has worked: a submit
 	 * that fails is exactly the one that leaves the core needing a restart,
@@ -2672,7 +2725,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 
 		drm_info(dev,
 			 "file %p ctx %u pd 0x%08lx target va 0x%08llx -> pte 0x%08x\n",
-			 sf, sc->hw->context_number, sf->mmu.pd_phys, tva,
+			 sf, sc->ctx, sf->mmu.pd_phys, tva,
 			 pt ? pt[sgx_mmu_pte_of(tva)] : 0xdeadbeefu);
 	}
 	/* and this file's USE base registers, for the same reason */
@@ -2795,8 +2848,20 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * up as a frame that simply never finishes. */
 	wmb();
 	sgx_fault_clear(sgx);
+	/* The clean bind about to run clears the DPM's state and control
+	 * tables for this context at the addresses the registers already hold,
+	 * and the only path that ever programs them is an out-of-memory
+	 * recovery - so they name whichever scene recovered last, in whichever
+	 * address space it belonged to. Naming this scene's own is what makes
+	 * the clear land inside the scene it is clearing. */
+	if (sgx_scene_ctx == SGX_CTX_MODE_TABLES) {
+		writel((u32)heap_va + cookie[10],
+		       sgx->regs + SGX_S_DPM_PAGE_TABLE);
+		writel((u32)heap_va + cookie[11],
+		       sgx->regs + SGX_S_DPM_STATE_TABLE);
+	}
 	t_ta = ktime_get();
-	ret = sgx_fire_ta(&sgx->scene, sc->hw->context_number, ta,
+	ret = sgx_fire_ta(&sgx->scene, (unsigned int)sc->ctx, ta,
 			  args->ta_stream_count,
 			  cookie,
 			  (u32)heap_va, oom, args->oom_stream_count,
@@ -2932,7 +2997,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		 * handler leaves has to be empty when the event that fills it
 		 * is raised, and a render can finish inside the fire. */
 		sgx_event_arm(sgx, SGX_F_EV_END_RENDER);
-		ret = sgx_fire_raster(&sgx->scene, sc->hw->context_number, ras,
+		ret = sgx_fire_raster(&sgx->scene, (unsigned int)sc->ctx, ras,
 				      args->raster_stream_count, cookie,
 				      (u32)heap_va, oom,
 				      args->oom_stream_count, fire_flags,
@@ -2945,6 +3010,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		sgx->pend.active = true;
 		sgx->pend.sf = sf;
 		sgx->pend.sc = sc;
+		sgx->pend.ctx = sc->ctx;
 		sgx->pend.rca = rca;
 		sgx->pend.w = args->width;
 		sgx->pend.h = args->height;
@@ -2967,12 +3033,20 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	}
 
 unlock:
-	/* Back on the tail, least recently used, and the pool moves on so the
-	 * next frame does not rebuild the scene this one just rendered from -
+	/* Least recently used again, and the pool moves on so the next frame
+	 * does not rebuild the scene this one just rendered from -
 	 * psb_scene.c:281 advances cur_scene on the final pass the same way.
-	 * The scene keeps its region array only if the frame got that far. */
-	if (sc->hw)
-		list_add_tail(&sc->hw->head, &sgx->hw_scenes);
+	 * The scene keeps its region array only if the frame got that far.
+	 *
+	 * A render left on the core keeps its context instead: it is still
+	 * deallocating that scene's parameter pages in it, and the thread that
+	 * waits releases it. */
+	if (sc->ctx >= 0) {
+		if (sgx->pend.active && sgx->pend.sc == sc)
+			sgx_ctx_hold(&sgx->ctx, sc->ctx, sc);
+		else
+			sgx_ctx_put(&sgx->ctx, sc->ctx);
+	}
 	sc->cleared = false;
 	sf->cur_scene = (sf->cur_scene + 1) % SGX_SCENES_PER_FILE;
 unlock_early:
@@ -3881,6 +3955,9 @@ static void sgx_core_reinit(struct sgx_device *sgx)
 	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
 	sgx_dpm_reset(sgx);
 	sgx->dpm_loaded = false;
+	/* Both contexts' DPM state tables went with the reset, so no scene may
+	 * take one back expecting to find its own. */
+	sgx_ctx_pool_reset(&sgx->ctx);
 	/* The recovery's own state, which the register reset does not reach:
 	 * left set, the next frame's raster fire takes the partial-render
 	 * branch instead of the plain one.
@@ -3970,6 +4047,7 @@ static void sgx_core_restart(struct sgx_device *sgx)
 	sgx->alloc_mode0 = sgx->scene.alloc_mode;
 	sgx->isp_ctrl0 = readl(sgx->regs + SGX_R_ISP_CTRL);
 	sgx->stalls = 0;
+	sgx_ctx_pool_reset(&sgx->ctx);
 }
 
 /* Bring the 3D core up. Called from psb_driver_load() once gma500 has mapped
@@ -3980,6 +4058,14 @@ int psb_sgx_init(struct drm_device *dev)
 	struct sgx_device *sgx = psb_sgx_of(dev);
 	void __iomem *regs = to_drm_psb_private(dev)->sgx_reg;
 	int ret;
+
+	/* Before anything is allocated, so a refusal has nothing to undo. */
+	if (sgx_scene_ctx < SGX_CTX_MODE_ONE ||
+	    sgx_scene_ctx > SGX_CTX_MODE_TABLES) {
+		drm_err(dev, "sgx_scene_ctx=%u is not 1, 2 or 3\n",
+			sgx_scene_ctx);
+		return -EINVAL;
+	}
 
 	sgx->ddev = dev;
 	/* Without this the reset below, and the one when the last client
@@ -4004,17 +4090,12 @@ int psb_sgx_init(struct drm_device *dev)
 	sgx->regs = regs;
 
 	/* The hardware scene contexts, all free, as psb_scheduler_init() does. */
-	INIT_LIST_HEAD(&sgx->hw_scenes);
 	INIT_LIST_HEAD(&sgx->files);
-	{
-		unsigned int i;
-
-		for (i = 0; i < SGX_NUM_HW_SCENES; i++) {
-			sgx->hs[i].context_number = i;
-			sgx->hs[i].last_scene = NULL;
-			list_add_tail(&sgx->hs[i].head, &sgx->hw_scenes);
-		}
-	}
+	sgx->pend.ctx = -1;
+	if (WARN_ON(sgx_ctx_pool_init(&sgx->ctx,
+				      sgx_scene_ctx == SGX_CTX_MODE_ONE ?
+				      1u : SGX_CTX_COUNT)))
+		return -EINVAL;
 
 	/* Bring the core up before anything can submit to it. Nothing did this
 	 * until now, and a tiler kicked on an uninitialised core simply never
