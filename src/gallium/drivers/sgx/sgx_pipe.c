@@ -1295,9 +1295,16 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 				return NULL;
 			}
 		} else {
+			/* The sample count too: a multisampled depth surface
+			 * holds a value per sample, so one allocated for a
+			 * single sample would be written past. Colour does not
+			 * grow - the pixel back end downscales it on store -
+			 * so this changes nothing for a colour target. */
 			enum sgx_resource_status st =
-				sgx_resource_create(&r->r, s->ws, fmt, w, h,
-						    bind);
+				sgx_resource_create_ms(&r->r, s->ws, fmt, w, h,
+						       bind,
+						       templ->nr_samples > 1 ?
+						       templ->nr_samples : 1u);
 
 			if (st != SGX_RESOURCE_OK) {
 				sgx_dbg("resource: %ux%u fmt %d pipe bind "
