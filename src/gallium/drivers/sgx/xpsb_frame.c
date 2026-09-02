@@ -826,7 +826,7 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 				out[n].usedim = 1;
 				out[n].dummy = 1;
 				n++;
-			} else if (!XPSB_ENVS("SGX_NO_DUMMY_FOLD") &&
+			} else if (XPSB_ENVS("SGX_DUMMY_FOLD") &&
 				   out[n - 1].texissue == XPSB_DOUTI_NONE) {
 				/* No room for one of its own, so the TAG
 				 * rides on the last issue. That is where the
@@ -839,7 +839,15 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 				 * base behind it. The vendor merges the same
 				 * way, copying EURASIA_DOUTI_TAG_MASK into
 				 * the iterator before it
-				 * (PDSGeneratePixelShaderProgram). */
+				 * (PDSGeneratePixelShaderProgram).
+				 *
+				 * Opt-in until it is measured. It has never
+				 * run on the part - the run that was meant to
+				 * test it carried none of these changes - and
+				 * a three-set frame that renders nothing is
+				 * worse than one that renders the wrong
+				 * colour, so the default stays the shape the
+				 * part has been running. SGX_DUMMY_FOLD=1. */
 				out[n - 1].texissue = 0;
 				out[n - 1].texdim = 1;
 				out[n - 1].dummy = 1;
