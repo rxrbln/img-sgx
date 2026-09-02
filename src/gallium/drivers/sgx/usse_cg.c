@@ -3275,14 +3275,10 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			}
 			goto smp_unpack;
 		}
-		/* The packed-f16 coordinate below is one register holding two
-		 * components; a third has nowhere to go, and the part reads
-		 * its coordinate from the iterator anyway. */
-		if (n->tex_dim == 3) {
-			fail(c, "a volume or cube sample needs its coordinate "
-				"iterated, not computed");
-			return;
-		}
+		/* A third component had nowhere to go while the coordinate
+		 * was packed into one register as an f16 pair. Delivered as
+		 * f32 it is simply the next register, so a computed volume
+		 * or cube coordinate is no longer a refusal here. */
 		if (n->op == UIR_TEXPROJ) {
 			struct usse_insn p2;
 			struct opnd ps[3], qd, q = scratch_q(c, 1);
@@ -3323,8 +3319,14 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			coord = qd;
 		}
 		/* The sample form reads consecutive registers and carries no
-		 * source modifiers, so anything else is copied to scratch. */
-		coord = flatten_w(c, coord, 3, 3, 2);	/* x and y only */
+		 * source modifiers, so anything else is copied to scratch -
+		 * as many as the target has components, since that is what
+		 * the unit reads from src0 on. */
+		{
+			unsigned nc = n->tex_dim == 3 ? 3u : 2u;
+
+			coord = flatten_w(c, coord, 3, (1u << nc) - 1u, nc);
+		}
 		if (coord.bank == USSE_CONST || coord.bank == USSE_IMMB) {
 			fail(c, "instruction %zu: sample coordinate bank not "
 				"addressable", idx);
@@ -3332,66 +3334,78 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		}
 		{
 			uint16_t want[4] = { MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1 };
-			/* one register holds the f16 coordinate pair, and one
-			 * the f16 LOD when there is one */
-			struct opnd cf = scratch_qw(c, 2, lodm ? 2 : 1);
+			unsigned nc = n->tex_dim == 3 ? 3u : 2u;
+			/* The packed form needs a register for the pair, and
+			 * one more for the LOD beside it; the f32 form reads
+			 * the registers the coordinate is already in. */
+			int packed = getenv("SGX_SMP_F16_COORD") != NULL;
+			struct opnd cf = packed ?
+					 scratch_qw(c, 2, lodm ? 2 : 1) : coord;
 
 			set_moe(c, want);
-			/* The unit reads the coordinate as an f16 pair out of
-			 * one register, not as two floats out of two. Handing
-			 * it f32 registers sampled a coordinate built from
-			 * their bit patterns - the low half of an f32 whose
-			 * fraction is exact is zero, so one axis was pinned to
-			 * zero and only two texels of a four-texel image were
-			 * ever reached. */
-			c->coord_f16 = 1;
-			memset(&proto, 0, sizeof proto);
-			proto.op = USSE_PCKF16F32;
-			proto.mask = 1;
-			proto.bytemask = 0xF;
-			proto.dst.bank = USSE_TEMP;
-			proto.dst.num = (uint8_t)cf.base;
-			proto.src[1].bank = coord.bank;
-			proto.src[1].num = coord.base;
-			proto.src[2].bank = coord.bank;
-			proto.src[2].num = (uint8_t)(coord.base + 1);
-			emit(c, &proto);
-			/* The LOD shares the coordinate's type (usc2 asm.c
-			 * GetTextureSampleSourceFormat reads it from either),
-			 * so it is packed to the low half of the next one. */
-			if (lodm) {
+			/* The coordinate goes to the unit as two (or three)
+			 * f32 registers, which is the form the SMP's CTYPE
+			 * field calls F32 - EURASIA_USE1_SMP_CTYPE_F32 is 0,
+			 * sgxdefs.h:6348 - and the form the vendor's own
+			 * compiler emits: usc2's ConvertTextureSampleToUseasm
+			 * copies the coordinate register as it stands and tags
+			 * a format only when it is F16 or C10 (asm.c:3394).
+			 *
+			 * This used to pack the pair into one register and
+			 * sample it as an f16 pair, on the strength of a
+			 * measurement that f32 registers "sampled a coordinate
+			 * built from their bit patterns - the low half of an
+			 * f32 whose fraction is exact is zero, so one axis was
+			 * pinned to zero". That is what an F16 coordinate type
+			 * reading two f32 registers does, and it is what the
+			 * run that produced it had: the registers changed and
+			 * the type did not. Sampling them with the type that
+			 * matches costs one instruction and one register less.
+			 * SGX_SMP_F16_COORD puts the packed form back. */
+			if (packed) {
 				memset(&proto, 0, sizeof proto);
 				proto.op = USSE_PCKF16F32;
 				proto.mask = 1;
-				proto.bytemask = 0x3;
+				proto.bytemask = 0xF;
 				proto.dst.bank = USSE_TEMP;
-				proto.dst.num = (uint8_t)(cf.base + 1);
-				proto.src[1].bank = lod.bank;
-				proto.src[1].num = lod.base;
-				proto.src[2] = proto.src[1];
+				proto.dst.num = (uint8_t)cf.base;
+				proto.src[1].bank = coord.bank;
+				proto.src[1].num = coord.base;
+				proto.src[2].bank = coord.bank;
+				proto.src[2].num = (uint8_t)(coord.base + 1);
 				emit(c, &proto);
+				/* The LOD shares the coordinate's type (usc2
+				 * asm.c GetTextureSampleSourceFormat reads it
+				 * from either), so it is packed too. */
+				if (lodm) {
+					memset(&proto, 0, sizeof proto);
+					proto.op = USSE_PCKF16F32;
+					proto.mask = 1;
+					proto.bytemask = 0x3;
+					proto.dst.bank = USSE_TEMP;
+					proto.dst.num = (uint8_t)(cf.base + 1);
+					proto.src[1].bank = lod.bank;
+					proto.src[1].num = lod.base;
+					proto.src[2] = proto.src[1];
+					emit(c, &proto);
+				}
+				c->coord_f16 = 1;
 			}
 
 			memset(&proto, 0, sizeof proto);
 			proto.op = USSE_SMP;
-			proto.smp_dim = 2;
+			proto.smp_dim = (uint8_t)nc;
 			proto.smp_drc = getenv("SGX_DRC_PER_SAMPLER") ?
 					(unit & 1u) : 0u;
-			proto.smp_f16 = 1;
+			proto.smp_f16 = packed ? 1 : 0;
 			proto.smp_lodm = lodm;
 			proto.mask = 1;
-			proto.src[0].bank = USSE_TEMP;
-			proto.src[0].num = (uint8_t)cf.base;
-			proto.src[2].bank = USSE_TEMP;
-			proto.src[2].num = (uint8_t)(cf.base + 1);
-			/* A probe. work/smp-reverse section 4 measured a
-			 * coordinate in a temporary being ignored, but the
-			 * case it measured was the f16 form - r0.flt16 - and
-			 * the pair of f32 temps the pack above reads from is
-			 * still sitting there. Sample those instead. */
-			if (getenv("SGX_SMP_F32_TEMP")) {
-				proto.smp_f16 = 0;
-				proto.src[0].num = coord.base;
+			proto.src[0].bank = cf.bank;
+			proto.src[0].num = cf.base;
+			if (packed) {
+				proto.src[2].bank = USSE_TEMP;
+				proto.src[2].num = (uint8_t)(cf.base + 1);
+			} else {
 				proto.src[2].bank = lod.bank;
 				proto.src[2].num = lod.base;
 			}

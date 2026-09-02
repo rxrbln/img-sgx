@@ -390,13 +390,11 @@ struct uir_codegen_result {
 	uint32_t uses_kill;
 
 	/* The program samples with a coordinate it packed to f16 in a
-	 * temporary, because the coordinate did not arrive in the primary
-	 * attribute bank. Measured on hardware (work/smp-reverse README
-	 * section 4): the unit ignores that operand and stays at texel
-	 * (0,0), so every pixel of the draw comes back one colour. The
-	 * code is emitted - it is the only form there is for a computed
-	 * coordinate - and this is what lets the driver say so, rather
-	 * than leaving a flat fill to look like a render. */
+	 * temporary. The unit ignores that operand and stays at texel
+	 * (0,0), so every pixel of the draw comes back one colour
+	 * (work/smp-reverse README section 4). A computed coordinate goes
+	 * as f32 registers now, so only SGX_SMP_F16_COORD asks for this;
+	 * the flag stays so the driver can say what the escape costs. */
 	uint32_t coord_f16;
 };
 

@@ -2606,9 +2606,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->coord_f16 = res.coord_f16;
 	if (res.coord_f16)
 		fprintf(sgx_log(), "sgx: a sample packs its coordinate to f16 "
-			"in a temporary; the unit ignores that operand and "
-			"stays at texel (0,0), so this program's textured "
-			"draws come back one flat colour\n");
+			"in a temporary, which is SGX_SMP_F16_COORD's doing - "
+			"the unit ignores that operand and stays at texel "
+			"(0,0), so this program's textured draws come back one "
+			"flat colour. Unset it and the coordinate goes as f32 "
+			"registers, which the unit reads\n");
 	uir_codegen_result_fini(&res);
 	sh->tex_preiterated = (unsigned)opts.frag_tex_preiterated;
 
