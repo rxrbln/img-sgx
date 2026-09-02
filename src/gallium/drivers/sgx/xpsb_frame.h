@@ -476,10 +476,14 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
  * fourth word is a swizzle and a LOD adjust, not a colour. A hardware
  * constant was what was left - and the part does not supply one: measured
  * 2026-09-03, a frame with CLAMPBDR selected and no map comes back with
- * neither the draw nor the clear in it, which is what code 7 does too. Either
- * those codes are unimplemented, or all four of 4 to 7 read the map and both
- * measurements gave them none. work/fix-border/ has the run that separates
- * them. */
+ * neither the draw nor the clear in it, which is what code 7 does too.
+ *
+ * The same day, with a map laid out: CLAMPBDRMEM renders when the texels are
+ * named as the address, and every fetch comes from the guard in front of or
+ * behind the map rather than from the texture. So these codes are implemented
+ * and they displace the whole fetch by an amount that is not the texture's
+ * base - it is not a border colour that is missing, it is where the unit
+ * thinks the surface starts. work/fix-border/ measures the displacement. */
 #define XPSB_WRAP_CLAMP_BORDER      5
 #define XPSB_WRAP_CLAMP_BORDER_MAP  6
 #define XPSB_WRAP_REPEAT_BORDER_MAP 7

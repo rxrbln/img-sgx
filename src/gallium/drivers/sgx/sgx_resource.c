@@ -258,7 +258,17 @@ unsigned sgx_resource_slack_rows(void)
 	return (unsigned)rows;
 }
 
-const float sgx_border_guard_rgba[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+unsigned sgx_border_guard_mult(void)
+{
+	const char *e = getenv("SGX_BORDER_GUARD");
+	unsigned long n = e && *e ? strtoul(e, NULL, 0) : 4ul;
+
+	if (n < 1ul)
+		n = 1ul;
+	if (n > 64ul)
+		n = 64ul;
+	return (unsigned)n;
+}
 
 /* Not cached: the host suite sets SGX_BORDER around a case. */
 enum sgx_border_policy sgx_border_policy(void)
@@ -374,12 +384,13 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 	if (sgx_resource_border_maps() && twiddled && !faces && !depth &&
 	    !block && nchunks == 1 && w == h && (bind & SGX_BIND_SAMPLER_VIEW)) {
 		r->border_map = bpp * xpsb_border_map_texels(w);
-		/* The reading not taken addresses the map one map-size below
-		 * the base it was handed, and the chain one map-size above:
-		 * a guard of the map's own size at each end covers both, so
-		 * the run that settles which end reads a colour rather than
-		 * faulting the MMU. */
-		r->border_guard = r->border_map;
+		/* The unit displaces its whole fetch under a border mode, by
+		 * an amount and a sign that are what is being measured. The
+		 * guard is what that lands in instead of in another object -
+		 * several map-sizes of it, because at exactly one the two
+		 * candidate displacements land on a boundary and the run that
+		 * hit that could not tell them apart. */
+		r->border_guard = sgx_border_guard_mult() * r->border_map;
 	}
 	/* Laid out before anything is allocated, so the chain is allocated
 	 * once at its real extent rather than allocated flat and grown. */
@@ -434,13 +445,34 @@ sgx_resource_create_3d(struct sgx_resource *r, struct sgx_winsys *ws,
 	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, 1, 0u, d, 1u);
 }
 
+/* One side of the guard, as a ruler: each texel names the 64-byte block of
+ * the object it lies in, so a probe that reads one says how far the unit's
+ * fetch was displaced and in which direction. */
+static void fill_guard(struct sgx_resource *r, void *p, uint32_t base,
+		       uint32_t bytes, unsigned bpp, unsigned side)
+{
+	uint32_t i;
+
+	for (i = 0; i + bpp <= bytes; i += bpp) {
+		uint32_t blk = (base + i) / SGX_BORDER_GUARD_BLOCK;
+		float rgba[4];
+
+		rgba[0] = (float)(blk & 0xffu) / 255.0f;
+		rgba[1] = (float)((blk >> 8) & 0xffu) / 255.0f;
+		rgba[2] = (float)side / 255.0f;
+		rgba[3] = 1.0f;
+		sgx_format_pack(r->format, rgba, (unsigned char *)p + base + i);
+	}
+}
+
 enum sgx_resource_status
 sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
 			 const float rgba[4])
 {
 	enum sgx_resource_status st;
-	unsigned char texel[4], guard[4];
-	unsigned bpp, i, hi;
+	unsigned char texel[4];
+	unsigned bpp, i;
+	uint32_t hi;
 	void *p = NULL;
 
 	if (!r || !rgba)
@@ -452,19 +484,18 @@ sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
 	bpp = sgx_format_pack(r->format, rgba, texel);
 	if (!bpp || bpp != xpsb_format_bpp((uint32_t)r->format))
 		return SGX_RESOURCE_BAD_FORMAT;
-	if (sgx_format_pack(r->format, sgx_border_guard_rgba, guard) != bpp)
-		return SGX_RESOURCE_BAD_FORMAT;
 	st = sgx_resource_map(r, ws, &p);
 	if (st != SGX_RESOURCE_OK)
 		return st;
-	for (i = 0; i < r->border_guard; i += bpp)
-		memcpy((char *)p + i, guard, bpp);
+	fill_guard(r, p, 0u, r->border_guard, bpp, SGX_BORDER_GUARD_LOW_B);
 	for (i = 0; i < r->border_map; i += bpp)
 		memcpy((char *)p + r->border_guard + i, texel, bpp);
 	hi = r->border_guard + r->border_map +
 	     level_bytes_before(r, bpp, r->nlevels);
-	for (i = 0; i < r->border_guard && hi + i + bpp <= r->size; i += bpp)
-		memcpy((char *)p + hi + i, guard, bpp);
+	fill_guard(r, p, hi,
+		   hi + r->border_guard <= r->size ? r->border_guard :
+						     r->size - hi,
+		   bpp, SGX_BORDER_GUARD_HIGH_B);
 	sgx_resource_unmap(r);
 	memcpy(r->border_rgba, rgba, sizeof r->border_rgba);
 	r->border_filled = 1;

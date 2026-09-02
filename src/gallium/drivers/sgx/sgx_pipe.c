@@ -3342,8 +3342,9 @@ static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap, int fixed_colour)
 		case SGX_BORDER_FIXED:
 			return fixed_colour ? SGX_WRAP_CLAMP_TO_BORDER_FIXED :
 					      SGX_WRAP_CLAMP_TO_EDGE;
-		/* The same mode with a map in front of the texture: whether
-		 * that is what it was missing is the open question. */
+		/* The same mode with a map in front of the texture. Measured
+		 * 2026-09-03: indistinguishable from CLAMPBDRMEM at both
+		 * ends, which is how we know neither code is missing. */
 		case SGX_BORDER_BDR_BASE:
 		case SGX_BORDER_BDR_TEXELS:
 			return SGX_WRAP_CLAMP_TO_BORDER_FIXED_MAP;

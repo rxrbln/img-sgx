@@ -91,10 +91,11 @@ struct sgx_resource {
 	/* Bytes of border map ahead of level 0 - the texels the border modes
 	 * read - and the colour it currently holds. Zero for none. */
 	uint32_t border_map;
-	/* Bytes of guard either side of the map, its own size again. Which
-	 * end of the map the unit is handed is the open question, so the
-	 * addresses the reading we did not take would compute are backed by
-	 * memory rather than by whatever follows the object. */
+	/* Bytes of guard either side of the map. The unit displaces its whole
+	 * fetch when a border mode is selected - measured - and the guard is
+	 * what that displacement lands in instead of in another object: a
+	 * multiple of the map's size, sgx_border_guard_mult(), so that a
+	 * displacement of more than one map is still inside this one. */
 	uint32_t border_guard;
 	float border_rgba[4];
 	int border_filled;
@@ -221,10 +222,12 @@ uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
  *   bdr2	CLAMPBDR (5) with a map, the texels' address
  *
  * 1 and 2 are the two readings of the DDK's "offset to first map face": it
- * gives the map's size and not which end of it the unit is handed. bdr1 and
- * bdr2 ask the other question the measurement left - whether code 5 is
- * unimplemented, or reads a map like its two MEM siblings and had none.
- * work/fix-border/TESTPLAN.md is the order to ask them in. */
+ * gives the map's size and not which end of it the unit is handed. Measured
+ * 2026-09-03: 2 renders and fetches everything from the guard, 1 does not
+ * render at all, and bdr1/bdr2 match them exactly - so a border mode
+ * displaces the whole fetch, both codes do it alike, and what is left is the
+ * sign and size of the displacement. The guard's ruler reads that off;
+ * work/fix-border/TESTPLAN.md is the run. */
 enum sgx_border_policy {
 	SGX_BORDER_EDGE,
 	SGX_BORDER_FIXED,
@@ -241,10 +244,22 @@ enum sgx_border_policy sgx_border_policy(void);
  * SGX_BORDER=fixed leaves every texture's layout alone - which is what makes
  * it the cheap experiment. */
 int sgx_resource_border_maps(void);
-/* What the guard either side of the map holds: opaque yellow, a colour no
- * case asks for as a border and no texture here is filled with, so a probe
- * that reads it names the end of the map the unit actually took. */
-extern const float sgx_border_guard_rgba[4];
+/* The guard is a ruler, not a colour: every texel in it encodes where in the
+ * object it sits, so a probe that reads one gives the displacement and its
+ * sign rather than only "not the texture". Red is the low byte of the
+ * 64-byte block index from the object's start, green the high byte, and blue
+ * says which side - 0x20 below the map, 0xe0 above the chain. Neither blue
+ * is any landmark colour's, so the decode cannot be confused with the
+ * texture, the border, or the clear. */
+#define SGX_BORDER_GUARD_BLOCK	64u
+#define SGX_BORDER_GUARD_LOW_B	32u
+#define SGX_BORDER_GUARD_HIGH_B	224u
+
+/* How many map-sizes of guard go either side, from SGX_BORDER_GUARD. Four by
+ * default: at exactly one map-size a displacement of one map lands on the
+ * boundary between the guard and what is next to it, which is the ambiguity
+ * the first run hit. One to sixty-four. */
+unsigned sgx_border_guard_mult(void);
 /* The 3D twiddle order volumes are laid out in: SGX_3D_LAYOUT=slices for
  * the per-slice form, the three-axis interleave otherwise. */
 enum xpsb_twiddle3 sgx_resource_twiddle3_order(void);

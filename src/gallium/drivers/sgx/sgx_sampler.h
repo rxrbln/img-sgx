@@ -66,7 +66,9 @@ enum sgx_wrap {
 	/* GL_MIRROR_CLAMP_TO_EDGE. */
 	SGX_WRAP_MIRROR_CLAMP,
 	/* GL_CLAMP_TO_BORDER: EURASIA_PDS_DOUTT0_ADDRMODE_CLAMPBDRMEM (6),
-	 * the border texel read from the map. */
+	 * the border texel read from the map. Measured 2026-09-03: selecting
+	 * it displaces the whole fetch, the plain texels included, by an
+	 * amount the guard's ruler is there to read off. */
 	SGX_WRAP_CLAMP_TO_BORDER,
 	/* CLAMPBDR (5), the form without the MEM suffix, on a texture that
 	 * has no map. Measured 2026-09-03: the part renders no frame at all
@@ -74,11 +76,11 @@ enum sgx_wrap {
 	 * does too. Kept because it is the probe that produced that, and
 	 * sgx_pipe.c selects it only under SGX_BORDER=fixed and says so. */
 	SGX_WRAP_CLAMP_TO_BORDER_FIXED,
-	/* CLAMPBDR (5) again, on a texture that does have one. The two
-	 * explanations of the result above are that code 5 is unimplemented,
-	 * or that it reads a border map like its two MEM siblings and was
-	 * given none; this is the one that separates them, under
-	 * SGX_BORDER=bdr1 and bdr2. */
+	/* CLAMPBDR (5) again, on a texture that does have one. Measured
+	 * 2026-09-03: it behaves exactly as CLAMPBDRMEM does, at both ends of
+	 * the map - so the two codes are not told apart by whether a map is
+	 * there, and neither is unimplemented. Kept because the pair is what
+	 * says that. */
 	SGX_WRAP_CLAMP_TO_BORDER_FIXED_MAP,
 	/* REPEATBDRMEM (4): repeat, with the border map's texels at the
 	 * seams. No GL wrap mode is this; it is reachable for the same
