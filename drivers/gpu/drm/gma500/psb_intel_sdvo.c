@@ -403,6 +403,10 @@ static const struct _sdvo_cmd_name {
 #define IS_SDVOB(reg)	(reg == SDVOB)
 #define SDVO_NAME(svdo) (IS_SDVOB((svdo)->sdvo_reg) ? "SDVOB" : "SDVOC")
 
+/* What the SDVO port itself can carry, in kHz, after the pixel multiplier */
+#define SDVO_PORT_CLOCK_MIN	100000
+#define SDVO_PORT_CLOCK_MAX	200000
+
 static void psb_intel_sdvo_debug_write(struct psb_intel_sdvo *psb_intel_sdvo,
 				       u8 cmd, const void *args, int args_len)
 {
@@ -567,7 +571,7 @@ log_fail:
 	return false;
 }
 
-static int psb_intel_sdvo_get_pixel_multiplier(struct drm_display_mode *mode)
+static int psb_intel_sdvo_get_pixel_multiplier(const struct drm_display_mode *mode)
 {
 	if (mode->clock >= 100000)
 		return 1;
@@ -1163,6 +1167,7 @@ static enum drm_mode_status psb_intel_sdvo_mode_valid(struct drm_connector *conn
 				 const struct drm_display_mode *mode)
 {
 	struct psb_intel_sdvo *psb_intel_sdvo = intel_attached_sdvo(connector);
+	int port_clock;
 
 	if (mode->flags & DRM_MODE_FLAG_DBLSCAN)
 		return MODE_NO_DBLESCAN;
@@ -1171,6 +1176,19 @@ static enum drm_mode_status psb_intel_sdvo_mode_valid(struct drm_connector *conn
 		return MODE_CLOCK_LOW;
 
 	if (psb_intel_sdvo->pixel_clock_max < mode->clock)
+		return MODE_CLOCK_HIGH;
+
+	/* The port runs at the multiplied clock and carries 100-200 MHz: below
+	 * the window there is no larger multiplier left to reach it with, above
+	 * it there is nothing to divide by. The vendor's driver refuses the
+	 * same window - xserver-xorg-video-psb-0.32.1/src/psb_crtc.c:735-747
+	 * chooses the multiplier inside it and src/psb_sdvo.c:3933-3938 fails
+	 * the clock rate outside it. Ours picked 1x for anything at or above
+	 * 100 MHz and programmed the DPLL for it whatever the device claimed. */
+	port_clock = mode->clock * psb_intel_sdvo_get_pixel_multiplier(mode);
+	if (port_clock < SDVO_PORT_CLOCK_MIN)
+		return MODE_CLOCK_LOW;
+	if (port_clock > SDVO_PORT_CLOCK_MAX)
 		return MODE_CLOCK_HIGH;
 
 	if (psb_intel_sdvo->is_lvds) {
