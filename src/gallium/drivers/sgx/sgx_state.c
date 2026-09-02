@@ -156,6 +156,23 @@ void sgx_isp_sets(const struct sgx_dsa_state *dsa,
 	bf->c = sgx_isp_word2(&dsa->stencil[gl_front ^ 1u]);
 }
 
+int sgx_isp_set_vistest(struct sgx_isp_set *ff, struct sgx_isp_set *bf, int reg)
+{
+	if (reg < 0)
+		return 0;
+	if (!ff || (unsigned)reg >= SGX_ISP_VISTEST_REGS)
+		return -EINVAL;
+	ff->b = (ff->b & ~SGX_ISPB_VISREG_MASK) | SGX_ISPB_VISTEST |
+		(unsigned)reg;
+	ff->a |= SGX_ISP_BPRES;
+	if (bf && (ff->a & SGX_ISP_2SIDED)) {
+		bf->b = (bf->b & ~SGX_ISPB_VISREG_MASK) | SGX_ISPB_VISTEST |
+			(unsigned)reg;
+		bf->a |= SGX_ISP_BPRES;
+	}
+	return 0;
+}
+
 /* The object type and, for a point or a line, its width. Both live in ISP
  * word A: the type at [18:15] and the width at [31:28] as width - 1.
  *

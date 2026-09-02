@@ -85,6 +85,15 @@ struct sgx_isp_set {
 #define SGX_ISPB_DBIASUNITS_SHIFT	15
 #define SGX_ISPB_UPASSCTL_SHIFT		4
 #define SGX_ISPB_UPASSCTL_MASK		(0xfu << SGX_ISPB_UPASSCTL_SHIFT)
+/* The visibility test: enable at bit 3, EURASIA_ISPB_VISTEST (sgxdefs.h:1435),
+ * and which counter it increments at [2:0], EURASIA_ISPB_VISREG (:1437-1438).
+ * Three bits, so eight counters and no ninth - EUR_CR_ISP_VISTEST_VISIBLE0..7
+ * (sgx535defs.h:1378-1415). The in-memory form that splits the index across
+ * both words is another core's (:1360-1400); this one has neither that nor
+ * EURASIA_ISPA_VISBOOL (:1345). */
+#define SGX_ISPB_VISTEST		(1u << 3)
+#define SGX_ISPB_VISREG_MASK		7u
+#define SGX_ISP_VISTEST_REGS		8u
 /* What the vendor sends for every draw with nothing set: all four channels
  * (opengles2/validate.c:3609). A record whose word is this needs no B. */
 #define SGX_ISPB_DEFAULT		(0xfu << SGX_ISPB_UPASSCTL_SHIFT)
@@ -216,6 +225,14 @@ uint32_t sgx_isp_word1(const struct sgx_rasterizer_state *r, int hw_transform,
 /* Whether the face the ISP calls front under 2SIDED - clockwise in device
  * space - is GL's front face. */
 int sgx_isp_front_is_gl_front(const struct sgx_rasterizer_state *r);
+/* Arm an object for one of the eight visibility counters. Both fields sit in
+ * word B, so the set has to announce a B rather than append one - the vendor's
+ * rule that a full word B goes with every object that needs any of it
+ * (validate.c:3884-3885). A two-sided set counts both faces into the same
+ * register. reg < 0 leaves the set alone; -EINVAL for an index the three bits
+ * cannot name. */
+int sgx_isp_set_vistest(struct sgx_isp_set *ff, struct sgx_isp_set *bf,
+			int reg);
 /* The whole per-draw ISP state: the front set, and under 2SIDED the back
  * set, from the depth/stencil state, the rasterizer state and the colour
  * write mask. The object type, the pass type and the blend bit are the
