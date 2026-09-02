@@ -2086,12 +2086,13 @@ static int alloc_regs(struct cg *c)
 			       "uniform staging quads"))
 			return -1;
 	}
-	/* A quad per packed input, unpacked into at entry. */
+	/* A quad per packed or half-float input, unpacked into at entry. */
 	for (i = 0; i < 16; i++)
 		c->in_unpack[i] = NOREG;
-	if (c->fragment && c->opts.frag_in_packed)
+	if (c->fragment && (c->opts.frag_in_packed | c->opts.frag_in_f16))
 		for (i = 0; i < c->nin && i < 16; i++)
-			if (c->opts.frag_in_packed & (1u << i)) {
+			if ((c->opts.frag_in_packed | c->opts.frag_in_f16) &
+			    (1u << i)) {
 				c->in_unpack[i] = peak;
 				if (!take_regs(c, &peak, QUAD, budget,
 					       "unpacked input"))
@@ -2306,7 +2307,7 @@ static void emit_in_unpack(struct cg *c)
 	struct usse_insn proto;
 	unsigned i, k;
 
-	if (!c->fragment || !c->opts.frag_in_packed)
+	if (!c->fragment || !(c->opts.frag_in_packed | c->opts.frag_in_f16))
 		return;
 	for (i = 0; i < c->nin && i < 16; i++) {
 		uint8_t src;
@@ -2322,6 +2323,30 @@ static void emit_in_unpack(struct cg *c)
 
 			if (e && *e)
 				src = (uint8_t)strtoul(e, NULL, 0);
+		}
+		/* Half floats: two components a register, and the component
+		 * field of a pack is a BYTE offset into the source, so the
+		 * halves are at 0 and 2 - the vendor's encoder refuses
+		 * anything else (usp/hwinst.c, "Byte-offset must be 0 or 2")
+		 * and its own vertex unpack computes the same pair,
+		 * (j * 2) >> 2 for the register and (j * 2) % 4 for the byte
+		 * (opengles2/use.c:1516-1517). No scale: the value is already
+		 * a float, not a normalised integer. */
+		if (c->opts.frag_in_f16 & (1u << i)) {
+			for (k = 0; k < QUAD; k++) {
+				memset(&proto, 0, sizeof proto);
+				proto.op = USSE_UNPCKF32F16;
+				proto.mask = 1;
+				proto.bytemask = 0xF;
+				proto.dst.bank = USSE_TEMP;
+				proto.dst.num = (uint8_t)(c->in_unpack[i] + k);
+				proto.src[1].bank = USSE_PA;
+				proto.src[1].num = (uint8_t)(src + k / 2u);
+				proto.src[1].comp = (uint8_t)(2u * (k % 2u));
+				proto.src[2] = proto.src[1];
+				emit(c, &proto);
+			}
+			continue;
 		}
 		for (k = 0; k < QUAD; k++) {
 			memset(&proto, 0, sizeof proto);

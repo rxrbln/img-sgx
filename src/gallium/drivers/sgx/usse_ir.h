@@ -225,6 +225,14 @@ struct uir_codegen_opts {
 	 * with the value needs floats, so each one is unpacked into a quad of
 	 * temporaries at entry and read from there. */
 	unsigned frag_in_packed;
+	/* Inputs the iterator delivers as half floats rather than as one
+	 * register a component, by index. The DOUTI's USEFORMAT field says
+	 * F16, two components share a register, and the value keeps a float's
+	 * range - so unlike a packed 8888 varying this one can carry a
+	 * computed quantity. The unpack is the same shape: a quad of
+	 * temporaries at entry, read from there. An index may not be in both
+	 * this and frag_in_packed. */
+	unsigned frag_in_f16;
 	/* The record's colour slot is packed low byte first for a varying the
 	 * draw module reorders into it, and in the shader's own order for one
 	 * the frame iterates onto its own DOUTI. The unpack has to follow. */
