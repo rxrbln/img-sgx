@@ -19,5 +19,9 @@ struct vbuf_render *sgx_vbuf_create(struct sgx_context *ctx,
  * written. The vbuf widens points itself, so it writes the coordinates. */
 void sgx_vbuf_set_sprite(struct vbuf_render *r, unsigned coord_enable,
 			 int upper_left);
+/* Whether a point takes its size from the vertex program's gl_PointSize or
+ * from the rasterizer's constant (pipe_rasterizer_state::point_size_per_vertex;
+ * GL_VERTEX_PROGRAM_POINT_SIZE, always on under ES2). */
+void sgx_vbuf_set_psize_per_vertex(struct vbuf_render *r, int on);
 
 #endif

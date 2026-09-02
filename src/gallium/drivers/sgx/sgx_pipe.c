@@ -1615,6 +1615,8 @@ static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
 	c->ctx.point_size = r ? r->pipe.point_size : 1.0f;
 	sgx_vbuf_set_sprite(c->vbuf, r ? r->sprite_enable : 0u,
 			    r ? r->sprite_upper_left : 1);
+	sgx_vbuf_set_psize_per_vertex(c->vbuf,
+				      r ? r->pipe.point_size_per_vertex : 1);
 	draw_set_rasterizer_state(c->draw, r ? &r->pipe : NULL, state);
 	/* Both, or neither. Mesa unbinds by binding NULL - cso_unbind_context()
 	 * does it for every state object when a context is destroyed - so the

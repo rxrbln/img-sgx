@@ -139,6 +139,9 @@ struct sgx_vbuf {
 	 * GL_COORD_REPLACE rewrites and whether t runs from the top. */
 	unsigned sprite_enable;
 	int sprite_upper_left;
+	/* The size comes from the record's gl_PointSize; otherwise the
+	 * rasterizer's constant, whatever the program wrote. */
+	int psize_per_vertex;
 };
 
 static int sgx_vbuf_env_native_prim(void);
@@ -377,8 +380,12 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * vertex program instead: a program that writes a size gets a dword
 	 * for it. A triangle ignores the size it is handed, and the record
 	 * still says how wide it is, so carrying it costs one dword. */
+	/* Only when the state says the program's size is the one to use: the
+	 * draw module runs the whole program either way, so the output holds
+	 * what the shader wrote whether or not GL_VERTEX_PROGRAM_POINT_SIZE is
+	 * on, and reading it regardless drew glPointSize(3) nine wide. */
 	if (!SGX_ENVS("SGX_NO_PT_PER_VERTEX") &&
-	    !SGX_ENVS("SGX_POINT_SIZE_FIRST")) {
+	    !SGX_ENVS("SGX_POINT_SIZE_FIRST") && v->psize_per_vertex) {
 		int psz = draw_find_shader_output(v->draw,
 						  TGSI_SEMANTIC_PSIZE, 0);
 
@@ -1104,6 +1111,11 @@ void sgx_vbuf_set_sprite(struct vbuf_render *r, unsigned coord_enable,
 	v->sprite_upper_left = upper_left;
 }
 
+void sgx_vbuf_set_psize_per_vertex(struct vbuf_render *r, int on)
+{
+	((struct sgx_vbuf *)r)->psize_per_vertex = on;
+}
+
 /* Emit, clipping to the scissor rectangle first when one is in force. The
  * clip can turn one triangle into five, so the scratch is sized for that. */
 static int sgx_vbuf_is_line(const struct sgx_vbuf *v)
@@ -1695,6 +1707,7 @@ struct vbuf_render *sgx_vbuf_create(struct sgx_context *ctx,
 	v->draw = draw;
 	v->prim = MESA_PRIM_TRIANGLES;
 	v->sprite_upper_left = 1;
+	v->psize_per_vertex = 1;
 	/* The vertex buffer holds one frame's worth; the frame's own limit is
 	 * what actually bounds a draw, and sgx_draw() reports going past it. */
 	v->base.max_indices = 16384;
