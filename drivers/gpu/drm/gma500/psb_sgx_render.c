@@ -27,6 +27,7 @@
 #include <linux/rbtree.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
 #include <drm/drm_drv.h>
 #include "psb_drv.h"
@@ -236,6 +237,22 @@ module_param_named(sgx_regdump_w, sgx_regdump_w, uint, 0644);
 static bool sgx_bif_flush = true;
 module_param_named(sgx_bif_flush, sgx_bif_flush, bool, 0644);
 
+/* Give each client its own parameter heap and its own DPM page table, at the
+ * addresses every client sees, instead of one heap shared by all of them.
+ *
+ * Off by default because the switch has never run on hardware: it re-issues
+ * the DPM's register load without the INIT handshake, and a DPM that does not
+ * take it fires a tiler at a free list that describes another client's pages,
+ * which locks the core hard enough to need a power cycle. On, the isolation
+ * argument in work/audit-kernel-fixes/README.md holds; off, it does not. */
+static bool sgx_heap_per_client;
+/* Read-only after load. A client that bound a shared heap and one that bound
+ * its own cannot both be right about who owns the DPM, so the mode cannot
+ * change while clients exist; each file latches it at its first bind anyway. */
+module_param_named(sgx_heap_per_client, sgx_heap_per_client, bool, 0444);
+MODULE_PARM_DESC(sgx_heap_per_client,
+	"one parameter heap per client rather than one shared by all of them");
+
 /* Pause the BIF and wait out its outstanding reads around an invalidate, the
  * way the vendor's microkernel does on a running core. */
 static bool sgx_bif_pause = true;
@@ -387,6 +404,16 @@ struct sgx_file {
 	/* Whether the device's shared parameter heap and DPM page table have
 	 * been bound into this client's address space yet. */
 	bool shared_bound;
+
+	/* This client's own parameter heap and DPM page table, when
+	 * sgx_heap_per_client is on. Bound at the same addresses the shared
+	 * pair uses, so nothing above the MMU changes; what changes is which
+	 * pages are behind them. */
+	struct drm_gem_object *heap_obj;
+	struct drm_gem_object *heap_pt_obj;
+	u32 heap_cookie[16];
+	bool heap_ready;
+	bool heap_private;	/* the mode this file bound under */
 
 	/* GTT this file's SGX_BO_SCANOUT objects hold, given back at close. */
 	atomic64_t scanout_gtt;
@@ -1425,6 +1452,76 @@ static void sgx_scene_unmap(struct sgx_scene *sc)
 	sc->cpu = NULL;
 }
 
+/* One client's own parameter heap and DPM page table, bound at the addresses
+ * every client uses.
+ *
+ * The pages behind them are this client's alone, so the binned geometry the
+ * tiler writes is not in any other client's address space - which is what the
+ * vendor gets from putting the parameter buffer in a DEVICE_MEMORY_HEAP_PERCONTEXT
+ * heap (sgxinit.c:1837-1846, devicemem.c:200), its default build.
+ *
+ * The DPM page table is seeded from the one the single INIT handshake filled.
+ * That table is a free list the vendor's host builds in software rather than
+ * anything the hardware writes (InitialisePBBlockPageTable, sgxpb.c:260-308),
+ * so a copy of it is a valid starting state for a heap of the same size at the
+ * same address - and copying is what the earlier attempt at a per-client heap
+ * lacked, which is why its tiler walked into an empty table. */
+static int sgx_heap_private(struct drm_device *dev, struct sgx_device *sgx,
+			    struct sgx_file *sf, u64 pt_size)
+{
+	struct drm_gem_shmem_object *shmem;
+	struct iosys_map map;
+	int ret;
+
+	if (!sf->heap_obj) {
+		shmem = drm_gem_shmem_create(dev, SGX_PARAM_BYTES);
+		if (IS_ERR(shmem))
+			return PTR_ERR(shmem);
+		sgx_shmem_lowmem(shmem);
+		ret = drm_gem_shmem_pin(shmem);
+		if (ret) {
+			drm_gem_object_put(&shmem->base);
+			return ret;
+		}
+		sf->heap_obj = &shmem->base;
+	}
+	if (!sf->heap_pt_obj) {
+		shmem = drm_gem_shmem_create(dev, pt_size);
+		if (IS_ERR(shmem))
+			return PTR_ERR(shmem);
+		sgx_shmem_lowmem(shmem);
+		ret = drm_gem_shmem_pin(shmem);
+		if (ret) {
+			drm_gem_object_put(&shmem->base);
+			return ret;
+		}
+		sf->heap_pt_obj = &shmem->base;
+	}
+	ret = sgx_mmu_bind(&sf->mmu, sf->heap_obj, SGX_PARAM_VA, 0,
+			   SGX_PARAM_BYTES, false);
+	if (ret)
+		return ret;
+	ret = sgx_mmu_bind(&sf->mmu, sf->heap_pt_obj, SGX_DPM_PT_VA, 0,
+			   pt_size, false);
+	if (ret)
+		return ret;
+
+	/* Nothing to seed from until the one INIT load has run; the client
+	 * that runs it seeds from its own table afterwards. */
+	if (!sgx->dpm_pt_seed || sf->heap_ready)
+		return 0;
+	ret = sgx_obj_vmap(sf->heap_pt_obj, &map);
+	if (ret)
+		return ret;
+	memcpy(map.vaddr, sgx->dpm_pt_seed, sgx->dpm_pt_seed_size);
+	/* The DPM reads this without snooping. */
+	drm_clflush_virt_range(map.vaddr, sgx->dpm_pt_seed_size);
+	sgx_obj_vunmap(sf->heap_pt_obj, map.vaddr);
+	memcpy(sf->heap_cookie, sgx->dpm_cookie, sizeof(sf->heap_cookie));
+	sf->heap_ready = true;
+	return 0;
+}
+
 /* Create the device's parameter heap and DPM page table if they do not exist,
  * and bind them into this client's address space.
  *
@@ -1438,7 +1535,16 @@ static int sgx_shared_bind(struct drm_device *dev, struct sgx_device *sgx,
 	u64 pt_size;
 	int ret;
 
-	if (!sgx->param_obj) {
+	/* The addresses are the same either way; only the pages behind them
+	 * differ, so everything above the MMU is unchanged. */
+	pt_size = sgx_dpm_pt_bytes(SGX_PARAM_VA,
+				   (u32)(SGX_PARAM_BYTES >> 12));
+	sgx->param_va = SGX_PARAM_VA;
+	sgx->param_size = SGX_PARAM_BYTES;
+	sgx->dpm_pt_va = SGX_DPM_PT_VA;
+	sgx->dpm_pt_size = pt_size;
+
+	if (!sgx_heap_per_client && !sgx->param_obj) {
 		shmem = drm_gem_shmem_create(dev, SGX_PARAM_BYTES);
 		if (IS_ERR(shmem))
 			return PTR_ERR(shmem);
@@ -1449,12 +1555,8 @@ static int sgx_shared_bind(struct drm_device *dev, struct sgx_device *sgx,
 			return ret;
 		}
 		sgx->param_obj = &shmem->base;
-		sgx->param_va = SGX_PARAM_VA;
-		sgx->param_size = SGX_PARAM_BYTES;
 	}
-	pt_size = sgx_dpm_pt_bytes(SGX_PARAM_VA,
-				   (u32)(SGX_PARAM_BYTES >> 12));
-	if (!sgx->dpm_pt_obj) {
+	if (!sgx_heap_per_client && !sgx->dpm_pt_obj) {
 		shmem = drm_gem_shmem_create(dev, pt_size);
 		if (IS_ERR(shmem))
 			return PTR_ERR(shmem);
@@ -1465,19 +1567,24 @@ static int sgx_shared_bind(struct drm_device *dev, struct sgx_device *sgx,
 			return ret;
 		}
 		sgx->dpm_pt_obj = &shmem->base;
-		sgx->dpm_pt_va = SGX_DPM_PT_VA;
-		sgx->dpm_pt_size = pt_size;
 	}
 	if (sf->shared_bound)
 		return 0;
-	ret = sgx_mmu_bind(&sf->mmu, sgx->param_obj, SGX_PARAM_VA, 0,
-			   sgx->param_size, false);
-	if (ret)
-		return ret;
-	ret = sgx_mmu_bind(&sf->mmu, sgx->dpm_pt_obj, SGX_DPM_PT_VA, 0,
-			   sgx->dpm_pt_size, false);
-	if (ret)
-		return ret;
+	sf->heap_private = sgx_heap_per_client;
+	if (sf->heap_private) {
+		ret = sgx_heap_private(dev, sgx, sf, pt_size);
+		if (ret)
+			return ret;
+	} else {
+		ret = sgx_mmu_bind(&sf->mmu, sgx->param_obj, SGX_PARAM_VA, 0,
+				   sgx->param_size, false);
+		if (ret)
+			return ret;
+		ret = sgx_mmu_bind(&sf->mmu, sgx->dpm_pt_obj, SGX_DPM_PT_VA, 0,
+				   sgx->dpm_pt_size, false);
+		if (ret)
+			return ret;
+	}
 	ret = sgx_vm_reserve(sf, SGX_PARAM_VA, sgx->param_size);
 	if (ret)
 		return ret;
@@ -1679,6 +1786,12 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 		 * directory instead, which faults. */
 		if (sgx->regs)
 			sgx_mmu_point(sgx, sgx->null_pd_phys);
+		/* The DPM's registers describe this file's heap, and its pages
+		 * go away below. Left named, the next client's submit would
+		 * skip the handover and bin into a free list for memory that
+		 * is no longer mapped. */
+		if (sgx->dpm_owner == sf)
+			sgx->dpm_owner = NULL;
 		mutex_unlock(&sgx->fire_lock);
 	}
 	sgx_vm_release(sf);
@@ -1690,6 +1803,22 @@ static void sgx_postclose(struct drm_device *dev, struct drm_file *file)
 	}
 	sgx_oom_pt_unmap(sf);
 	sgx_drop_object(sf, &sf->oom_pt_obj, sf->oom_pt_va, PAGE_SIZE);
+	/* This client's heap and the free list that described it. The
+	 * ownership was dropped above, under fire_lock. */
+	if (sf->heap_obj) {
+		sgx_mmu_bind(&sf->mmu, sf->heap_obj, SGX_PARAM_VA, 0,
+			     SGX_PARAM_BYTES, true);
+		drm_gem_shmem_unpin(to_drm_gem_shmem_obj(sf->heap_obj));
+		drm_gem_object_put(sf->heap_obj);
+		sf->heap_obj = NULL;
+	}
+	if (sf->heap_pt_obj) {
+		sgx_mmu_bind(&sf->mmu, sf->heap_pt_obj, SGX_DPM_PT_VA, 0,
+			     psb_sgx_of(dev)->dpm_pt_size, true);
+		drm_gem_shmem_unpin(to_drm_gem_shmem_obj(sf->heap_pt_obj));
+		drm_gem_object_put(sf->heap_pt_obj);
+		sf->heap_pt_obj = NULL;
+	}
 	if (sf->twod_fence_cpu && sf->twod_fence_obj)
 		sgx_obj_vunmap(sf->twod_fence_obj, sf->twod_fence_cpu);
 	sf->twod_fence_cpu = NULL;
@@ -2420,7 +2549,10 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 		const u32 *heap = NULL;
 		unsigned int shown = 0;
 
-		if (sgx->param_obj && !sgx_obj_vmap(sgx->param_obj, &pm))
+		struct drm_gem_object *po = sf->heap_private ? sf->heap_obj
+							     : sgx->param_obj;
+
+		if (po && !sgx_obj_vmap(po, &pm))
 			heap = pm.vaddr;
 
 		for (k = 0; k < dw; k++) {
@@ -2446,7 +2578,7 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 			}
 		}
 		if (heap)
-			sgx_obj_vunmap(sgx->param_obj, (void *)heap);
+			sgx_obj_vunmap(po, (void *)heap);
 	}
 	if (sgx_regdump &&
 	    (!sgx_regdump_w || width == sgx_regdump_w)) {
@@ -2552,6 +2684,78 @@ done:
 	sgx->pend.ctx = -1;
 	sgx->pend.active = false;
 	return ret;
+}
+
+/* Keep a copy of the DPM page table the one INIT handshake filled, so a later
+ * client's own table can start from it. Taken before the first frame runs,
+ * because the first frame is what changes it. */
+static int sgx_dpm_seed_capture(struct sgx_device *sgx, struct sgx_file *sf)
+{
+	struct drm_gem_object *obj = sf->heap_private ? sf->heap_pt_obj
+						     : sgx->dpm_pt_obj;
+	struct iosys_map map;
+	int ret;
+
+	if (!sf->heap_private || sgx->dpm_pt_seed || !obj)
+		return 0;
+	sgx->dpm_pt_seed = vmalloc(sgx->dpm_pt_size);
+	if (!sgx->dpm_pt_seed)
+		return -ENOMEM;
+	ret = sgx_obj_vmap(obj, &map);
+	if (ret) {
+		vfree(sgx->dpm_pt_seed);
+		sgx->dpm_pt_seed = NULL;
+		return ret;
+	}
+	memcpy(sgx->dpm_pt_seed, map.vaddr, sgx->dpm_pt_size);
+	sgx_obj_vunmap(obj, map.vaddr);
+	sgx->dpm_pt_seed_size = sgx->dpm_pt_size;
+	memcpy(sf->heap_cookie, sgx->dpm_cookie, sizeof(sf->heap_cookie));
+	sf->heap_ready = true;
+	return 0;
+}
+
+/* Hand the DPM to this client's heap.
+ *
+ * The registers are device-wide and the pages behind them are not: the base,
+ * span and tail the load writes are addresses in the submitting file's own
+ * page tables, and the free list they describe is in that file's own DPM page
+ * table. Re-issuing the register load - without INIT, which the hardware takes
+ * once per power-on - is what makes them describe this client's heap. It is
+ * the same save and restore the vendor's microkernel does on a pointer compare
+ * against the loaded HWPBDesc (sgx_utils.asm:978-1097, 3d.asm:2554-2610).
+ *
+ * Safe only between frames, which is where it runs: the caller holds
+ * fire_lock and has already waited out any deferred render, including the
+ * DPM_3D_MEM_FREE that hands the parameter pages back - so the free list is
+ * whole and its initial head and tail are the state, not a stale copy of it.
+ * That is why there is no read-back of the DPM's counters to match the
+ * vendor's Store half. */
+static int sgx_dpm_take(struct drm_device *dev, struct sgx_device *sgx,
+			struct sgx_file *sf)
+{
+	int ret;
+
+	if (!sf->heap_private || sgx->dpm_owner == sf)
+		return 0;
+	/* Nothing to hand over yet: the INIT load has not run, or this client
+	 * bound its heap before there was a table to seed it from. */
+	if (!sf->heap_ready) {
+		drm_err(dev, "the client's parameter heap was never seeded\n");
+		return -EIO;
+	}
+	ret = sgx_ta_mem_load(&sgx->scene.k, (u32)SGX_DPM_PT_VA,
+			      (u32)SGX_PARAM_VA,
+			      SGX_H_MEM_FLAG_TA | SGX_H_MEM_FLAG_RASTER |
+			      SGX_H_MEM_FLAG_HOSTA | SGX_H_MEM_FLAG_HOSTD,
+			      sf->heap_cookie);
+	if (ret) {
+		drm_err(dev, "the DPM did not take this client's heap\n");
+		sgx_stall_recover(sgx, sf, "a heap handover the DPM refused");
+		return ret;
+	}
+	sgx->dpm_owner = sf;
+	return 0;
 }
 
 /* Is this object bound anywhere in the file's address space? */
@@ -2968,6 +3172,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		}
 		sgx->dpm_loaded = true;
 		sgx->dpm_pages = sgx->dpm_cookie[2];
+		sgx->dpm_owner = sf;
+		ret = sgx_dpm_seed_capture(sgx, sf);
+		if (ret)
+			goto unlock;
 		/* What the DPM ended up with, to hold against sgxtri's. */
 		drm_dbg(dev,
 			"DPM regs: base 0x%08x span 0x%08x tail 0x%08x global 0x%08x\n",
@@ -2982,6 +3190,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			 readl(sgx->regs + SGX_H_DPM_TA_LOCAL_C),
 			 readl(sgx->regs + SGX_H_DPM_TA_TAIL));
 	}
+
+	ret = sgx_dpm_take(dev, sgx, sf);
+	if (ret)
+		goto unlock;
 
 	/* What the DPM has left, per submit. A frame with more than one draw
 	 * record does not get all its parameter pages back and the third such
@@ -3069,10 +3281,12 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * rather than a register it cannot see. If a frame with two draw
 	 * records leaves more of it written than one with a single record,
 	 * that is the per-block cost the failure has the shape of. */
-	if (sgx_dpm_watch && !ret && sgx->dpm_pt_obj) {
+	if (sgx_dpm_watch && !ret) {
+		struct drm_gem_object *pt = sf->heap_private ? sf->heap_pt_obj
+							     : sgx->dpm_pt_obj;
 		struct iosys_map m;
 
-		if (!sgx_obj_vmap(sgx->dpm_pt_obj, &m)) {
+		if (pt && !sgx_obj_vmap(pt, &m)) {
 			const u32 *p = m.vaddr;
 			size_t i, nz = 0, dw = sgx->dpm_pt_size / 4;
 			u32 hi = 0;
@@ -3084,7 +3298,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				}
 			drm_info(dev, "DPM pt: %zu of %zu dwords set, highest %u\n",
 				 nz, dw, hi);
-			sgx_obj_vunmap(sgx->dpm_pt_obj, m.vaddr);
+			sgx_obj_vunmap(pt, m.vaddr);
 		}
 	}
 	if (sgx_dpm_watch && !ret)
@@ -4200,8 +4414,10 @@ static void sgx_core_reinit(struct sgx_device *sgx)
 	sgx_dpm_reset(sgx);
 	sgx->dpm_loaded = false;
 	/* Both contexts' DPM state tables went with the reset, so no scene may
-	 * take one back expecting to find its own. */
+	 * take one back expecting to find its own, and no client still owns
+	 * the heap the reset cleared. */
 	sgx_ctx_pool_reset(&sgx->ctx);
+	sgx->dpm_owner = NULL;
 	/* The recovery's own state, which the register reset does not reach:
 	 * left set, the next frame's raster fire takes the partial-render
 	 * branch instead of the plain one.
@@ -4391,6 +4607,9 @@ void psb_sgx_fini(struct drm_device *dev)
 	sgx->regs = NULL;
 	/* The parameter heap and the DPM's page table belong to the device and
 	 * outlive every client, so this is where they go. */
+	vfree(sgx->dpm_pt_seed);
+	sgx->dpm_pt_seed = NULL;
+	sgx->dpm_pt_seed_size = 0;
 	if (sgx->dpm_pt_obj) {
 		drm_gem_shmem_unpin(to_drm_gem_shmem_obj(sgx->dpm_pt_obj));
 		drm_gem_object_put(sgx->dpm_pt_obj);

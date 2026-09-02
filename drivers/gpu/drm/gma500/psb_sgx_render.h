@@ -157,6 +157,19 @@ struct sgx_device {
 	struct drm_gem_object *dpm_pt_obj;
 	u64 dpm_pt_va, dpm_pt_size;
 
+	/* With sgx_heap_per_client the two above are unused and each file
+	 * carries its own pair. The registers are still device-wide, so the
+	 * device tracks whose heap they currently describe and the submit
+	 * re-loads them when that is not the submitting client's.
+	 *
+	 * dpm_pt_seed is a copy of the DPM page table as the one INIT
+	 * handshake left it. The hardware takes that handshake once per
+	 * power-on, so a later client's table cannot be filled by repeating
+	 * it - it is seeded from this instead. */
+	struct sgx_file *dpm_owner;
+	void *dpm_pt_seed;
+	size_t dpm_pt_seed_size;
+
 	/* An empty page directory, installed when a file closes so the BIF
 	 * never holds one that has been freed. */
 	u32 *null_pd;
