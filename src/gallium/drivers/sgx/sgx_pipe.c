@@ -192,6 +192,11 @@ struct sgx_pipe_context {
 	 * at all came back the wrong colour. */
 	struct pipe_constant_buffer cur_fs_cb;
 	int in_blit;			/* no recursion back into the blitter */
+	/* The sampler unit the draw module's stipple stage puts its pattern
+	 * on, from the last variant it had built, or -1. The stage restores
+	 * the caller's sampler state by count and so never unbinds the unit;
+	 * sgx_pipe_draw_vbo() does, from what was bound before the draw. */
+	int stipple_unit;
 };
 
 /* Which transfer path a workload takes. Counted rather than traced: the
@@ -4672,9 +4677,14 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			nir_foreach_uniform_variable(var, st->ir.nir) {
 				if (!glsl_type_is_sampler(var->type) ||
 				    !var->name ||
-				    strcmp(var->name, "stipple_tex") ||
-				    var->data.binding < SGX_MAX_TEX_UNITS)
+				    strcmp(var->name, "stipple_tex"))
 					continue;
+				if (var->data.binding < SGX_MAX_TEX_UNITS) {
+					((struct sgx_pipe_context *)pc)->
+						stipple_unit =
+						(int)var->data.binding;
+					continue;
+				}
 				{
 					static int said;
 
@@ -7016,8 +7026,42 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 		c->hwtcl_rearm = c->hwtcl_want &&
 				 !sgx_pipe_env_off("SGX_HWTCL_REARM");
 	}
-	draw_vbo(c->draw, info, drawid_offset, indirect, draws, num_draws, 0);
-	draw_flush(c->draw);
+	{
+		/* The stipple stage binds its pattern texture and sampler on
+		 * a unit of its own during the draw and, at its flush,
+		 * restores the caller's sampler state by the count the state
+		 * tracker last set (draw_pipe_pstipple.c pstip_flush) - which
+		 * never reaches the unit it used, so the pattern stayed bound
+		 * there for every draw after, with a program that samples
+		 * nothing. What was on that unit before the draw goes back. */
+		const struct sgx_pipe_rast *sr = c->cur_rast;
+		int stip = sr && sr->pipe.poly_stipple_enable;
+		struct pipe_sampler_view *had_view[SGX_MAX_TEX_UNITS];
+		void *had_sampler[SGX_MAX_TEX_UNITS];
+
+		if (stip) {
+			memcpy(had_view, c->cur_views, sizeof had_view);
+			memcpy(had_sampler, c->cur_samplers, sizeof had_sampler);
+		}
+		draw_vbo(c->draw, info, drawid_offset, indirect, draws,
+			 num_draws, 0);
+		draw_flush(c->draw);
+		if (stip && c->stipple_unit >= 0 &&
+		    c->stipple_unit < (int)SGX_MAX_TEX_UNITS &&
+		    (c->cur_views[c->stipple_unit] !=
+		     had_view[c->stipple_unit] ||
+		     c->cur_samplers[c->stipple_unit] !=
+		     had_sampler[c->stipple_unit])) {
+			unsigned u = (unsigned)c->stipple_unit;
+
+			sgx_dbg("draw_vbo: putting unit %u back after the "
+				"stipple stage\n", u);
+			sgx_pipe_bind_sampler_states(pc, MESA_SHADER_FRAGMENT,
+						     u, 1, &had_sampler[u]);
+			sgx_pipe_set_sampler_views(pc, MESA_SHADER_FRAGMENT,
+						   u, 1, 0, &had_view[u]);
+		}
+	}
 	/* SGX_ONE_DRAW ends the frame after every draw, so a defect that only
 	 * shows when several records share a frame can be told from one in the
 	 * record itself. */
@@ -7123,6 +7167,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 		e = SGX_ENVS("SGX_SPLIT_EVERY");
 		c->split_every = (e && *e) ? (unsigned)atoi(e) : 0;
 	}
+	c->stipple_unit = -1;
 	c->draw = draw_create(&c->base);
 	if (!c->draw) {
 		free(c);
