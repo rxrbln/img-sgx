@@ -4853,11 +4853,28 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		 * its own program, so it is the default.
 		 *
 		 * SGX_NO_FS_SPLIT keeps the old layout-only comparison. */
-		if (!SGX_ENVS("SGX_NO_FS_SPLIT") ||
-		    ns->attribs.nset != os->attribs.nset ||
+		/* Narrowed to the one thing a frame really cannot carry two
+		 * of: the width of the record the vertex fetch walks.
+		 *
+		 * Splitting on every program change - and before that on any
+		 * difference in the sets - both predate per-record attributes.
+		 * ctx_emit_draw_records() now writes each record's own
+		 * group-14 word, group-10 width and primary PDS pointer into
+		 * its own state window before copying it, so two programs that
+		 * describe their varyings differently no longer read each
+		 * other's iterator. What is still frame-global is the vertex
+		 * fetch: its DMA control and byte stride sit at heap 0x3a4 and
+		 * 0x3c0, outside that window, so one frame names one width.
+		 *
+		 * Every split is a whole frame - its own setup, its own tiler
+		 * pass and a render that loads back and stores every tile - so
+		 * this is the difference between ioquake3 costing ten submits
+		 * a swap and seven. SGX_FS_SPLIT_ALL restores the old rule.
+		 */
+		if (SGX_ENVS("SGX_FS_SPLIT_ALL") ||
 		    ns->packed_in != os->packed_in ||
-		    memcmp(ns->attribs.set, os->attribs.set,
-			   sizeof ns->attribs.set)) {
+		    xpsb_attrib_stride(&ns->attribs) !=
+		    xpsb_attrib_stride(&os->attribs)) {
 			unsigned nd = c->ctx.draws;
 			int fret;
 
