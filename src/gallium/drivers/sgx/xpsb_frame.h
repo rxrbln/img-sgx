@@ -795,6 +795,65 @@ void xpsb_gen_draw_records(uint32_t *b);
 unsigned xpsb_gen_ta_stream(uint32_t *p);
 unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h);
 
+/* Multisampling.
+ *
+ * The core reaches one sample per pixel and 2x2, and nothing between.
+ * SGXAddRenderTarget() accepts 1x1, 2x1, 1x2 and 2x2
+ * (sgxrender_targets.c:740-751), but the two two-sample forms are behind
+ * SGX_FEATURE_MSAA_2X_IN_X and SGX_FEATURE_MSAA_2X_IN_Y, and the SGX535 block
+ * of sgxfeaturedefs.h (lines 189-232) defines neither - only SGX543, SGX544,
+ * SGX545 and SGX554 do. So two samples a pixel is not reachable on this part
+ * and XPSB_MSAA_2X does not exist; four is.
+ *
+ * Sample positions are programmable, four of them, one nibble an axis in
+ * sixteenths of a pixel: EUR_CR_ISP_MULTISAMPLECTL (0x04c8) and its MTE twin
+ * EUR_CR_MTE_MULTISAMPLECTL (0x0250) carry X0 at [3:0], Y0 at [7:4], X1 at
+ * [11:8] and so on to Y3 at [31:28] (sgx535defs.h:874-898, 1441-1465). The
+ * two must agree: the MTE iterates at the positions the ISP tested.
+ *
+ * The values are the vendor's, not invented here. One sample under
+ * SGX_ADDRTFLAGS_USEOGLMODE is the pixel centre, (8,8)
+ * (sgxrender_targets.c:904-907) - which is what the captured stream already
+ * carries as 0x00000088. Four is the rotated grid (6,2) (14,6) (2,10)
+ * (10,14) (sgxrender_targets.c:1015-1030), the non-upscaled branch, since
+ * nothing here asks for SGX_UPSCALING. */
+#define XPSB_MSAA_1X		1u
+#define XPSB_MSAA_4X		4u
+
+/* Samples along one axis: 1 for XPSB_MSAA_1X, 2 for XPSB_MSAA_4X. Zero for a
+ * count the part cannot reach, which is every other value. */
+unsigned xpsb_msaa_axis(unsigned samples);
+/* The MULTISAMPLECTL word for a sample count, or 0 for an unreachable one. */
+uint32_t xpsb_msaa_positions(unsigned samples);
+
+/* Apply a sample count to the two streams. Both scan by register number, as
+ * the other setters do, so an edit to a stream cannot move a field silently.
+ * A count xpsb_msaa_axis() refuses leaves both streams untouched and returns
+ * -1: a frame must not be fired at a sample count the part will not tile.
+ *
+ * The TA half is EUR_CR_TE_AA (0x0204) bit 31 for two samples in x and bit 30
+ * for two in y (sgx535defs.h:710-716, set in sgxkick_client.c:1067-1077), and
+ * the MTE's copy of the positions.
+ *
+ * The raster half is the ISP's copy of the positions, EUR_CR_3D_AA_MODE
+ * (0x042c) whose only field on this core is ENABLE
+ * (sgx535defs.h:1238-1241 - the VALUE_2X and VALUE_4X encodings other cores
+ * have do not exist here, and sgxrender_targets.c:988-991 falls back to the
+ * plain enable mask exactly for that), the ISP's render box and the ZLS
+ * extent. */
+int xpsb_ta_set_msaa(uint32_t *p, unsigned n, unsigned samples);
+int xpsb_ta_raster_set_msaa(uint32_t *p, unsigned n, int w, int h,
+			    unsigned samples);
+
+/* The largest render target the core will take, from EURASIA_RENDERSIZE_MAXX
+ * and MAXY. sgxdefs.h:390-424 gives 8192 for SGX545, 4096 for the SGX543
+ * family and 2048 for everything else, which is the arm this part takes;
+ * SGXAddRenderTarget() refuses anything larger outright
+ * (sgxrender_targets.c:701-708). The scene cookie's twelve-bit extent fields
+ * would encode 4096, which is where the driver's old claim came from, but the
+ * ISP will not render it. */
+#define XPSB_RENDER_SIZE_MAX	2048u
+
 /* Tell the render pass whether its background object loads the tile back or
  * clears it; goes with the RC_BG relocation. */
 void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);

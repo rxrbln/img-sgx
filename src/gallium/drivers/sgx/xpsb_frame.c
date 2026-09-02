@@ -2882,6 +2882,133 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 	return sizeof s / 4;
 }
 
+/* Multisampling. The field map and the provenance of every value are in
+ * xpsb_frame.h; this is the arithmetic.
+ *
+ * One nibble an axis, in sixteenths of a pixel, four samples a word. */
+static uint32_t msaa_word(const unsigned char *xy)
+{
+	uint32_t v = 0;
+	unsigned i;
+
+	for (i = 0; i < 4; i++)
+		v |= ((uint32_t)(xy[i * 2] & 0xfu) << (i * 8)) |
+		     ((uint32_t)(xy[i * 2 + 1] & 0xfu) << (i * 8 + 4));
+	return v;
+}
+
+unsigned xpsb_msaa_axis(unsigned samples)
+{
+	switch (samples) {
+	case XPSB_MSAA_1X:	return 1;
+	case XPSB_MSAA_4X:	return 2;
+	default:		return 0;
+	}
+}
+
+uint32_t xpsb_msaa_positions(unsigned samples)
+{
+	/* The pixel centre, which is what OpenGL mode asks for at one sample;
+	 * the other three nibbles are unread with a single sample and the
+	 * vendor leaves them zero. */
+	static const unsigned char one[8] = { 8, 8, 0, 0, 0, 0, 0, 0 };
+	/* The rotated grid the vendor programs at 2x2. */
+	static const unsigned char four[8] = { 6, 2, 14, 6, 2, 10, 10, 14 };
+
+	switch (samples) {
+	case XPSB_MSAA_1X:	return msaa_word(one);
+	case XPSB_MSAA_4X:	return msaa_word(four);
+	default:		return 0;
+	}
+}
+
+int xpsb_ta_set_msaa(uint32_t *p, unsigned n, unsigned samples)
+{
+	unsigned axis = xpsb_msaa_axis(samples);
+	uint32_t pos = xpsb_msaa_positions(samples);
+	unsigned i;
+
+	if (!p || !axis)
+		return -1;
+	for (i = 0; i + 1 < n; i += 2) {
+		if (p[i] == 0x0204)
+			p[i + 1] = (p[i + 1] & 0x3fffffffu) |
+				   (axis > 1 ? 0xc0000000u : 0u);
+		else if (p[i] == 0x0250)
+			p[i + 1] = pos;
+	}
+	return 0;
+}
+
+int xpsb_ta_raster_set_msaa(uint32_t *p, unsigned n, int w, int h,
+			    unsigned samples)
+{
+	unsigned axis = xpsb_msaa_axis(samples);
+	uint32_t pos = xpsb_msaa_positions(samples);
+	/* Absolute, from the geometry, not scaled from what is in the stream:
+	 * a setter that multiplied in place could not be applied twice and
+	 * could not go back to one sample. Both expressions are the ones
+	 * xpsb_gen_ta_raster_stream() wrote, times the axis count. */
+	uint32_t tx = (uint32_t)((w + 15) / 16) * axis;
+	uint32_t ty = (uint32_t)((h + 15) / 16) * axis;
+	uint32_t ext = ((((uint32_t)(w - 3)) >> 4) + 1u) * axis - 1u;
+	unsigned i;
+
+	if (!p || !axis || w < 16 || h < 16)
+		return -1;
+	/* XPSB_MSAA_RENDBOX=0 leaves the render box in pixel tiles, to answer
+	 * on the part whether the ISP walks the box in sample tiles - which is
+	 * inferred here, not read out of the DDK. */
+	{
+		const char *e = XPSB_ENVS("XPSB_MSAA_RENDBOX");
+
+		if (e && *e && strtoul(e, NULL, 0) == 0) {
+			tx = (uint32_t)((w + 15) / 16);
+			ty = (uint32_t)((h + 15) / 16);
+		}
+	}
+	/* Eight bits a side, so 2x2 cannot reach the 2048 one sample can. */
+	if (tx > 0xffu || ty > 0xffu || ext > 0xffu)
+		return -1;
+	for (i = 0; i + 1 < n; i += 2) {
+		switch (p[i]) {
+		case 0x04c8:
+			p[i + 1] = pos;
+			break;
+		case 0x042c:
+			p[i + 1] = axis > 1 ? 1u : 0u;
+			break;
+		case 0x0410:
+			/* The ISP's render box, in tiles. Inferred rather than
+			 * read: the DDK's only writer of RENDBOX is the
+			 * transfer queue, which is never multisampled
+			 * (sgxtransfer_utils.c:3270-3273). What is read is
+			 * that the region-header array holds one entry per
+			 * sample tile - FillLastRgnLUT() scales the screen
+			 * maxima by the sample count
+			 * (sgxrender_targets.c:271-272) and the array is
+			 * allocated at tiles-per-macrotile times that count
+			 * (sgxrender_targets.c:2408-2409, 2433-2435). The box
+			 * bounds the walk over those headers, so it is taken
+			 * to be in the same tiles they are. */
+			p[i + 1] = (p[i + 1] & ~0x00ff00ffu) | (tx << 16) | ty;
+			break;
+		case 0x0480:
+			/* EUR_CR_ISP_ZLSCTL [15:8] is the extent in
+			 * sixteen-pixel tiles less one. It doubles in x only:
+			 * the vendor's own EGL depth setup multiplies the
+			 * extent by two and the buffer by four when the
+			 * surface is multisampled (srv_sgx.c:410-414,
+			 * 430-434). */
+			p[i + 1] = (p[i + 1] & ~0x0000ff00u) | (ext << 8);
+			break;
+		default:
+			break;
+		}
+	}
+	return 0;
+}
+
 /* The planar video route delivers its nine coefficients as hardware filter
  * taps, appended to this list; the packed route uses the secondary attributes
  * instead and appends nothing. */
@@ -3291,6 +3418,10 @@ int xpsb_frame_set_geometry(struct xpsb_frame *f, int w, int h,
 	uint32_t sp = stride ? stride : (((uint32_t)w + 31u) & ~31u);
 
 	if (w < 16 || h < 16 || sp < (uint32_t)w) { errno = EINVAL; return -1; }
+	/* EURASIA_RENDERSIZE_MAXX/MAXY - refused rather than clamped, the way
+	 * SGXAddRenderTarget() refuses it. */
+	if ((unsigned)w > XPSB_RENDER_SIZE_MAX ||
+	    (unsigned)h > XPSB_RENDER_SIZE_MAX) { errno = EINVAL; return -1; }
 	if ((uint64_t)sp * (uint32_t)h * 4 > f->bo[XPSB_BUF_RT].size) {
 		errno = ENOSPC;
 		return -1;
