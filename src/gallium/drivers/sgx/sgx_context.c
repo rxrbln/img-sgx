@@ -1022,6 +1022,22 @@ int sgx_fs_set_varying(const struct sgx_context *ctx, unsigned set)
 
 /* Which fragment input is handed over as the packed colour, so the record can
  * carry that one in the colour slot. */
+/* Sampled sets are numbered first and each takes as many units as sample
+ * it, so a set's first unit is the sampled count of the sets before it. */
+unsigned sgx_fs_set_depth(const struct sgx_context *ctx, unsigned set)
+{
+	unsigned i, u = 0;
+
+	if (!ctx || !ctx->fs || set >= ctx->fs->attribs.nset ||
+	    set >= XPSB_NSET_MAX)
+		return 0;
+	for (i = 0; i < set; i++)
+		u += ctx->fs->attribs.set[i].sampled;
+	if (u >= SGX_MAX_SAMPLERS || !(ctx->view_bound & (1u << u)))
+		return 0;
+	return ctx->views[u].depth > 1 ? ctx->views[u].depth : 0u;
+}
+
 int sgx_fs_packed_in(const struct sgx_context *ctx)
 {
 	return (ctx && ctx->fs) ? ctx->fs->packed_in : -1;

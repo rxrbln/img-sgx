@@ -561,6 +561,9 @@ void sgx_dump_target(struct sgx_context *ctx, const char *path);
  * the driver's stderr, so under X a file is the only channel. */
 FILE *sgx_log(void);
 int sgx_fs_fragcoord_set(const struct sgx_context *ctx);
+/* The depth of the volume bound to the unit that samples a coordinate set,
+ * 0 when that unit's view is not a volume. */
+unsigned sgx_fs_set_depth(const struct sgx_context *ctx, unsigned set);
 const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
 const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);

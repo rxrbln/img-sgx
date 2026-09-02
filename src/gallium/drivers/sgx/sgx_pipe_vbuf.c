@@ -460,6 +460,25 @@ static void *sgx_vbuf_map_vertices(struct vbuf_render *r)
  * texture, which is an MMU fault with the cache as the requestor. A plain
  * sample has no projection of its own - a projected one is TXP, which the
  * iterated path refuses - so the divisor is one. */
+/* SGX_3D_S_BIAS, in slices: subtracted from every volume coordinate's
+ * slice component, scaled to the volume's depth. Zero unless set. It exists
+ * for one measurement - if the unit's slice centres turn out to sit at
+ * integers rather than at half-slices, 0.5 here is the correction - and it
+ * is the tex3dsweep case that says whether it is needed. */
+static float sgx_vbuf_s_bias(void)
+{
+	static int have = -1;
+	static float bias;
+
+	if (have < 0) {
+		const char *e = getenv("SGX_3D_S_BIAS");
+
+		bias = e && *e ? strtof(e, NULL) : 0.0f;
+		have = 1;
+	}
+	return bias;
+}
+
 static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 				     uint16_t max)
 {
@@ -498,8 +517,19 @@ static void sgx_vbuf_sampled_divisor(struct sgx_vbuf *v, uint16_t min,
 				}
 				o[2] = 1.0f;
 			}
+		} else if (at->set[s].volume && w >= 3 &&
+			   off + 3u <= v->vertex_size / 4u) {
+			/* The third float is the slice and stays the
+			 * caller's, apart from the measurement bias. */
+			float bias = sgx_vbuf_s_bias();
+			unsigned depth = sgx_fs_set_depth(v->ctx, s);
+
+			if (bias != 0.0f && depth)
+				for (i = min; i <= max; i++)
+					*((float *)((char *)v->verts +
+						    (size_t)i * v->vertex_size) +
+					  off + 2u) -= bias / (float)depth;
 		} else if (at->set[s].sampled && w >= 3 && preiter &&
-			   !at->set[s].volume &&
 			   off + 3u <= v->vertex_size / 4u) {
 			/* Only when the texture unit iterates the coordinate:
 			 * it reads three components and waits for the third,
