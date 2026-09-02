@@ -6918,8 +6918,22 @@ attribs:
 				if (le->limit &&
 				    at + le->ncomp * sizeof(float) > le->limit)
 					return -EINVAL;
-				memcpy(o + 4 * e, le->base + at,
-				       le->ncomp * sizeof(float));
+				/* Four floats at most, and the count is not a
+				 * constant, so memcpy() here expanded to a
+				 * byte-at-a-time copy - the single hottest
+				 * instruction in a glmark2 frame. Copying as
+				 * floats is what the part wants anyway, and
+				 * an unaligned float load costs nothing on
+				 * this architecture. */
+				{
+					const float *sv = (const float *)
+						(le->base + at);
+					float *dv = o + 4 * e;
+					unsigned q;
+
+					for (q = 0; q < le->ncomp; q++)
+						dv[q] = sv[q];
+				}
 				/* A three-component position still needs its
 				 * w, and the program reads all four. */
 				if (le->ncomp < 4)
