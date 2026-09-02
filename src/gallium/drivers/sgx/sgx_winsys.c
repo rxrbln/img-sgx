@@ -175,7 +175,34 @@ struct sgx_winsys {
 	int twod;
 	uint64_t twod_base;
 	unsigned twod_jobs, twod_blits;
+	/* The blits promised and not yet handed to the kernel.
+	 *
+	 * A job costs one synchronous ioctl - about 48 us on the part - and a
+	 * display server's copies come a glyph or a rectangle at a time, so
+	 * one job per copy made the engine 25x slower than the CPU at text
+	 * while being 12x quicker per byte. The job stays open instead and
+	 * the blits accumulate in it; what closes it is something that has to
+	 * observe the result, which is what the flush hooks below are. */
+	struct sgx_twod *job;
+	unsigned twod_queued, twod_flushes;
+	/* A job handed over with SGX_BLIT_DEFER_WAIT and not yet waited for.
+	 * Kept apart from busy, which is the render's: the kernel drains them
+	 * at the same places but only a render advances the completion count
+	 * that the per-buffer busy test is written against. */
+	int twod_busy;
 };
+
+/* Close the open job. The addresses in a job are absolute and were taken when
+ * the blit was appended, so anything that can move an object, free it, read it
+ * or render over it has to come after the engine has run - these are what put
+ * it there. twod_flush_named() closes the job only if it names that buffer. */
+static int twod_flush_all(struct sgx_winsys *ws, const char *why);
+static void twod_flush_named(struct sgx_winsys *ws, const struct sgx_bo *bo,
+			     const char *why);
+static void range_drop(struct sgx_winsys *ws, uint32_t window, uint64_t va);
+static int range_add(struct sgx_winsys *ws, uint32_t window, uint64_t va,
+		     uint64_t size);
+static void wait_count(struct sgx_winsys *ws, const char *where);
 
 int sgx_winsys_fd(struct sgx_winsys *ws)
 {
@@ -241,7 +268,13 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
 	struct drm_sgx_wait a;
 	int ret;
 
-	if (!ws || !ws->busy)
+	if (!ws)
+		return 0;
+	/* Before the test below, not after it: a caller that waits is about
+	 * to look at memory, and a promised blit is as invisible as an
+	 * unfinished render. This is the hook every CPU map goes through. */
+	twod_flush_all(ws, where ? where : "wait");
+	if (!ws->busy && !ws->twod_busy)
 		return 0;
 	if (getenv("SGX_ASYNC_STATS"))
 		wait_count(ws, where ? where : "?");
@@ -249,7 +282,14 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_WAIT, &a);
 	/* Cleared either way: a failed wait is a frame that will not arrive,
 	 * and the kernel has already dropped it. Leaving the flag set would
-	 * make every later map retry a wait for nothing. */
+	 * make every later map retry a wait for nothing.
+	 *
+	 * The drain covers a deferred 2D job as well, but only a render
+	 * advances the completion count: that count is what the per-buffer
+	 * busy test compares against, and it counts renders. */
+	ws->twod_busy = 0;
+	if (!ws->busy)
+		return ret;
 	ws->busy = 0;
 	ws->completed++;
 	if (ret) {
@@ -272,10 +312,6 @@ uint64_t sgx_window_size(uint32_t w)
 {
 	return w < SGX_VM_COUNT ? win[w].size : 0;
 }
-
-static void range_drop(struct sgx_winsys *ws, uint32_t window, uint64_t va);
-static int range_add(struct sgx_winsys *ws, uint32_t window, uint64_t va,
-		     uint64_t size);
 
 struct sgx_winsys *sgx_winsys_create(const struct sgx_ioctl_ops *ops)
 {
@@ -324,6 +360,9 @@ void sgx_winsys_destroy(struct sgx_winsys *ws)
 
 	if (!ws)
 		return;
+	twod_flush_all(ws, "destroy");
+	sgx_twod_abort(ws->job);
+	ws->job = NULL;
 	if (getenv("SGX_ASYNC_STATS") && ws->deferred) {
 		const struct sgx_wait_site *s;
 
@@ -515,6 +554,9 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 				return -EEXIST;
 	}
 
+	/* The job's stream carries this object at the address it has now. */
+	twod_flush_named(ws, bo, "bind");
+
 	memset(&a, 0, sizeof a);
 	a.handle = bo->handle;
 	a.gpu_va = va;
@@ -568,6 +610,7 @@ int sgx_bo_unbind(struct sgx_winsys *ws, struct sgx_bo *bo)
 		return -EINVAL;
 	if (!bo->gpu_va)
 		return 0;
+	twod_flush_named(ws, bo, "unbind");
 	memset(&a, 0, sizeof a);
 	a.handle = bo->handle;
 	a.flags = SGX_BIND_UNBIND;
@@ -686,6 +729,8 @@ void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 
 	if (!ws || !bo || !bo->handle)
 		return;
+	/* Named by a promised blit, and about to be parked or closed. */
+	twod_flush_named(ws, bo, "free");
 
 	if (bo->gpu_va) {
 		struct drm_sgx_vm_bind a;
@@ -790,6 +835,12 @@ int sgx_submit_oom(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords
 	for (i = 0; i < nbo; i++)
 		handles[i] = bos[i]->handle;
 
+	/* The ordering rule, kept: every blit promised before this frame has
+	 * run before the frame does. The kernel drains a render before it
+	 * runs a job, and this drains the jobs before a render - so the two
+	 * never overlap, whatever memory they name. */
+	twod_flush_all(ws, "submit");
+
 	memset(&a, 0, sizeof a);
 	a.ta_stream = (uint64_t)(uintptr_t)ta;
 	a.ta_stream_count = ta_dwords;
@@ -842,7 +893,9 @@ struct sgx_twod {
 	struct sgx_winsys *ws;
 	uint32_t *w;			/* the stream, grown as blits are added */
 	unsigned n, cap;
-	uint32_t *handles;		/* every object the stream names */
+	/* Every object the stream names: the handle for the kernel, and the
+	 * buffer itself so twod_flush_named() can recognise it. */
+	struct { uint32_t handle; const struct sgx_bo *bo; } *named;
 	unsigned nh, hcap;
 	unsigned blits;
 	/* What the engine currently has bound, so a surface is described once
@@ -918,23 +971,35 @@ static int twod_room(struct sgx_twod *t, unsigned dwords)
 	return 0;
 }
 
-static int twod_name(struct sgx_twod *t, uint32_t handle)
+static int twod_name(struct sgx_twod *t, const struct sgx_bo *bo)
 {
 	unsigned i;
 
 	for (i = 0; i < t->nh; i++)
-		if (t->handles[i] == handle)
+		if (t->named[i].bo == bo)
 			return 0;
 	if (t->nh == t->hcap) {
 		unsigned cap = t->hcap ? t->hcap * 2u : 8u;
-		uint32_t *h = realloc(t->handles, cap * sizeof *h);
+		void *h = realloc(t->named, cap * sizeof *t->named);
 
 		if (!h)
 			return -ENOMEM;
-		t->handles = h;
+		t->named = h;
 		t->hcap = cap;
 	}
-	t->handles[t->nh++] = handle;
+	t->named[t->nh].handle = bo->handle;
+	t->named[t->nh].bo = bo;
+	t->nh++;
+	return 0;
+}
+
+static int twod_names(const struct sgx_twod *t, const struct sgx_bo *bo)
+{
+	unsigned i;
+
+	for (i = 0; t && i < t->nh; i++)
+		if (t->named[i].bo == bo)
+			return 1;
 	return 0;
 }
 
@@ -991,7 +1056,7 @@ static int twod_bind(struct sgx_twod *t, unsigned bh,
 	t->w[t->n++] = off & SGX_2D_ADDR_MASK;
 	*cur = *s;
 	*set = 1;
-	return twod_name(t, s->bo->handle);
+	return twod_name(t, s->bo);
 }
 
 /* A job that has grown to the kernel's limit, or to the batch size, goes on
@@ -1125,17 +1190,31 @@ static int twod_submit(struct sgx_twod *t)
 {
 	struct drm_sgx_blit a;
 	struct sgx_winsys *ws = t->ws;
+	uint32_t *handles;
+	unsigned i;
 	int ret;
 
 	if (!t->blits)
 		return 0;
+	handles = calloc(t->nh ? t->nh : 1u, sizeof *handles);
+	if (!handles)
+		return -ENOMEM;
+	for (i = 0; i < t->nh; i++)
+		handles[i] = t->named[i].handle;
 	memset(&a, 0, sizeof a);
 	a.stream = (uint64_t)(uintptr_t)t->w;
 	a.stream_count = t->n;
-	a.bo_handles = (uint64_t)(uintptr_t)t->handles;
+	a.bo_handles = (uint64_t)(uintptr_t)handles;
 	a.bo_count = t->nh;
 	a.in_sync_fd = -1;
 	a.out_sync_fd = -1;
+	/* Deferred when asked for: the ioctl then comes back once the stream
+	 * is on the engine, and the kernel drains it wherever it drains a
+	 * deferred render - the next submit, a bind, a wait. Off unless
+	 * SGX_2D_ASYNC asks, because the queue is what removed the round trip
+	 * per copy and this only removes the one per flush. */
+	if (SGX_ENVS_WS("SGX_2D_ASYNC"))
+		a.flags |= SGX_BLIT_DEFER_WAIT;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_BLIT, &a);
 	if (sgx_ws_debug())
 		fprintf(sgx_ws_log(), "sgx: 2D job: %u blit(s), %u dword(s), %u "
@@ -1161,7 +1240,10 @@ static int twod_submit(struct sgx_twod *t)
 	if (!ret) {
 		ws->twod_jobs++;
 		ws->twod_blits += t->blits;
+		if (a.flags & SGX_BLIT_DEFER_WAIT)
+			ws->twod_busy = 1;
 	}
+	free(handles);
 	t->n = 0;
 	t->nh = 0;
 	t->blits = 0;
@@ -1185,11 +1267,93 @@ void sgx_twod_abort(struct sgx_twod *t)
 	if (!t)
 		return;
 	free(t->w);
-	free(t->handles);
+	free(t->named);
 	free(t);
 }
 
 unsigned sgx_winsys_lost_gen(const struct sgx_winsys *ws)
 {
 	return ws ? ws->lost_gen : 0;
+}
+
+/* ---- the open job ----
+ *
+ * The blits a caller promises go here and stay until something has to see
+ * them. What forces a flush is not a policy choice: the stream carries the
+ * addresses the objects had when the blit was appended, and the result is not
+ * in memory until the engine has run - so every hook is one of "this object
+ * is about to move or go" (twod_flush_named, from bind, unbind and free),
+ * "someone is about to look at memory" (sgx_wait_idle) or "a render is about
+ * to run" (sgx_submit_oom). The Gallium driver adds the two Mesa asks for by
+ * name, flush and flush_resource.
+ */
+static struct sgx_twod *twod_open(struct sgx_winsys *ws)
+{
+	if (!ws->job)
+		ws->job = sgx_twod_begin(ws);
+	return ws->job;
+}
+
+static int twod_flush_all(struct sgx_winsys *ws, const char *why)
+{
+	int ret;
+
+	if (!ws || !ws->job || !sgx_twod_count(ws->job))
+		return 0;
+	ws->twod_flushes++;
+	if (sgx_ws_debug())
+		fprintf(sgx_ws_log(), "sgx: 2D flush (%s): %u blit(s)\n",
+			why ? why : "?", sgx_twod_count(ws->job));
+	ret = twod_submit(ws->job);
+	if (ret)
+		fprintf(sgx_ws_log(), "sgx: a 2D job of %u blit(s) was lost: "
+			"%d\n", ws->twod_queued, ret);
+	ws->twod_queued = 0;
+	return ret;
+}
+
+static void twod_flush_named(struct sgx_winsys *ws, const struct sgx_bo *bo,
+			     const char *why)
+{
+	if (ws && ws->job && bo && twod_names(ws->job, bo))
+		(void)twod_flush_all(ws, why);
+}
+
+int sgx_twod_flush(struct sgx_winsys *ws)
+{
+	return twod_flush_all(ws, "caller");
+}
+
+unsigned sgx_twod_pending(const struct sgx_winsys *ws)
+{
+	return ws && ws->job ? sgx_twod_count(ws->job) : 0u;
+}
+
+int sgx_twod_queue_copy(struct sgx_winsys *ws, const struct sgx_twod_surf *dst,
+			int dx, int dy, const struct sgx_twod_surf *src,
+			int sx, int sy, int w, int h)
+{
+	struct sgx_twod *t = twod_open(ws);
+	int ret;
+
+	if (!t)
+		return -ENODEV;
+	ret = sgx_twod_copy(t, dst, dx, dy, src, sx, sy, w, h);
+	if (!ret)
+		ws->twod_queued++;
+	return ret;
+}
+
+int sgx_twod_queue_fill(struct sgx_winsys *ws, const struct sgx_twod_surf *dst,
+			int x, int y, int w, int h, uint32_t argb)
+{
+	struct sgx_twod *t = twod_open(ws);
+	int ret;
+
+	if (!t)
+		return -ENODEV;
+	ret = sgx_twod_fill(t, dst, x, y, w, h, argb);
+	if (!ret)
+		ws->twod_queued++;
+	return ret;
 }

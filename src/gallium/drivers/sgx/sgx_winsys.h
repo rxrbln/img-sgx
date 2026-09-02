@@ -228,4 +228,31 @@ void sgx_twod_abort(struct sgx_twod *t);
 /* Blits added so far, and the dwords they take. */
 unsigned sgx_twod_count(const struct sgx_twod *t);
 
+/*
+ * The open job.
+ *
+ * A job costs one synchronous ioctl, so a caller that makes one per copy pays
+ * a round trip per glyph. These append to a job the winsys keeps open and
+ * hand it to the kernel only when something has to observe the result: a CPU
+ * map or any other sgx_wait_idle(), a bind, unbind or free of a buffer the
+ * job names, a 3D frame, or sgx_twod_flush() by name. The ordering rule is
+ * unchanged - a blit still never overlaps a render that touches the same
+ * memory - because the frame path flushes the job before it fires and the
+ * kernel drains a render before it runs a job.
+ *
+ * What this costs: a queued blit has been promised, not done. If the job is
+ * later refused or lost the copy is gone, where an immediate job could still
+ * have fallen back to the CPU - so everything a job can be refused for is
+ * checked here, at append time, and a lost job is reported.
+ */
+int sgx_twod_queue_copy(struct sgx_winsys *ws, const struct sgx_twod_surf *dst,
+			int dx, int dy, const struct sgx_twod_surf *src,
+			int sx, int sy, int w, int h);
+int sgx_twod_queue_fill(struct sgx_winsys *ws, const struct sgx_twod_surf *dst,
+			int x, int y, int w, int h, uint32_t argb);
+/* Hand the open job to the kernel now. Zero when there was nothing to do. */
+int sgx_twod_flush(struct sgx_winsys *ws);
+/* Blits promised and not yet submitted. */
+unsigned sgx_twod_pending(const struct sgx_winsys *ws);
+
 #endif
