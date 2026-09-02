@@ -800,8 +800,15 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 			 * Safe by construction: if the third issue makes the
 			 * PDS program outgrow the room before the vertex
 			 * descriptor, the shed below drops the dummy first
-			 * and the frame is exactly what it was. */
-			if (n + 1u <= XPSB_PDS_MAX_ISSUE &&
+			 * and the frame is exactly what it was.
+			 *
+			 * A tail only while the generator can build one.
+			 * Three live sets already fill the program, so the
+			 * fourth issue was appended here, refused there and
+			 * shed - and the frame went out with no TAG issue at
+			 * all. The fold below is what those frames get
+			 * instead. */
+			if (xpsb_pds_issues_fit(n + 1u) &&
 			    !XPSB_ENVS("SGX_NO_DUMMY_TAIL")) {
 				memset(&out[n], 0, sizeof out[n]);
 				out[n].texissue = 0;
@@ -819,6 +826,23 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 				out[n].usedim = 1;
 				out[n].dummy = 1;
 				n++;
+			} else if (!XPSB_ENVS("SGX_NO_DUMMY_FOLD") &&
+				   out[n - 1].texissue == XPSB_DOUTI_NONE) {
+				/* No room for one of its own, so the TAG
+				 * rides on the last issue. That is where the
+				 * tail's texel register would have been -
+				 * xpsb_attrib_bases() gives an issue its
+				 * iterated registers and then its texel, so a
+				 * fold onto the last issue moves no set's
+				 * base, while the SGX_DUMMY_ANY form below
+				 * folds onto an arbitrary one and moves every
+				 * base behind it. The vendor merges the same
+				 * way, copying EURASIA_DOUTI_TAG_MASK into
+				 * the iterator before it
+				 * (PDSGeneratePixelShaderProgram). */
+				out[n - 1].texissue = 0;
+				out[n - 1].texdim = 1;
+				out[n - 1].dummy = 1;
 			} else if (XPSB_ENVS("SGX_DUMMY_ANY")) {
 				for (q = 0; q < n; q++) {
 					unsigned u = out[q].useissue;

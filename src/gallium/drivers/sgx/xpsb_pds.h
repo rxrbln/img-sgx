@@ -172,6 +172,17 @@ static inline unsigned xpsb_pds_ds_dword(unsigned bank, unsigned idx)
 	return (idx / 8) * 16 + bank * 8 + idx % 8;
 }
 
+/* Issues the generator can actually build. The data segment lays issue i's
+ * texture address at ds1[2 + 2i], and ds1[8] is memory dword 24 - past the
+ * sixteen the heap's primary PDS region holds before the vertex descriptor at
+ * XPSB_PDS_VTXDESC_OFF - so a fourth issue overruns however it is filled.
+ * XPSB_PDS_MAX_ISSUE bounds the caller's array; this bounds the program. */
+static inline int xpsb_pds_issues_fit(unsigned n)
+{
+	return n && n <= XPSB_PDS_MAX_ISSUE &&
+	       xpsb_pds_ds_dword(1, 2 + 2 * (n - 1)) < XPSB_PDS_MAX_DATA;
+}
+
 /* PDS state descriptor word: size in [31:24], (addr - PSB_MEM_PDS_START) >> 4
  * in [23:0]. */
 static inline uint32_t xpsb_pds_desc_word(uint32_t gpu_addr, unsigned size)
