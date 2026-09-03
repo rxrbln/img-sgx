@@ -1834,7 +1834,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		struct sgx_sampler_state dst;
 		struct sgx_sampler_view dv;
 		uint32_t w0 = 0, w1 = 0;
-		uint64_t at = xpsb_texctl_dw_at(base, i);
+		uint64_t at = xpsb_texctl_dw_at(xpsb_tex_unit_base(i), i);
 
 		if (i >= ctx->nviews || !(ctx->view_bound & (1u << i)) ||
 		    !ctx->views[i].gpu_va) {
@@ -2076,8 +2076,17 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * alone is provisional and comparing it reported a mismatch
 		 * on every glmark2 build frame that was rendering correctly.
 		 * The branch below owns the width on that path. */
+		/* Only while the records share one width. Each carries its own
+		 * vertex PDS program copy now, and the fetch's DMA control and
+		 * byte stride are that program's data, so a record whose
+		 * program asks for ten floats is fetched at ten inside a frame
+		 * whose others are eleven - and forcing them together is what
+		 * put every attribute after the first at the wrong register.
+		 * That is glamor's "the records are 11 floats, not the 10 this
+		 * program asks for", three times per wmaker start. */
 		if (!ctx->hwtcl && ctx->frame_vtx_floats &&
 		    ctx->frame_vtx_floats != ctx->vtx_floats &&
+		    (SGX_ENV("SGX_NO_VPDS_COPY") || SGX_ENV("SGX_WIDTH_SPLIT")) &&
 		    !SGX_ENV("SGX_NO_FRAME_STRIDE")) {
 			/* Rate limited rather than behind SGX_DEBUG: joining
 			 * at another width puts every attribute after the
@@ -3510,6 +3519,8 @@ static int ctx_split(const char *why)
 static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 {
 	char *b = ctx->bo[SGX_CTX_BO_VTX].map;
+	float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+	const int trace = SGX_ENV("SGX_DMG_TRACE");
 	float *out;
 	uint16_t *idx;
 	unsigned k, e, base, u;
@@ -3654,6 +3665,12 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				o[0] -= (float)ctx->dmg_x0;
 				o[1] -= (float)ctx->dmg_y0;
 			}
+			if (src[e].is_pos && trace) {
+				if (o[0] < bx0) bx0 = o[0];
+				if (o[1] < by0) by0 = o[1];
+				if (o[0] > bx1) bx1 = o[0];
+				if (o[1] > by1) by1 = o[1];
+			}
 			/* The record's fourth position float is the RHW plane:
 			 * the part builds every iteration plane from it -
 			 * texture coordinates through the TAG's projection,
@@ -3717,6 +3734,12 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		}
 	}
 
+	if (trace && bx1 >= bx0)
+		fprintf(sgx_log(), "sgx: dmg trace: box %.0f,%.0f..%.0f,%.0f "
+			"dmg_on %d region %ux%u at %u,%u hwtcl %d n %u\n",
+			bx0, by0, bx1, by1, ctx->dmg_on, ctx->dmg_w,
+			ctx->dmg_h, ctx->dmg_x0, ctx->dmg_y0, ctx->hwtcl,
+			count);
 	ctx->vtx_uploaded = base + count;
 	ctx->nidx = ctx->vtx_uploaded;
 	/* Extend the open record rather than opening another: draws that share
@@ -3885,6 +3908,18 @@ int sgx_frame_has_vistest(const struct sgx_context *ctx)
 	return 0;
 }
 
+/* Whether the frame will really be built for its rectangle. The geometry is
+ * moved into the rectangle as each draw is uploaded, so this has to answer the
+ * same at the draw as at the flush: a frame that clears, or that loads depth
+ * back, renders the whole surface, and moved geometry in it lands at the
+ * origin instead of in the rectangle. */
+static int ctx_damage_usable(const struct sgx_context *ctx)
+{
+	if (ctx->clear_on)
+		return 0;
+	return !ctx->depth_stored || ctx->zclear_on || SGX_ENV("SGX_NO_ZLOAD");
+}
+
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 {
 	if (!ctx || !vertex_count)
@@ -3930,7 +3965,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * Worth having: the twm menu goes from 831 ms to 525, ioquake3 from
 	 * 9.6 fps to 12.8, and the feature suite, glmark2-drm build, texture
 	 * and shading do not move. SGX_NO_DAMAGE puts it back. */
-	if (ctx->scissor_on && ctx->scissor_enable && !ctx->clear_on &&
+	if (ctx->scissor_on && ctx->scissor_enable && ctx_damage_usable(ctx) &&
 	    !SGX_ENV("SGX_NO_DAMAGE")) {
 		unsigned x0 = (unsigned)(ctx->scissor_x0 < 0.0f ? 0.0f :
 					 ctx->scissor_x0) / 16u * 16u;
@@ -4002,7 +4037,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			} else
 				ctx->dmg_on = -1;
 		}
-	} else if (ctx->nrange || ctx->draws) {
+	} else {
 		if (ctx->dmg_on > 0 && ctx->draws &&
 		    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
 			/* The draw reaches the whole surface. From the origin
@@ -4016,6 +4051,11 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			ctx->dmg_w = ctx->fb.width;
 			ctx->dmg_h = ctx->fb.height;
 		} else
+			/* Also when it is the frame's first draw. Its vertices
+			 * go in at absolute coordinates, so a later scissored
+			 * draw must not move the frame into a rectangle they
+			 * were never written for - that dropped every glyph an
+			 * xterm painted. */
 			ctx->dmg_on = -1;
 	}
 
@@ -4760,6 +4800,19 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 /* Where this frame's primary program actually is: a list too wide for the
  * captured slot is built in the spare block, and the per-record copies have
  * to be taken from wherever it landed. */
+/* Where a record's own program was built. Each record rebuilds the primary
+ * PDS from its own attributes, so a record whose list needs the spare block
+ * sits there while one that fits stays in the captured slot - and its copy has
+ * to be taken from whichever it is. Taking the frame's base for every record
+ * copied one record's data over another's program and stalled the core. */
+static unsigned ctx_rec_pri_pds_off(const struct sgx_context *ctx, unsigned k)
+{
+	if (k < ctx->nrange && ctx->range[k].fs &&
+	    !SGX_ENV("SGX_NO_PER_RECORD_ATTRIBS"))
+		return xpsb_pri_pds_off(&ctx->range[k].fs->attribs);
+	return ctx->pri_pds_off ? ctx->pri_pds_off : XPSB_PRI_PDS_OFF;
+}
+
 static unsigned ctx_pri_pds_off(const struct sgx_context *ctx)
 {
 	/* What the builder actually chose - it may lay the frame out from
@@ -4800,9 +4853,11 @@ static unsigned ctx_pri_pds_off(const struct sgx_context *ctx)
 #define SGX_PDS_COPY_BYTES	0x80u
 #define SGX_PDS_COPY_STEP	0x80u
 
-static unsigned ctx_pri_pds_bytes(const struct sgx_context *ctx)
+static unsigned ctx_rec_pri_pds_off(const struct sgx_context *ctx, unsigned k);
+
+static unsigned ctx_pri_pds_bytes(const struct sgx_context *ctx, unsigned k)
 {
-	return ctx_pri_pds_off(ctx) == XPSB_PRI_PDS_OFF ?
+	return ctx_rec_pri_pds_off(ctx, k) == XPSB_PRI_PDS_OFF ?
 	       SGX_PDS_COPY_BYTES :
 	       XPSB_PRI_PDS_ALT_END - XPSB_PRI_PDS_ALT;
 }
@@ -5711,12 +5766,9 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (pds + SGX_PDS_COPY_STEP >
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
-				/* Not from a copy taken before the loop: each
-				 * record rebuilds this program in place for
-				 * its own attributes just above. */
-				memcpy(d, (const char *)heap +
-				       ctx_pri_pds_off(ctx),
-				       ctx_pri_pds_bytes(ctx));
+				memcpy(d, (char *)heap +
+				       ctx_rec_pri_pds_off(ctx, k),
+				       ctx_pri_pds_bytes(ctx, k));
 				/* Every unit the record samples, rather than
 				 * unit 0 and then unit 1 spelled out again:
 				 * the PDS data carries a descriptor triple per
@@ -5787,7 +5839,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (SGX_ENV("SGX_DUMP_PDS")) {
 					const uint32_t *fr = (const uint32_t *)
 						((const char *)heap +
-						 ctx_pri_pds_off(ctx));
+						 ctx_rec_pri_pds_off(ctx, k));
 					unsigned z;
 
 					/* The frame's own program beside the
@@ -6726,6 +6778,12 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		    xpsb_ta_raster_set_msaa(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 					    (int)ctx->fb.width,
 					    (int)ctx->fb.height, smp)) {
+			/* Unconditionally: this drops the whole frame, and
+			 * "returned -22" on its own does not say which
+			 * geometry it refused. */
+			fprintf(sgx_log(), "sgx: msaa: %ux%u at %u sample(s) "
+				"refused\n", ctx->fb.width, ctx->fb.height,
+				smp);
 			step = "programming the sample positions";
 			ret = -EINVAL;
 			goto drop;
@@ -6779,7 +6837,7 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	 * base registers by the pass's own extent and origin, so a rectangle
 	 * that differs from the one the store used reads another layout - the
 	 * full frame keeps depth and damage coherent instead. */
-	if (ctx->dmg_on > 0 && !ctx->clear_on && !z_load) {
+	if (ctx->dmg_on > 0 && ctx_damage_usable(ctx)) {
 		/* In sample tiles, which is what the render box counts when
 		 * the frame is multisampled - the same rule
 		 * xpsb_ta_raster_set_msaa() applies to the whole-surface box,

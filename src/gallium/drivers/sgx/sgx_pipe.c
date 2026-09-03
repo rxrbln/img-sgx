@@ -596,8 +596,7 @@ static enum sgx_stencil_op sgx_stencil_op_of(unsigned op)
 
 static unsigned sgx_pipe_float_comps_fmt(unsigned f, int *half);
 
-/* pipe_screen::is_format_supported */
-static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
+static bool sgx_pipe_format_answer(struct pipe_screen *ps,
 					 enum pipe_format format,
 					 enum pipe_texture_target target,
 					 unsigned sample_count,
@@ -764,6 +763,27 @@ static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
 	if (!need)
 		return false;
 	return sgx_format_supported(f, need) != 0;
+}
+
+/* pipe_screen::is_format_supported. Mesa asserts on a texture format it was
+ * told is unsupported rather than falling back, so a refusal here is a crash
+ * later; SGX_FMT_TRACE names the one that was refused. */
+static bool sgx_pipe_is_format_supported(struct pipe_screen *ps,
+					 enum pipe_format format,
+					 enum pipe_texture_target target,
+					 unsigned sample_count,
+					 unsigned storage_sample_count,
+					 unsigned bind)
+{
+	bool ok = sgx_pipe_format_answer(ps, format, target, sample_count,
+					 storage_sample_count, bind);
+
+	if (!ok && SGX_ENVS("SGX_FMT_TRACE"))
+		fprintf(sgx_log(), "sgx: format %s refused for target %d, "
+			"%u sample(s), %u storage, bind 0x%x\n",
+			util_format_short_name(format), (int)target,
+			sample_count, storage_sample_count, bind);
+	return ok;
 }
 
 static const char *sgx_pipe_get_name(struct pipe_screen *ps)
@@ -994,9 +1014,15 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 		(unsigned)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE);
 	/* The unit describes a cube face, and every axis of a volume, by log2
 	 * of one side, four bits, so each may be 4096 - the same ceiling a 2D
-	 * texture has. The levels count is that log2 plus one. */
-	c->max_texture_3d_levels =
-		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
+	 * texture has. The levels count is that log2 plus one.
+	 *
+	 * Only while volumes are offered at all: sgx_pipe_is_format_supported()
+	 * refuses every 3D format until the slice coordinate reaches the unit,
+	 * and a non-zero count here has mesa/st advertise GL_TEXTURE_3D and
+	 * then assert in st_texture_create() on the refusal it was just
+	 * given. The two answers have to agree. */
+	c->max_texture_3d_levels = SGX_ENVS("SGX_TEX3D") ?
+		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1 : 0;
 	c->max_texture_cube_levels =
 		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
 	/* Zero, and said rather than left to the struct: the descriptor has no
@@ -2117,6 +2143,8 @@ static void sgx_unsupported(const char *what)
  * Depth and stencil are cleared by the same frame whenever depth is on, which
  * is why only the colour is taken here. */
 static void sgx_blitter_save(struct sgx_pipe_context *c);
+static void sgx_pipe_submit_pending_why(struct sgx_pipe_context *c,
+					const char *why);
 
 static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 			   uint32_t color_mask, uint8_t stencil_mask,
@@ -2212,6 +2240,11 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 			packed = v | v << 8 | v << 16 | v << 24;
 		}
 	}
+	/* The draws already in the frame were moved into its damage rectangle,
+	 * and a clearing frame renders the whole surface - so they go out
+	 * first rather than being drawn at the origin. */
+	if (c->ctx.dmg_on > 0 && c->ctx.draws)
+		sgx_pipe_submit_pending_why(c, "a clear over a damaged frame");
 	sgx_set_clear_enable(&c->ctx, 1);
 	sgx_set_clear_color(&c->ctx, packed);
 	sgx_request_clear(&c->ctx);
@@ -4524,6 +4557,13 @@ static void sgx_pipe_clear_render_target(struct pipe_context *pc,
 			util_pack_color(color->f, dst->format, &uc);
 			util_fill_rect(p, dst->format, stride, dstx, dsty, width,
 				       height, &uc);
+			if (SGX_ENVS("SGX_CLEAR_TRACE"))
+				fprintf(sgx_log(), "sgx: cpu clear: %ux%u at "
+					"%u,%u level %ux%u stride %u rgba "
+					"%.3f %.3f %.3f %.3f\n", width, height,
+					dstx, dsty, lw, lh, stride,
+					color->f[0], color->f[1], color->f[2],
+					color->f[3]);
 		} else {
 			fprintf(sgx_log(), "sgx: clear_render_target: %u,%u is "
 				"outside the %ux%u level; it has NOT been "

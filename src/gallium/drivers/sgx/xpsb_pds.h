@@ -256,40 +256,73 @@ static inline unsigned xpsb_pds_ds_dword(unsigned bank, unsigned idx)
 	return (idx / 8) * 16 + bank * 8 + idx % 8;
 }
 
+/* ---- the primary PDS data segment's layout, in one place ----
+ *
+ * Every slot an issue owns, named rather than stepped. Each of these was open
+ * coded at some call site once, with a stride that is right for the first
+ * three issues and wrong for the fourth - ds0[8] is memory dword 16, not 8 -
+ * and each wrong one showed up as a core stall with no MMU fault rather than
+ * as anything a reader could see. There is one definition now and the callers
+ * ask it. */
+static inline unsigned xpsb_pds_ctl_dw(unsigned issue)
+{
+	return xpsb_pds_ds_dword(0, 2 + 2 * issue);
+}
+static inline unsigned xpsb_pds_fmt_dw(unsigned issue)
+{
+	return xpsb_pds_ds_dword(0, 3 + 2 * issue);
+}
+static inline unsigned xpsb_pds_addr_dw(unsigned issue)
+{
+	return xpsb_pds_ds_dword(1, 2 + 2 * issue);
+}
+static inline unsigned xpsb_pds_douti_dw(unsigned issue)
+{
+	return xpsb_pds_ds_dword(1, 1 + 2 * issue);
+}
+
+/* The highest data dword a list of n issues reaches. `samples` says whether
+ * the last issue's DOUTT slots count: an iterating issue reads only its DOUTI
+ * word, and reserving the texture slots for it put the ceiling at three when
+ * the part would take four. */
+static inline unsigned xpsb_pds_list_high_dw(unsigned n, int samples)
+{
+	unsigned hi, q;
+
+	if (!n)
+		return 0;
+	hi = xpsb_pds_douti_dw(n - 1);
+	if (!samples)
+		return hi;
+	q = xpsb_pds_addr_dw(n - 1);
+	if (q > hi)
+		hi = q;
+	q = xpsb_pds_fmt_dw(n - 1);
+	if (q > hi)
+		hi = q;
+	return hi;
+}
+
+/* Whether that list fits a segment of max_data dwords. One test, so the
+ * builder and everything that asks before building cannot disagree - they did,
+ * and the disagreement appended an issue that was then shed while the register
+ * bases went on counting it. */
+static inline int xpsb_pds_list_fits(unsigned n, int samples, unsigned max_data)
+{
+	return n && n <= XPSB_PDS_MAX_ISSUE &&
+	       xpsb_pds_list_high_dw(n, samples) < max_data;
+}
+
 /* Issues the generator can actually build. The data segment lays issue i's
  * texture address at ds1[2 + 2i], and ds1[8] is memory dword 24 - past the
  * sixteen the heap's primary PDS region holds before the vertex descriptor at
  * XPSB_PDS_VTXDESC_OFF - so a fourth issue overruns however it is filled.
  * XPSB_PDS_MAX_ISSUE bounds the caller's array; this bounds the program. */
-static inline int xpsb_pds_issues_fit_data(unsigned n, unsigned cap)
-{
-	unsigned hi, t, u;
-
-	if (!n || n > XPSB_PDS_MAX_ISSUE)
-		return 0;
-	/* What this bounds is the dummy TAG appended to a list, and that is a
-	 * texture issue - so the slots its DOUTT reads count as well as the
-	 * DOUTI's. Answering for the DOUTI alone let a fourth issue be
-	 * appended, refused by the generator and shed, while the register
-	 * bases went on naming a texel the emitted program never produced:
-	 * every varying behind it was read one register high. */
-	hi = xpsb_pds_ds_dword(1, 1 + 2 * (n - 1));
-	t = xpsb_pds_ds_dword(1, 2 + 2 * (n - 1));
-	u = xpsb_pds_ds_dword(0, 3 + 2 * (n - 1));
-	if (t > hi)
-		hi = t;
-	if (u > hi)
-		hi = u;
-	return hi < cap;
-}
-
-/* Against the captured slot, which is where a program is built unless the
- * list does not fit there. xpsb_pri_pds_off() moves a wider one to the spare
- * block on its own, so a caller deciding whether a list is worth building at
- * all asks the wider question with XPSB_PDS_MAX_DATA instead. */
 static inline int xpsb_pds_issues_fit(unsigned n)
 {
-	return xpsb_pds_issues_fit_data(n, XPSB_PDS_CAP_DATA);
+	/* What this bounds is the dummy TAG appended to a list, and that is a
+	 * texture issue - so its DOUTT slots count, not the DOUTI alone. */
+	return xpsb_pds_list_fits(n, 1, XPSB_PDS_CAP_DATA);
 }
 
 /* PDS state descriptor word: size in [31:24], (addr - PSB_MEM_PDS_START) >> 4
