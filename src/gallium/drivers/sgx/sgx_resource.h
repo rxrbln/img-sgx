@@ -254,6 +254,13 @@ int sgx_resource_border_maps(void);
 #define SGX_BORDER_GUARD_BLOCK	64u
 #define SGX_BORDER_GUARD_LOW_B	32u
 #define SGX_BORDER_GUARD_HIGH_B	224u
+/* The map's own ruler, SGX_BORDER_RULER. A flat border colour says a probe
+ * read the map; a ruler says which byte of it - and, with the texture ruled
+ * too, tells "the unit clamped to the edge" apart from "the unit read a
+ * border face that lands inside the texture", which one colour each cannot.
+ * Off by default: the map holds the border colour, which is what it is for. */
+#define SGX_BORDER_MAP_B	96u
+int sgx_border_ruler(void);
 
 /* How many map-sizes of guard go either side, from SGX_BORDER_GUARD. None by
  * default: the guard is a probe's scaffolding and a texture that ships must

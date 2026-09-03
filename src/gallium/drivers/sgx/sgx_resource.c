@@ -258,6 +258,13 @@ unsigned sgx_resource_slack_rows(void)
 	return (unsigned)rows;
 }
 
+int sgx_border_ruler(void)
+{
+	const char *e = getenv("SGX_BORDER_RULER");
+
+	return e && *e && *e != '0';
+}
+
 unsigned sgx_border_guard_mult(void)
 {
 	const char *e = getenv("SGX_BORDER_GUARD");
@@ -497,8 +504,15 @@ sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
 	if (st != SGX_RESOURCE_OK)
 		return st;
 	fill_guard(r, p, 0u, r->border_guard, bpp, SGX_BORDER_GUARD_LOW_B);
-	for (i = 0; i < r->border_map; i += bpp)
-		memcpy((char *)p + r->border_guard + i, texel, bpp);
+	/* The border colour, or the map's own ruler when a run is asking
+	 * where the unit takes its border from rather than what colour it
+	 * is. */
+	if (sgx_border_ruler())
+		fill_guard(r, p, r->border_guard, r->border_map, bpp,
+			   SGX_BORDER_MAP_B);
+	else
+		for (i = 0; i < r->border_map; i += bpp)
+			memcpy((char *)p + r->border_guard + i, texel, bpp);
 	hi = r->border_guard + r->border_map +
 	     level_bytes_before(r, bpp, r->nlevels);
 	fill_guard(r, p, hi,
