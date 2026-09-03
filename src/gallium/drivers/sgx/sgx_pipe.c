@@ -739,7 +739,29 @@ static bool sgx_pipe_format_answer(struct pipe_screen *ps,
 			return format == PIPE_FORMAT_R8_UINT ||
 			       format == PIPE_FORMAT_R16_UINT ||
 			       format == PIPE_FORMAT_R32_UINT;
-		return sgx_pipe_float_comps_fmt((unsigned)format, NULL) != 0;
+		if (sgx_pipe_float_comps_fmt((unsigned)format, NULL))
+			return 1;
+		/* The draw module fetches these itself. Refusing them made
+		 * u_vbuf translate every vertex of every draw on the CPU
+		 * instead - unpacking each component to float, and scanning
+		 * the index buffer for its range to know what to translate.
+		 * ioquake3 keeps its normals and tangents as normalised
+		 * shorts, so that was four per cent of the process. The
+		 * part's own fetch reads none of them, which is why
+		 * sgx_hwtcl_can() asks the narrower question. */
+		return format == PIPE_FORMAT_R16_UNORM ||
+		       format == PIPE_FORMAT_R16G16_UNORM ||
+		       format == PIPE_FORMAT_R16G16B16_UNORM ||
+		       format == PIPE_FORMAT_R16G16B16A16_UNORM ||
+		       format == PIPE_FORMAT_R16_SNORM ||
+		       format == PIPE_FORMAT_R16G16_SNORM ||
+		       format == PIPE_FORMAT_R16G16B16_SNORM ||
+		       format == PIPE_FORMAT_R16G16B16A16_SNORM ||
+		       format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+		       format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+		       format == PIPE_FORMAT_R8G8B8A8_SNORM ||
+		       format == PIPE_FORMAT_R8_UNORM ||
+		       format == PIPE_FORMAT_R8G8_UNORM;
 	}
 	if (f == SGX_FMT_NONE)
 		return false;
@@ -7636,6 +7658,13 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	}
 	if (info->instance_count > 1 || info->index_size > 4)
 		return 0;
+	/* Every element in a form the record's fetch can read. The screen
+	 * offers more than this for a vertex buffer because the draw module
+	 * reads them, and a format resolved to no components here would be
+	 * fetched as nothing at all. */
+	for (i = 0; i < c->velems->n; i++)
+		if (!sgx_pipe_float_comps((uint8_t)c->velems->el[i].src_format))
+			return 0;
 	/* A restart index is a value inside the index buffer, not a count, so
 	 * the fetch would take 0xffff or 0xffffffff for a vertex number and
 	 * read far outside the buffer - a bad submit, which on this part is a
