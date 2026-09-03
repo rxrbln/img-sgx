@@ -972,7 +972,10 @@ static unsigned sgx_vbuf_scissor_tris(struct sgx_vbuf *v, const float *in,
 
 static int sgx_vbuf_scissoring(const struct sgx_vbuf *v)
 {
-	return v->ctx->scissor_on && v->ctx->scissor_enable;
+	/* Only a box that removes something. Clipping every triangle against
+	 * the whole surface is work for no fragment - ioquake3 ran 4550 of
+	 * them a frame. */
+	return sgx_scissor_clips(v->ctx);
 }
 
 /* Point the context at a run of hardware vertices and draw them. The elements

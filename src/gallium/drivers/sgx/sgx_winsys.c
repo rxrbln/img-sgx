@@ -54,7 +54,13 @@ struct sgx_vm_range {
 /* Released buffers kept for reuse, and the most memory they may hold between
  * them. Both are policy rather than hardware: enough to cover a display
  * server's pixmap churn without hoarding. */
-#define SGX_BO_CACHE_NUM	64u
+/* Slots, bounded in bytes by SGX_BO_CACHE_BYTES below rather than by this.
+ * At sixty-four the slots filled with large one-off objects and then every
+ * streaming buffer a frame freed was closed instead of parked - a client that
+ * recycles two sizes missed on every allocation while megabytes sat parked,
+ * which for ioquake3 was thirty-eight fresh GEM objects a frame for the kernel
+ * to zero and set the cache attributes of. An entry is forty bytes. */
+#define SGX_BO_CACHE_NUM	512u
 #define SGX_BO_CACHE_BYTES	(24u * 1024u * 1024u)
 
 /* getenv() walks the environment, and the debug test below sits on a path

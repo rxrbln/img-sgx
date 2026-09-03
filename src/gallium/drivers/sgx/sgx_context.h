@@ -348,7 +348,7 @@ struct sgx_context {
 	 * happens long after the draws that asked for them. The kernel takes
 	 * sixty-four buffers in one submit, so the frame ends when the budget
 	 * is spent rather than when a texture changes. */
-#define SGX_FRAME_MAX_TEX	48u
+#define SGX_FRAME_MAX_TEX	192u
 	struct sgx_bo *frame_tex[SGX_FRAME_MAX_TEX];
 	unsigned nframe_tex;
 	/* Grown on demand rather than fixed. Sixty-four records was below what
@@ -552,7 +552,7 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo);
  * caller's object leaves it, so the frame never samples an unmapped address. */
 int sgx_release_texture(struct sgx_context *ctx, unsigned unit);
 /* The kernel takes this many buffers in one submit. */
-#define SGX_SUBMIT_MAX_BO	64u
+#define SGX_SUBMIT_MAX_BO	256u
 int sgx_frame_add_tex(struct sgx_context *ctx, struct sgx_bo *bo);
 void sgx_frame_drop_tex(struct sgx_context *ctx, const struct sgx_bo *bo);
 int sgx_refresh_texture(struct sgx_context *ctx, struct sgx_bo *bo);
@@ -667,6 +667,7 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
 const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);
 void sgx_update_vtx_floats(struct sgx_context *ctx);
+int sgx_scissor_clips(const struct sgx_context *ctx);
 unsigned sgx_record_extra_dwords(const struct sgx_context *ctx);
 int sgx_bind_fs(struct sgx_context *ctx, const struct sgx_shader *fs);
 

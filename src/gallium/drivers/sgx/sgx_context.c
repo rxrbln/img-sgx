@@ -3412,7 +3412,7 @@ static int ctx_split(const char *why)
 	}
 	if (i < 16)
 		sgx_split_reason[i].n++;
-	if ((++sgx_split_total == 1u || !(sgx_split_total % 256u)) &&
+	if ((++sgx_split_total == 1u || !(sgx_split_total % 32u)) &&
 	    SGX_ENV("SGX_SPLIT_STATS")) {
 		fprintf(sgx_log(), "sgx: %u frame split(s):", sgx_split_total);
 		for (i = 0; i < sgx_split_nreason; i++)
@@ -3774,6 +3774,20 @@ int sgx_frame_has_vistest(const struct sgx_context *ctx)
 	return 0;
 }
 
+/* Whether the scissor actually clips anything. A box that covers the surface
+ * is not a scissor: it removes no fragment, but taking it as one puts every
+ * draw on the draw module - the part's transform is given up because only the
+ * draw module clips - and clips every triangle against it on the CPU. A
+ * fullscreen client that scissors to its own viewport paid both. */
+int sgx_scissor_clips(const struct sgx_context *ctx)
+{
+	if (!ctx || !ctx->scissor_on || !ctx->scissor_enable)
+		return 0;
+	return ctx->scissor_x0 > 0.0f || ctx->scissor_y0 > 0.0f ||
+	       ctx->scissor_x1 < (float)ctx->fb.width ||
+	       ctx->scissor_y1 < (float)ctx->fb.height;
+}
+
 /* Whether the frame will really be built for its rectangle. The geometry is
  * moved into the rectangle as each draw is uploaded, so this has to answer the
  * same at the draw as at the flush: a frame that clears, or that loads depth
@@ -3846,16 +3860,33 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		y1 = (((unsigned)fy1 + 15u) / 16u) * 16u;
 		if (x1 > ctx->fb.width)  x1 = ctx->fb.width;
 		if (y1 > ctx->fb.height) y1 = ctx->fb.height;
-		if (x1 > x0 && y1 > y0) {
+		/* A rectangle that covers the surface is not a damage
+		 * rectangle: it saves the pass nothing and it makes every
+		 * unscissored draw after it end the frame, because the
+		 * geometry already in went in moved. A fullscreen client that
+		 * scissors to its own viewport hit that once a frame -
+		 * ioquake3 submitted two frames per swap for it. */
+		if (x1 > x0 && y1 > y0 &&
+		    !(x0 == 0 && y0 == 0 &&
+		      x1 >= ctx->fb.width && y1 >= ctx->fb.height)) {
 			if (!ctx->dmg_on) {
 				ctx->dmg_on = 1;
 				ctx->dmg_x0 = x0;
 				ctx->dmg_y0 = y0;
 				ctx->dmg_w = x1 - x0;
 				ctx->dmg_h = y1 - y0;
-			} else if (ctx->dmg_x0 != x0 || ctx->dmg_y0 != y0 ||
-				   ctx->dmg_w != x1 - x0 ||
-				   ctx->dmg_h != y1 - y0) {
+			} else if (ctx->dmg_on > 0 &&
+				   (ctx->dmg_x0 != x0 || ctx->dmg_y0 != y0 ||
+				    ctx->dmg_w != x1 - x0 ||
+				    ctx->dmg_h != y1 - y0)) {
+				/* Only a frame that is being built for a
+				 * rectangle can have that rectangle move. One
+				 * that gave rectangles up renders the whole
+				 * surface and its geometry went in unmoved,
+				 * so a scissor that differs from the stale
+				 * corner is nothing to it - ending the frame
+				 * there cost ioquake3 a second submit of
+				 * every frame it drew. */
 				/* One frame renders one region, and every
 				 * vertex already in the buffer was written
 				 * relative to its corner. Giving the region

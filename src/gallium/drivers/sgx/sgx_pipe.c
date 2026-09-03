@@ -7005,7 +7005,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		on = 0;
 	}
 
-	if (on && c->ctx.scissor_on && c->ctx.scissor_enable &&
+	if (on && sgx_scissor_clips(&c->ctx) &&
 	    !SGX_ENVS("SGX_HWTCL_SCISSOR")) {
 		sgx_dbg("settle hwtcl: a scissor is in force and only the "
 			"draw module applies one\n");

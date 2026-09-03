@@ -2816,7 +2816,13 @@ static int sgx_check_handles(struct drm_device *dev, struct drm_file *file,
 
 	if (!count)
 		return 0;
-	if (count > 64)
+	/* A sanity bound on a userspace count, not a property of the part:
+	 * the list is names to look up and check, and the copy below is four
+	 * bytes each. It was 64, which the winsys sized its own array to and
+	 * then sized a frame's texture budget under - so a scene that sampled
+	 * more textures than that ended the frame and paid a second render of
+	 * the whole surface. ioquake3 spent one split a frame there. */
+	if (count > 256)
 		return -EINVAL;
 	handles = memdup_user(u64_to_user_ptr(uptr), count * sizeof(u32));
 	if (IS_ERR(handles))
