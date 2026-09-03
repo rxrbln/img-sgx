@@ -1612,14 +1612,21 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	 * per-record program follows, so they live in one place. */
 	pds_use_for_issues(use, n, issue, a);
 	for (i = 0; i < n; i++) {
-		unsigned s;
+		unsigned s, u;
 
 		if (issue[i].texissue == XPSB_DOUTI_NONE)
 			continue;
-		s = t * XPSB_TEX_UNIT_STEP;
+		/* The heap carries the two units the capture had, so a third
+		 * issue's words are read from the same unit its address comes
+		 * from. Indexing past them took whatever followed the unit
+		 * array as a texture's control and format words, and the
+		 * fetch then ran past the bound buffer: an MMU fault inside
+		 * the texture window with the cache as the requestor. */
+		u = t < XPSB_NTEX_MAX ? t : 0;
+		s = u * XPSB_TEX_UNIT_STEP;
 		issue[i].ctl = h[(XPSB_TEXCTL_OFF + s) / 4];
 		issue[i].fmt = h[(XPSB_TEXSTATE_OFF + s) / 4];
-		issue[i].addr = pds_tex_addr[t < XPSB_NTEX_MAX ? t : 0];
+		issue[i].addr = pds_tex_addr[u];
 		t++;
 	}
 	nd = nc = off = 0;
@@ -2919,15 +2926,26 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 				 pri_pds_dwords(c->ntex)) << 24;
 			break;
 		case RC_TEX: {
-			unsigned u;
+			/* One per address slot the primary program carries,
+			 * not one per bound unit: a slot no unit patches keeps
+			 * its placeholder, which is mapped nowhere, and the
+			 * render faults on it with the cache as the requestor.
+			 * Those slots take unit 0's buffer - it is always
+			 * bound and nothing reads the texel. */
+			unsigned u, ns = c->ntexslot > c->ntex ?
+					 c->ntexslot : c->ntex;
 
-			for (u = 0; u < c->ntex; u++) {
+			if (ns > XPSB_MAX_TEX)
+				ns = XPSB_MAX_TEX;
+			for (u = 0; u < ns; u++) {
+				unsigned b = u < c->ntex ? u : 0;
 				unsigned at = c->nissue ? c->tex_issue[u] : u;
 
 				out[n] = xpsb_ta_relocs[i];
 				out[n].where = XPSB_TEXADDR_DW + 2 * at;
-				out[n].buffer = XPSB_BUF_TEX + u;
-				out[n++].pre_add = c->tex_offset[u];
+				out[n].buffer = XPSB_BUF_TEX + b;
+				out[n++].pre_add = u < c->ntex ?
+						   c->tex_offset[u] : 0;
 			}
 			break;
 		}

@@ -538,9 +538,11 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 #define XPSB_RELOC_OP_USE_REG    5
 
 #define XPSB_NUM_TA_RELOCS  77
-/* one more record per sampled unit past the first, and one for the secondary
- * PDS program's constant block */
-#define XPSB_MAX_TA_RELOCS  (XPSB_NUM_TA_RELOCS + XPSB_NTEX_MAX)
+/* one more record per address slot past the first, and one for the secondary
+ * PDS program's constant block. Sized by the issue list rather than by the two
+ * units the capture sampled: a slot left unrelocated keeps the placeholder
+ * address, which nothing is bound at, and the render faults on it. */
+#define XPSB_MAX_TA_RELOCS  (XPSB_NUM_TA_RELOCS + XPSB_MAX_TEX)
 #define XPSB_NUM_RAS_RELOCS 16
 #define XPSB_RAS_LIST_LEN   6
 
@@ -723,6 +725,12 @@ struct xpsb_reloc_cfg {
 	 * captured frames have. */
 	unsigned nissue;
 	unsigned char tex_issue[XPSB_MAX_TEX];
+	/* How many of those slots carry a texture address. The generator binds
+	 * the first ntex to the caller's units; the rest are issues no unit
+	 * patches - the dummy a textureless program carries, or a third unit
+	 * past the two the capture had - and they take unit 0's buffer so that
+	 * they name mapped memory. Zero relocates ntex slots, as before. */
+	unsigned ntexslot;
 	/* Dword count of the primary program the issue list actually built.
 	 * Zero sizes it from ntex instead, which is right only while the plain
 	 * generator is the one that built it. */

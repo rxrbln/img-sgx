@@ -6541,25 +6541,36 @@ int sgx_flush(struct sgx_context *ctx)
 		/* A setless program's list too - the TAG issue attrib_issues()
 		 * gives it - so the address slots follow what the primary
 		 * program was actually built with. */
-		if (!ctx->hwtcl && frame_fs) {
+		/* Both transform paths, because xpsb_heap_set_attribs() lays
+		 * the primary PDS out from this same issue list whichever one
+		 * runs. Gating it on the software path left the hardware one
+		 * relocating by unit index into a region addressed by issue,
+		 * so the texture issue of a two-set frame kept its
+		 * placeholder and the render faulted on 0x804ea000. */
+		if (frame_fs) {
 			unsigned nu = xpsb_attrib_issues(&frame_fs->attribs,
 							 &cfg.nissue,
 							 cfg.tex_issue);
 
 			if (nu) {
-				/* The relocation emitter produces entries for
-				 * the units the captured table carries, and
-				 * past those the descriptor array spills past
-				 * the address list. It does not need to go
-				 * further: every record patches its own
-				 * texture addresses into its own PDS copy, so
-				 * the frame's placeholders are overwritten
-				 * before anything reads them. Clamped rather
-				 * than refused - refusing failed the whole
-				 * frame the moment a program sampled a third
-				 * unit. */
-				cfg.ntex = nu > XPSB_NTEX_MAX ?
-					   XPSB_NTEX_MAX : nu;
+				/* The generator binds at most the two units
+				 * the capture sampled, so ntex stays clamped -
+				 * refusing failed the whole frame the moment a
+				 * program sampled a third unit. But every
+				 * address slot still has to be relocated:
+				 * a slot past the clamp kept the placeholder
+				 * 0x804ea000, which is bound nowhere, and the
+				 * render faulted on it with the cache as the
+				 * requestor. ntexslot carries the real count
+				 * so those slots get unit 0's mapped buffer.
+				 * The first record reads the frame's own PDS
+				 * data, so the per-record copies do not cover
+				 * this. The hardware path binds the two units
+				 * it declares whatever the program samples. */
+				if (!ctx->hwtcl)
+					cfg.ntex = nu > XPSB_NTEX_MAX ?
+						   XPSB_NTEX_MAX : nu;
+				cfg.ntexslot = nu;
 				cfg.pri_pds_dwords = ctx->pri_pds_dwords;
 			} else {
 				cfg.nissue = 0;
