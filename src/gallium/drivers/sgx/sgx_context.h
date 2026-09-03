@@ -390,6 +390,9 @@ struct sgx_context {
 	unsigned nve;
 	int hwtcl;		/* the transform runs on the USSE */
 	unsigned vtx_floats;	/* the record's stride, 11 or 14 */
+	/* one record staged in ordinary memory before it is written */
+	float *vtx_row;
+	unsigned vtx_row_cap;
 	unsigned pri_pds_dwords;
 	/* Where the frame's primary PDS program was built, when that is not
 	 * the captured slot. The per-record copies are taken from it. */

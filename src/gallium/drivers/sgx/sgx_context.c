@@ -250,6 +250,9 @@ void sgx_context_fini(struct sgx_context *ctx)
 		if (ctx->bound[i])
 			sgx_bo_free(ctx->ws, &ctx->bo[i]);
 	free(ctx->range);
+	free(ctx->vtx_row);
+	ctx->vtx_row = NULL;
+	ctx->vtx_row_cap = 0;
 	free(ctx->uni_set);
 	free(ctx->uni_set_dwords);
 	free(ctx->fs_uni_set);
@@ -3498,6 +3501,11 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	float *out;
 	uint16_t *idx;
 	unsigned k, e, base, u;
+	struct {
+		const unsigned char *p;
+		unsigned stride, ncomp, slot;
+		int half, is_pos, rhw;
+	} src[SGX_MAX_VERTEX_ELEMENTS];
 	size_t first_v = 0;
 
 	if (!ctx->nve || !ctx->nvb)
@@ -3553,8 +3561,50 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	}
 	idx = (uint16_t *)(b + XPSB_IDX_OFF) + base;
 
+	/* The loop below runs for every vertex of every draw, so what only
+	 * depends on the element is resolved once here: the source base, the
+	 * bounds at the last vertex, and whether the components can be taken
+	 * in one copy instead of four bytes at a time. */
+	for (e = 0; e < ctx->nve; e++) {
+		const struct sgx_vertex_element *v = &ctx->ve[e];
+		const struct sgx_vertex_buffer *vb = &ctx->vb[v->vb_index];
+		unsigned stride = v->stride ? v->stride : vb->stride;
+		uint64_t at;
+
+		if (!vb->data || !stride)
+			return -EINVAL;
+		at = (uint64_t)vb->offset + (uint64_t)(count - 1) * stride +
+		     v->src_offset;
+		if (at + (uint64_t)v->ncomp * sgx_vertex_comp_size(v) >
+		    vb->size)
+			return -EINVAL;
+		src[e].p = (const unsigned char *)vb->data + vb->offset +
+			   v->src_offset;
+		src[e].stride = stride;
+		src[e].ncomp = v->ncomp;
+		src[e].slot = v->slot;
+		src[e].half = v->half;
+		src[e].is_pos = v->slot == 0;
+		src[e].rhw = v->slot == 0 && v->rhw && at + 16 <= vb->size &&
+			     !SGX_ENV("SGX_NO_PERSP");
+	}
+
+	/* The vertex buffer is write-combined, and the loop below writes the
+	 * defaults and then overwrites part of them with the attributes: read
+	 * back and scattered, which write combining cannot merge. Each record
+	 * is assembled in ordinary memory and goes out in one run. */
+	if (ctx->vtx_floats > ctx->vtx_row_cap) {
+		float *n = realloc(ctx->vtx_row,
+				   ctx->vtx_floats * sizeof *n);
+
+		if (!n)
+			return -ENOMEM;
+		ctx->vtx_row = n;
+		ctx->vtx_row_cap = ctx->vtx_floats;
+	}
+
 	for (k = 0; k < count; k++) {
-		float *o = out + (size_t)k * ctx->vtx_floats;
+		float *o = ctx->vtx_row;
 		float oow;
 
 		/* what the caller does not supply, the record still needs */
@@ -3566,36 +3616,25 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			o[e] = 0.0f;
 
 		for (e = 0; e < ctx->nve; e++) {
-			const struct sgx_vertex_element *v = &ctx->ve[e];
-			const struct sgx_vertex_buffer *s = &ctx->vb[v->vb_index];
-			int is_pos = v->slot == 0;
-			const unsigned char *p;
-			uint64_t at;
-			unsigned i, csz;
+			const unsigned char *p = src[e].p +
+						 (size_t)k * src[e].stride;
+			float *d = &o[src[e].slot];
 
-			unsigned stride = v->stride ? v->stride : s->stride;
+			if (!src[e].half)
+				memcpy(d, p, (size_t)src[e].ncomp * 4);
+			else {
+				unsigned i;
 
-			if (!s->data || !stride)
-				return -EINVAL;
-			at = (uint64_t)s->offset + (uint64_t)k * stride +
-			     v->src_offset;
-			csz = sgx_vertex_comp_size(v);
-			if (at + (uint64_t)v->ncomp * csz > s->size)
-				return -EINVAL;
-			p = (const unsigned char *)s->data + at;
-			for (i = 0; i < v->ncomp; i++) {
-				uint16_t h;
+				for (i = 0; i < src[e].ncomp; i++) {
+					uint16_t h;
 
-				if (!v->half) {
-					memcpy(&o[v->slot + i], p + i * 4, 4);
-					continue;
+					memcpy(&h, p + i * 2, 2);
+					d[i] = sgx_half_to_float(h);
 				}
-				memcpy(&h, p + i * 2, 2);
-				o[v->slot + i] = sgx_half_to_float(h);
 			}
 			/* The software path uploads window coordinates, so
 			 * the damage origin comes straight off them. */
-			if (is_pos && ctx->dmg_on > 0 && !ctx->hwtcl) {
+			if (src[e].is_pos && ctx->dmg_on > 0 && !ctx->hwtcl) {
 				o[0] -= (float)ctx->dmg_x0;
 				o[1] -= (float)ctx->dmg_y0;
 			}
@@ -3618,8 +3657,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			 * coordinates lose their precision; the plane form is
 			 * the vendor's and keeps every float in range.
 			 * SGX_NO_PERSP restores the affine 1.0. */
-			if (is_pos && v->rhw && at + 16 <= s->size &&
-			    !SGX_ENV("SGX_NO_PERSP")) {
+			if (src[e].rhw) {
 				memcpy(&oow, p + 12, 4);
 				if (oow > 0.0f && oow <= 1e30f)
 					o[3] = oow;
@@ -3638,6 +3676,8 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			o[SGX_HWTCL_VP_AO + 1] -= (float)ctx->dmg_x0;
 			o[SGX_HWTCL_VP_AO + 3] -= (float)ctx->dmg_y0;
 		}
+		memcpy(out + (size_t)k * ctx->vtx_floats, o,
+		       ctx->vtx_floats * sizeof *o);
 		idx[k] = (uint16_t)(first_v + k);
 	}
 
@@ -4033,7 +4073,10 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		return ctx_split("the record is another width");
 	}
 	{
+		uint64_t tv = sgx_perf_mark();
 		int ret = ctx_upload_vertices(ctx, vertex_count);
+
+		sgx_perf_add(3, tv);
 
 		if (ret)
 			return ret;
@@ -6351,6 +6394,7 @@ static unsigned sgx_perf_submits;
  * be inferred from a count. */
 static int sgx_perf_on(void);
 static unsigned long sgx_perf_us_build, sgx_perf_us_wait, sgx_perf_us_flush;
+static unsigned long sgx_perf_us_vtx, sgx_perf_us_rec;
 static unsigned long sgx_perf_us_wall;
 static uint64_t sgx_perf_t_swap;
 
@@ -6373,6 +6417,8 @@ void sgx_perf_add(int which, uint64_t t0)
 	switch (which) {
 	case 0: sgx_perf_us_build += d; break;
 	case 1: sgx_perf_us_wait  += d; break;
+	case 3: sgx_perf_us_vtx   += d; break;
+	case 4: sgx_perf_us_rec   += d; break;
 	default: sgx_perf_us_flush += d; break;
 	}
 }
@@ -6447,11 +6493,14 @@ void sgx_perf_swap(void)
 		sgx_perf_t_swap = now;
 	}
 	fprintf(sgx_log(), "sgx: perf: %u submit(s) over 64 swap(s), %.1f per "
-		"swap; wall %lu ms, build %lu ms, wait %lu ms, flush %lu ms;",
+		"swap; wall %lu ms, build %lu ms (rec %lu, vtx %lu), wait %lu "
+		"ms, flush %lu ms;",
 		sgx_perf_submits, (double)sgx_perf_submits / 64.0,
 		sgx_perf_us_wall / 1000ul, sgx_perf_us_build / 1000ul,
+		sgx_perf_us_rec / 1000ul, sgx_perf_us_vtx / 1000ul,
 		sgx_perf_us_wait / 1000ul, sgx_perf_us_flush / 1000ul);
 	sgx_perf_us_build = sgx_perf_us_wait = sgx_perf_us_flush = 0;
+	sgx_perf_us_vtx = sgx_perf_us_rec = 0;
 	for (i = 0; i < sgx_perf_nreason; i++) {
 		fprintf(sgx_log(), " %u x %s;", sgx_perf_reason[i].n,
 			sgx_perf_reason[i].why);
@@ -6495,7 +6544,7 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	uint32_t *cmd;
 	unsigned nta, nta_ras, nras, noom;
 	unsigned sub_w, sub_h;
-	uint64_t dmg_off = 0;
+	uint64_t dmg_off = 0, tr;
 	uint32_t dmg_extent = 0;
 	struct sgx_bo *bos[SGX_SUBMIT_MAX_BO];
 	const struct sgx_shader *frame_fs;
@@ -7075,7 +7124,9 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		}
 	}
 
+	tr = sgx_perf_mark();
 	ret = ctx_emit_draw_records(ctx);
+	sgx_perf_add(4, tr);
 	/* The primary PDS region as the hardware will read it, not as it was
 	 * built: the two are not the same if anything patches it later. */
 	if (SGX_ENV("SGX_PDS_WROTE")) {
