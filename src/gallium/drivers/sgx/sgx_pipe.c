@@ -7093,17 +7093,26 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		/* The width no longer ends the frame: each record carries its
 		 * own vertex PDS program copy, and the fetch's DMA control and
 		 * byte stride are that program's data. SGX_WIDTH_SPLIT and
-		 * SGX_FS_SPLIT_ALL put the old rule back. */
-		if (SGX_ENVS("SGX_FS_SPLIT_ALL") ||
-		    ns->packed_in != os->packed_in ||
-		    ((SGX_ENVS("SGX_WIDTH_SPLIT") ||
-		      SGX_ENVS("SGX_NO_VPDS_COPY")) &&
-		     xpsb_attrib_stride(&ns->attribs) !=
-		     xpsb_attrib_stride(&os->attribs))) {
+		 * SGX_FS_SPLIT_ALL put the old rule back.
+		 *
+		 * The packed-input half is gone with it. Counted apart over 64
+		 * swaps of ioquake3 it fired zero times: it tests something
+		 * ctx_emit_draw_records() has written per record since the
+		 * group-14 work, so it cannot fire. SGX_PACKED_SPLIT restores
+		 * it for anyone who finds a case that disagrees. */
+		int width_split = (SGX_ENVS("SGX_WIDTH_SPLIT") ||
+				   SGX_ENVS("SGX_NO_VPDS_COPY")) &&
+				  xpsb_attrib_stride(&ns->attribs) !=
+				  xpsb_attrib_stride(&os->attribs);
+
+		if (SGX_ENVS("SGX_FS_SPLIT_ALL") || width_split ||
+		    (SGX_ENVS("SGX_PACKED_SPLIT") &&
+		     ns->packed_in != os->packed_in)) {
 			unsigned nd = c->ctx.draws;
 			int fret;
 
-			sgx_perf_note("attribute layout");
+			sgx_perf_note(width_split ? "record width" :
+						    "packed input");
 			fret = sgx_flush(&c->ctx);
 			/* Pixmap frames leave through here, not through the
 			 * framebuffer switch, so this is where they can be

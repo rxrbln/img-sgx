@@ -136,6 +136,11 @@ struct drm_sgx_submit {
 	__u64 bo_handles;			/* every object the frame touches */
 	__u32 bo_count;
 	__u32 flags;
+/* The most handles one submit may name. A sanity bound rather than a hardware
+ * one: the kernel copies the list with memdup_user() and nothing downstream is
+ * sized by it. It was 64, which put the driver's texture budget at 48 and cost
+ * ioquake3 a whole frame per swap when a scene sampled more than that. */
+#define SGX_SUBMIT_MAX_HANDLES	256u
 #define SGX_SUBMIT_NO_PRESENT	(1 << 0)
 /* Ask for out_sync_fd. Without this no descriptor is created: the fire is
  * synchronous and the fence is signalled before it is handed out, so a caller

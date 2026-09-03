@@ -346,9 +346,14 @@ struct sgx_context {
 	/* The distinct texture objects this frame samples. The submit names
 	 * them so the kernel keeps them mapped through the render, which
 	 * happens long after the draws that asked for them. The kernel takes
-	 * sixty-four buffers in one submit, so the frame ends when the budget
-	 * is spent rather than when a texture changes. */
-#define SGX_FRAME_MAX_TEX	48u
+	 * SGX_SUBMIT_MAX_HANDLES in one submit, so the frame ends when the
+	 * budget is spent rather than when a texture changes.
+	 *
+	 * It was 48 against a kernel bound of 64, and ioquake3 spent one whole
+	 * frame a swap on it - 64 splits in 64 swaps, measured. The bound is a
+	 * sanity limit on a memdup_user(), so it went to 256 and this to 192,
+	 * which leaves the frame's own objects room several times over. */
+#define SGX_FRAME_MAX_TEX	192u
 	struct sgx_bo *frame_tex[SGX_FRAME_MAX_TEX];
 	unsigned nframe_tex;
 	/* Grown on demand rather than fixed. Sixty-four records was below what

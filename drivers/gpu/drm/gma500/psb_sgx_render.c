@@ -2816,7 +2816,13 @@ static int sgx_check_handles(struct drm_device *dev, struct drm_file *file,
 
 	if (!count)
 		return 0;
-	if (count > 64)
+	/* A sanity bound on what userspace may name, not a hardware one - the
+	 * list is copied with memdup_user() and nothing downstream is sized by
+	 * it. Sixty-four was costing ioquake3 a whole frame per swap: the
+	 * driver's own texture budget is set below it, and a frame that samples
+	 * more distinct textures than fit ends there. At four bytes a handle
+	 * this is a kilobyte. */
+	if (count > SGX_SUBMIT_MAX_HANDLES)
 		return -EINVAL;
 	handles = memdup_user(u64_to_user_ptr(uptr), count * sizeof(u32));
 	if (IS_ERR(handles))
