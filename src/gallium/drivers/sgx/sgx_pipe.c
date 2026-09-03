@@ -1932,6 +1932,17 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 	struct sgx_framebuffer f;
+	unsigned cb;
+
+	/* Anything about to be rendered into cannot keep a staging copy taken
+	 * before the render: the part writes the surface and the copy would
+	 * still hold what was there. */
+	for (cb = 0; fb && cb < fb->nr_cbufs; cb++)
+		if (fb->cbufs[cb].texture)
+			((struct sgx_pipe_resource *)
+			 fb->cbufs[cb].texture)->r.stage_valid = 0;
+	if (fb && fb->zsbuf.texture)
+		((struct sgx_pipe_resource *)fb->zsbuf.texture)->r.stage_valid = 0;
 
 	/* A frame renders into one target. Draws already accumulated belong to
 	 * the old one, so they have to go before the new one takes its place -
@@ -8012,8 +8023,11 @@ static unsigned sgx_pipe_map_vtx_textures(struct sgx_pipe_context *c)
 		if (!v || !v->texture)
 			continue;
 		r = (struct sgx_pipe_resource *)v->texture;
-		if (sgx_resource_map_level(&r->r, c->ctx.ws, 0, &p, &stride) !=
-		    SGX_RESOURCE_OK || !p)
+		/* Read-only: the draw module samples this on the CPU and
+		 * writes nothing, so the staging copy is kept between draws
+		 * rather than untwiddled and twiddled back on each one. */
+		if (sgx_resource_map_level_ro(&r->r, c->ctx.ws, 0, &p,
+					      &stride) != SGX_RESOURCE_OK || !p)
 			continue;
 		row[0] = stride;
 		img[0] = stride * r->r.level[0].height;

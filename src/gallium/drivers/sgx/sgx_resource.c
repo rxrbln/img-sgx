@@ -662,10 +662,10 @@ static void stage_copy(struct sgx_resource *r, void *obj, uint32_t face,
 	}
 }
 
-enum sgx_resource_status
-sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
-			    uint32_t face, uint32_t level, void **out,
-			    uint32_t *stride)
+static enum sgx_resource_status
+sgx_resource_map_face_level_mode(struct sgx_resource *r, struct sgx_winsys *ws,
+				 uint32_t face, uint32_t level, void **out,
+				 uint32_t *stride, int ro)
 {
 	enum sgx_resource_status st;
 	unsigned bpp;
@@ -712,6 +712,20 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 			return SGX_RESOURCE_NOMEM;
 		}
 	}
+	/* Already untwiddled, and nothing has written the resource since, so
+	 * it can be handed over as it stands - which is the whole of what
+	 * makes a vertex texture fetch affordable, since the draw module maps
+	 * its textures once per draw. */
+	if (r->stage_valid && r->stage_level == level &&
+	    r->stage_face == face) {
+		if (!ro)
+			r->stage_dirty = 1;
+		if (stride) *stride = stage_by_copy(r) ?
+				      stage_stride(r, r->level[level].width) :
+				      bpp * r->level[level].width;
+		*out = r->stage;
+		return SGX_RESOURCE_OK;
+	}
 	/* The staging copy starts out as what is already there. Without this a
 	 * caller that writes part of a level would twiddle undefined bytes
 	 * over the rest of it, and one that only reads would see nothing. */
@@ -733,7 +747,8 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 				     bpp * r->level[level].width, bpp);
 	r->stage_level = level;
 	r->stage_face = face;
-	r->stage_dirty = 1;
+	r->stage_valid = 1;
+	r->stage_dirty = !ro;
 	if (stride) *stride = stage_by_copy(r) ?
 			      stage_stride(r, r->level[level].width) :
 			      bpp * r->level[level].width;
@@ -742,10 +757,27 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 }
 
 enum sgx_resource_status
+sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
+			    uint32_t face, uint32_t level, void **out,
+			    uint32_t *stride)
+{
+	return sgx_resource_map_face_level_mode(r, ws, face, level, out,
+						stride, 0);
+}
+
+enum sgx_resource_status
 sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
 		       uint32_t level, void **out, uint32_t *stride)
 {
 	return sgx_resource_map_face_level(r, ws, 0u, level, out, stride);
+}
+
+enum sgx_resource_status
+sgx_resource_map_level_ro(struct sgx_resource *r, struct sgx_winsys *ws,
+			  uint32_t level, void **out, uint32_t *stride)
+{
+	return sgx_resource_map_face_level_mode(r, ws, 0u, level, out, stride,
+						1);
 }
 
 enum sgx_resource_status sgx_resource_unmap_level(struct sgx_resource *r)
@@ -774,6 +806,7 @@ enum sgx_resource_status sgx_resource_unmap_level(struct sgx_resource *r)
 					   r->level[l].height,
 					   bpp * r->level[l].width, bpp);
 		r->stage_dirty = 0;
+		r->stage_valid = 0;
 	}
 	return sgx_resource_unmap(r);
 }
