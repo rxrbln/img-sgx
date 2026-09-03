@@ -8059,7 +8059,30 @@ static void sgx_pipe_unmap_vtx_textures(struct sgx_pipe_context *c,
 				  c->vtx_views[i]->texture)->r);
 }
 
+static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
+			      const struct pipe_draw_info *info,
+			      unsigned drawid_offset,
+			      const struct pipe_draw_indirect_info *indirect,
+			      const struct pipe_draw_start_count_bias *draws,
+			      unsigned num_draws);
+
+/* Timed as a whole - the transform the draw module runs for a program the part
+ * cannot take is inside here, and the report has no other way to see it. */
 static void sgx_pipe_draw_vbo(struct pipe_context *pc,
+			      const struct pipe_draw_info *info,
+			      unsigned drawid_offset,
+			      const struct pipe_draw_indirect_info *indirect,
+			      const struct pipe_draw_start_count_bias *draws,
+			      unsigned num_draws)
+{
+	uint64_t t = sgx_perf_mark();
+
+	sgx_pipe_draw_vbo_inner(pc, info, drawid_offset, indirect, draws,
+				num_draws);
+	sgx_perf_add(5, t);
+}
+
+static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 			      const struct pipe_draw_info *info,
 			      unsigned drawid_offset,
 			      const struct pipe_draw_indirect_info *indirect,

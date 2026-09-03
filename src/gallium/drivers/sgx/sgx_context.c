@@ -3581,8 +3581,13 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		src[e].p = (const unsigned char *)vb->data + vb->offset +
 			   v->src_offset;
 		src[e].stride = stride;
-		src[e].ncomp = v->ncomp;
-		src[e].slot = v->slot;
+		/* The staged row is the record's width exactly, so an element
+		 * that reaches past it is clamped rather than written into
+		 * whatever follows. */
+		src[e].ncomp = v->slot >= ctx->vtx_floats ? 0 :
+			       (v->slot + v->ncomp > ctx->vtx_floats ?
+				ctx->vtx_floats - v->slot : v->ncomp);
+		src[e].slot = v->slot >= ctx->vtx_floats ? 0 : v->slot;
 		src[e].half = v->half;
 		src[e].is_pos = v->slot == 0;
 		src[e].rhw = v->slot == 0 && v->rhw && at + 16 <= vb->size &&
@@ -3602,7 +3607,6 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->vtx_row = n;
 		ctx->vtx_row_cap = ctx->vtx_floats;
 	}
-
 	for (k = 0; k < count; k++) {
 		float *o = ctx->vtx_row;
 		float oow;
@@ -5355,6 +5359,9 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	unsigned first = 0u;
 	unsigned at = XPSB_USER_DRAW - first;	/* the template's index */
 	uint32_t tmpl[XPSB_DRAW_STRIDE], term[XPSB_DRAW_STRIDE];
+	uint32_t swin[SGX_STATE_WINDOW / 4u];
+	uint32_t ssec[SGX_SEC_PDS_COPY_STEP / 4u];
+	uint32_t scon[SGX_FS_CONST_COPY_STEP / 4u];
 	uint32_t idx_base;
 	uint32_t usse_next;
 	unsigned k, nrec = 0;
@@ -5482,6 +5489,16 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		e = SGX_ENVS("SGX_SKIP_RECORD");
 		skip = (e && *e) ? (int)strtol(e, NULL, 0) : -1;
 	}
+	/* Every record copies the frame's state window. Reading it out of the
+	 * heap once leaves the per-record copy a write: the heap is
+	 * write-combined, and reads from it are uncached. */
+	memcpy(swin, (const char *)ctx->bo[SGX_CTX_BO_HEAP].map +
+	       SGX_STATE_WINDOW_OFF, SGX_STATE_WINDOW);
+	memcpy(ssec, (const char *)ctx->bo[SGX_CTX_BO_HEAP].map +
+	       XPSB_SEC_PDS_OFF, SGX_SEC_PDS_COPY_STEP);
+	memcpy(scon, (const char *)ctx->bo[SGX_CTX_BO_HEAP].map +
+	       SGX_FS_CONST_OFF, SGX_FS_CONST_COPY_STEP);
+
 	for (k = 0; k < ctx->nrange; k++) {
 		uint32_t *r = v + (at + nrec) * XPSB_DRAW_STRIDE;
 		/* Dwords in this record's own primary PDS program, when it
@@ -5616,9 +5633,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						"%u set(s) REFUSED\n", k,
 						ctx->range[k].fs->attribs.nset);
 			}
-			memcpy((char *)heap + off,
-			       (char *)heap + SGX_STATE_WINDOW_OFF,
-			       SGX_STATE_WINDOW);
+			memcpy((char *)heap + off, swin, SGX_STATE_WINDOW);
 			/* This record's own ISP words, laid out in the copy -
 			 * which may move its block, so the copy's descriptor
 			 * is pointed at the block afterwards rather than
@@ -5684,7 +5699,10 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (pds + SGX_PDS_COPY_STEP >
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
-				memcpy(d, (char *)heap +
+				/* Not from a copy taken before the loop: each
+				 * record rebuilds this program in place for
+				 * its own attributes just above. */
+				memcpy(d, (const char *)heap +
 				       ctx_pri_pds_off(ctx),
 				       ctx_pri_pds_bytes(ctx));
 				/* Every unit the record samples, rather than
@@ -5991,8 +6009,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * zero, so a program that had both a uniform
 				 * and a constant read its constants as zero
 				 * and drew black. */
-				memcpy((char *)heap + cb,
-				       (const char *)heap + SGX_FS_CONST_OFF,
+				memcpy((char *)heap + cb, scon,
 				       SGX_FS_CONST_COPY_STEP);
 				if (uni_dw) {
 					unsigned nu = uni_dw;
@@ -6080,8 +6097,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						(uint32_t *)((char *)heap + cb),
 						cb);
 				d = (uint32_t *)((char *)heap + sp);
-				memcpy(d, heap + XPSB_SEC_PDS_OFF / 4,
-				       SGX_SEC_PDS_COPY_STEP);
+				memcpy(d, ssec, SGX_SEC_PDS_COPY_STEP);
 				/* The relocation writes this dword as a plain
 				 * heap address, so the copy is built the same
 				 * way rather than shifted. */
@@ -6394,7 +6410,8 @@ static unsigned sgx_perf_submits;
  * be inferred from a count. */
 static int sgx_perf_on(void);
 static unsigned long sgx_perf_us_build, sgx_perf_us_wait, sgx_perf_us_flush;
-static unsigned long sgx_perf_us_vtx, sgx_perf_us_rec;
+static unsigned long sgx_perf_us_vtx, sgx_perf_us_rec, sgx_perf_us_draw;
+static unsigned long sgx_perf_ndraw;
 static unsigned long sgx_perf_us_wall;
 static uint64_t sgx_perf_t_swap;
 
@@ -6419,6 +6436,7 @@ void sgx_perf_add(int which, uint64_t t0)
 	case 1: sgx_perf_us_wait  += d; break;
 	case 3: sgx_perf_us_vtx   += d; break;
 	case 4: sgx_perf_us_rec   += d; break;
+	case 5: sgx_perf_us_draw  += d; sgx_perf_ndraw++; break;
 	default: sgx_perf_us_flush += d; break;
 	}
 }
@@ -6493,14 +6511,17 @@ void sgx_perf_swap(void)
 		sgx_perf_t_swap = now;
 	}
 	fprintf(sgx_log(), "sgx: perf: %u submit(s) over 64 swap(s), %.1f per "
-		"swap; wall %lu ms, build %lu ms (rec %lu, vtx %lu), wait %lu "
-		"ms, flush %lu ms;",
+		"swap; wall %lu ms, draw %lu ms in %lu call(s) (vtx %lu), "
+		"build %lu ms (rec %lu), wait %lu ms, flush %lu ms;",
 		sgx_perf_submits, (double)sgx_perf_submits / 64.0,
-		sgx_perf_us_wall / 1000ul, sgx_perf_us_build / 1000ul,
-		sgx_perf_us_rec / 1000ul, sgx_perf_us_vtx / 1000ul,
+		sgx_perf_us_wall / 1000ul, sgx_perf_us_draw / 1000ul,
+		sgx_perf_ndraw,
+		sgx_perf_us_vtx / 1000ul, sgx_perf_us_build / 1000ul,
+		sgx_perf_us_rec / 1000ul,
 		sgx_perf_us_wait / 1000ul, sgx_perf_us_flush / 1000ul);
 	sgx_perf_us_build = sgx_perf_us_wait = sgx_perf_us_flush = 0;
-	sgx_perf_us_vtx = sgx_perf_us_rec = 0;
+	sgx_perf_us_vtx = sgx_perf_us_rec = sgx_perf_us_draw = 0;
+	sgx_perf_ndraw = 0;
 	for (i = 0; i < sgx_perf_nreason; i++) {
 		fprintf(sgx_log(), " %u x %s;", sgx_perf_reason[i].n,
 			sgx_perf_reason[i].why);
