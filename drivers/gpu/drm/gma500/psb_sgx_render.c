@@ -1007,6 +1007,11 @@ static struct page **sgx_obj_pages(struct drm_gem_object *obj)
 	return to_drm_gem_shmem_obj(obj)->pages;
 }
 
+/* Pages whose cache lines the bind path has flushed, which is what a menu
+ * draw was spending its time on. */
+static unsigned int sgx_clflush_pages;
+module_param_named(sgx_clflush_pages, sgx_clflush_pages, uint, 0444);
+
 static int sgx_mmu_bind(struct sgx_mmu *m, struct drm_gem_object *obj,
 			u64 gpu_va, u64 offset, u64 size, bool unbind)
 {
@@ -1024,8 +1029,19 @@ static int sgx_mmu_bind(struct sgx_mmu *m, struct drm_gem_object *obj,
 	 * hardware can report - and it gets likelier the more memory the
 	 * session has cycled through. The bare-metal reference never sees it:
 	 * its pool is one region, mapped once. */
-	if (!unbind)
+	/* Once per set of pages, not once per bind. The dirty lines this is
+	 * guarding against are whatever the pages held before they became
+	 * this object's; nothing puts new ones there afterwards, because the
+	 * only cached writes to them are the few sites that flush their own
+	 * range. Flushing on every bind cost half of the X server's time
+	 * drawing a menu - drm_clflush_page was 45% of it - because glamor
+	 * binds its destination again for every operation. */
+	if (!unbind && !to_psb_gem_object(obj)->pages_flushed) {
+		sgx_clflush_pages += n;
 		drm_clflush_pages(&pages[offset >> SGX_PTE_SHIFT], n);
+		if (!offset && (n << SGX_PTE_SHIFT) >= obj->size)
+			to_psb_gem_object(obj)->pages_flushed = true;
+	}
 
 	/* How scattered this object is, physically. The bare-metal reference
 	 * hands the DPM one contiguous, megabyte-aligned block; a GEM object

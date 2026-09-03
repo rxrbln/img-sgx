@@ -107,6 +107,13 @@ void psb_gem_unpin(struct psb_gem_object *pobj)
 	dma_resv_unlock(obj->resv);
 }
 
+/* What an object costs to give back is its pages' cache attribute, reset one
+ * array at a time, so both the count and the pages are worth reading. */
+static unsigned int sgx_gem_frees;
+module_param_named(sgx_gem_frees, sgx_gem_frees, uint, 0444);
+static unsigned int sgx_gem_free_pages;
+module_param_named(sgx_gem_free_pages, sgx_gem_free_pages, uint, 0444);
+
 /* Undo what psb_gem_pin() set up. The caller must not hold the reservation. */
 static void psb_gem_release_pages(struct psb_gem_object *pobj)
 {
@@ -126,10 +133,12 @@ static void psb_gem_release_pages(struct psb_gem_object *pobj)
 	psb_gtt_remove_pages(dev_priv, &pobj->resource);
 
 	/* Reset caching flags */
+	sgx_gem_free_pages += npages;
 	set_pages_array_wb(pobj->pages, npages);
 
 	drm_gem_put_pages(obj, pobj->pages, true, false);
 	pobj->pages = NULL;
+	pobj->pages_flushed = false;
 }
 
 static vm_fault_t psb_gem_fault(struct vm_fault *vmf);
@@ -138,6 +147,7 @@ static void psb_gem_free_object(struct drm_gem_object *obj)
 {
 	struct psb_gem_object *pobj = to_psb_gem_object(obj);
 
+	sgx_gem_frees++;
 	/* Undo the mmap pin if we are destroying the object */
 	if (pobj->mmapping)
 		psb_gem_unpin(pobj);

@@ -27,6 +27,10 @@ struct psb_gem_object {
 	bool stolen;			/* Backed from stolen RAM */
 	bool mmapping;			/* Is mmappable */
 	struct page **pages;		/* Backing pages if present */
+	/* The pages have been flushed out of the kernel's direct map since
+	 * they were obtained. Whoever writes them through a cached mapping
+	 * afterwards flushes that range itself. */
+	bool pages_flushed;
 };
 
 static inline struct psb_gem_object *to_psb_gem_object(struct drm_gem_object *obj)
