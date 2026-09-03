@@ -54,12 +54,21 @@
 /* Everything the sequences need from the world outside them. now_us must be
  * monotonic; the module passes ktime, the test passes a counter it advances
  * itself so the timeout path is reachable without waiting for it. */
+/* Uncached register reads, so every pass of a long wait costs the bus. The
+ * yield is held back rather than taken on every pass because several of these
+ * polls are handshakes that answer within microseconds, and the DPM's heap
+ * load fails outright if they sleep. */
+#define SGX_POLL_SPIN_MAX	4096u
+
 struct sgx_kick_env {
 	void *priv;
 	unsigned int (*rd)(void *priv, unsigned int off);
 	void (*wr)(void *priv, unsigned int off, unsigned int val);
 	unsigned long long (*now_us)(void *priv);
 	unsigned int use_ctrl;
+	/* Passes to spin before the poll below starts sleeping. Zero takes
+	 * the default. */
+	unsigned int spin_max;
 };
 
 /* Write then read back, which is how the binary orders every kick. The
@@ -91,7 +100,10 @@ static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
 		 * so checking once per batch is as good and costs nothing.
 		 * Every pass once the wait is a sleeping one, where it is
 		 * cheap beside the sleep. */
-		if ((spins >= 4096u || (spins & 0xffu) == 0u) &&
+		unsigned int smax = e->spin_max ? e->spin_max :
+				    SGX_POLL_SPIN_MAX;
+
+		if ((spins >= smax || (spins & 0xffu) == 0u) &&
 		    e->now_us(e->priv) - start >= timeout_us)
 			return -16;	/* -EBUSY */
 		spins++;
@@ -111,7 +123,7 @@ static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
 		 * milliseconds - so give the core up instead of spinning it
 		 * out. Yielding without sleeping still charged the wait to
 		 * this task and left nothing for the X server to draw with. */
-		if (spins >= 4096u) {
+		if (spins >= smax) {
 			usleep_range(50, 200);
 			cond_resched();
 		}

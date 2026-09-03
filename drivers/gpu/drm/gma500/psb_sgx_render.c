@@ -160,6 +160,16 @@ static u64 sgx_dpm_pt_bytes(u64 param_va, u32 mapped_pages)
 static bool sgx_scanout_cached = true;
 module_param_named(sgx_scanout_cached, sgx_scanout_cached, bool, 0644);
 
+/* Passes a register poll spins before it sleeps. Reads of these registers are
+ * uncached and a render is tens of milliseconds, so a long wait spends the
+ * whole of it on the bus; the default is held high because the DPM's heap load
+ * is a handshake that fails if it sleeps. Tunable so a render-only workload
+ * can be measured against it without a rebuild. */
+static unsigned int sgx_poll_spin = SGX_POLL_SPIN_MAX;
+module_param_named(sgx_poll_spin, sgx_poll_spin, uint, 0644);
+MODULE_PARM_DESC(sgx_poll_spin,
+		 "passes a register poll spins before it sleeps");
+
 /* How much graphics translation table a render node's clients may hold in
  * SGX_BO_SCANOUT objects between them. The GTT is a few megabytes the display
  * engine has to share, psb_gem_create() takes an object's share of it for the
@@ -658,6 +668,7 @@ static __maybe_unused void sgx_kick_env_init(struct sgx_kick_env *e, struct sgx_
 	e->wr = sgx_reg_wr;
 	e->now_us = sgx_reg_now;
 	e->use_ctrl = use_ctrl;
+	e->spin_max = sgx_poll_spin;
 }
 
 /* Unnamed: the page index the DPM is handing out. It is what says how close
