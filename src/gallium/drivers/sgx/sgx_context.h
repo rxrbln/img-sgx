@@ -701,6 +701,13 @@ unsigned sgx_context_dropped(const struct sgx_context *ctx);
 void sgx_perf_swap(void);
 /* Name the split that is about to end the frame, for that report. */
 void sgx_perf_note(const char *why);
+/* Wall-clock accounting for the same report, because splits and frame rate are
+ * not proportional here and a count cannot say where the time went. mark()
+ * returns 0 when SGX_PERF is off and add() with 0 does nothing, so an
+ * unmeasured section costs a branch. which: 0 the frame build, 1 the idle
+ * wait, 2 the flush. */
+uint64_t sgx_perf_mark(void);
+void sgx_perf_add(int which, uint64_t t0);
 void sgx_context_dump_ranges(const struct sgx_context *ctx);
 void sgx_context_drop_frame(struct sgx_context *ctx);
 void sgx_forget_fs(struct sgx_context *ctx, const void *fs);

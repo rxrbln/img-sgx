@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <time.h>
 
 /* SGX535 rev 1.2.1 enables neither workaround; see sgx_cookie.h. *//* getenv() is a linear scan of the environment, and this file asks it about
  * twenty times per draw record. What it answers cannot change during a run, so
@@ -417,7 +418,20 @@ static uint64_t ctx_tex_fallback_size(const struct sgx_context *ctx,
 	return want;
 }
 
+static int ctx_build_frame_inner(struct sgx_context *ctx);
+
+/* Timed as one section: it runs once per submit, so at ioquake3's six submits
+ * a swap it runs six times a displayed frame. */
 static int ctx_build_frame(struct sgx_context *ctx)
+{
+	uint64_t t = sgx_perf_mark();
+	int r = ctx_build_frame_inner(ctx);
+
+	sgx_perf_add(0, t);
+	return r;
+}
+
+static int ctx_build_frame_inner(struct sgx_context *ctx)
 {
 	struct xpsb_surface_desc dest, tex;
 	struct xpsb_quad q;
@@ -453,8 +467,13 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * pipelining the frame is worth before the work of double buffering
 	 * the template is undertaken, since that means making XPSB_HEAP_ADDR a
 	 * runtime address rather than the constant it is. */
-	if (!SGX_ENV("SGX_UNSAFE_NOWAIT"))
-		sgx_wait_idle(ctx->ws);
+	{
+		uint64_t t = sgx_perf_mark();
+
+		if (!SGX_ENV("SGX_UNSAFE_NOWAIT"))
+			sgx_wait_idle(ctx->ws);
+		sgx_perf_add(1, t);
+	}
 
 	/* Whether the frame carries a depth test at all follows the caller's
 	 * framebuffer. It was hard-coded on, and has_zsbuf was computed in
@@ -6256,6 +6275,43 @@ static void ctx_check_tex_addrs(struct sgx_context *ctx)
  * every tile. So the submits-per-swap ratio is the first thing to know about
  * this driver's speed, and nothing reported it. SGX_PERF=1 prints it. */
 static unsigned sgx_perf_submits;
+/* Where a swap's wall time goes, in microseconds over the same 64 swaps as the
+ * split tally. Splits and frame rate turned out not to be proportional -
+ * removing a seventh of ioquake3's submits moved it five per cent - so the
+ * report has to say what the time is actually spent on rather than leave it to
+ * be inferred from a count. */
+static int sgx_perf_on(void);
+static unsigned long sgx_perf_us_build, sgx_perf_us_wait, sgx_perf_us_flush;
+static unsigned long sgx_perf_us_wall;
+static uint64_t sgx_perf_t_swap;
+
+static uint64_t sgx_perf_now(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+void sgx_perf_add(int which, uint64_t t0)
+{
+	uint64_t d;
+
+	if (!sgx_perf_on() || !t0)
+		return;
+	d = sgx_perf_now() - t0;
+	switch (which) {
+	case 0: sgx_perf_us_build += d; break;
+	case 1: sgx_perf_us_wait  += d; break;
+	default: sgx_perf_us_flush += d; break;
+	}
+}
+
+uint64_t sgx_perf_mark(void)
+{
+	return sgx_perf_on() ? sgx_perf_now() : 0;
+}
 /* Grown with the number of distinct reasons rather than fixed: a reason that
  * did not fit would be a submit the report cannot account for, which is the
  * thing this is here to find. */
@@ -6314,8 +6370,19 @@ void sgx_perf_swap(void)
 		return;
 	if (++swaps % 64u)
 		return;
+	{
+		uint64_t now = sgx_perf_now();
+
+		if (sgx_perf_t_swap)
+			sgx_perf_us_wall = (unsigned long)(now - sgx_perf_t_swap);
+		sgx_perf_t_swap = now;
+	}
 	fprintf(sgx_log(), "sgx: perf: %u submit(s) over 64 swap(s), %.1f per "
-		"swap;", sgx_perf_submits, (double)sgx_perf_submits / 64.0);
+		"swap; wall %lu ms, build %lu ms, wait %lu ms, flush %lu ms;",
+		sgx_perf_submits, (double)sgx_perf_submits / 64.0,
+		sgx_perf_us_wall / 1000ul, sgx_perf_us_build / 1000ul,
+		sgx_perf_us_wait / 1000ul, sgx_perf_us_flush / 1000ul);
+	sgx_perf_us_build = sgx_perf_us_wait = sgx_perf_us_flush = 0;
 	for (i = 0; i < sgx_perf_nreason; i++) {
 		fprintf(sgx_log(), " %u x %s;", sgx_perf_reason[i].n,
 			sgx_perf_reason[i].why);
@@ -6340,7 +6407,21 @@ static void ctx_damage_restore(struct sgx_context *ctx, uint64_t dmg_off,
 			dmg_extent;
 }
 
+static int sgx_flush_inner(struct sgx_context *ctx);
+
+/* The whole of ending a frame: the records, the submit and whatever wait goes
+ * with it. Timed against the frame build so the report can say which of the
+ * two a split actually costs. */
 int sgx_flush(struct sgx_context *ctx)
+{
+	uint64_t t = sgx_perf_mark();
+	int r = sgx_flush_inner(ctx);
+
+	sgx_perf_add(2, t);
+	return r;
+}
+
+static int sgx_flush_inner(struct sgx_context *ctx)
 {
 	uint32_t *cmd;
 	unsigned nta, nta_ras, nras, noom;
