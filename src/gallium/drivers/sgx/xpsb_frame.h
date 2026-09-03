@@ -606,9 +606,10 @@ struct xpsb_surface_desc {
 	 * for A8L8 too (sgx535pixfmts.h:603, opengles2/texmgmt.c:3466). */
 	uint32_t chanrep;
 	/* A border map is laid out in front of the texels: offset names the
-	 * map and the texels are xpsb_border_map_texels(w) texels further on
-	 * (EURASIA_TAG_BORDERMAP_*, sgxdefs.h:5061-5077). Needed by the two
-	 * *_BORDER_MAP address modes, refused without. */
+	 * map and the texels are xpsb_border_map_face_offset(w) texels further
+	 * on - the offset the unit itself adds, measured 2026-09-03 at three
+	 * sizes (EURASIA_TAG_BORDERMAP_*, sgxdefs.h:5061-5077). Needed by the
+	 * two *_BORDER_MAP address modes, refused without. */
 	uint32_t border_map;
 };
 
@@ -619,10 +620,9 @@ struct xpsb_surface_desc {
  * which is 2048 here (sgxdefs.h:423), and anything not a power of two. */
 uint32_t xpsb_border_map_face_offset(uint32_t size);
 
-/* The whole map such a texture needs, in texels: its own face is 8 * size
- * texels and sits at the offset above, so the map is 48 + 16 * size. The map
- * is in the texture's own format; the order of texels inside a face is not
- * stated by the DDK, which does not matter for a single border colour. */
+/* The table's whole extent for that size, 48 + 16 * size texels: its own face
+ * is 8 * size and sits at the offset above. Not the layout - the unit fetches
+ * at the face offset, measured - and kept for the prefix-sum checks. */
 uint32_t xpsb_border_map_texels(uint32_t size);
 
 /* The 3D twiddle. The DDK names the type and the size field and nothing

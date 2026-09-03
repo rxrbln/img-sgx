@@ -255,10 +255,12 @@ int sgx_resource_border_maps(void);
 #define SGX_BORDER_GUARD_LOW_B	32u
 #define SGX_BORDER_GUARD_HIGH_B	224u
 
-/* How many map-sizes of guard go either side, from SGX_BORDER_GUARD. Four by
- * default: at exactly one map-size a displacement of one map lands on the
- * boundary between the guard and what is next to it, which is the ambiguity
- * the first run hit. One to sixty-four. */
+/* How many map-sizes of guard go either side, from SGX_BORDER_GUARD. None by
+ * default: the guard is a probe's scaffolding and a texture that ships must
+ * not carry map-sizes of ruler around. Set it - four is what measured the
+ * displacement - for any run that puts a new address in front of the unit,
+ * because without it a wrong one is an MMU fault rather than a colour. Zero
+ * to sixty-four. */
 unsigned sgx_border_guard_mult(void);
 /* The 3D twiddle order volumes are laid out in: SGX_3D_LAYOUT=slices for
  * the per-slice form, the three-axis interleave otherwise. */

@@ -2075,7 +2075,13 @@ int xpsb_untwiddle3_level(void *dst, const void *src, uint32_t w, uint32_t h,
  * corner block first (CORNERS_OFFSET 52, padded to 56, sgxdefs.h:5061), then
  * the face for each size in turn, the face for size n occupying 8n texels.
  * 545's table is the same form four texels further along, its corner block
- * being 56 (sgxdefs.h:5080-5096), and it confirms the reading. */
+ * being 56 (sgxdefs.h:5080-5096), and it confirms the reading.
+ *
+ * This is the offset the unit itself uses. Handed an address with a border
+ * address mode selected, it fetches at that address plus this many texels -
+ * measured on the part at 2x2 (256 bytes), 4x4 (320) and 8x8 (448), the last
+ * of them to the byte. So the address in DOUTT2 is the map's base and this is
+ * where the texture's own texels begin. */
 uint32_t xpsb_border_map_face_offset(uint32_t size)
 {
 	/* EURASIA_TEXTURESIZE_MAX is 2048 on this core (sgxdefs.h:423) and
@@ -2086,12 +2092,15 @@ uint32_t xpsb_border_map_face_offset(uint32_t size)
 	return 48u + 8u * size;
 }
 
-/* The whole map a texture of that top-level size needs: everything up to its
- * own face, and that face too. A texture of size n samples the faces for n,
- * n/2, ... 1, which are exactly the table entries at or below its own, so the
- * map ends 8n texels past xpsb_border_map_face_offset(n). Sizing it at the
- * offset alone - as this did - stops the map one face short and the unit
- * reads the texture's own texels as the top level's border. */
+/* The table's whole extent for that size: everything up to its own face, and
+ * that face too, 8n texels further on.
+ *
+ * This is NOT what a texture puts in front of its texels. Measured 2026-09-03
+ * at 2x2, 4x4 and 8x8: the unit fetches at the address it is handed plus
+ * xpsb_border_map_face_offset(size), exactly, so level 0 belongs at the face
+ * offset and not past the whole extent. The function stays because the extent
+ * is what the DDK's table describes and the host suite checks the prefix sum
+ * against it; xpsb_border_map_face_offset() is the one the layout uses. */
 uint32_t xpsb_border_map_texels(uint32_t size)
 {
 	uint32_t face = xpsb_border_map_face_offset(size);
@@ -2159,7 +2168,7 @@ int xpsb_tex_state_mode(uint32_t *w0, uint32_t *w1,
 	    s->vmode >= XPSB_WRAP_CLAMP_BORDER_MAP ||
 	    s->smode >= XPSB_WRAP_CLAMP_BORDER_MAP) {
 		if (!s->border_map || !s->twiddled || s->w != s->h ||
-		    !xpsb_border_map_texels(s->w)) {
+		    !xpsb_border_map_face_offset(s->w)) {
 			errno = EINVAL;
 			return -1;
 		}

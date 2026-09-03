@@ -261,10 +261,8 @@ unsigned sgx_resource_slack_rows(void)
 unsigned sgx_border_guard_mult(void)
 {
 	const char *e = getenv("SGX_BORDER_GUARD");
-	unsigned long n = e && *e ? strtoul(e, NULL, 0) : 4ul;
+	unsigned long n = e && *e ? strtoul(e, NULL, 0) : 0ul;
 
-	if (n < 1ul)
-		n = 1ul;
 	if (n > 64ul)
 		n = 64ul;
 	return (unsigned)n;
@@ -377,13 +375,16 @@ create_tex_faces(struct sgx_resource *r, struct sgx_winsys *ws,
 	r->twiddle3 = (uint32_t)sgx_resource_twiddle3_order();
 	/* The border map is the DDK's square table, in the texture's own
 	 * format, ahead of the texels; a shape it has no entry for gets none
-	 * and the border modes are refused on it. The size covers the face
-	 * for this top level as well as every smaller one - a map stopped at
-	 * the table's offset leaves the unit reading level 0's own texels as
-	 * its border (xpsb_border_map_texels()). */
+	 * and the border modes are refused on it. */
 	if (sgx_resource_border_maps() && twiddled && !faces && !depth &&
 	    !block && nchunks == 1 && w == h && (bind & SGX_BIND_SAMPLER_VIEW)) {
-		r->border_map = bpp * xpsb_border_map_texels(w);
+		/* The face offset, not the table's whole extent. Handed the
+		 * map's base, the unit fetches at base + OFFSET_<n>x<n> -
+		 * measured 2026-09-03 at 2x2, 4x4 and 8x8, the last to the
+		 * byte - so that is where level 0 has to be. Laying the whole
+		 * extent in front put it 8n texels too far on, which is what
+		 * every border run until now was measuring. */
+		r->border_map = bpp * xpsb_border_map_face_offset(w);
 		/* The unit displaces its whole fetch under a border mode, by
 		 * an amount and a sign that are what is being measured. The
 		 * guard is what that lands in instead of in another object -

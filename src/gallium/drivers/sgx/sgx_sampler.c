@@ -134,7 +134,7 @@ enum sgx_sampler_status sgx_sampler_view_check(const struct sgx_sampler_view *v)
 	if (v->border_map &&
 	    (!v->twiddled || v->cube || v->depth > 1 ||
 	     v->width != v->height ||
-	     v->border_map != bpp * xpsb_border_map_texels(v->width)))
+	     v->border_map != bpp * xpsb_border_map_face_offset(v->width)))
 		return SGX_SAMPLER_BAD_SIZE;
 	if (v->nlevels > 15u)
 		return SGX_SAMPLER_BAD_SIZE;
