@@ -676,6 +676,22 @@ sgx_resource_map_face_level_mode(struct sgx_resource *r, struct sgx_winsys *ws,
 		return SGX_RESOURCE_NOT_MAPPED;
 	if (face >= (r->nfaces ? r->nfaces : 1u))
 		return SGX_RESOURCE_NOT_MAPPED;
+	/* A reader whose staging copy is already good needs nothing from the
+	 * object itself, and must not ask for it: sgx_resource_map() waits for
+	 * the part to go idle, so mapping a vertex texture once per draw - the
+	 * draw module does exactly that - serialised the CPU against the GPU
+	 * for the whole scene. That wait is what ioread32 and delay_tsc were
+	 * doing at the top of terrain's profile. */
+	if (ro && r->nlevels && needs_stage(r) && r->stage && r->stage_valid &&
+	    r->stage_level == level && r->stage_face == face) {
+		unsigned b = xpsb_format_bpp((uint32_t)r->format);
+
+		if (stride) *stride = stage_by_copy(r) ?
+				      stage_stride(r, r->level[level].width) :
+				      b * r->level[level].width;
+		*out = r->stage;
+		return SGX_RESOURCE_OK;
+	}
 	st = sgx_resource_map(r, ws, &p);
 	if (st != SGX_RESOURCE_OK)
 		return st;
