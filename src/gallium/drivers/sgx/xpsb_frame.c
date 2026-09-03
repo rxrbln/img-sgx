@@ -712,7 +712,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 		 * set's iterated value rides on the first of them. */
 		for (u = 0; u < nu && n < XPSB_PDS_MAX_ISSUE; u++) {
 			memset(&out[n], 0, sizeof out[n]);
-		out[n].useset = 0xffu;
+				out[n].useset = 0xffu;
 			/* SGX_TEXISSUE_ZERO points every texture issue at
 			 * coordinate set zero. No capture has two texture
 			 * issues naming different sets, so whether the field
@@ -805,7 +805,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 		if (!a->set[i].iterated || a->set[i].sampled)
 			continue;
 		memset(&out[n], 0, sizeof out[n]);
-		out[n].useset = 0xffu;
+				out[n].useset = 0xffu;
 		out[n].texissue = XPSB_DOUTI_NONE;
 		out[n].texdim = 3;
 		out[n].useissue = a->set[i].on_colour ?
@@ -841,7 +841,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 	 * plain quad after a discarding one. */
 	if (!nset && !XPSB_ENVS("SGX_NO_EMPTY_ATTRIBS")) {
 		memset(&out[0], 0, sizeof out[0]);
-		out[0].useset = 0xffu;
+			out[0].useset = 0xffu;
 		out[0].texissue = 0;
 		out[0].texdim = 1;
 		out[0].useissue = XPSB_DOUTI_NONE;
@@ -902,8 +902,16 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 			if (xpsb_pds_issues_fit(n + 1u) &&
 			    !XPSB_ENVS("SGX_NO_DUMMY_TAIL")) {
 				memset(&out[n], 0, sizeof out[n]);
-		out[n].useset = 0xffu;
+				out[n].useset = 0xffu;
+				/* Set 0, unless asked otherwise. Every frame reads its
+				 * first coordinate set through this issue, and a sampler
+				 * takes a fixed width from a set - which is the shape of
+				 * the group-14 rule, where TC0 must be a UV pair once a
+				 * second set follows it. SGX_DUMMY_SET moves it. */
 				out[n].texissue = 0;
+				if (XPSB_ENVS("SGX_DUMMY_SET"))
+					out[n].texissue = (uint8_t)atoi(
+						XPSB_ENVS("SGX_DUMMY_SET"));
 				/* No projection. This field is DOUTI[9:8],
 				 * TEXPROJ, written as texdim - 1: a real
 				 * sampled set asks for RHW so its fetch is
@@ -1024,7 +1032,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 		if (!a->colour || n >= XPSB_PDS_MAX_ISSUE)
 			return n;	/* no room: the sets still stand */
 		memset(&out[n], 0, sizeof out[n]);
-		out[n].useset = 0xffu;
+				out[n].useset = 0xffu;
 		out[n].texissue = XPSB_DOUTI_NONE;
 		out[n].useissue = XPSB_DOUTI_COLOUR0;
 		out[n].usedim = 4;
@@ -1051,7 +1059,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 			return 0;
 		memmove(out + 1, out, n * sizeof *out);
 		memset(&out[0], 0, sizeof out[0]);
-		out[0].useset = 0xffu;
+			out[0].useset = 0xffu;
 		out[0].texissue = XPSB_DOUTI_NONE;
 		out[0].usedim = 4;
 		n++;
