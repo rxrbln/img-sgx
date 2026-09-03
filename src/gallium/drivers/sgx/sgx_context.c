@@ -2102,6 +2102,18 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				heap[xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL)],
 				heap[xpsb_heap_state_off(heap, XPSB_STATE_TEXSIZE)],
 				heap[XPSB_PRI_PDS_DW + 8 + 1]);
+		if (SGX_ENV("SGX_DEBUG") && a) {
+			unsigned q;
+
+			for (q = 0; q < a->nset; q++)
+				fprintf(sgx_log(), "sgx:   set %u: width %u "
+					"sampled %u values %u colour %u "
+					"proj %u f16 %u iterated %u\n", q,
+					a->set[q].width, a->set[q].sampled,
+					a->set[q].values, a->set[q].on_colour,
+					a->set[q].projected, a->set[q].f16,
+					a->set[q].iterated);
+		}
 	} else {
 		/* Silent until now, and a refused set is not the same as a
 		 * program with none: the frame then keeps the template's

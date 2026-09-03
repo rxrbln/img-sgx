@@ -1561,6 +1561,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * itself rather than something computed from it. */
 	uint32_t tex_dsmp[16];
 	unsigned char tex_direct[16];
+	/* Which sets a texture unit takes its coordinate from directly. The
+	 * sampled flag above is cleared when the program also reads the set's
+	 * other components as values, so it cannot answer this on its own. */
+	unsigned char set_smp[XPSB_NSET_MAX];
 	unsigned io_nin;
 	int smp_and_read;
 	struct uir_codegen_opts opts;
@@ -1787,6 +1791,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	memset(tex_smp, 0, sizeof tex_smp);
 	memset(tex_dsmp, 0, sizeof tex_dsmp);
 	memset(tex_direct, 0, sizeof tex_direct);
+	memset(set_smp, 0, sizeof set_smp);
 	for (i = 0; i < n; i++) {
 		unsigned k, reach = 0;
 
@@ -2456,6 +2461,13 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				if (sh->attribs.set[set].values &&
 				    sh->attribs.set[set].width < 3)
 					sh->attribs.set[set].width = 3;
+				/* Only when this set is the whole of what a
+				 * unit reads: where a second sampler takes a
+				 * coordinate computed from it, moving it onto
+				 * a colour is what lets the frame render. */
+				if (tex_direct[i] && sh->tex_units[i] == 1u &&
+				    set < XPSB_NSET_MAX)
+					set_smp[set] = 1;
 				sh->attribs.set[set].iterated |=
 					(uint8_t)!issue;
 				/* Which set carries the vertex colour under
@@ -2956,7 +2968,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned c = sh->attribs.colour ? 1u : 0u;
 
 		for (k = 0; k < sh->attribs.nset; k++)
-			if (sh->attribs.set[k].sampled)
+			if (sh->attribs.set[k].sampled ||
+			    (k < XPSB_NSET_MAX && set_smp[k]))
 				c = 2u;	/* a sampled frame is left alone */
 		/* Three coordinate sets none of which the texture unit reads never
 		 * draw, and a set carried on V0 is not a coordinate set - which is
