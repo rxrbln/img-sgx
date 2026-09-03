@@ -298,6 +298,10 @@ struct sgx_pipe_resource {
 	 * as one, and the byte behind it is whatever the upload left, so it
 	 * is filled in on the way past. */
 	unsigned no_alpha;
+	/* Write mappings open on this buffer. Mesa's upload manager takes one
+	 * and keeps it, writing through it for draw after draw without ever
+	 * unmapping, so a copy taken once is stale from the next write on. */
+	unsigned write_mapped;
 	/* A depth resource's own format, for the CPU's view of it. The
 	 * surface holds what the ISP stores - SGX_DEPTH_SURF_FMT - whatever
 	 * the caller named, and a map converts through this staging copy:
@@ -7429,6 +7433,14 @@ static const void *sgx_pipe_resource_cpu_cached(struct pipe_context *pc,
 		return p;
 	if (pres->target != PIPE_BUFFER || SGX_ENVS("SGX_NO_VTX_SHADOW"))
 		return p;
+	/* Not while someone can be writing it. The copy is refreshed when a
+	 * write is announced, and a mapping that stays open announces nothing
+	 * - which is how xsetroot's fill reached the part as four vertices at
+	 * the origin, and drew nothing. */
+	if (r->write_mapped) {
+		r->r.shadow_stale = 1;
+		return p;
+	}
 	{
 		/* What the object holds, not what the resource declares: a
 		 * copy of width0 out of a smaller mapping reads past its end. */
@@ -7449,6 +7461,19 @@ static const void *sgx_pipe_resource_cpu_cached(struct pipe_context *pc,
 		if (r->r.shadow_stale) {
 			memcpy(r->r.shadow, p, n);
 			r->r.shadow_stale = 0;
+		} else if (SGX_ENVS("SGX_VTX_SHADOW_CHECK") &&
+			   memcmp(r->r.shadow, p, n)) {
+			uint32_t q, bad = 0, first = n;
+
+			for (q = 0; q < n; q++)
+				if (((const char *)r->r.shadow)[q] !=
+				    ((const char *)p)[q]) {
+					if (first == n) first = q;
+					bad++;
+				}
+			fprintf(sgx_log(), "sgx: vertex shadow stale: %u of "
+				"%u byte(s) differ from offset %u, resource "
+				"%p\n", bad, n, first, (void *)pres);
 		}
 	}
 	(void)c;
@@ -8582,6 +8607,10 @@ static void *sgx_pipe_buffer_map(struct pipe_context *pc,
 	t->stride = 0;
 	t->layer_stride = 0;
 	*out = t;
+	if (usage & PIPE_MAP_WRITE) {
+		r->write_mapped++;
+		sgx_pipe_shadow_dirty(res);
+	}
 	return (char *)p + box->x;
 }
 
@@ -8598,6 +8627,8 @@ static void sgx_pipe_buffer_unmap(struct pipe_context *pc,
 		/* Whether or not the map said write: a read-only one costs a
 		 * bulk copy to re-take and a missed write costs a wrong
 		 * frame. */
+		if ((t->usage & PIPE_MAP_WRITE) && r->write_mapped)
+			r->write_mapped--;
 		sgx_pipe_shadow_dirty(t->resource);
 		sgx_resource_unmap(&r->r);
 	}
