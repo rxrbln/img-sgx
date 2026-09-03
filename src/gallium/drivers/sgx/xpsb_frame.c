@@ -3271,10 +3271,17 @@ int xpsb_ta_raster_set_msaa(uint32_t *p, unsigned n, int w, int h,
 	 * inclusive, so the sample-tile count carries the same less one. */
 	uint32_t tx = (uint32_t)((w + 15) / 16) * axis - 1u;
 	uint32_t ty = (uint32_t)((h + 15) / 16) * axis - 1u;
-	uint32_t ext = ((((uint32_t)(w - 3)) >> 4) + 1u) * axis - 1u;
+	/* w - 3 underflows below three pixels, which is the whole of why this
+	 * refused small targets: the bound was set at a tile rather than at
+	 * the arithmetic's real edge. A target narrower than a tile still
+	 * occupies one, and glamor renders into pixmaps of every size - a
+	 * glyph, a cursor, an 8x8 tile - so refusing them dropped whole
+	 * frames, which is what wmaker's start does through glamor. */
+	uint32_t ext = ((w > 3 ? (((uint32_t)(w - 3)) >> 4) : 0u) + 1u) *
+		       axis - 1u;
 	unsigned i;
 
-	if (!p || !axis || w < 16 || h < 16)
+	if (!p || !axis || w < 1 || h < 1)
 		return -1;
 	/* XPSB_MSAA_RENDBOX=0 leaves the render box in pixel tiles, to answer
 	 * on the part whether the ISP walks the box in sample tiles - which is
@@ -3737,7 +3744,10 @@ int xpsb_frame_set_geometry(struct xpsb_frame *f, int w, int h,
 {
 	uint32_t sp = stride ? stride : (((uint32_t)w + 31u) & ~31u);
 
-	if (w < 16 || h < 16 || sp < (uint32_t)w) { errno = EINVAL; return -1; }
+	/* One pixel, not one tile: the render box is counted in tiles and a
+	 * target smaller than one still fills one. See the note in
+	 * xpsb_ta_raster_set_msaa(). */
+	if (w < 1 || h < 1 || sp < (uint32_t)w) { errno = EINVAL; return -1; }
 	/* EURASIA_RENDERSIZE_MAXX/MAXY - refused rather than clamped, the way
 	 * SGXAddRenderTarget() refuses it. */
 	if ((unsigned)w > XPSB_RENDER_SIZE_MAX ||

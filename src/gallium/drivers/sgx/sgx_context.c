@@ -1996,8 +1996,17 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * alone is provisional and comparing it reported a mismatch
 		 * on every glmark2 build frame that was rendering correctly.
 		 * The branch below owns the width on that path. */
+		/* Only while the records share one width. Each carries its own
+		 * vertex PDS program copy now, and the fetch's DMA control and
+		 * byte stride are that program's data, so a record whose
+		 * program asks for ten floats is fetched at ten inside a frame
+		 * whose others are eleven - and forcing them together is what
+		 * put every attribute after the first at the wrong register.
+		 * That is glamor's "the records are 11 floats, not the 10 this
+		 * program asks for", three times per wmaker start. */
 		if (!ctx->hwtcl && ctx->frame_vtx_floats &&
 		    ctx->frame_vtx_floats != ctx->vtx_floats &&
+		    (SGX_ENV("SGX_NO_VPDS_COPY") || SGX_ENV("SGX_WIDTH_SPLIT")) &&
 		    !SGX_ENV("SGX_NO_FRAME_STRIDE")) {
 			/* Rate limited rather than behind SGX_DEBUG: joining
 			 * at another width puts every attribute after the
@@ -6477,6 +6486,12 @@ int sgx_flush(struct sgx_context *ctx)
 		    xpsb_ta_raster_set_msaa(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 					    (int)ctx->fb.width,
 					    (int)ctx->fb.height, smp)) {
+			/* Unconditionally: this drops the whole frame, and
+			 * "returned -22" on its own does not say which
+			 * geometry it refused. */
+			fprintf(sgx_log(), "sgx: msaa: %ux%u at %u sample(s) "
+				"refused\n", ctx->fb.width, ctx->fb.height,
+				smp);
 			step = "programming the sample positions";
 			ret = -EINVAL;
 			goto drop;
