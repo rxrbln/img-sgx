@@ -1822,7 +1822,6 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			sgx_dbg("draw: no room and nothing to flush, so the "
 				"draw is lost\n");
 		if (ret == -ENOSPC && v->ctx->draws) {
-			sgx_perf_note("frame vertex budget");
 			int fr = sgx_flush(v->ctx);
 
 			if (fr)

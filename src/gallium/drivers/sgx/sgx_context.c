@@ -3480,6 +3480,7 @@ static int ctx_split(const char *why)
 	}
 	if (i < 16)
 		sgx_split_reason[i].n++;
+	sgx_perf_note(why);
 	if ((++sgx_split_total == 1u || !(sgx_split_total % 256u)) &&
 	    SGX_ENV("SGX_SPLIT_STATS")) {
 		fprintf(sgx_log(), "sgx: %u frame split(s):", sgx_split_total);
@@ -3895,9 +3896,17 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 				ctx->dmg_y0 = y0;
 				ctx->dmg_w = x1 - x0;
 				ctx->dmg_h = y1 - y0;
-			} else if (ctx->dmg_x0 != x0 || ctx->dmg_y0 != y0 ||
-				   ctx->dmg_w != x1 - x0 ||
-				   ctx->dmg_h != y1 - y0) {
+			} else if (x0 >= ctx->dmg_x0 && y0 >= ctx->dmg_y0) {
+				/* The corner is what the vertices already in
+				 * the buffer were written against. Keeping it
+				 * and widening the extent covers the new
+				 * rectangle without displacing them. */
+				unsigned w = x1 - ctx->dmg_x0;
+				unsigned h = y1 - ctx->dmg_y0;
+
+				if (w > ctx->dmg_w) ctx->dmg_w = w;
+				if (h > ctx->dmg_h) ctx->dmg_h = h;
+			} else {
 				/* One frame renders one region, and every
 				 * vertex already in the buffer was written
 				 * relative to its corner. Giving the region
@@ -3927,20 +3936,31 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		} else {
 			if (ctx->dmg_on > 0 && ctx->draws &&
 			    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
-				sgx_ctx_dbg("damage: no region now; the frame "
-					    "ends\n");
-				return ctx_split("no damage region now");
-			}
-			ctx->dmg_on = -1;
+				if (ctx->dmg_x0 || ctx->dmg_y0) {
+					sgx_ctx_dbg("damage: no region now; "
+						    "the frame ends\n");
+					return ctx_split("no damage region now");
+				}
+				ctx->dmg_w = ctx->fb.width;
+				ctx->dmg_h = ctx->fb.height;
+			} else
+				ctx->dmg_on = -1;
 		}
 	} else if (ctx->nrange || ctx->draws) {
 		if (ctx->dmg_on > 0 && ctx->draws &&
 		    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
-			sgx_ctx_dbg("damage: unscissored draw; the frame "
-				    "ends\n");
-			return ctx_split("an unscissored draw");
-		}
-		ctx->dmg_on = -1;
+			/* The draw reaches the whole surface. From the origin
+			 * the extent can grow to it and the frame carries on;
+			 * anywhere else the corner would have to move. */
+			if (ctx->dmg_x0 || ctx->dmg_y0) {
+				sgx_ctx_dbg("damage: unscissored draw; the "
+					    "frame ends\n");
+				return ctx_split("an unscissored draw");
+			}
+			ctx->dmg_w = ctx->fb.width;
+			ctx->dmg_h = ctx->fb.height;
+		} else
+			ctx->dmg_on = -1;
 	}
 
 	if (SGX_ENV("SGX_DEBUG"))
