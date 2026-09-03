@@ -3426,6 +3426,8 @@ static int ctx_split(const char *why)
 static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 {
 	char *b = ctx->bo[SGX_CTX_BO_VTX].map;
+	float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+	const int trace = SGX_ENV("SGX_DMG_TRACE");
 	float *out;
 	uint16_t *idx;
 	unsigned k, e, base, u;
@@ -3530,6 +3532,12 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				o[0] -= (float)ctx->dmg_x0;
 				o[1] -= (float)ctx->dmg_y0;
 			}
+			if (is_pos && trace) {
+				if (o[0] < bx0) bx0 = o[0];
+				if (o[1] < by0) by0 = o[1];
+				if (o[0] > bx1) bx1 = o[0];
+				if (o[1] > by1) by1 = o[1];
+			}
 			/* The record's fourth position float is the RHW plane:
 			 * the part builds every iteration plane from it -
 			 * texture coordinates through the TAG's projection,
@@ -3592,6 +3600,12 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		}
 	}
 
+	if (trace && bx1 >= bx0)
+		fprintf(sgx_log(), "sgx: dmg trace: box %.0f,%.0f..%.0f,%.0f "
+			"dmg_on %d region %ux%u at %u,%u hwtcl %d n %u\n",
+			bx0, by0, bx1, by1, ctx->dmg_on, ctx->dmg_w,
+			ctx->dmg_h, ctx->dmg_x0, ctx->dmg_y0, ctx->hwtcl,
+			count);
 	ctx->vtx_uploaded = base + count;
 	ctx->nidx = ctx->vtx_uploaded;
 	/* Extend the open record rather than opening another: draws that share
@@ -3760,6 +3774,18 @@ int sgx_frame_has_vistest(const struct sgx_context *ctx)
 	return 0;
 }
 
+/* Whether the frame will really be built for its rectangle. The geometry is
+ * moved into the rectangle as each draw is uploaded, so this has to answer the
+ * same at the draw as at the flush: a frame that clears, or that loads depth
+ * back, renders the whole surface, and moved geometry in it lands at the
+ * origin instead of in the rectangle. */
+static int ctx_damage_usable(const struct sgx_context *ctx)
+{
+	if (ctx->clear_on)
+		return 0;
+	return !ctx->depth_stored || ctx->zclear_on || SGX_ENV("SGX_NO_ZLOAD");
+}
+
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 {
 	if (!ctx || !vertex_count)
@@ -3805,7 +3831,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * Worth having: the twm menu goes from 831 ms to 525, ioquake3 from
 	 * 9.6 fps to 12.8, and the feature suite, glmark2-drm build, texture
 	 * and shading do not move. SGX_NO_DAMAGE puts it back. */
-	if (ctx->scissor_on && ctx->scissor_enable && !ctx->clear_on &&
+	if (ctx->scissor_on && ctx->scissor_enable && ctx_damage_usable(ctx) &&
 	    !SGX_ENV("SGX_NO_DAMAGE")) {
 		unsigned x0 = (unsigned)(ctx->scissor_x0 < 0.0f ? 0.0f :
 					 ctx->scissor_x0) / 16u * 16u;
@@ -3865,13 +3891,17 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			}
 			ctx->dmg_on = -1;
 		}
-	} else if (ctx->nrange || ctx->draws) {
+	} else {
 		if (ctx->dmg_on > 0 && ctx->draws &&
 		    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
 			sgx_ctx_dbg("damage: unscissored draw; the frame "
 				    "ends\n");
 			return ctx_split("an unscissored draw");
 		}
+		/* Also when it is the frame's first draw. Its vertices go in
+		 * at absolute coordinates, so a later scissored draw must not
+		 * move the frame into a rectangle they were never written
+		 * for - that dropped every glyph an xterm painted. */
 		ctx->dmg_on = -1;
 	}
 
@@ -6545,7 +6575,7 @@ int sgx_flush(struct sgx_context *ctx)
 	 * base registers by the pass's own extent and origin, so a rectangle
 	 * that differs from the one the store used reads another layout - the
 	 * full frame keeps depth and damage coherent instead. */
-	if (ctx->dmg_on > 0 && !ctx->clear_on && !z_load) {
+	if (ctx->dmg_on > 0 && ctx_damage_usable(ctx)) {
 		/* In sample tiles, which is what the render box counts when
 		 * the frame is multisampled - the same rule
 		 * xpsb_ta_raster_set_msaa() applies to the whole-surface box,
