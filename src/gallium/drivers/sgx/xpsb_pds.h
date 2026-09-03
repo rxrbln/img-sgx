@@ -17,9 +17,14 @@
  * way the driver already moves its per-record copies. */
 /* One per coordinate set, plus the dummy texture issue that keeps a
  * textureless pixel task at full rate. */
-#define XPSB_PDS_MAX_ISSUE 4
-#define XPSB_PDS_MAX_DATA  16
-#define XPSB_PDS_MAX_CODE  8   /* 6 emitted + room for the XPSB_PDS_INJECT test hook */
+#define XPSB_PDS_MAX_ISSUE 8
+#define XPSB_PDS_MAX_DATA  48
+#define XPSB_PDS_MAX_CODE  24  /* 2 + one per issue + one per sampled unit, and the test hook */
+/* Data dwords the captured slot holds. The arrays above are sized for the
+ * widest list the spare block takes; this is what a program built where the
+ * capture had it may use, and it is the default budget so that a frame which
+ * fits there is laid out exactly as before. */
+#define XPSB_PDS_CAP_DATA  16
 
 /* MOVS: [31:30] group 0, [29:27] type 0, [26:24] cc 7 (always), [23] SRC1SEL,
  * [22:18] SRC1 (a ds0 pair), [17:13] SRC2 (a ds1 pair), [12:11] [10:9] [8:7]
@@ -213,6 +218,14 @@ struct xpsb_pds_issue {
 /* As xpsb_pds_gen_primary(), but from an explicit issue list: one DOUTI per
  * issue and a DOUTT only for those that sample. The last-issue flags are
  * applied to the last of each kind. */
+/* As xpsb_pds_gen_primary_issues(), with the data budget named: the region the
+ * program is being built in bounds the list, not the caller's array. */
+int xpsb_pds_gen_primary_issues_max(unsigned nissue,
+				    const struct xpsb_pds_issue *issue,
+				    const uint32_t use[3],
+				    uint32_t *data, unsigned *ndata,
+				    uint32_t *code, unsigned *ncode,
+				    unsigned *code_off, unsigned max_data);
 int xpsb_pds_gen_primary_issues(unsigned nissue,
 				const struct xpsb_pds_issue *issue,
 				const uint32_t use[3],
@@ -253,7 +266,7 @@ static inline int xpsb_pds_issues_fit(unsigned n)
 	/* The DOUTI slot alone; whether the texture slots beside it are
 	 * needed depends on the issues, which the generator checks. */
 	return n && n <= XPSB_PDS_MAX_ISSUE &&
-	       xpsb_pds_ds_dword(1, 1 + 2 * (n - 1)) < XPSB_PDS_MAX_DATA;
+	       xpsb_pds_ds_dword(1, 1 + 2 * (n - 1)) < XPSB_PDS_CAP_DATA;
 }
 
 /* PDS state descriptor word: size in [31:24], (addr - PSB_MEM_PDS_START) >> 4

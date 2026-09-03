@@ -1199,18 +1199,19 @@ static void heap_set_pri_pds(uint32_t *h, unsigned ntex)
 	use[1] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 1)];
 	use[2] = h[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(1, 0)];
 	for (u = 0; u < ntex; u++) {
-		unsigned s = u * XPSB_TEX_UNIT_STEP;
-
-		tex[u].ctl = h[(XPSB_TEXCTL_OFF + s) / 4];
-		tex[u].fmt = h[(XPSB_TEXSTATE_OFF + s) / 4];
+		tex[u].ctl = h[xpsb_texctl_dw_at(XPSB_PRI_PDS_OFF, u)];
+		tex[u].fmt = h[xpsb_texstate_dw_at(XPSB_PRI_PDS_OFF, u)];
 		tex[u].addr = pds_tex_addr[u];
 		tex[u].itr = pds_itr[ntex - 1][u];
 	}
 	if (xpsb_pds_gen_primary(ntex, tex, use, data, &nd, code, &nc, &off))
 		return;
 
+	/* Only the region this base owns: the arrays are sized for the widest
+	 * list the spare block can hold, and clearing that much from the
+	 * captured slot ran over the vertex descriptor behind it. */
 	memset(h + XPSB_PRI_PDS_DW, 0,
-	       (XPSB_PDS_MAX_DATA + XPSB_PDS_MAX_CODE) * 4);
+	       XPSB_PRI_PDS_END - XPSB_PRI_PDS_OFF);
 	memcpy(h + XPSB_PRI_PDS_DW, data, nd * 4);
 	memcpy(h + XPSB_PRI_PDS_DW + off / 4, code, nc * 4);
 	/* the bare secondary program shares heap+0x380, which the code segment
@@ -1574,6 +1575,73 @@ static void pds_use_for_issues(uint32_t use[3], unsigned n,
 		use[0] |= XPSB_DOUTU_ITERDEP;
 }
 
+/* The captured slot holds 24 dwords of data and code together, which is three
+ * sampled units - a fourth issue's address lands on memory dword 24. A list
+ * that does not fit is built in the free block above the video constants
+ * instead, which no relocation and nothing else in the heap names. Everything
+ * that fits stays exactly where the capture had it, so a frame that works
+ * today is byte-identical. */
+/* Drop the dummy texture issues so a list that overruns its region can be
+ * retried: one that also iterates keeps the iteration and loses the TAG, one
+ * that does nothing else comes off. Returns the count left, or 0 when there
+ * was nothing to shed. */
+static unsigned pds_shed_dummies(struct xpsb_pds_issue *issue, unsigned n,
+				 uint32_t *use)
+{
+	unsigned i, kept = 0;
+
+	for (i = 0; i < n; i++) {
+		if (!issue[i].dummy) {
+			issue[kept++] = issue[i];
+		} else if (issue[i].useissue != XPSB_DOUTI_NONE) {
+			issue[i].texissue = XPSB_DOUTI_NONE;
+			issue[i].dummy = 0;
+			issue[kept++] = issue[i];
+		}
+	}
+	if (kept == n || !kept)
+		return 0;
+	use[0] &= ~XPSB_DOUTU_TEXDEP;
+	for (i = 0; i < kept; i++)
+		if (issue[i].texissue != XPSB_DOUTI_NONE)
+			use[0] |= XPSB_DOUTU_TEXDEP;
+	return kept;
+}
+
+static int pds_fits_captured(unsigned n, const struct xpsb_pds_issue *issue,
+			     const uint32_t *use)
+{
+	uint32_t data[XPSB_PDS_MAX_DATA], code[XPSB_PDS_MAX_CODE];
+	unsigned nd = 0, nc = 0, off = 0;
+
+	return !xpsb_pds_gen_primary_issues_max(n, issue, use, data, &nd, code,
+						&nc, &off,
+						XPSB_PDS_CAP_DATA) &&
+	       XPSB_PRI_PDS_OFF + off + nc * 4 <= XPSB_PRI_PDS_END;
+}
+
+unsigned xpsb_pri_pds_off(const struct xpsb_attribs *a)
+{
+	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
+	uint32_t use[3] = { 0, 0, 0 };
+	unsigned n, k;
+
+	if (!a)
+		return XPSB_PRI_PDS_OFF;
+	n = attrib_issues(a, issue);
+	if (!n)
+		return XPSB_PRI_PDS_OFF;
+	/* The captured slot first, and shedding into it exactly as before, so
+	 * every frame that renders today is laid out where it always was. The
+	 * spare block is for the lists that have nowhere else to go. */
+	if (pds_fits_captured(n, issue, use))
+		return XPSB_PRI_PDS_OFF;
+	k = pds_shed_dummies(issue, n, use);
+	if (k && pds_fits_captured(k, issue, use))
+		return XPSB_PRI_PDS_OFF;
+	return XPSB_PRI_PDS_ALT;
+}
+
 int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			  unsigned *pri_dwords)
 {
@@ -1581,9 +1649,14 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	uint32_t data[XPSB_PDS_MAX_DATA], code[XPSB_PDS_MAX_CODE], use[3];
 	uint32_t *ctl, *pri;
 	unsigned nd, nc, off, n, i, t = 0, nfloat;
+	unsigned base, base_dw, base_end;
 
 	if (!h || !a || a->nset > XPSB_NSET_MAX)
 		return -1;
+	base = xpsb_pri_pds_off(a);
+	base_dw = base / 4;
+	base_end = base == XPSB_PRI_PDS_OFF ? XPSB_PRI_PDS_END :
+					      XPSB_PRI_PDS_ALT_END;
 	/* A set carries two to four floats. Anything else indexes the record
 	 * layout out of its table and encodes a group-14 width the iterator
 	 * does not have, so it is refused here rather than rendered from. */
@@ -1612,7 +1685,7 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	 * per-record program follows, so they live in one place. */
 	pds_use_for_issues(use, n, issue, a);
 	for (i = 0; i < n; i++) {
-		unsigned s, u;
+		unsigned u;
 
 		if (issue[i].texissue == XPSB_DOUTI_NONE)
 			continue;
@@ -1622,10 +1695,12 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		 * array as a texture's control and format words, and the
 		 * fetch then ran past the bound buffer: an MMU fault inside
 		 * the texture window with the cache as the requestor. */
+		/* Always from the captured slot: that is where the driver
+		 * writes a unit's words, whichever base the program is built
+		 * at, so the two never have to agree on where they are. */
 		u = t < XPSB_NTEX_MAX ? t : 0;
-		s = u * XPSB_TEX_UNIT_STEP;
-		issue[i].ctl = h[(XPSB_TEXCTL_OFF + s) / 4];
-		issue[i].fmt = h[(XPSB_TEXSTATE_OFF + s) / 4];
+		issue[i].ctl = h[xpsb_texctl_dw_at(XPSB_PRI_PDS_OFF, u)];
+		issue[i].fmt = h[xpsb_texstate_dw_at(XPSB_PRI_PDS_OFF, u)];
 		issue[i].addr = pds_tex_addr[u];
 		t++;
 	}
@@ -1653,9 +1728,12 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 				(unsigned)issue[q].unpacked,
 				(int)issue[q].dummy, issue[q].word);
 	}
-	if (xpsb_pds_gen_primary_issues(n, issue, use, data, &nd, code, &nc,
-					&off) ||
-	    XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF) {
+	if (xpsb_pds_gen_primary_issues_max(n, issue, use, data, &nd, code,
+					    &nc, &off,
+					    base == XPSB_PRI_PDS_OFF ?
+					    XPSB_PDS_CAP_DATA :
+					    XPSB_PDS_MAX_DATA) ||
+	    base + off + nc * 4 > base_end) {
 		unsigned kept = 0;
 
 		if (XPSB_ENVS("SGX_PDS_ROOM")) {
@@ -1677,26 +1755,17 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 					(int)issue[q].dummy);
 		}
 
-		for (i = 0; i < n; i++) {
-			if (!issue[i].dummy) {
-				issue[kept++] = issue[i];
-			} else if (issue[i].useissue != XPSB_DOUTI_NONE) {
-				issue[i].texissue = XPSB_DOUTI_NONE;
-				issue[i].dummy = 0;
-				issue[kept++] = issue[i];
-			}
-		}
-		if (kept == n || !kept)
+		kept = pds_shed_dummies(issue, n, use);
+		if (!kept)
 			return -1;
 		n = kept;
-		use[0] &= ~XPSB_DOUTU_TEXDEP;
-		for (i = 0; i < n; i++)
-			if (issue[i].texissue != XPSB_DOUTI_NONE)
-				use[0] |= XPSB_DOUTU_TEXDEP;
-		if (xpsb_pds_gen_primary_issues(n, issue, use, data, &nd,
-						code, &nc, &off))
+		if (xpsb_pds_gen_primary_issues_max(n, issue, use, data, &nd,
+						    code, &nc, &off,
+						    base == XPSB_PRI_PDS_OFF ?
+						    XPSB_PDS_CAP_DATA :
+						    XPSB_PDS_MAX_DATA))
 			return -1;
-		if (XPSB_PRI_PDS_OFF + off + nc * 4 > XPSB_PDS_VTXDESC_OFF)
+		if (base + off + nc * 4 > base_end)
 			return -1;
 	}
 	if (XPSB_ENVS("SGX_ISSUE_PROBE")) {
@@ -1710,10 +1779,9 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			n, ntex, ndum);
 	}
 
-	memset(h + XPSB_PRI_PDS_DW, 0,
-	       (XPSB_PDS_MAX_DATA + XPSB_PDS_MAX_CODE) * 4);
-	memcpy(h + XPSB_PRI_PDS_DW, data, nd * 4);
-	memcpy(h + XPSB_PRI_PDS_DW + off / 4, code, nc * 4);
+	memset(h + base_dw, 0, base_end - base);
+	memcpy(h + base_dw, data, nd * 4);
+	memcpy(h + base_dw + off / 4, code, nc * 4);
 	if (XPSB_PRI_PDS_OFF + off + nc * 4 <= XPSB_SEC_PDS_NULL)
 		h[XPSB_SEC_PDS_NULL / 4] = XPSB_PDS_HALT;
 	if (XPSB_ENVS("SGX_PDS_WROTE"))
@@ -2887,6 +2955,11 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			break;
 		case RC_FRAG:
 			out[n] = xpsb_ta_relocs[i];
+			/* The DOUTU words are the primary program's own data
+			 * dword 0, so they follow it when it moves. */
+			if (c->pri_pds_off)
+				out[n].where += c->pri_pds_off / 4 -
+						XPSB_PRI_PDS_DW;
 			if (c->frag_use_off) {
 				out[n].pre_add = c->frag_use_off;
 				out[n].arg0 = c->frag_use_size;
@@ -2917,6 +2990,8 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			out[n] = xpsb_ta_relocs[i];
 			if (c->pds_dw)
 				out[n].where = c->pds_dw + XPSB_PDS_W_PRI;
+			if (c->pri_pds_off)
+				out[n].pre_add = c->pri_pds_off;
 			/* The issue list's own count when it built the
 			 * program: sizing three issues through the plain
 			 * generator returns zero, which declares an empty
@@ -2942,7 +3017,9 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 				unsigned at = c->nissue ? c->tex_issue[u] : u;
 
 				out[n] = xpsb_ta_relocs[i];
-				out[n].where = XPSB_TEXADDR_DW + 2 * at;
+				out[n].where = xpsb_texaddr_dw_at(
+					c->pri_pds_off ? c->pri_pds_off :
+							 XPSB_PRI_PDS_OFF, at);
 				out[n].buffer = XPSB_BUF_TEX + b;
 				out[n++].pre_add = u < c->ntex ?
 						   c->tex_offset[u] : 0;

@@ -23,6 +23,7 @@
 
 #include "xpsb_shader.h"
 #include "xpsb_vidshader.h"
+#include "xpsb_pds.h"
 
 #define XPSB_FRAME_NBUF   8
 #define XPSB_FRAME_SUBST  XPSB_FRAME_NBUF	/* stands in for the X-owned dest */
@@ -128,11 +129,13 @@ static inline uint32_t xpsb_vdm_idx_word(uint32_t w, unsigned flatshade)
 #define XPSB_VTX_STRIDE_WIDEST (8 + XPSB_NSET_MAX * 4)
 #define XPSB_MAX_VTX      XPSB_MAX_VTX_AT(XPSB_VTX_STRIDE_WIDEST)
 
-/* Texture state words in the heap: +0x348 filter and wrap, +0x34c format and
- * size. Unit n sits 8 bytes further on, matching the 0x368/0x370/0x378 address
- * slots the relocations target. */
-#define XPSB_TEXCTL_OFF   0x348
-#define XPSB_TEXSTATE_OFF 0x34c
+/* Texture state words in the heap: unit 0's filter and wrap, then its format
+ * and size. They are the primary PDS program's own ds0[2] and ds0[3], so they
+ * move with it - use xpsb_texctl_dw() for a unit other than the first, whose
+ * dwords are not a fixed stride apart past the third. */
+#define XPSB_TEXCTL_OFF   (XPSB_PRI_PDS_OFF + 8)
+#define XPSB_TEXSTATE_OFF (XPSB_PRI_PDS_OFF + 0xc)
+
 #define XPSB_TEX_UNIT_STEP 8
 #define XPSB_MAX_TEX      3
 
@@ -150,7 +153,7 @@ static inline uint32_t xpsb_vdm_idx_word(uint32_t w, unsigned flatshade)
  * twenty came out as burst 4 over two lines and the DMA delivered nothing
  * usable (measured, see tools/baremetal/sgxtri.c). Use xpsb_dma_ctl() for a
  * count that may exceed sixteen. */
-#define XPSB_TEXADDR_DW   0xda
+#define XPSB_TEXADDR_DW   (XPSB_PRI_PDS_DW + 10)
 #define XPSB_VTXDMA_DW    0xe9
 #define XPSB_VTXSTRIDE_DW 0xf0
 #define XPSB_DMA_CTL(n)   (0x80000000u | ((uint32_t)((n) - 1) << 21) | \
@@ -402,11 +405,46 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 			   unsigned sa_dwords);
 #define XPSB_PDS_HALT        0xaf000000u
 
-/* The primary (texture-sampling) PDS program: data segment at heap+0x340, code
- * at data + 4 * size. The texture state words above are its ds0[2 + 2u] and
- * ds0[3 + 2u], and the address slots the relocations target its ds1[2 + 2u]. */
+/* The primary (texture-sampling) PDS program: data segment at its own base,
+ * code at data + 4 * size. The texture state words above are its ds0[2 + 2u]
+ * and ds0[3 + 2u], and the address slots the relocations target its
+ * ds1[2 + 2u].
+ *
+ * The capture put it at 0x340, where the vertex-fetch descriptor at 0x3a0
+ * left it 96 bytes for data and code together - three sampled units, and a
+ * fourth issue's address slot lands on memory dword 24 of the sixteen that
+ * fits. It lives instead in the block above the video constants, which no
+ * relocation and nothing else in the heap names (see the secondary-attribute
+ * note above), so the list is bounded by the program and not by where the
+ * capture happened to put it. RC_PRI carries the address. */
 #define XPSB_PRI_PDS_OFF     0x340
+#define XPSB_PRI_PDS_END     0x3a0
 #define XPSB_PRI_PDS_DW      (XPSB_PRI_PDS_OFF / 4)
+/* Where a list that does not fit the captured slot goes instead, and how far
+ * it may run. A frame that fits stays byte-identical to the capture. */
+#define XPSB_PRI_PDS_ALT     0x480
+/* 0x100 is what the widest list the arrays hold needs: eight issues reach
+ * memory dword 40, and their code is eighteen more - 236 bytes. Sized to that
+ * rather than to the whole free block, because the per-record copies step by
+ * it and a wider step runs them into the vertex PDS copies above. */
+#define XPSB_PRI_PDS_ALT_END 0x580
+
+/* Unit u's state and address dwords, from the base the frame's program is
+ * built at. The data segment's banks alternate every eight dwords, so these
+ * are not a fixed stride apart once u reaches three - stepping them by two
+ * put unit 3's words on top of unit 1's. */
+static inline unsigned xpsb_texctl_dw_at(unsigned base, unsigned u)
+{
+	return base / 4 + xpsb_pds_ds_dword(0, 2 + 2 * u);
+}
+static inline unsigned xpsb_texstate_dw_at(unsigned base, unsigned u)
+{
+	return base / 4 + xpsb_pds_ds_dword(0, 3 + 2 * u);
+}
+static inline unsigned xpsb_texaddr_dw_at(unsigned base, unsigned u)
+{
+	return base / 4 + xpsb_pds_ds_dword(1, 2 + 2 * u);
+}
 
 /* The vertex-fetch descriptor, the first thing in use past the primary PDS
  * program's own 64-byte block (see the secondary-attribute note above). It is
@@ -731,6 +769,10 @@ struct xpsb_reloc_cfg {
 	 * past the two the capture had - and they take unit 0's buffer so that
 	 * they name mapped memory. Zero relocates ntex slots, as before. */
 	unsigned ntexslot;
+	/* Where the primary program was built, when that is not the captured
+	 * slot: the address RC_PRI names, and the base RC_FRAG's DOUTU words
+	 * and RC_TEX's address slots are counted from. Zero is the capture. */
+	uint32_t pri_pds_off;
 	/* Dword count of the primary program the issue list actually built.
 	 * Zero sizes it from ntex instead, which is right only while the plain
 	 * generator is the one that built it. */
@@ -1131,6 +1173,12 @@ struct xpsb_attribs {
 	 * coordinate set (opengles1/fftnlgles.c:900-975). */
 	unsigned colour_set;
 };
+/* Which base this program's frame uses: the captured slot while the issue
+ * list fits in it, the free block above the video constants when it does not.
+ * A pure function of the attribs, so the driver writing the unit state and
+ * the builder laying the segment out agree without passing it around. */
+unsigned xpsb_pri_pds_off(const struct xpsb_attribs *a);
+
 
 /* Install an attribute configuration: the primary PDS program's issue list,
  * the primary-attribute register count, the vertex record stride and its DMA

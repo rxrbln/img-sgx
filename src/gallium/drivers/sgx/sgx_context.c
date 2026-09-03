@@ -1307,8 +1307,9 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
 	return 0;
 }
 
-/* Write each bound unit's pair of words into the heap. The captured layout
- * puts unit 0 at XPSB_TEXCTL_OFF and the units are two dwords apart. */
+/* Write each bound unit's pair of words into the heap. They are the primary
+ * PDS program's own ds0 slots, which are not a fixed stride apart past the
+ * third unit, so xpsb_texctl_dw() computes them. */
 /* The depth and stencil state, into the frame's per-draw ISP word. It was
  * being computed on every bind and then not written anywhere, so the depth
  * test was whatever the captured frame had - on, with LESS - however the
@@ -1556,10 +1557,6 @@ static const struct sgx_shader *sgx_frame_fs(const struct sgx_context *ctx)
 	return ctx->fs;
 }
 
-#define SGX_PDS_TEX_CTL		2u	/* ds bank 0, index 2 */
-#define SGX_PDS_TEX_FMT		3u
-#define SGX_PDS_TEX_ADDR	10u	/* ds bank 1, index 2 */
-
 /* Which issue of the primary program a texture unit rides on, times the two
  * dwords each issue takes in the PDS data.
  *
@@ -1578,13 +1575,18 @@ static unsigned ctx_tex_ds_fs(const struct sgx_shader *fs, unsigned unit)
 	unsigned char issue_of[XPSB_MAX_TEX];
 	unsigned nissue = 0, nu;
 
+	/* The issue itself. Its three slots are ds0[2 + 2i], ds0[3 + 2i] and
+	 * ds1[2 + 2i], and the data segment's banks alternate every eight
+	 * dwords, so they are not a fixed stride apart once the fourth issue
+	 * is reached - ds1[8] is memory dword 24, not 16. Each caller asks
+	 * for the one it wants rather than stepping from a base. */
 	if (!fs || !fs->attribs.nset)
-		return unit * 2u;
+		return unit;
 	memset(issue_of, 0, sizeof issue_of);
 	nu = xpsb_attrib_issues(&fs->attribs, &nissue, issue_of);
 	if (!nu || unit >= nu || unit >= XPSB_MAX_TEX)
-		return unit * 2u;
-	return (unsigned)issue_of[unit] * 2u;
+		return unit;
+	return (unsigned)issue_of[unit];
 }
 
 static unsigned ctx_tex_ds(const struct sgx_context *ctx, unsigned unit)
@@ -1692,6 +1694,10 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			     const struct sgx_shader *fs)
 {
 	uint32_t *heap;
+	/* The captured slot, always: the builder copies these into whatever
+	 * region it lays the program out in, so this stays one fixed place
+	 * rather than a second guess at which one that will be. */
+	unsigned base = XPSB_PRI_PDS_OFF;
 	unsigned i;
 
 	/* Not only when something is sampled: an untextured program that reads
@@ -1729,7 +1735,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		struct sgx_sampler_state dst;
 		struct sgx_sampler_view dv;
 		uint32_t w0 = 0, w1 = 0;
-		uint64_t at = XPSB_TEXCTL_OFF / 4 + (uint64_t)i * 2;
+		uint64_t at = xpsb_texctl_dw_at(base, i);
 
 		if (i >= ctx->nviews || !(ctx->view_bound & (1u << i)) ||
 		    !ctx->views[i].gpu_va) {
@@ -1957,6 +1963,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				"match what was asked for\n", a->nset, nsamp);
 		}
 	}
+	ctx->pri_pds_off = a ? xpsb_pri_pds_off(a) : XPSB_PRI_PDS_OFF;
 	if (a && !xpsb_heap_set_attribs(heap, a, &ctx->pri_pds_dwords)) {
 		/* A setless program's record is not the sets' stride: it is
 		 * the eleven floats the vbuf always writes (sgx_update_vtx_
@@ -4573,6 +4580,16 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
  * xpsb_pds_gen_primary() puts them at. A record after the first gets a copy so
  * that the texture it samples is its own. */
 #define SGX_PDS_DATA_OFF	XPSB_PRI_PDS_OFF
+/* Where this frame's primary program actually is: a list too wide for the
+ * captured slot is built in the spare block, and the per-record copies have
+ * to be taken from wherever it landed. */
+static unsigned ctx_pri_pds_off(const struct sgx_context *ctx)
+{
+	/* What the builder actually chose - it may lay the frame out from
+	 * attributes it synthesised rather than the program's own, so this
+	 * is recorded there rather than derived again here. */
+	return ctx->pri_pds_off ? ctx->pri_pds_off : XPSB_PRI_PDS_OFF;
+}
 #define SGX_PDS_DATA_DWORDS	12u
 #define SGX_PDS_COPY_OFF	(SGX_STATE_COPY_OFF + \
 				 SGX_MAX_DRAWS * SGX_STATE_WINDOW)
@@ -4600,8 +4617,18 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
  * data segment and the code begins at data + 4 * size, so a copy of the data
  * alone leaves the program running whatever follows it - which faulted the
  * vertex data master at address zero. */
+/* The step is the widest region a program can be built in, so a record's copy
+ * never runs into the next one's; the length copied is the region the frame's
+ * program actually occupies. */
 #define SGX_PDS_COPY_BYTES	0x80u
 #define SGX_PDS_COPY_STEP	0x80u
+
+static unsigned ctx_pri_pds_bytes(const struct sgx_context *ctx)
+{
+	return ctx_pri_pds_off(ctx) == XPSB_PRI_PDS_OFF ?
+	       SGX_PDS_COPY_BYTES :
+	       XPSB_PRI_PDS_ALT_END - XPSB_PRI_PDS_ALT;
+}
 
 /* The window of heap a draw's state block lives in, and where in it the record
  * points. The captured user draw's block is at 0x4560 and the ISP word it uses
@@ -5472,11 +5499,12 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				uint32_t *w;
 				unsigned t;
 
-				if (pds + SGX_PDS_COPY_BYTES >
+				if (pds + SGX_PDS_COPY_STEP >
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
-				memcpy(d, (char *)heap + SGX_PDS_DATA_OFF,
-				       SGX_PDS_COPY_BYTES);
+				memcpy(d, (char *)heap +
+				       ctx_pri_pds_off(ctx),
+				       ctx_pri_pds_bytes(ctx));
 				/* Every unit the record samples, rather than
 				 * unit 0 and then unit 1 spelled out again:
 				 * the PDS data carries a descriptor triple per
@@ -5509,8 +5537,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						&ni, iof) : 0;
 					for (u = 0; u < nu && u < XPSB_MAX_TEX;
 					     u++)
-						d[SGX_PDS_TEX_ADDR +
-						  (unsigned)iof[u] * 2u] =
+						d[xpsb_texaddr_dw_at(0,
+						   (unsigned)iof[u])] =
 							(uint32_t)
 							sgx_ctx_va[SGX_CTX_BO_TEX];
 				}
@@ -5521,11 +5549,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						continue;
 					ds = ctx_tex_ds_fs(ctx->range[k].fs,
 							   t);
-					d[SGX_PDS_TEX_CTL + ds] =
+					d[xpsb_texctl_dw_at(0, ds)] =
 						ctx->range[k].tex[t].w0;
-					d[SGX_PDS_TEX_FMT + ds] =
+					d[xpsb_texstate_dw_at(0, ds)] =
 						ctx->range[k].tex[t].w1;
-					d[SGX_PDS_TEX_ADDR + ds] =
+					d[xpsb_texaddr_dw_at(0, ds)] =
 						ctx->range[k].tex[t].va;
 					/* SGX_TEX1_ADDR points the second unit
 					 * at an address of the caller's
@@ -5539,7 +5567,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						  SGX_ENVS("SGX_TEX1_ADDR");
 
 						if (e && *e)
-							d[SGX_PDS_TEX_ADDR + ds] =
+							d[ds] =
 							  (uint32_t)strtoul(e,
 								NULL, 0);
 					}
@@ -5547,7 +5575,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (SGX_ENV("SGX_DUMP_PDS")) {
 					const uint32_t *fr = (const uint32_t *)
 						((const char *)heap +
-						 SGX_PDS_DATA_OFF);
+						 ctx_pri_pds_off(ctx));
 					unsigned z;
 
 					/* The frame's own program beside the
@@ -5579,8 +5607,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * was rather than leaving the fault report to
 				 * name only the address. */
 				if (SGX_ENV("SGX_CHECK_TEX") &&
-				    !d[SGX_PDS_TEX_ADDR +
-				       ctx_tex_ds_fs(ctx->range[k].fs, 0)])
+				    !d[xpsb_texaddr_dw_at(0,
+				       ctx_tex_ds_fs(ctx->range[k].fs, 0))])
 					fprintf(sgx_log(),
 						"sgx: record %u: zero texture address (has_tex %d, tex_va %08x, nviews %u)\n",
 						k, ctx->range[k].tex[0].bound,
@@ -5662,7 +5690,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						unsigned tq = ctx_tex_ds_fs(
 							ctx->range[k].fs, uq);
 
-						if (d[SGX_PDS_TEX_ADDR + tq])
+						if (d[xpsb_texaddr_dw_at(0, tq)])
 							continue;
 						fprintf(sgx_log(), "sgx: record "
 							"%u unit %u: zero "
@@ -5686,12 +5714,13 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						"u0 ctl %08x fmt %08x addr "
 						"%08x | u1 ctl %08x fmt %08x "
 						"addr %08x (has_tex %d/%d)\n",
-						k, d[SGX_PDS_TEX_CTL + q0],
-						d[SGX_PDS_TEX_FMT + q0],
-						d[SGX_PDS_TEX_ADDR + q0],
-						d[SGX_PDS_TEX_CTL + q1],
-						d[SGX_PDS_TEX_FMT + q1],
-						d[SGX_PDS_TEX_ADDR + q1],
+						k,
+						d[xpsb_texctl_dw_at(0, q0)],
+						d[xpsb_texstate_dw_at(0, q0)],
+						d[xpsb_texaddr_dw_at(0, q0)],
+						d[xpsb_texctl_dw_at(0, q1)],
+						d[xpsb_texstate_dw_at(0, q1)],
+						d[xpsb_texaddr_dw_at(0, q1)],
 						ctx->range[k].tex[0].bound,
 						ctx->range[k].tex[1].bound);
 				}
@@ -6132,7 +6161,8 @@ static void ctx_check_tex_addrs(struct sgx_context *ctx)
 
 	if (!ctx->bo[SGX_CTX_BO_HEAP].map)
 		return;
-	d = (const uint32_t *)ctx->bo[SGX_CTX_BO_HEAP].map + XPSB_PRI_PDS_DW;
+	d = (const uint32_t *)ctx->bo[SGX_CTX_BO_HEAP].map +
+	    ctx_pri_pds_off(ctx) / 4;
 	/* Exactly what xpsb_heap_set_ntex() issued: a slot the frame does not
 	 * issue may hold anything and that is not a fault. Bounding this by
 	 * the coordinate sets instead reported an unused unit every frame. */
@@ -6140,7 +6170,7 @@ static void ctx_check_tex_addrs(struct sgx_context *ctx)
 	if (ntex > SGX_MAX_TEX_UNITS)
 		ntex = SGX_MAX_TEX_UNITS;
 	for (u = 0; u < ntex; u++)
-		if (!d[SGX_PDS_TEX_ADDR + ctx_tex_ds(ctx, u)])
+		if (!d[xpsb_texaddr_dw_at(0, ctx_tex_ds(ctx, u))])
 			fprintf(sgx_log(), "sgx: frame pds: unit %u has a zero "
 				"texture address (nviews %u, bound 0x%x, "
 				"ctx tex2 va 0x%llx bound %d, tex_bo1 %p va 0x%llx, "
@@ -6533,6 +6563,13 @@ int sgx_flush(struct sgx_context *ctx)
 		 * neither follows the record width the way this once assumed. */
 		cfg.ntex = ctx->hwtcl ? 2u : 1u;
 		cfg.nissue = 0;
+		/* Whatever the builder chose, and unconditionally: the frame
+		 * may be laid out from synthesised attributes, and a
+		 * relocation left naming the captured slot would patch a
+		 * program that is not the one running. Zero while it is where
+		 * the capture had it, so that stream is unchanged. */
+		if (ctx_pri_pds_off(ctx) != XPSB_PRI_PDS_OFF)
+			cfg.pri_pds_off = ctx_pri_pds_off(ctx);
 		/* The frame's program, the one whose code is in the slot -
 		 * building the issue list from the program last bound named
 		 * units the code never samples and left the frame's own
@@ -6571,6 +6608,9 @@ int sgx_flush(struct sgx_context *ctx)
 					cfg.ntex = nu > XPSB_NTEX_MAX ?
 						   XPSB_NTEX_MAX : nu;
 				cfg.ntexslot = nu;
+				/* Zero while the program is where the capture
+				 * had it, so the relocation stream for a
+				 * frame that fits is unchanged. */
 				cfg.pri_pds_dwords = ctx->pri_pds_dwords;
 			} else {
 				cfg.nissue = 0;

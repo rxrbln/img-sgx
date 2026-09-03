@@ -100,6 +100,18 @@ int xpsb_pds_gen_primary_issues(unsigned nissue,
 				uint32_t *code, unsigned *ncode,
 				unsigned *code_off)
 {
+	return xpsb_pds_gen_primary_issues_max(nissue, issue, use, data, ndata,
+					       code, ncode, code_off,
+					       XPSB_PDS_CAP_DATA);
+}
+
+int xpsb_pds_gen_primary_issues_max(unsigned nissue,
+				    const struct xpsb_pds_issue *issue,
+				    const uint32_t use[3],
+				    uint32_t *data, unsigned *ndata,
+				    uint32_t *code, unsigned *ncode,
+				    unsigned *code_off, unsigned max_data)
+{
 	unsigned n = 0, c = 0, i, t = 0, ntex = 0;
 	int lastuse = -1, lasttex = -1;
 
@@ -143,14 +155,14 @@ int xpsb_pds_gen_primary_issues(unsigned nissue,
 			if (u > hi)
 				hi = u;
 		}
-		if (hi >= XPSB_PDS_MAX_DATA ||
+		if (hi >= max_data || hi >= XPSB_PDS_MAX_DATA ||
 		    2 + nissue + ntex > XPSB_PDS_MAX_CODE) {
 			errno = ENOSPC;
 			return -1;
 		}
 	}
 
-	memset(data, 0, XPSB_PDS_MAX_DATA * sizeof *data);
+	memset(data, 0, max_data * sizeof *data);
 	put(data, &n, 0, 0, use[0]);
 	put(data, &n, 0, 1, use[1]);
 	put(data, &n, 1, 0, use[2]);

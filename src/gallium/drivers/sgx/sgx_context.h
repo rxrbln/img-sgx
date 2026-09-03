@@ -369,7 +369,10 @@ struct sgx_context {
 	unsigned nve;
 	int hwtcl;		/* the transform runs on the USSE */
 	unsigned vtx_floats;	/* the record's stride, 11 or 14 */
-	unsigned pri_pds_dwords;/* size of the primary program the issues built */
+	unsigned pri_pds_dwords;
+	/* Where the frame's primary PDS program was built, when that is not
+	 * the captured slot. The per-record copies are taken from it. */
+	unsigned pri_pds_off;/* size of the primary program the issues built */
 	unsigned prim_dropped;	/* primitives with no path on this part */
 	float line_width;	/* what a widened line segment is drawn at */
 	float point_size;	/* and what a widened point is drawn at    */
