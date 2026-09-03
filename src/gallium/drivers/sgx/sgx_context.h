@@ -117,7 +117,7 @@ struct sgx_framebuffer {
  * the hardware's - that is the room the records take in the vertex buffer,
  * checked when they are emitted - it is a bound on runaway growth. */
 #define SGX_DRAWS_INITIAL	64
-#define SGX_MAX_DRAWS		4096
+#define SGX_MAX_DRAWS		6144
 #define SGX_VTX_FLOATS		11
 /* With the vertex program on the USSE the record grows to fourteen: the
  * program names pa14 upwards for its uniforms, so everything below has to be
@@ -333,6 +333,12 @@ struct sgx_context {
 		unsigned fs_uni;	/* which fragment-uniform set */
 	} *range;
 	unsigned nrange;
+	/* Records that have taken a per-record constant copy this frame. The
+	 * copies used to be indexed by record number, so the heap reserved a
+	 * kilobyte for every record whether it had constants or not - four
+	 * megabytes of the five and a half the per-record regions have, for
+	 * something most records never use. Handed out in order instead. */
+	unsigned nconst_copy;
 	/* The record width this frame's vertices were written at. One frame
 	 * names one width - the fields that carry it sit outside the state
 	 * block each record copies - so a draw that needs another ends the

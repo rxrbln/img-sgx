@@ -4071,6 +4071,7 @@ void sgx_context_drop_frame(struct sgx_context *ctx)
 	ctx->draws = 0;
 	ctx->clear_pending = 0;
 	ctx->nrange = 0;
+	ctx->nconst_copy = 0;
 	ctx->frame_vtx_floats = 0;
 	ctx->nframe_tex = 0;
 	ctx->nuni_set = 0;
@@ -4750,15 +4751,22 @@ static unsigned ctx_pri_pds_bytes(const struct sgx_context *ctx)
 /* Per-record copies of the secondary program and of the uniform block it
  * reads. Four dwords of program, and one block of constants each. */
 #define SGX_SEC_PDS_COPY_STEP	0x20u
+/* How many records may take a constant copy in one frame. These two regions
+ * are handed out in order rather than indexed by record, because only a record
+ * with uniforms needs them: at one kilobyte a record the constant region alone
+ * was four megabytes of the five and a half the per-record regions have, which
+ * is what stopped SGX_MAX_DRAWS rising. A frame with more than this many such
+ * records splits, the same as any other budget. */
+#define SGX_MAX_CONST_COPIES	1024u
 #define SGX_SEC_PDS_COPY_OFF	(SGX_PDS_COPY_OFF + \
 				 SGX_MAX_DRAWS * SGX_PDS_COPY_STEP)
 #define SGX_FS_CONST_COPY_STEP	(SGX_MAX_FS_CONST_DW * 4u)
 #define SGX_FS_CONST_COPY_OFF	(SGX_SEC_PDS_COPY_OFF + \
-				 SGX_MAX_DRAWS * SGX_SEC_PDS_COPY_STEP)
+				 SGX_MAX_CONST_COPIES * SGX_SEC_PDS_COPY_STEP)
 /* The end of the last per-record region: everything the heap keeps above the
  * captured template has to fit below the object's size. */
 #define SGX_COPY_REGIONS_END	(SGX_FS_CONST_COPY_OFF + \
-				 SGX_MAX_DRAWS * SGX_FS_CONST_COPY_STEP)
+				 SGX_MAX_CONST_COPIES * SGX_FS_CONST_COPY_STEP)
 _Static_assert(SGX_HWTCL_VPDS_COPY_OFF >= SGX_COPY_REGIONS_END,
 	       "the vertex PDS copies sit inside a per-record copy region");
 _Static_assert(SGX_VPDS_REC_COPY_OFF >= SGX_HWTCL_VPDS_COPY_OFF +
@@ -5887,10 +5895,25 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * and its own sampling mode, and a frame of
 				 * ninety draws holds many. */
 				const struct sgx_shader *rfs = rfs0;
+				/* Taken in order, not by record number: most
+				 * records have no uniforms and reserving a
+				 * kilobyte for each of them is what kept
+				 * SGX_MAX_DRAWS at 4096. */
+				unsigned ci = ctx->nconst_copy;
 				uint32_t cb = SGX_FS_CONST_COPY_OFF +
-					      k * SGX_FS_CONST_COPY_STEP;
+					      ci * SGX_FS_CONST_COPY_STEP;
 				uint32_t sp = SGX_SEC_PDS_COPY_OFF +
-					      k * SGX_SEC_PDS_COPY_STEP;
+					      ci * SGX_SEC_PDS_COPY_STEP;
+
+				if (ci >= SGX_MAX_CONST_COPIES) {
+					sgx_ctx_dbg("record %u wants the "
+						    "%uth constant copy and "
+						    "the frame holds %u\n",
+						    k, ci + 1u,
+						    SGX_MAX_CONST_COPIES);
+					return -ENOSPC;
+				}
+				ctx->nconst_copy++;
 				uint32_t *d, *ws;
 
 				if (cb + SGX_FS_CONST_COPY_STEP >
