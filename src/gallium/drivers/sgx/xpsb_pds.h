@@ -263,10 +263,24 @@ static inline unsigned xpsb_pds_ds_dword(unsigned bank, unsigned idx)
  * XPSB_PDS_MAX_ISSUE bounds the caller's array; this bounds the program. */
 static inline int xpsb_pds_issues_fit(unsigned n)
 {
-	/* The DOUTI slot alone; whether the texture slots beside it are
-	 * needed depends on the issues, which the generator checks. */
-	return n && n <= XPSB_PDS_MAX_ISSUE &&
-	       xpsb_pds_ds_dword(1, 1 + 2 * (n - 1)) < XPSB_PDS_CAP_DATA;
+	unsigned hi, t, u;
+
+	if (!n || n > XPSB_PDS_MAX_ISSUE)
+		return 0;
+	/* What this bounds is the dummy TAG appended to a list, and that is a
+	 * texture issue - so the slots its DOUTT reads count as well as the
+	 * DOUTI's. Answering for the DOUTI alone let a fourth issue be
+	 * appended, refused by the generator and shed, while the register
+	 * bases went on naming a texel the emitted program never produced:
+	 * every varying behind it was read one register high. */
+	hi = xpsb_pds_ds_dword(1, 1 + 2 * (n - 1));
+	t = xpsb_pds_ds_dword(1, 2 + 2 * (n - 1));
+	u = xpsb_pds_ds_dword(0, 3 + 2 * (n - 1));
+	if (t > hi)
+		hi = t;
+	if (u > hi)
+		hi = u;
+	return hi < XPSB_PDS_CAP_DATA;
 }
 
 /* PDS state descriptor word: size in [31:24], (addr - PSB_MEM_PDS_START) >> 4

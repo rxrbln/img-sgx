@@ -27,13 +27,15 @@
  * loop over eight guarded by the fragment program's sampler-used mask
  * (gl-re/textures.md section 2.2).
  *
- * What bounds it here is the primary PDS data segment. It holds a descriptor
- * triple per issue - control and format at bank 0 dwords 2 + 2i and 3 + 2i,
- * address at bank 1 dword 2 + 2i - and bank 0 is eight dwords, so the fourth
- * issue's control word would land in bank 1. XPSB_MAX_TEX says the same 3.
- * Going past it needs a larger data segment and a primary program generated to
- * issue that many DOUTTs; see work/q3-opengl2/, which needs seven. */
-#define SGX_MAX_TEX_UNITS	3
+ * What bounded it here was the primary PDS data segment: the captured slot
+ * holds sixteen dwords, and a descriptor triple per issue - control and format
+ * at bank 0 dwords 2 + 2i and 3 + 2i, address at bank 1 dword 2 + 2i - runs
+ * past that at the fourth. A list too wide for that slot is built in the spare
+ * block above the video constants now, which takes eight, and every slot is
+ * addressed rather than stepped, so the fourth no longer lands on the first.
+ * The frame still binds two units at fixed addresses; the rest are carried by
+ * each record's own PDS data, which names the texture's own base. */
+#define SGX_MAX_TEX_UNITS	8
 
 /* Sampler units the vertex stage may declare. The part has no vertex
  * texture unit at all - the draw module samples these on the CPU - so this

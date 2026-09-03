@@ -9,6 +9,7 @@
  */
 
 #include <linux/i2c.h>
+#include <linux/iopoll.h>
 #include <linux/pm_runtime.h>
 
 #include <drm/drm_crtc_helper.h>
@@ -217,12 +218,31 @@ static void psb_intel_lvds_set_power(struct drm_device *dev, bool on)
 		return;
         }
 
+	/* Nothing to do if the panel is already in the state being asked for.
+	 * Rendering has no business sequencing the panel at all, and a modeset
+	 * that changes only the scanout address reaches here through the
+	 * encoder's prepare and commit - which powered the panel down and back
+	 * up around every one of them. A perf profile of glmark2 put 19% of
+	 * the client's CPU in ioread32 inside these two loops, on a part whose
+	 * vertex transform runs on that same CPU.
+	 *
+	 * The waits below are sleeping and bounded for the same reason, and
+	 * because neither had a timeout at all: a panel that never reported
+	 * the state hung the modeset in the kernel. */
+	if (!!(REG_READ(PP_STATUS) & PP_ON) == on) {
+		if (on)
+			psb_intel_lvds_set_backlight(dev,
+					mode_dev->backlight_duty_cycle);
+		gma_power_end(dev);
+		return;
+	}
 	if (on) {
 		REG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL) |
 			  POWER_TARGET_ON);
-		do {
-			pp_status = REG_READ(PP_STATUS);
-		} while ((pp_status & PP_ON) == 0);
+		if (readl_poll_timeout(dev_priv->vdc_reg + PP_STATUS,
+				       pp_status, pp_status & PP_ON,
+				       200, 500000))
+			dev_err(dev->dev, "panel did not report power on\n");
 
 		psb_intel_lvds_set_backlight(dev,
 					     mode_dev->backlight_duty_cycle);
@@ -231,9 +251,10 @@ static void psb_intel_lvds_set_power(struct drm_device *dev, bool on)
 
 		REG_WRITE(PP_CONTROL, REG_READ(PP_CONTROL) &
 			  ~POWER_TARGET_ON);
-		do {
-			pp_status = REG_READ(PP_STATUS);
-		} while (pp_status & PP_ON);
+		if (readl_poll_timeout(dev_priv->vdc_reg + PP_STATUS,
+				       pp_status, !(pp_status & PP_ON),
+				       200, 500000))
+			dev_err(dev->dev, "panel did not report power off\n");
 	}
 
 	gma_power_end(dev);

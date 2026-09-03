@@ -127,6 +127,12 @@ struct sgx_resource {
 	uint32_t stage_level;
 	uint32_t stage_face;
 	int stage_dirty;
+	/* The staging copy already holds this face and level untwiddled, so a
+	 * reader can have it as it stands. Cleared whenever anything writes
+	 * the resource. Without it a texture sampled on the CPU - a vertex
+	 * texture fetch is the only way that happens - was untwiddled whole
+	 * on every draw and twiddled whole back again on the unmap. */
+	int stage_valid;
 	unsigned bind;
 	int bound;			/* it has a GPU address */
 	/* The object came from somewhere else - a display server's scanout
@@ -294,6 +300,11 @@ sgx_resource_map_face_level(struct sgx_resource *r, struct sgx_winsys *ws,
 enum sgx_resource_status
 sgx_resource_map_level(struct sgx_resource *r, struct sgx_winsys *ws,
 		       uint32_t level, void **out, uint32_t *stride);
+/* As above, for a caller that only reads: the staging copy is kept rather than
+ * twiddled back, and a second map of the same level does no work at all. */
+enum sgx_resource_status
+sgx_resource_map_level_ro(struct sgx_resource *r, struct sgx_winsys *ws,
+			  uint32_t level, void **out, uint32_t *stride);
 enum sgx_resource_status
 sgx_resource_unmap_level(struct sgx_resource *r);
 

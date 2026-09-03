@@ -137,7 +137,7 @@ static inline uint32_t xpsb_vdm_idx_word(uint32_t w, unsigned flatshade)
 #define XPSB_TEXSTATE_OFF (XPSB_PRI_PDS_OFF + 0xc)
 
 #define XPSB_TEX_UNIT_STEP 8
-#define XPSB_MAX_TEX      3
+#define XPSB_MAX_TEX      8
 
 /* Texture address list at heap+0x360: a constant, then (control, address)
  * pairs at stride 8. Unit n's address is dword 0xda + 2n, which is where its
