@@ -351,17 +351,27 @@ core-font glyphs are below that.
   command register block, the picture parameters, the operating mode and the
   surface tiling - so `DECODE` allocates and binds every buffer it can
   justify and then refuses, naming which of five unknowns stopped it.
-- **Two hardware scene contexts: exactly two, and they cannot both be live.**
+- **Two hardware scene contexts: implemented, live, and worth nothing yet.**
   `EUR_CR_DPM_STATE_CONTEXT_ID` has three one-bit selectors - the tiler's
   allocations, the render's deallocations, and the state load/store - so the
-  count is read off the field width, and separate ALLOC and DALLOC bits are
-  the whole of the multiplexing. Per context: the DPM state and control
-  tables, the MTE OTPM and the TE tail-pointer cache. Per device: the free
-  lists, the page tables and the global list. What blocks concurrency is not
-  the context count but the shared parameter heap, and on this exact revision
-  `FIX_HW_BRN_25910` forces the tiler's and the render's parameter-buffer
-  registers to name the same buffer. So the pool, the ownership rule and a
-  recovery-baseline fix are in; running two scenes at once waits on the heap.
+  count of two is read off the field width. Per context: the DPM state and
+  control tables, the MTE output-vertex memory and the tail-pointer cache.
+  Per device: the free lists, the page tables and the global list.
+  The pool, its ownership rule and the register plumbing are in and **run on
+  the part**: with `sgx_scene_ctx=2`, which is the default, both contexts are
+  taken, the ES suite is 155 of 166, and a single-scene workload reuses its
+  context 155 times against 2 switches. Nothing is refused even with two
+  clients.
+  **It buys nothing measurable.** Two concurrent glmark2 clients, twice each
+  way, one context against two: 18 + 7 fps both times, and a single client is
+  20 either way. That is the shared parameter heap doing what this entry
+  always said it would - `FIX_HW_BRN_25910` forces the tiler's and the
+  render's parameter-buffer registers to hold the same buffer, so two scenes
+  cannot be in flight over separate parameter memory and the device stays
+  serialised. What the contexts save is the DPM state store and load, which is
+  not where the time goes. The measurement is the point: the feature is
+  correct, active and inert, and the per-client heap below is what would make
+  it pay.
 - **A parameter heap per client is the blocker, and the DPM page table is
   software.** The earlier attempt failed because a second client's page table
   was never filled - and the vendor's host builds that table as a free list
