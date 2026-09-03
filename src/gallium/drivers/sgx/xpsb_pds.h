@@ -261,7 +261,7 @@ static inline unsigned xpsb_pds_ds_dword(unsigned bank, unsigned idx)
  * sixteen the heap's primary PDS region holds before the vertex descriptor at
  * XPSB_PDS_VTXDESC_OFF - so a fourth issue overruns however it is filled.
  * XPSB_PDS_MAX_ISSUE bounds the caller's array; this bounds the program. */
-static inline int xpsb_pds_issues_fit(unsigned n)
+static inline int xpsb_pds_issues_fit_data(unsigned n, unsigned cap)
 {
 	unsigned hi, t, u;
 
@@ -280,7 +280,16 @@ static inline int xpsb_pds_issues_fit(unsigned n)
 		hi = t;
 	if (u > hi)
 		hi = u;
-	return hi < XPSB_PDS_CAP_DATA;
+	return hi < cap;
+}
+
+/* Against the captured slot, which is where a program is built unless the
+ * list does not fit there. xpsb_pri_pds_off() moves a wider one to the spare
+ * block on its own, so a caller deciding whether a list is worth building at
+ * all asks the wider question with XPSB_PDS_MAX_DATA instead. */
+static inline int xpsb_pds_issues_fit(unsigned n)
+{
+	return xpsb_pds_issues_fit_data(n, XPSB_PDS_CAP_DATA);
 }
 
 /* PDS state descriptor word: size in [31:24], (addr - PSB_MEM_PDS_START) >> 4

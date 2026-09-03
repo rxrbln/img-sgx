@@ -899,7 +899,14 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 			 * shed - and the frame went out with no TAG issue at
 			 * all. The fold below is what those frames get
 			 * instead. */
-			if (xpsb_pds_issues_fit(n + 1u) &&
+			/* Against the spare block, not the captured slot: a
+			 * list of four fits there and xpsb_pri_pds_off()
+			 * moves the program to it on its own. Three
+			 * coordinate sets and a dummy is the shape glmark2's
+			 * jellyfish needs, and refusing it here left that
+			 * scene with no texture issue at all. */
+			if (xpsb_pds_issues_fit_data(n + 1u,
+						     XPSB_PDS_MAX_DATA) &&
 			    !XPSB_ENVS("SGX_NO_DUMMY_TAIL")) {
 				memset(&out[n], 0, sizeof out[n]);
 				out[n].useset = 0xffu;
@@ -1620,6 +1627,20 @@ static int pds_fits_captured(unsigned n, const struct xpsb_pds_issue *issue,
 	       XPSB_PRI_PDS_OFF + off + nc * 4 <= XPSB_PRI_PDS_END;
 }
 
+/* As above, for the spare block: it takes a wider list, and
+   xpsb_heap_set_attribs() builds against XPSB_PDS_MAX_DATA there. */
+static int pds_fits_alt(unsigned n, const struct xpsb_pds_issue *issue,
+			const uint32_t *use)
+{
+	uint32_t data[XPSB_PDS_MAX_DATA], code[XPSB_PDS_MAX_CODE];
+	unsigned nd = 0, nc = 0, off = 0;
+
+	return !xpsb_pds_gen_primary_issues_max(n, issue, use, data, &nd, code,
+						&nc, &off,
+						XPSB_PDS_MAX_DATA) &&
+	       XPSB_PRI_PDS_ALT + off + nc * 4 <= XPSB_PRI_PDS_ALT_END;
+}
+
 unsigned xpsb_pri_pds_off(const struct xpsb_attribs *a)
 {
 	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
@@ -1636,6 +1657,12 @@ unsigned xpsb_pri_pds_off(const struct xpsb_attribs *a)
 	 * spare block is for the lists that have nowhere else to go. */
 	if (pds_fits_captured(n, issue, use))
 		return XPSB_PRI_PDS_OFF;
+	/* Before shedding: what the shed takes away first is the dummy
+	 * texture issue, and a pixel task without one runs an order of
+	 * magnitude slower. Three coordinate sets and a dummy is glmark2
+	 * jellyfish, and it is the shape that has nowhere else to go. */
+	if (pds_fits_alt(n, issue, use))
+		return XPSB_PRI_PDS_ALT;
 	k = pds_shed_dummies(issue, n, use);
 	if (k && pds_fits_captured(k, issue, use))
 		return XPSB_PRI_PDS_OFF;
