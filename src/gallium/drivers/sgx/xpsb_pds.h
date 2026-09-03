@@ -250,8 +250,10 @@ static inline unsigned xpsb_pds_ds_dword(unsigned bank, unsigned idx)
  * XPSB_PDS_MAX_ISSUE bounds the caller's array; this bounds the program. */
 static inline int xpsb_pds_issues_fit(unsigned n)
 {
+	/* The DOUTI slot alone; whether the texture slots beside it are
+	 * needed depends on the issues, which the generator checks. */
 	return n && n <= XPSB_PDS_MAX_ISSUE &&
-	       xpsb_pds_ds_dword(1, 2 + 2 * (n - 1)) < XPSB_PDS_MAX_DATA;
+	       xpsb_pds_ds_dword(1, 1 + 2 * (n - 1)) < XPSB_PDS_MAX_DATA;
 }
 
 /* PDS state descriptor word: size in [31:24], (addr - PSB_MEM_PDS_START) >> 4
