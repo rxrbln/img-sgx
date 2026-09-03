@@ -964,7 +964,23 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 				if (pick >= n)
 					pick = 0;
 				out[pick].texissue = 0;
-				out[pick].texdim = 3;
+				/* The same width a real sample of that set
+				 * would ask for. Three told the TAG to read a
+				 * third component from a set declared two
+				 * floats wide, and it waited on one the
+				 * iterator never sends: the core stalled with
+				 * no MMU fault, which is plasma-welcome's
+				 * lost frames. */
+				/* The same width a real sample of that set
+				 * would ask for. Three told the TAG to read a
+				 * third component from a set declared two
+				 * floats wide, and it waited on one the
+				 * iterator never sends: the core stalled with
+				 * no MMU fault, which is plasma-welcome's
+				 * lost frames. */
+				out[pick].texdim = (a->nset &&
+						    a->set[0].projected) ?
+						   3 : volume_texproj();
 				out[pick].dummy = 1;
 			}
 		}
@@ -1699,8 +1715,8 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		 * writes a unit's words, whichever base the program is built
 		 * at, so the two never have to agree on where they are. */
 		u = t < XPSB_NTEX_MAX ? t : 0;
-		issue[i].ctl = h[xpsb_texctl_dw_at(XPSB_PRI_PDS_OFF, u)];
-		issue[i].fmt = h[xpsb_texstate_dw_at(XPSB_PRI_PDS_OFF, u)];
+		issue[i].ctl = h[xpsb_texctl_dw_at(xpsb_tex_unit_base(u), u)];
+		issue[i].fmt = h[xpsb_texstate_dw_at(xpsb_tex_unit_base(u), u)];
 		issue[i].addr = pds_tex_addr[u];
 		t++;
 	}
@@ -1720,9 +1736,11 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 
 		fprintf(stderr, "xpsb: pds: %u issue(s):\n", n);
 		for (q = 0; q < n; q++)
-			fprintf(stderr, "xpsb: pds:   %u: texissue %d useissue "
-				"%d usedim %u unpacked %u dummy %d word %08x\n",
+			fprintf(stderr, "xpsb: pds:   %u: texissue %d texdim %u "
+				"useissue %d usedim %u unpacked %u dummy %d "
+				"word %08x\n",
 				q, (int)(int8_t)issue[q].texissue,
+				(unsigned)issue[q].texdim,
 				(int)(int8_t)issue[q].useissue,
 				(unsigned)issue[q].usedim,
 				(unsigned)issue[q].unpacked,
@@ -1779,6 +1797,52 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 			n, ntex, ndum);
 	}
 
+	/* Everything this frame claims about the region, checked against the
+	 * region itself before the part is asked to run it. Each of these was
+	 * a real defect that reached the hardware as a core stall with no MMU
+	 * fault, which says nothing about which number was wrong. */
+	if (!XPSB_ENVS("SGX_NO_PDS_CHECK")) {
+		unsigned end = base + off + nc * 4;
+		unsigned q, hi, samples = 0;
+
+		for (q = 0; q < n; q++)
+			if (issue[q].texissue != XPSB_DOUTI_NONE)
+				samples = 1;
+		hi = xpsb_pds_list_high_dw(n, (int)samples);
+
+		if (base + hi * 4u >= base_end)
+			fprintf(stderr, "xpsb: pds: issue %u reaches dword %u "
+				"(0x%x), past the region ending 0x%x\n",
+				n - 1, hi, base + hi * 4u, base_end);
+		if (end > base_end)
+			fprintf(stderr, "xpsb: pds: code ends at 0x%x, past "
+				"the region ending 0x%x\n", end, base_end);
+		/* The captured slot has the secondary program's HALT behind
+		 * it and the vertex fetch behind that; a program that reaches
+		 * either leaves the frame running one of them as PDS code. */
+		if (base == XPSB_PRI_PDS_OFF && end > XPSB_PDS_VTXDESC_OFF)
+			fprintf(stderr, "xpsb: pds: code ends at 0x%x, over "
+				"the vertex descriptor at 0x%x\n", end,
+				XPSB_PDS_VTXDESC_OFF);
+		/* A TAG told to read more components than the set it names is
+		 * declared to carry waits for one the iterator never sends. */
+		for (q = 0; q < n; q++) {
+			unsigned set, w;
+
+			if (issue[q].texissue == XPSB_DOUTI_NONE ||
+			    !issue[q].texdim)
+				continue;
+			set = issue[q].texissue;
+			if (set >= a->nset)
+				continue;
+			w = a->set[set].width & 7u;
+			if (issue[q].texdim > w)
+				fprintf(stderr, "xpsb: pds: issue %u samples "
+					"set %u for %u component(s), and the "
+					"set carries %u\n", q, set,
+					issue[q].texdim, w);
+		}
+	}
 	memset(h + base_dw, 0, base_end - base);
 	memcpy(h + base_dw, data, nd * 4);
 	memcpy(h + base_dw + off / 4, code, nc * 4);

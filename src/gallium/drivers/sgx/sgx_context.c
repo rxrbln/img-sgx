@@ -1735,7 +1735,7 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		struct sgx_sampler_state dst;
 		struct sgx_sampler_view dv;
 		uint32_t w0 = 0, w1 = 0;
-		uint64_t at = xpsb_texctl_dw_at(base, i);
+		uint64_t at = xpsb_texctl_dw_at(xpsb_tex_unit_base(i), i);
 
 		if (i >= ctx->nviews || !(ctx->view_bound & (1u << i)) ||
 		    !ctx->views[i].gpu_va) {
@@ -4603,6 +4603,19 @@ static const int ctx_ras_list[XPSB_RAS_LIST_LEN] = {
 /* Where this frame's primary program actually is: a list too wide for the
  * captured slot is built in the spare block, and the per-record copies have
  * to be taken from wherever it landed. */
+/* Where a record's own program was built. Each record rebuilds the primary
+ * PDS from its own attributes, so a record whose list needs the spare block
+ * sits there while one that fits stays in the captured slot - and its copy has
+ * to be taken from whichever it is. Taking the frame's base for every record
+ * copied one record's data over another's program and stalled the core. */
+static unsigned ctx_rec_pri_pds_off(const struct sgx_context *ctx, unsigned k)
+{
+	if (k < ctx->nrange && ctx->range[k].fs &&
+	    !SGX_ENV("SGX_NO_PER_RECORD_ATTRIBS"))
+		return xpsb_pri_pds_off(&ctx->range[k].fs->attribs);
+	return ctx->pri_pds_off ? ctx->pri_pds_off : XPSB_PRI_PDS_OFF;
+}
+
 static unsigned ctx_pri_pds_off(const struct sgx_context *ctx)
 {
 	/* What the builder actually chose - it may lay the frame out from
@@ -4643,9 +4656,11 @@ static unsigned ctx_pri_pds_off(const struct sgx_context *ctx)
 #define SGX_PDS_COPY_BYTES	0x80u
 #define SGX_PDS_COPY_STEP	0x80u
 
-static unsigned ctx_pri_pds_bytes(const struct sgx_context *ctx)
+static unsigned ctx_rec_pri_pds_off(const struct sgx_context *ctx, unsigned k);
+
+static unsigned ctx_pri_pds_bytes(const struct sgx_context *ctx, unsigned k)
 {
-	return ctx_pri_pds_off(ctx) == XPSB_PRI_PDS_OFF ?
+	return ctx_rec_pri_pds_off(ctx, k) == XPSB_PRI_PDS_OFF ?
 	       SGX_PDS_COPY_BYTES :
 	       XPSB_PRI_PDS_ALT_END - XPSB_PRI_PDS_ALT;
 }
@@ -5537,8 +5552,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
 				memcpy(d, (char *)heap +
-				       ctx_pri_pds_off(ctx),
-				       ctx_pri_pds_bytes(ctx));
+				       ctx_rec_pri_pds_off(ctx, k),
+				       ctx_pri_pds_bytes(ctx, k));
 				/* Every unit the record samples, rather than
 				 * unit 0 and then unit 1 spelled out again:
 				 * the PDS data carries a descriptor triple per
@@ -5609,7 +5624,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (SGX_ENV("SGX_DUMP_PDS")) {
 					const uint32_t *fr = (const uint32_t *)
 						((const char *)heap +
-						 ctx_pri_pds_off(ctx));
+						 ctx_rec_pri_pds_off(ctx, k));
 					unsigned z;
 
 					/* The frame's own program beside the

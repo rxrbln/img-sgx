@@ -132,23 +132,16 @@ int xpsb_pds_gen_primary_issues_max(unsigned nissue,
 	 * sampled unit, the launch and the halt. Four issues reach ds1[8],
 	 * memory dword 24, past the caller's sixteen. */
 	{
-		/* Sized by the slots each issue really reaches. A DOUTI reads
-		 * only ds1[1 + 2i] - the three ds0 operands beside it are the
-		 * same fixed pair every time and are ignored when it samples
-		 * nothing. The address and state slots at 2 + 2i belong to the
-		 * DOUTT, so only a texture issue needs them.
-		 *
-		 * Reserving them for every issue put the ceiling at three,
-		 * because a fourth reaches ds1[8] and so memory dword 24 of
-		 * sixteen - and a whole configuration was refused for slots it
-		 * would never have read. */
-		unsigned hi = xpsb_pds_ds_dword(1, 1 + 2 * (nissue - 1));
+		/* Sized by the slots each issue really reaches, through the
+		 * one definition of that in xpsb_pds.h. A DOUTI reads only its
+		 * own word; the address and state slots belong to the DOUTT,
+		 * so only a texture issue needs them - reserving them for every
+		 * issue put the ceiling at three when the part takes four. */
+		unsigned hi = xpsb_pds_list_high_dw(nissue, 0);
 
 		if (lasttex >= 0) {
-			unsigned t = xpsb_pds_ds_dword(1,
-						 2 + 2 * (unsigned)lasttex);
-			unsigned u = xpsb_pds_ds_dword(0,
-						 3 + 2 * (unsigned)lasttex);
+			unsigned t = xpsb_pds_addr_dw((unsigned)lasttex);
+			unsigned u = xpsb_pds_fmt_dw((unsigned)lasttex);
 
 			if (t > hi)
 				hi = t;
@@ -189,7 +182,7 @@ int xpsb_pds_gen_primary_issues_max(unsigned nissue,
 			w = (w & ~XPSB_DOUTI_FLAT_MASK) |
 			    ((uint32_t)(issue[i].flatshade - 1u) <<
 			     XPSB_DOUTI_FLAT_SHIFT);
-		put(data, &n, 1, 1 + 2 * i, w);
+		put(data, &n, 1, 1 + 2 * i, w);	/* xpsb_pds_douti_dw(i) */
 		/* Only a texture issue's DOUTT reads these, and writing them
 		 * for one that samples nothing grew the segment past what the
 		 * region holds. */

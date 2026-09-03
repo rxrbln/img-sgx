@@ -433,17 +433,28 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
  * built at. The data segment's banks alternate every eight dwords, so these
  * are not a fixed stride apart once u reaches three - stepping them by two
  * put unit 3's words on top of unit 1's. */
+/* Where unit u's state words are staged. The captured slot has room for three
+ * units before ds0[8] lands on the bare HALT at XPSB_SEC_PDS_NULL and the
+ * vertex descriptor behind it - writing unit 3 there left the secondary
+ * program running a texture control word, which stalls the core with no MMU
+ * fault. A unit past the third only exists on a program too wide for that slot
+ * anyway, so its words go where that program does. */
+static inline unsigned xpsb_tex_unit_base(unsigned u)
+{
+	return u < 3u ? XPSB_PRI_PDS_OFF : XPSB_PRI_PDS_ALT;
+}
+
 static inline unsigned xpsb_texctl_dw_at(unsigned base, unsigned u)
 {
-	return base / 4 + xpsb_pds_ds_dword(0, 2 + 2 * u);
+	return base / 4 + xpsb_pds_ctl_dw(u);
 }
 static inline unsigned xpsb_texstate_dw_at(unsigned base, unsigned u)
 {
-	return base / 4 + xpsb_pds_ds_dword(0, 3 + 2 * u);
+	return base / 4 + xpsb_pds_fmt_dw(u);
 }
 static inline unsigned xpsb_texaddr_dw_at(unsigned base, unsigned u)
 {
-	return base / 4 + xpsb_pds_ds_dword(1, 2 + 2 * u);
+	return base / 4 + xpsb_pds_addr_dw(u);
 }
 
 /* The vertex-fetch descriptor, the first thing in use past the primary PDS
