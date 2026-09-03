@@ -8056,6 +8056,26 @@ attribs:
 		ret = sgx_set_vertex_elements(&c->ctx, se, nel);
 	if (!ret)
 		ret = sgx_draw(&c->ctx, nout);
+	/* The continuation the draw module's path has had all along. A frame
+	 * with no room left, or one ending because the damage rectangle
+	 * moved, goes out and this draw opens the frame that follows;
+	 * sgx_draw() refuses before it uploads anything, so the record built
+	 * above is still the one to place. Without this the -ENOSPC reached a
+	 * caller that dropped the geometry where it stood - fifteen draws a
+	 * session under a display server, and nothing said so.
+	 *
+	 * Only sgx_draw() is retried, not the record: building it again would
+	 * re-run the viewport and uniform setup around it, which is not
+	 * idempotent. */
+	if (ret == -ENOSPC && c->ctx.draws) {
+		sgx_perf_note("hwtcl frame vertex budget");
+		if (!sgx_flush(&c->ctx)) {
+			sgx_set_clear_enable(&c->ctx, 0);
+			if (!sgx_set_vertex_buffers(&c->ctx, &sv, 1) &&
+			    !sgx_set_vertex_elements(&c->ctx, se, nel))
+				ret = sgx_draw(&c->ctx, nout);
+		}
+	}
 	if (sgx_debug()) {
 		unsigned q;
 
