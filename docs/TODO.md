@@ -351,30 +351,38 @@ core-font glyphs are below that.
   command register block, the picture parameters, the operating mode and the
   surface tiling - so `DECODE` allocates and binds every buffer it can
   justify and then refuses, naming which of five unknowns stopped it.
-- **Two hardware scene contexts: implemented, live, and blocked by the target
-  rebind - not by the parameter heap.** Both contexts are taken on the part,
-  the pool's ownership rule works (155 reuses against 2 switches on a single
-  scene, nothing ever refused), and the ES suite is 156 of 166 with them. But
-  one context against two is 18 + 7 fps with two clients and 19 with one,
-  twice each way: identical.
-  The reason is measured rather than assumed. `sgx_timing` over 64 frames of
-  glmark2 build: setup 0.9 ms, **tiler 15.8 ms, render 8.7 ms**, serial, in a
-  52 ms frame. Overlapping the two is worth about 8 ms a frame, roughly 20%.
-  The submit path drains the previous render at its head, which looked like
-  the serialiser, so that drain is now conditional - skipped when the incoming
-  frame can take the context the render is not in and belongs to the same file
-  - behind `sgx_ctx_overlap`, default off. It is safe on the part and **it
-  never fires**: the counter says 0 overlapped, because `pend.active` is
-  already false by then.
-  What clears it is `sgx_use_target()` in the Gallium driver: every frame
-  rebinds the colour target into one fixed address window, and a rebind of a
-  buffer the fired render may still be using has to wait for idle. So the
-  client waits for frame N's render before it can even build frame N+1, and no
-  amount of context multiplexing can overlap anything. **The next step is
-  giving the target role two address slots and alternating**, so a double
-  buffered client never rebinds and never waits; the contexts then have
-  something to multiplex. The parameter heap is the *second* wall, not the
-  first.
+- **Two hardware scene contexts: implemented, live, and there is nothing for
+  them to win.** Both are taken on the part, the ownership rule works (155
+  reuses against 2 switches on a single scene, never a refusal), and the ES
+  suite is 155 of 166 with them. One context against two is 18 + 7 fps with
+  two clients and 19 with one, twice each way, identical - and the reason is
+  now measured to the end rather than guessed.
+  The chain, each step disproving the last suspect:
+  1. The submit path drained the previous render at its head. Made conditional
+     under `sgx_ctx_overlap` - skipped when the incoming frame can take the
+     context the render is not in and belongs to the same file. Safe on the
+     part, and the counter says **0 overlapped**: it never fires.
+  2. Because `sgx_use_target()` rebinds the colour target into one fixed
+     address every frame and waits for idle to do it. Given a second slot
+     under `SGX_TARGET_SLOTS` so a double buffered client never rebinds. Still
+     0 overlapped.
+  3. Because the wait that actually fires is `ctx_build_frame`'s, **70 of 71
+     waits in a frame** (`SGX_WAIT_STATS` counts them per caller). It rewrites
+     the state template, the PDS programs, the clearing program and the raster
+     geometry, all of which live at `XPSB_HEAP_ADDR`, a compile-time constant
+     shared with the running render.
+  4. And removing even that buys nothing. `SGX_UNSAFE_NOWAIT` skips it - which
+     writes the template under a live render and is not a mode to run in - and
+     glmark2 build is 19 fps either way, shading 33 either way. Texture goes
+     32 to 4, so the wait is certainly load-bearing; it is just not costing
+     throughput.
+  The timings say why. build: tiler 15.8 ms, render 8.7 ms in a 52 ms frame -
+  25 ms of GPU in a frame with 27 ms of slack, so the client is the limit.
+  shading and texture: tiler 1.1 ms, render 17.8 ms - the render dominates and
+  cannot overlap itself. **On every workload measured, pipelining the frame is
+  worth nothing, so the two contexts have nothing to multiplex.** The place to
+  spend effort is the driver's CPU cost, not GPU multiplexing; the parameter
+  heap is not the wall either. All four switches are off by default.
 - **A parameter heap per client is the blocker, and the DPM page table is
   software.** The earlier attempt failed because a second client's page table
   was never filled - and the vendor's host builds that table as a free list

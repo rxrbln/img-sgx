@@ -306,6 +306,12 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
 	twod_flush_all(ws, where ? where : "wait");
 	if (!ws->busy && !ws->twod_busy)
 		return 0;
+	/* Which site actually blocks a frame, counted per caller: a wait that
+	 * never fires and a wait that fires every frame look the same from a
+	 * frame rate. SGX_WAIT_STATS prints the tally at screen teardown. */
+	if (SGX_ENVS_WS("SGX_WAIT_STATS"))
+		fprintf(sgx_ws_log(), "sgx: wait at %s\n",
+			where ? where : "wait");
 	if (getenv("SGX_ASYNC_STATS"))
 		wait_count(ws, where ? where : "?");
 	memset(&a, 0, sizeof a);

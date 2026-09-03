@@ -130,6 +130,27 @@ static const uint64_t sgx_ctx_va[SGX_CTX_BO_COUNT] = {
 	[SGX_CTX_BO_TEX2]     = 0x83a00000ull,
 };
 
+/* A second address for the colour target, halfway to the depth window's own
+ * start. A double buffered client alternates two objects, and binding the
+ * incoming one here leaves the outgoing one exactly where the render still
+ * running into it expects to find it - which is what lets the frame be built
+ * without waiting for that render. Nine megabytes each; a target larger than
+ * that keeps the single slot and the wait. */
+#define SGX_CTX_TARGET_VA2	0x80900000ull
+#define SGX_CTX_TARGET_SLOT	0x00900000ull
+
+/* Two target slots, off by default: it changes when a frame may be built
+ * against a render still running, which is the kind of thing that renders a
+ * plausible wrong picture rather than failing. */
+static int sgx_target_slots(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = SGX_ENV("SGX_TARGET_SLOTS");
+	return on;
+}
+
 /* The four surface slots above are sized to the largest thing the caps allow
  * to be bound at each: 18 MiB for the render target and the depth buffer,
  * which at 2048x2048 are 17 with the raster pass's slack, and 22 MiB for the
@@ -425,8 +446,15 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	 * buffer, the raster geometry - so a render still on the core has to
 	 * have ended. It is one of the three places a frame's memory is
 	 * written outside the flush, and so one of the three that limit how
-	 * far a deferred wait can be carried. */
-	sgx_wait_idle(ctx->ws);
+	 * far a deferred wait can be carried.
+	 *
+	 * SGX_UNSAFE_NOWAIT skips it, which is not a mode to run anything in -
+	 * it writes the template under a live render. It exists to bound what
+	 * pipelining the frame is worth before the work of double buffering
+	 * the template is undertaken, since that means making XPSB_HEAP_ADDR a
+	 * runtime address rather than the constant it is. */
+	if (!SGX_ENV("SGX_UNSAFE_NOWAIT"))
+		sgx_wait_idle(ctx->ws);
 
 	/* Whether the frame carries a depth test at all follows the caller's
 	 * framebuffer. It was hard-coded on, and has_zsbuf was computed in
@@ -2180,14 +2208,32 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	 * submitted, and only a buffer that a fired render may still be using
 	 * makes this wait. Everything else moves without one.
 	 */
+	/* The outgoing target being busy is the common case for a double
+	 * buffered client, and waiting for it is what stops frame N+1 being
+	 * built while frame N renders. It only has to move because the
+	 * incoming one wants its address; give the incoming one the other slot
+	 * and nothing moves, so nothing has to be waited for. Only when the
+	 * target fits a slot, and only under SGX_TARGET_SLOTS - the frame then
+	 * carries whichever address the object actually has, which it already
+	 * reads from the object rather than from the table. */
+	uint64_t want = sgx_ctx_va[SGX_CTX_BO_TARGET];
+	int two_slots = sgx_target_slots() &&
+			ctx->bo[SGX_CTX_BO_TARGET].size <= SGX_CTX_TARGET_SLOT;
+
+	if (two_slots && ctx->target_bo && ctx->target_bo != bo &&
+	    sgx_bo_is_busy(ctx->ws, ctx->target_bo) &&
+	    ctx->target_bo->gpu_va == want)
+		want = SGX_CTX_TARGET_VA2;
+
 	if (sgx_bo_is_busy(ctx->ws, bo) ||
-	    sgx_bo_is_busy(ctx->ws, ctx->target_bo) ||
-	    sgx_bo_is_busy(ctx->ws, prev))
+	    (want == sgx_ctx_va[SGX_CTX_BO_TARGET] &&
+	     (sgx_bo_is_busy(ctx->ws, ctx->target_bo) ||
+	      sgx_bo_is_busy(ctx->ws, prev))))
 		sgx_wait_idle(ctx->ws);
 	if (bo->gpu_va)
 		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
-			     sgx_ctx_va[SGX_CTX_BO_TARGET]);
+			     want);
 	/* Back where it was if that address is still free, and anywhere if it
 	 * is not - but only after the incoming target holds the fixed address,
 	 * because "anywhere" is free to take that one otherwise. Ignoring the
