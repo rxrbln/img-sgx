@@ -157,11 +157,20 @@ struct sgx_vbuf {
 static int sgx_vbuf_env_native_prim(void);
 static int sgx_vbuf_scissoring(const struct sgx_vbuf *v);
 
-static unsigned sgx_point_objtype(void)
+/* Which way up the sprite's own coordinate runs. The widening path honours
+ * GL's origin (sgx_vbuf_set_sprite's upper_left) and the native one did not,
+ * which is the whole of why the sprite-coordinate case failed with native
+ * points on. The part has an object type per direction and the vendor picks
+ * between them the same way, swapping to SPRITE10UV when the target is
+ * flipped (opengles2/validate.c:2633-2637). */
+static unsigned sgx_point_objtype(const struct sgx_vbuf *v)
 {
 	const char *e = SGX_ENVS("SGX_POINT_OBJTYPE");
 
-	return e && *e ? (unsigned)strtoul(e, NULL, 0) : SGX_ISP_OBJ_SPRITEUV;
+	if (e && *e)
+		return (unsigned)strtoul(e, NULL, 0);
+	return (v && v->sprite_upper_left) ? SGX_ISP_OBJ_SPRITEUV :
+					     SGX_ISP_OBJ_SPRITE10UV;
 }
 static int sgx_vbuf_is_line(const struct sgx_vbuf *v);
 
@@ -771,9 +780,16 @@ static void sgx_vbuf_set_primitive(struct vbuf_render *r, enum mesa_prim prim)
 	 * is sent as. The vendor's table says SPRITEUV, and a sprite may want
 	 * a coordinate hole this record has no room for, so the two triangle
 	 * forms - LINETRI and POINTTRI - are worth asking about too. */
-	want = prim == MESA_PRIM_POINTS ? sgx_point_objtype() :
-	       sgx_vbuf_is_line(v)      ? SGX_ISP_OBJ_LINE :
-					  SGX_ISP_OBJ_TRI;
+	/* Points, yes; lines, not yet. A native line of any width costs a core
+	 * recovery - `lineband` logs one with native primitives on and none
+	 * with them off, and it reported a pass either way, so the recovery is
+	 * what says it rather than the picture. Points cost none and fix three
+	 * cases, so the two are separated rather than held together.
+	 * SGX_NATIVE_LINE=1 hands lines to the ISP. */
+	want = prim == MESA_PRIM_POINTS ? sgx_point_objtype(v) :
+	       (sgx_vbuf_is_line(v) &&
+		SGX_ENVS("SGX_NATIVE_LINE")) ? SGX_ISP_OBJ_LINE :
+					       SGX_ISP_OBJ_TRI;
 	/* Widened on the CPU instead, and the object type has to say so here:
 	 * the widening produces triangles, and a frame whose ISP word still
 	 * named a sprite would rasterise each of the six corners as one. The
@@ -1283,6 +1299,17 @@ static unsigned sgx_vbuf_widen_points(struct sgx_vbuf *v, const float *in,
  * Returns the vertices to draw, which is the caller's own array when nothing
  * had to be written, or 0 if the scratch could not be grown.
  */
+/* SGX_PT_CENTRE=1 leaves the vertex at the point's centre, which is what the
+ * driver did before the corner was measured - the way back for a comparison. */
+static int sgx_vbuf_pt_corner_is_centre(void)
+{
+	static signed char on = -1;
+
+	if (on < 0)
+		on = SGX_ENVS("SGX_PT_CENTRE") ? 1 : 0;
+	return on;
+}
+
 static unsigned sgx_vbuf_point_sizes(struct sgx_vbuf *v, const float *in,
 				     unsigned nverts, float **out)
 {
@@ -1294,7 +1321,11 @@ static unsigned sgx_vbuf_point_sizes(struct sgx_vbuf *v, const float *in,
 	*out = NULL;
 	if (!nverts || v->psize_dw < 0 || (unsigned)v->psize_dw >= floats)
 		return nverts;
-	if (v->psize_from_vs && !(mn > 0.0f))
+	/* A size the vertex program wrote needs no clamp, but the vertex still
+	 * has to be moved to the sprite's corner, so this no longer returns
+	 * with the caller's own data - that early exit is what made the corner
+	 * fix look like it did nothing. */
+	if (v->psize_from_vs && !(mn > 0.0f) && sgx_vbuf_pt_corner_is_centre())
 		return nverts;			/* the record already holds it */
 	if (sz < mn)
 		sz = mn;
@@ -1318,6 +1349,19 @@ static unsigned sgx_vbuf_point_sizes(struct sgx_vbuf *v, const float *in,
 				o[v->psize_dw] = mn;
 		} else {
 			o[v->psize_dw] = sz;
+		}
+		/* The part puts the sprite's own corner where the vertex is,
+		 * not its centre: a point of size 8 at 16.5 lit 16..23 where
+		 * 13..20 belongs, a constant three pixels on both axes and
+		 * over three runs. So the vertex carries the corner, by the
+		 * same expression the widening path already snaps to - which
+		 * is what makes the two paths agree pixel for pixel rather
+		 * than merely both being plausible. */
+		if (!sgx_vbuf_pt_corner_is_centre()) {
+			float phw = o[v->psize_dw] * 0.5f;
+
+			o[0] = o[0] - phw + 0.5f;
+			o[1] = o[1] - phw + 0.5f;
 		}
 	}
 	*out = v->line;

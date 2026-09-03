@@ -8584,7 +8584,15 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * the module. sgx_vbuf_widen_lines() widens the rest on the CPU when
 	 * the ISP is not rasterising the line itself, at the same width and
 	 * with the band snapped to whole pixels. */
-	draw_wide_line_threshold(c->draw, (float)SGX_ISP_PLWIDTH_MAX);
+	/* Handing wide lines to the ISP costs a core recovery: measured, the
+	 * linewidth and lineband cases cost three each, and three runs of a
+	 * suite sweep aborted the client outright - while every line case
+	 * still reported a pass. A wrong answer that looks right, which is why
+	 * the recoveries and not the pixels decided this. Off until the cause
+	 * is found; SGX_ISP_LINES=1 hands them to the ISP. */
+	draw_wide_line_threshold(c->draw,
+				 SGX_ENVS("SGX_ISP_LINES") ?
+				 (float)SGX_ISP_PLWIDTH_MAX : 0.0f);
 	/* And not for sprites either: the coordinates are written by the same
 	 * widening, see sgx_pipe_create_rast(). */
 	draw_enable_point_sprites(c->draw, false);
