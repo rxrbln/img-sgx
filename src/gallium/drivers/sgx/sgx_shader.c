@@ -1557,6 +1557,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 {
 	struct uir_shader *s;
 	uint32_t tex_smp[16];
+	/* As tex_smp, but only for a sampler whose coordinate is the input
+	 * itself rather than something computed from it. */
+	uint32_t tex_dsmp[16];
+	unsigned char tex_direct[16];
 	unsigned io_nin;
 	int smp_and_read;
 	struct uir_codegen_opts opts;
@@ -1781,6 +1785,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 	/* Which samplers have already been seen reading each input. */
 	memset(tex_smp, 0, sizeof tex_smp);
+	memset(tex_dsmp, 0, sizeof tex_dsmp);
+	memset(tex_direct, 0, sizeof tex_direct);
 	for (i = 0; i < n; i++) {
 		unsigned k, reach = 0;
 
@@ -1831,6 +1837,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 						}
 					} else if (sh->tex_units[in] < 255)
 						sh->tex_units[in]++;
+					/* A coordinate the program computed
+					 * takes no iterator of its own, so it
+					 * does not make the input a coordinate
+					 * two units share. */
+					if (smp < 32 &&
+					    insns[i].src[k].file ==
+					    TGSI_F_INPUT &&
+					    !(tex_dsmp[in] & (1u << smp)) &&
+					    tex_direct[in] < 255) {
+						tex_dsmp[in] |= 1u << smp;
+						tex_direct[in]++;
+					}
 				}
 				break;
 			}
@@ -2410,16 +2428,28 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 * varyings" went black for it. */
 				else if (sampled &&
 					 !getenv("SGX_NO_SMP_TCSET") &&
-					 (sh->tex_units[i] > 1 ||
+					 (tex_direct[i] > 1 ||
 					  getenv("SGX_NO_VALUE_GATE") ||
 					  !frag_in_outside(insns, n, i,
 							   sampled)))
 					sh->attribs.set[set].sampled =
 						sh->tex_units[i];
-				if (sh->tex_units[i] <= 1 &&
+				if (tex_direct[i] <= 1 &&
 				    !getenv("SGX_NO_VALUE_GATE") &&
 				    frag_in_outside(insns, n, i, sampled))
 					sh->attribs.set[set].values = 1;
+				if (getenv("SGX_DEBUG"))
+					fprintf(sgx_log(), "sgx: set %u in %u:"
+						" issue %d sampled %d units %u/%u"
+						" outside %d -> sampled %u"
+						" values %u\n", set, i,
+						issue ? 1 : 0, sampled ? 1 : 0,
+						sh->tex_units[i],
+						tex_direct[i],
+						frag_in_outside(insns, n, i,
+								sampled),
+						sh->attribs.set[set].sampled,
+						sh->attribs.set[set].values);
 				/* A program that reads past the coordinate
 				 * needs those registers in the set, so it
 				 * keeps the floats it had. */
