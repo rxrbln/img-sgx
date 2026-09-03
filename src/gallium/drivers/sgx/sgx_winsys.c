@@ -452,6 +452,16 @@ int sgx_bo_new(struct sgx_winsys *ws, struct sgx_bo *bo, uint64_t size,
 			}
 	}
 	ws->bo_miss++;
+	/* SGX_BO_CACHE_STAT says how the cache is doing. A miss is a fresh
+	 * GEM object: the kernel zeroes its pages and sets their cache
+	 * attributes, which is the change_page_attr_set_clr and memset this
+	 * cache was written to avoid. */
+	if (SGX_ENVS_WS("SGX_BO_CACHE_STAT"))
+		fprintf(stderr, "sgx: bo cache: %u hit, %u miss, %llu KiB "
+			"parked, this miss %llu KiB\n", ws->bo_hit,
+			ws->bo_miss,
+			(unsigned long long)(ws->cached_bytes >> 10),
+			(unsigned long long)(a.size >> 10));
 	memset(&a, 0, sizeof a);
 	a.size = (size + 0xfff) & ~0xfffull;
 	a.flags = flags;
