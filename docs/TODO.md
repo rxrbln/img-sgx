@@ -57,11 +57,18 @@ fixed against the part rather than by reading:
   `FIX_HW_BRN_23054` is on revision 112 and this part is 121, so the vendor's
   boundary was never evidence either. All six pass; the narrow-texture twiddle
   that was added for it is removed.
-- **The X primitives whose source is an off-screen pixmap draw black** when
-  submits are deferred and the 2D block is available - and the block is never
-  entered in that run (`0 call(s), 0 refused, 0 job(s) run`), so it is not the
-  engine. What the availability changes is that both 2D entry points flush the
-  frame before their refusals. A render then faults with its target unbound.
+- **The X primitives whose source is an off-screen pixmap draw black** - and
+  the recorded cause does not survive reading the code. The flush before a
+  refusal is redundant rather than harmful: every fallback path calls the same
+  submit on the next line and nothing with a side effect sits between them, so
+  the 2D-availability axis cannot produce the black cells. Nor was "target
+  unbound" a dropped binding - the only unbind path takes both locks and waits
+  for the render first. What the pass did find is three real 2D defects: jobs
+  matched by pointer where one object is held through several structs, an
+  orphan surface block left by a blit that failed midway, and a queue length
+  carried into the next job. **Untested**, and its plan starts by
+  re-establishing the baseline against `AccelMethod "none"`, because only two
+  of nineteen primitives still differ. `work/fix-x2d/`.
 - ~~**`gl_FrontFacing` under `glFrontFace(GL_CW)`**~~ passes, as does
   `cull keeps front`. Closed by the front-face rebuild fix; the entry outlived
   it.
@@ -81,14 +88,17 @@ fixed against the part rather than by reading:
   not fix the case and costs 221 core recoveries in one suite run with two
   further cases lost. Reverted, measured, and back to a clean sweep.
 
-- **The colour load-back does not reach every object in its record.**
-  `loadblend` is the reduced form and `SGX_LOADMAP=1` draws it: the region
-  that blended against black is exactly one of the two triangles a quad's fan
-  is cut into - the second, a clean right triangle with the hypotenuse corner
-  to corner - while the first blends against the loaded blue correctly. Both
-  are in one record, one draw and one frame. So this is not "a tile's worth of
-  load-back did not return", which is how it was recorded; it is per object
-  within a record, which is a much smaller place to look.
+- ~~**The colour load-back loses a region.**~~ Closed, and it was never the
+  load-back. `ctx_build_frame()` built a placeholder triangle inset eight
+  pixels, whose own comment said it is the geometry every draw gets "until
+  set_vertex_buffers is wired" - it is wired, and the triangle was being
+  rasterised into every frame. On 64x64 that is (8,8)-(56,8)-(8,56), exactly
+  the 1128 pixels a clear left black. Predicted at four insets before the run
+  and measured 2016 / 1128 / 496 / 120, each the triangle's own area, and 0
+  collapsed. **A clear had never covered the whole surface**; every case that
+  draws over its full surface was hiding it. 150 of 166 before, 154 after.
+  `loadstage` is the headline case - no blend, no load-back - and
+  `SGX_TMPL_INSET` restores the old geometry.
 - **The two composite cases** (`compvary`, `compa8v`) both declare two
   varyings and sample two units, which is the two-coordinate-set gate the
   other session has reduced separately - at most one set may precede the last
@@ -206,46 +216,35 @@ genuinely remains.
 
 ### Rasterization / per-fragment
 
-- **Native points and lines.** Behind `SGX_NATIVE_PRIM`, and still needing
-  `SGX_NO_FRAME_STRIDE=1`. A width-one line goes to the ISP as a line and a
-  point as a sprite; the sprite drew one pixel at every `gl_PointSize`, which
-  was the vertex element list naming no element for the size dword, so the
-  record kept the 1.0f the upload initialises it with - fixed in
-  `work/feat-nativeprims/`, not yet run on hardware. What is left: a *wide*
-  line never reaches the ISP at all, because `draw_wide_line_threshold()` is
-  0.0f and Mesa widens anything but width one before the vbuf sees it, so
-  `EURASIA_ISPA_PLWIDTH` is still unexercised; and the frame-stride knob has
-  to go before either can be on by default. The default path still widens
-  every point and line on the CPU, which is why core-font text is a triangle
-  pair per glyph.
-- **Occlusion queries, implemented and unmeasured.** ISP word B bit 3 arms an
-  object and the three bits beside it pick one of eight counters, so eight
-  queries and no ninth; a ninth and a second concurrently counting query are
-  refused by name. This core has no visibility test in memory, so the eight
-  results are registers userspace cannot read and the kernel harvests them at
-  render end through `DRM_SGX_VISTEST`, returning per-file running totals -
-  which is what lets a query span a frame split, and is the microkernel's own
-  sequence (`3d.asm:643-816`). Nothing here clears the counters during a
-  partial render, so a query survives one, where the vendor's loses its count
-  (`spm.asm:2276-2287`). Every count still reads zero, because the harvest
-  needs the new kernel module and none has been loaded yet.
-  Two errata are named for this revision and neither can be read: 23815 is
-  "occlusion query specific" and 23971 is the MTE bounding box with the
-  visibility test, and both say the workaround is in the DirectX driver.
-  Searched with no hit: the whole DDK, the openpvrsgx trees, the psb X
-  driver, and the Windows binaries including their assert and string tables.
-  Unavailable rather than unexamined; the counting cases are what would
-  expose either.
-- **MSAA, implemented and unmeasured.** 2x2 only: the two-sample forms are
+- **Native points and lines: cause fixed, follow-up series set aside.**
+  Nothing ever copied `gl_PointSize` into the record - no vertex element named
+  it - so the MTE read the 1.0f the upload initialises the dword with, which
+  is why every size drew one pixel, and why three sweeps that "ruled out" the
+  ISP width, the object type and the record offset ruled out nothing: they ran
+  while a native point drew nothing at any setting. Fixed; `ptsize8` passes.
+  A follow-up takes it off the gate, does lines and raises
+  `draw_wide_line_threshold` so the ISP width field is exercised at last -
+  **not landed**: on the part `ptsize8` passed one run and failed the next
+  three pixels off, and with the feature off it drew nothing at all, so the
+  series also breaks the CPU widening fallback. `work/fix-nativeprims/`.
+- **Occlusion queries work, measured.** ISP word B bit 3 arms an object and
+  the three bits beside it pick one of eight counters. This core has no
+  visibility test in memory, so the kernel harvests the registers at render
+  end and returns per-file running totals through `DRM_SGX_VISTEST` - which is
+  what lets a query span a frame split, and is the microkernel's own sequence.
+  On the part: `occlusion` exact, `occlhalf` **2048 of 4096**, `occlnone` 0,
+  and `occlsplit` **4096 across a frame split**. A ninth query and a second
+  concurrently counting one are refused by name. Two errata, 23815 and 23971,
+  are named for this revision and their content is in no source this project
+  holds - searched, recorded as unavailable rather than unexamined.
+- **MSAA: three of four on the part.** 2x2 only - the two-sample forms are
   behind features SGX535's block does not define, so they are refused rather
-  than rounded. Positions are nibble pairs in sixteenths of a pixel, the part
-  resolves on store, depth is per sample, and the region headers are one entry
-  per sample tile - which is why the kernel sizes the scene and why a
-  multisampled submit carries a flag. `set_sample_mask` no longer draws
-  everything on a mask of zero: zero drops the draws, a partial mask is
-  refused, because the part has no per-sample write mask at all. The three
-  multisampled cases need the new module; the render size case does not and
-  passes.
+  than rounded. The sample mask no longer draws everything on a mask of zero:
+  zero drops the draws, a partial mask is refused, because the part has no
+  per-sample write mask at all. Measured: `msaamask0` and `msaamaskfull` pass,
+  `rendersize` passes. **`msaaedge` fails** - 4x renders but produces no
+  intermediate pixels, so it does not actually antialias. That is what is
+  left.
 - **Render size is 2048, and multisampling costs none of it.** Measured on the
   part: renderbuffer, texture and viewport all cap at 2048 and 4096 is refused.
   The 4096 this tree claimed was the scene cookie's twelve-bit extent field.
@@ -294,26 +293,18 @@ All three of these are implemented in `work/feat-hwtcl-gaps/` and **have not
 run on the part**; its `TESTPLAN.md` is the run that decides them, and every
 case there is run twice because this path alternates.
 
-- **A fixed-function colour still stops the tiler.** Two causes are now on the
-  table and the test plan's step 1 separates them, a 2x2 of
-  `SGX_FF_COLOUR_PACKED` against `SGX_DMS_KEEP`.
-  `FIX_HW_BRN_25211` is on this revision's list (`sgxerrata.h:785`) and its
-  whole workaround is to stop using the MTE's base colour: the vertex colour
-  goes through a texture coordinate slot, clamped to [0,1]
-  (`fftnlgles.c:900-975`, `usegles.c:2077-2118`, `codegen.c:1369-1446`). That
-  is now what a colour pass-through compiles to, and the guard in
-  `sgx_pipe_settle_hwtcl()` is gone. But the same programs - no uniforms, no
-  samplers, no literal pool - are also the only ones that kept the captured
-  pixel task sizes, and 24 blocks claims 384 attribute registers where the
-  quarter this part allows is 232: the pixel task can never be allocated, the
-  render makes no progress, and the core times out with no MMU fault, which
-  is the symptom exactly. The routing raises the per-pixel cost from two
-  registers to five, so it needs the computed word to fit at all.
-  Still not done, and the next thing if both fail: clearing
-  `EURASIA_MTE_BASE` outright, which moves the record's fixed part from eight
-  floats to four and follows through `sgx_pipe_vbuf.c`'s three `off = 8`
-  sites. The VDM's `EURASIA_VDM_FLATSHADE` is not written either; the DOUTI
-  `FLATSHADE` field is, which is what a routed colour needs for flat shading.
+- **A fixed-function colour still stops the tiler, and both named causes are
+  refuted.** The guard stays and the errata-25211 routing is behind
+  `SGX_FF_COLOUR_SET`: measured, the routing loses the vertex-colour triangle,
+  all five packed-colour cases and the line strip, so it costs more than the
+  stall it avoids. The data-master candidate is refuted too, and the
+  arithmetic is worth keeping - the 232 that looked like a ceiling is a share
+  between data masters, where the hard bound is the pixel primary-attribute
+  space, 928 registers on this budget; a colour pass-through costs two
+  registers a pixel, so the captured 24 blocks ask for 384 of 928 and are
+  schedulable. A third cause is named - the vertex program's unwritten output
+  slots, a class already fixed twice with this symptom - with a fix for a
+  still-live instance. **Untested.** `work/fix-ffcolour/`.
 - **A sampled set is two floats now**, declared `TEXDIM_UV` with the
   projection taken from the RHW plane as the vendor does
   (`usegles.c:2209-2219`). Beyond the float a vertex, it removes a divisor the
