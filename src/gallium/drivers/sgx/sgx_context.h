@@ -453,6 +453,7 @@ struct sgx_context {
 	uint32_t (*fs_uni_set)[SGX_MAX_FS_CONST_DW];
 	unsigned *fs_uni_set_dwords;
 	unsigned nfs_uni_set, fs_uni_set_cap;
+	unsigned fs_uni_set_last;	/* the set the draw before matched */
 	unsigned fs_const_dwords;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */

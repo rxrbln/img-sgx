@@ -3290,11 +3290,22 @@ static unsigned ctx_fs_uni_set(struct sgx_context *ctx)
 
 	if (!ctx->fs_const_dwords)
 		return 0;
+	/* The set this draw wants is nearly always the one the draw before
+	 * it wanted, and the scan below is every set against a memcmp each -
+	 * the hottest loop in sgx_draw() on a scene with many of them. */
+	i = ctx->fs_uni_set_last;
+	if (i < ctx->nfs_uni_set &&
+	    ctx->fs_uni_set_dwords[i] == ctx->fs_const_dwords &&
+	    !memcmp(ctx->fs_uni_set[i], ctx->fs_const,
+		    ctx->fs_const_dwords * sizeof ctx->fs_const[0]))
+		return i;
 	for (i = 0; i < ctx->nfs_uni_set; i++)
 		if (ctx->fs_uni_set_dwords[i] == ctx->fs_const_dwords &&
 		    !memcmp(ctx->fs_uni_set[i], ctx->fs_const,
-			    ctx->fs_const_dwords * sizeof ctx->fs_const[0]))
+			    ctx->fs_const_dwords * sizeof ctx->fs_const[0])) {
+			ctx->fs_uni_set_last = i;
 			return i;
+		}
 	if (ctx_uni_grow((void **)&ctx->fs_uni_set, &ctx->fs_uni_set_dwords,
 			 &ctx->fs_uni_set_cap, ctx->nfs_uni_set,
 			 sizeof *ctx->fs_uni_set, SGX_FS_MAX_UNI_SETS))
@@ -3302,6 +3313,7 @@ static unsigned ctx_fs_uni_set(struct sgx_context *ctx)
 	memcpy(ctx->fs_uni_set[ctx->nfs_uni_set], ctx->fs_const,
 	       ctx->fs_const_dwords * sizeof ctx->fs_const[0]);
 	ctx->fs_uni_set_dwords[ctx->nfs_uni_set] = ctx->fs_const_dwords;
+	ctx->fs_uni_set_last = ctx->nfs_uni_set;
 	return ctx->nfs_uni_set++;
 }
 
