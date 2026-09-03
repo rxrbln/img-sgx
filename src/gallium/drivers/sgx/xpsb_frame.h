@@ -478,12 +478,14 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
  * 2026-09-03, a frame with CLAMPBDR selected and no map comes back with
  * neither the draw nor the clear in it, which is what code 7 does too.
  *
- * The same day, with a map laid out: CLAMPBDRMEM renders when the texels are
- * named as the address, and every fetch comes from the guard in front of or
- * behind the map rather than from the texture. So these codes are implemented
- * and they displace the whole fetch by an amount that is not the texture's
- * base - it is not a border colour that is missing, it is where the unit
- * thinks the surface starts. work/fix-border/ measures the displacement. */
+ * The displacement was then measured at 2x2, 4x4 and 8x8: it is the DDK's own
+ * xpsb_border_map_face_offset() for the texture's size, the last of the three
+ * to the byte. So the address in DOUTT2 is the map's base and the texels
+ * begin at that offset - and with them laid there the part renders the
+ * texture correctly and then clamps to the edge. No border texel is fetched,
+ * from the map or from anywhere else, and no field beside the address mode
+ * could enable one. The codes are an address, not a border;
+ * work/fix-border/README.md has the runs. */
 #define XPSB_WRAP_CLAMP_BORDER      5
 #define XPSB_WRAP_CLAMP_BORDER_MAP  6
 #define XPSB_WRAP_REPEAT_BORDER_MAP 7

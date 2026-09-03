@@ -221,13 +221,15 @@ uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
  *   bdr1	CLAMPBDR (5) with a map, the map's base as the address
  *   bdr2	CLAMPBDR (5) with a map, the texels' address
  *
- * 1 and 2 are the two readings of the DDK's "offset to first map face": it
- * gives the map's size and not which end of it the unit is handed. Measured
- * 2026-09-03: 2 renders and fetches everything from the guard, 1 does not
- * render at all, and bdr1/bdr2 match them exactly - so a border mode
- * displaces the whole fetch, both codes do it alike, and what is left is the
- * sign and size of the displacement. The guard's ruler reads that off;
- * work/fix-border/TESTPLAN.md is the run. */
+ * Settled on the part, 2026-09-03, and the answer is that none of these is a
+ * border. A border mode displaces the address the unit reads by the DDK's
+ * face offset for the texture's size, 48 + 8n texels, at every size tried -
+ * so 1 is the arrangement it wants and it renders the texture correctly with
+ * level 0 laid at that offset. It then clamps to the edge: a ruled texture
+ * reads back column 0 of the sample's own row outside itself, and nothing is
+ * fetched from the map. The default stays the approximation, nothing is laid
+ * out for it, and these values remain as the probes that measured it -
+ * work/fix-border/README.md. */
 enum sgx_border_policy {
 	SGX_BORDER_EDGE,
 	SGX_BORDER_FIXED,

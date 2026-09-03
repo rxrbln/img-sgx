@@ -132,20 +132,36 @@ genuinely remains.
 
 ### Texturing
 
-- **`GL_CLAMP_TO_BORDER` and the border colour.** The only wrap mode left.
-  The part's border forms (`ADDRMODE_REPEATBDRMEM` 4, `CLAMPBDR` 5,
-  `CLAMPBDRMEM` 6) read a border map laid out in front of the texture, which
-  nothing in the vendor stack builds. The map is now built - square,
-  power-of-two, twiddled, sampled textures only, filled from the sampler's
-  `border_color` - behind `SGX_BORDER`, and its size is the DDK's table
-  read as one prefix sum: `EURASIA_TAG_BORDERMAP_OFFSET_<n>x<n>` is where
-  the face for size *n* starts and that face is 8*n* texels, so the map is
-  48 + 16*n*, not the 48 + 8*n* that stopped one face short of level 0's own
-  border (`work/feat-texgaps`). What is still not established is which end
-  of the map the unit is handed - `SGX_BORDER=1` and `=2` are the two
-  readings - and what `CLAMPBDR`, the one form with no `MEM` suffix, clamps
-  to without a map (`SGX_BORDER=fixed`). Nothing here has run on hardware,
-  so the default is still clamp-to-edge and reported.
+- **`GL_CLAMP_TO_BORDER` is not reachable on this part**, and this is a
+  refusal now rather than a gap - measured, 2026-09-03, `work/fix-border`.
+  The three border address modes (`REPEATBDRMEM` 4, `CLAMPBDR` 5,
+  `CLAMPBDRMEM` 6) are implemented, but what they implement is an address
+  and not a border. Two things were established on the part and both are
+  worth keeping:
+  - **They displace the address the unit reads by exactly the DDK's face
+    offset**, `EURASIA_TAG_BORDERMAP_OFFSET_<n>x<n>` = 48 + 8*n* texels,
+    confirmed at 2x2, 4x4 and 8x8 - the last to the byte - with an MMU fault
+    address and a ruler in memory agreeing. So the address in DOUTT2 is the
+    border map's base and the texels begin at the table's offset for the
+    texture's size, which is what `sgx_resource.c` lays out under
+    `SGX_BORDER`. Getting that wrong is what cost twenty core recoveries
+    before it was measured; getting it right costs none.
+  - **They do not produce a border.** With the layout right, the sample
+    clamps to the edge: a texture filled with a per-texel ruler reads back
+    column 0 of the sample's own row outside the texture, at 4x4 and at 8x8,
+    with nothing fetched from the map or from either guard around it. And
+    there is no field beside the address mode that could have enabled one -
+    DOUTT0 is allocated bit for bit, DOUTT1's remaining bits are WIDTH and
+    HEIGHT for the linear texture type (`sgxdefs.h:4792-4796`), DOUTT2 is
+    the address and a LOD minimum, and this core has three texture words
+    where later ones have four.
+  So the shipping behaviour is the approximation the driver already had:
+  clamp to edge, reported once through `sgx_unsupported()`. **No border mode
+  is selected by default and no map is laid out by default** - a map that is
+  never read is pure cost. The modes, the map, the guard and the two rulers
+  stay behind `SGX_BORDER`, `SGX_BORDER_GUARD` and `SGX_BORDER_RULER`,
+  because they are this project's only instrument for asking where the
+  texture unit actually read.
   `GL_MIRROR_CLAMP_TO_BORDER` has no address mode at all and keeps the
   mirror while losing the border.
 - **PVRTC 2/4bpp - blocked upstream, not here.** Gallium carries no PVRTC
