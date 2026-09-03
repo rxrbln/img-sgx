@@ -1010,7 +1010,16 @@ static unsigned sgx_vbuf_scissor_tris(struct sgx_vbuf *v, const float *in,
 
 static int sgx_vbuf_scissoring(const struct sgx_vbuf *v)
 {
-	return v->ctx->scissor_on && v->ctx->scissor_enable;
+	if (!v->ctx->scissor_on || !v->ctx->scissor_enable)
+		return 0;
+	/* A rectangle that already holds the whole target cuts nothing, and
+	 * clipping every triangle against it is the cost without the effect.
+	 * ioquake3 scissors nearly every draw and almost always to this. */
+	if (v->ctx->scissor_x0 <= 0.0f && v->ctx->scissor_y0 <= 0.0f &&
+	    v->ctx->scissor_x1 >= (float)v->ctx->fb.width &&
+	    v->ctx->scissor_y1 >= (float)v->ctx->fb.height)
+		return 0;
+	return 1;
 }
 
 /* Point the context at a run of hardware vertices and draw them. The elements
