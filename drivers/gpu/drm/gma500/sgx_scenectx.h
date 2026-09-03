@@ -62,7 +62,23 @@ struct sgx_ctx_pool {
 	unsigned long reuses;	/* frames that kept the context they had */
 	unsigned long switches;	/* frames that took the other one */
 	unsigned long refusals;	/* frames refused because both were held */
+	unsigned long overlaps;	/* frames started while another still rendered */
 };
+
+/* Is a context other than the one named free to take? The caller uses this to
+ * decide whether it may skip draining the render in `busy` - true means the
+ * incoming frame has somewhere to go that the render is not using. */
+static inline bool sgx_ctx_free_other(const struct sgx_ctx_pool *p, int busy)
+{
+	unsigned int i, n = p->usable < SGX_CTX_COUNT ? p->usable : SGX_CTX_COUNT;
+
+	if (busy < 0)
+		return false;
+	for (i = 0; i < n; i++)
+		if ((int)i != busy && !p->slot[i].busy)
+			return true;
+	return false;
+}
 
 /* usable is the module's answer to how many contexts to use. Out of range is
  * refused, not clamped: a caller that asked for three has a bug, and running

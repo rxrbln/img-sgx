@@ -509,6 +509,19 @@ MODULE_PARM_DESC(sgx_scene_ctx,
  * write is inside the fire and nothing else reports it. */
 static bool sgx_scene_ctx_log;
 module_param_named(sgx_scene_ctx_log, sgx_scene_ctx_log, bool, 0644);
+
+/* Let a frame start while the one before it is still rendering, when the two
+ * would sit in different hardware scene contexts. That is what the part's two
+ * contexts are for - the DPM state and control tables, the MTE output-vertex
+ * memory and the tail-pointer cache are per context, so reprogramming one does
+ * not disturb a render in the other. Only within one file: a different file
+ * needs the MMU rearmed, which is per device and would go out from under the
+ * render. Off by default - a submit fired into state the core is still using
+ * locks the part. */
+static bool sgx_ctx_overlap;
+module_param_named(sgx_ctx_overlap, sgx_ctx_overlap, bool, 0644);
+MODULE_PARM_DESC(sgx_ctx_overlap,
+		 "start a frame in the free scene context while the previous render finishes (same file only)");
 MODULE_PARM_DESC(sgx_scene_ctx_log,
 	"log the hardware scene context each frame takes");
 
@@ -2947,9 +2960,18 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * reset the core; this frame is refused rather than fired into the
 	 * middle of that, which is what a failed submit has always meant here -
 	 * the caller drops it and builds the next one from scratch. */
-	ret = sgx_render_wait(dev, sgx);
-	if (ret)
-		goto unlock_early;
+	/* Skipped only when the incoming frame can take the context the render
+	 * is not in, and belongs to the same file, so nothing per device moves
+	 * under it. sgx_ctx_take() below still refuses if no context is free,
+	 * and the wait then happens where it always did. */
+	if (!(sgx_ctx_overlap && sgx->pend.active && sgx->pend.sf == sf &&
+	      sgx_ctx_free_other(&sgx->ctx, sgx->pend.ctx))) {
+		ret = sgx_render_wait(dev, sgx);
+		if (ret)
+			goto unlock_early;
+	} else {
+		sgx->ctx.overlaps++;
+	}
 
 	/* The scene cookie: macro-tile geometry and the heap layout the fire
 	 * path reads. Userspace does not supply it and must not - the recovery
@@ -3003,10 +3025,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	ret = 0;
 	if (sgx_scene_ctx_log)
 		drm_info(dev,
-			 "frame %llu: file %p scene %u on context %d (%lu kept, %lu switched, %lu refused)\n",
+			 "frame %llu: file %p scene %u on context %d (%lu kept, %lu switched, %lu refused, %lu overlapped)\n",
 			 sgx->frames, sf, sf->cur_scene, sc->ctx,
 			 sgx->ctx.reuses, sgx->ctx.switches,
-			 sgx->ctx.refusals);
+			 sgx->ctx.refusals, sgx->ctx.overlaps);
 
 	/* Set before anything is programmed, not after it has worked: a submit
 	 * that fails is exactly the one that leaves the core needing a restart,
