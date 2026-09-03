@@ -299,13 +299,39 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 	}
 	ret = sgx_bo_bind_at(ctx->ws, &ctx->bo[which], sgx_ctx_window[which],
 			     sgx_ctx_va[which]);
+	/* The canonical address first, because a relocation that can be read
+	 * against a known number is worth keeping. But a second context in the
+	 * same file has the same canonical address, so a slot large enough to
+	 * reach its neighbour's comes back EEXIST - and a slot that fails to
+	 * bind is a frame that is never built, which reads as a frame rate
+	 * rather than as an error. Every address here is relocated through the
+	 * frame's buffer table, so anywhere in the same window will do. */
 	if (ret) {
+		int any = sgx_bo_bind(ctx->ws, &ctx->bo[which],
+				      sgx_ctx_window[which]);
+
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: ctx_alloc: slot %d, %llu bytes "
-				"at 0x%llx: bind refused %d\n", (int)which,
+				"at 0x%llx: bind refused %d, anywhere %d -> "
+				"0x%llx\n", (int)which,
 				(unsigned long long)size,
-				(unsigned long long)sgx_ctx_va[which], ret);
-		return ret;
+				(unsigned long long)sgx_ctx_va[which], ret, any,
+				(unsigned long long)ctx->bo[which].gpu_va);
+		if (any) {
+			/* Loudly, always. A slot that fails to bind is a frame
+			 * that is never built, and this driver then reports a
+			 * frame rate for frames it never submitted - 26.4 fps
+			 * drawing nothing, measured, against 13.6 drawing the
+			 * game. A silent -EEXIST here is worth more confusion
+			 * than every diagnostic in this file. */
+			fprintf(sgx_log(), "sgx: slot %d could not be bound at "
+				"0x%llx (%d) or anywhere in its window (%d) - "
+				"nothing this context draws will appear\n",
+				(int)which,
+				(unsigned long long)sgx_ctx_va[which], ret,
+				any);
+			return ret;
+		}
 	}
 	ctx->bound[which] = 1;
 	return 0;
