@@ -280,6 +280,11 @@ struct sgx_context {
 	struct sgx_ctx_range {
 		unsigned first, count;
 		unsigned uni;		/* which uniform set it was opened with */
+		/* The record's own vertex stride. The vertex fetch's DMA
+		 * control and byte stride live in the vertex PDS program, so
+		 * a record that carries its own copy carries its own width
+		 * and the frame no longer has to end when one differs. */
+		unsigned vtx_floats;
 		/* The ISP state the record was opened with: the front set and,
 		 * under 2SIDED, the back one. */
 		struct sgx_isp_set isp, isp_bf;
@@ -333,6 +338,11 @@ struct sgx_context {
 	 * block each record copies - so a draw that needs another ends the
 	 * frame rather than joining it at the wrong stride. */
 	unsigned frame_vtx_floats;
+	/* Where the next record's vertices go, in floats from XPSB_VTX_OFF.
+	 * Records carry their own stride now, so a vertex cannot be placed at
+	 * its number times a frame-wide width: a narrower record would start
+	 * inside the one before it. */
+	size_t vtx_float_cursor;
 	/* The distinct texture objects this frame samples. The submit names
 	 * them so the kernel keeps them mapped through the render, which
 	 * happens long after the draws that asked for them. The kernel takes

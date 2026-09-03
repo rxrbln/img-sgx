@@ -176,6 +176,23 @@ int sgx_hwtcl_set_out_dwords(uint32_t *heap, unsigned dwords);
 #define SGX_HWTCL_VPDS_COPY_DW	20u
 #define SGX_HWTCL_VPDS_COPY_STRIDE	(32u * 4u)
 
+/* A copy per draw record rather than per uniform set. The vertex fetch's DMA
+ * control and byte stride are data dwords 1 and 8 of this program, so a record
+ * with its own copy names its own record width - which is what let the frame
+ * stop ending every time a draw asked for a different one. Keyed by record
+ * because a record needs both its width and, under hardware transform, its
+ * uniform set's execution address, and those do not share a key. */
+#define SGX_VPDS_REC_COPY_OFF	0x6b0000u
+#define SGX_VPDS_REC_DMACTL_DW	1u
+#define SGX_VPDS_REC_STRIDE_DW	8u
+
+/* Copy the vertex PDS program for record `rec`, giving it `nfloat` floats of
+ * record and, when `prog_slot` is not SGX_VPDS_NO_PROG, aiming its DOUTU at
+ * that uniform set's program copy. Returns the record's word 5. */
+#define SGX_VPDS_NO_PROG	((unsigned)-1)
+uint32_t sgx_vpds_rec_copy(uint32_t *heap, uint64_t heap_va, uint64_t use_va,
+			   unsigned rec, unsigned prog_slot, unsigned nfloat);
+
 /* Copy the vertex PDS program for record `slot`, aiming its DOUTU at that
  * record's program copy, and return the draw-record word 5 that binds it. */
 uint32_t sgx_hwtcl_vpds_copy(uint32_t *heap, uint64_t heap_va,

@@ -7090,10 +7090,16 @@ static void sgx_pipe_bind_fs(struct pipe_context *pc, void *state)
 		 * this is the difference between ioquake3 costing ten submits
 		 * a swap and seven. SGX_FS_SPLIT_ALL restores the old rule.
 		 */
+		/* The width no longer ends the frame: each record carries its
+		 * own vertex PDS program copy, and the fetch's DMA control and
+		 * byte stride are that program's data. SGX_WIDTH_SPLIT and
+		 * SGX_FS_SPLIT_ALL put the old rule back. */
 		if (SGX_ENVS("SGX_FS_SPLIT_ALL") ||
 		    ns->packed_in != os->packed_in ||
-		    xpsb_attrib_stride(&ns->attribs) !=
-		    xpsb_attrib_stride(&os->attribs)) {
+		    ((SGX_ENVS("SGX_WIDTH_SPLIT") ||
+		      SGX_ENVS("SGX_NO_VPDS_COPY")) &&
+		     xpsb_attrib_stride(&ns->attribs) !=
+		     xpsb_attrib_stride(&os->attribs))) {
 			unsigned nd = c->ctx.draws;
 			int fret;
 

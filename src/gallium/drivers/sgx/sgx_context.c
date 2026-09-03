@@ -3420,6 +3420,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	float *out;
 	uint16_t *idx;
 	unsigned k, e, base, u;
+	size_t first_v = 0;
 
 	if (!ctx->nve || !ctx->nvb)
 		return 0;		/* keep the built-in triangle */
@@ -3448,14 +3449,30 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * more again with a second coordinate set in the record. Bounding one
 	 * against the other let the vertex array run into the index array the
 	 * tiler reads, which submits a malformed frame rather than failing. */
-	if ((size_t)XPSB_VTX_OFF +
-	    ((size_t)base + count) * ctx->vtx_floats * 4 > (size_t)XPSB_IDX_OFF) {
-		sgx_ctx_dbg("upload: %u + %u vertices at %u floats runs into "
-			    "the index array\n", base, count,
-			    ctx->vtx_floats);
-		return ctx_split("the vertex buffer is full");
+	/* Placed by float offset and aligned so that the record's own first
+	 * vertex number times its own stride is exactly that offset - which is
+	 * what lets the fetch reach it with the record's stride. */
+	{
+		size_t cur = ctx->vtx_float_cursor;
+		size_t s = ctx->vtx_floats;
+
+		cur = (cur + s - 1) / s * s;
+		first_v = cur / s;
+		if (first_v + count > 0xffffu) {
+			sgx_ctx_dbg("upload: vertex %zu past what an index "
+				    "holds\n", first_v + count);
+			return ctx_split("the vertex index does not fit");
+		}
+		if ((size_t)XPSB_VTX_OFF + (cur + (size_t)count * s) * 4 >
+		    (size_t)XPSB_IDX_OFF) {
+			sgx_ctx_dbg("upload: %u vertices at %u floats runs "
+				    "into the index array\n", count,
+				    ctx->vtx_floats);
+			return ctx_split("the vertex buffer is full");
+		}
+		out = (float *)(b + XPSB_VTX_OFF) + cur;
+		ctx->vtx_float_cursor = cur + (size_t)count * s;
 	}
-	out = (float *)(b + XPSB_VTX_OFF) + (size_t)base * ctx->vtx_floats;
 	idx = (uint16_t *)(b + XPSB_IDX_OFF) + base;
 
 	for (k = 0; k < count; k++) {
@@ -3543,7 +3560,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			o[SGX_HWTCL_VP_AO + 1] -= (float)ctx->dmg_x0;
 			o[SGX_HWTCL_VP_AO + 3] -= (float)ctx->dmg_y0;
 		}
-		idx[k] = (uint16_t)(base + k);
+		idx[k] = (uint16_t)(first_v + k);
 	}
 
 	/* The record as it was written, not as it arrived. Every dump this
@@ -3585,6 +3602,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].first = base;
 		ctx->range[ctx->nrange].count = count;
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
+	ctx->range[ctx->nrange].vtx_floats = ctx->vtx_floats;
 		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS) {
 			sgx_ctx_dbg("upload: vertex uniform sets spent\n");
 			return ctx_split("vertex uniform sets spent");
@@ -3909,7 +3927,8 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	    !SGX_ENV("SGX_WIDTH_SPLIT"))
 		ctx->vtx_floats = ctx->frame_vtx_floats;
 	if (ctx->draws && ctx->frame_vtx_floats &&
-	    ctx->frame_vtx_floats != ctx->vtx_floats) {
+	    ctx->frame_vtx_floats != ctx->vtx_floats &&
+	    (SGX_ENV("SGX_WIDTH_SPLIT") || SGX_ENV("SGX_NO_VPDS_COPY"))) {
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: draw: the record is %u floats "
 				"and the frame is %u, so the frame ends\n",
@@ -3982,6 +4001,7 @@ void sgx_context_drop_frame(struct sgx_context *ctx)
 	ctx->range_dropped = 0;
 	ctx->range_open = 0;
 	ctx->vtx_uploaded = 0;	/* the next frame starts its own vertices */
+	ctx->vtx_float_cursor = 0;
 	ctx->nidx = 0;
 	ctx->frame_invalid = 0;
 }
@@ -4664,6 +4684,12 @@ static unsigned ctx_pri_pds_bytes(const struct sgx_context *ctx)
 				 SGX_MAX_DRAWS * SGX_FS_CONST_COPY_STEP)
 _Static_assert(SGX_HWTCL_VPDS_COPY_OFF >= SGX_COPY_REGIONS_END,
 	       "the vertex PDS copies sit inside a per-record copy region");
+_Static_assert(SGX_VPDS_REC_COPY_OFF >= SGX_HWTCL_VPDS_COPY_OFF +
+	       SGX_HWTCL_MAX_UNI_SETS * SGX_HWTCL_VPDS_COPY_STRIDE,
+	       "the per-record vertex PDS copies overlap the per-uniform ones");
+_Static_assert(SGX_VPDS_REC_COPY_OFF +
+	       (uint64_t)SGX_MAX_DRAWS * SGX_HWTCL_VPDS_COPY_STRIDE <= 7864320u,
+	       "the per-record vertex PDS copies do not fit the heap object");
 _Static_assert(SGX_HWTCL_VPDS_COPY_OFF +
 	       SGX_HWTCL_MAX_UNI_SETS * SGX_HWTCL_VPDS_COPY_STRIDE <= 7864320u,
 	       "the per-record copy regions do not fit the heap object");
@@ -5355,19 +5381,27 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		/* SGX_NO_VPDS_COPY leaves the record on the frame's own vertex
 		 * PDS program, which tells a defect in the per-record copy
 		 * from one in the uniforms it was made to carry. */
-		if (ctx->hwtcl && ctx->vs && ctx->vs->nlimm &&
-		    !SGX_ENV("SGX_NO_VPDS_COPY")) {
+		/* Its own copy, and with it its own vertex width: the fetch's
+		 * DMA control and byte stride are that program's data, so
+		 * records of different widths no longer have to be separate
+		 * frames. Under hardware transform the copy also carries the
+		 * uniform set's execution address, which is why it is keyed
+		 * by record and not by either one alone. */
+		if (!SGX_ENV("SGX_NO_VPDS_COPY")) {
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
-			uint64_t end = (uint64_t)SGX_HWTCL_VPDS_COPY_OFF +
-				(uint64_t)(ctx->range[k].uni + 1) *
-				SGX_HWTCL_VPDS_COPY_STRIDE;
+			uint64_t end = (uint64_t)SGX_VPDS_REC_COPY_OFF +
+				(uint64_t)(k + 1) * SGX_HWTCL_VPDS_COPY_STRIDE;
+			unsigned slot = (ctx->hwtcl && ctx->vs &&
+					 ctx->vs->nlimm) ?
+					ctx->range[k].uni : SGX_VPDS_NO_PROG;
 
 			if (!heap || end > ctx->bo[SGX_CTX_BO_HEAP].size)
 				return -EINVAL;
-			r[5] = sgx_hwtcl_vpds_copy(heap,
-						   sgx_ctx_va[SGX_CTX_BO_HEAP],
-						   sgx_ctx_va[SGX_CTX_BO_USSE],
-						   ctx->range[k].uni);
+			r[5] = sgx_vpds_rec_copy(heap,
+						 sgx_ctx_va[SGX_CTX_BO_HEAP],
+						 sgx_ctx_va[SGX_CTX_BO_USSE],
+						 k, slot,
+						 ctx->range[k].vtx_floats);
 		}
 
 		/* Every record gets a copy of the state block, so that what it

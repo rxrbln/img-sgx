@@ -241,6 +241,32 @@ uint32_t sgx_hwtcl_vpds_copy(uint32_t *heap, uint64_t heap_va, uint64_t use_va,
 	return (uint32_t)(((heap_va + off) >> 4) & 0x0fffffffu);
 }
 
+/* As sgx_hwtcl_vpds_copy(), but keyed by record and carrying that record's
+ * vertex width. The DMA control and the byte stride are data dwords 1 and 8,
+ * which is heap 0x3a4 and 0x3c0 in the frame's own program. */
+uint32_t sgx_vpds_rec_copy(uint32_t *heap, uint64_t heap_va, uint64_t use_va,
+			   unsigned rec, unsigned prog_slot, unsigned nfloat)
+{
+	uint32_t off = SGX_VPDS_REC_COPY_OFF +
+		       rec * SGX_HWTCL_VPDS_COPY_STRIDE;
+	uint32_t *dst = heap + off / 4;
+	uint32_t ctl = xpsb_dma_ctl(nfloat, 0);
+
+	memcpy(dst, heap + SGX_HWTCL_VPDS_DATA_OFF / 4,
+	       SGX_HWTCL_VPDS_COPY_DW * 4);
+	if (ctl) {
+		dst[SGX_VPDS_REC_DMACTL_DW] = ctl;
+		dst[SGX_VPDS_REC_STRIDE_DW] = nfloat * 4u;
+	}
+	if (prog_slot != SGX_VPDS_NO_PROG) {
+		uint64_t exe = use_va + sgx_hwtcl_prog_off(prog_slot);
+
+		dst[4] = (dst[4] & ~0x0007ff00u) |
+			 (uint32_t)(((exe >> 4) << 8) & 0x0007ff00u);
+	}
+	return (uint32_t)(((heap_va + off) >> 4) & 0x0fffffffu);
+}
+
 int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
 			     const struct uir_limm_ref *limm,
 			     unsigned nlimm, const float *v, unsigned n)
