@@ -2500,6 +2500,11 @@ int sgx_use_depth(struct sgx_context *ctx, struct sgx_bo *bo, uint64_t need)
 					sgx_ctx_window[SGX_CTX_BO_DEPTH],
 					prev_va)))
 		sgx_bo_bind(ctx->ws, prev, sgx_ctx_window[SGX_CTX_BO_DEPTH]);
+	if (prev && SGX_ENV("SGX_DEBUG"))
+		fprintf(sgx_log(), "sgx: depth: displaced bo %p wanted 0x%llx, "
+			"now at 0x%llx\n", (void *)prev,
+			(unsigned long long)prev_va,
+			(unsigned long long)prev->gpu_va);
 	if (ret) {
 		ctx->depth_prev_va = 0;
 		return ret;

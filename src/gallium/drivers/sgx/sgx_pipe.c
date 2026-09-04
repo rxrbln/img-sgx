@@ -214,6 +214,10 @@ struct sgx_pipe_context {
 	 * the real state back. */
 	unsigned char border_sub[SGX_MAX_TEX_UNITS];
 	struct pipe_sampler_view *cur_views[SGX_MAX_TEX_UNITS];
+	/* The buffer address each unit's descriptor was built from. A
+	 * resource that is displaced from the depth or target slot moves, and
+	 * the descriptor still names where it used to be. */
+	uint64_t view_base[SGX_MAX_TEX_UNITS];
 	/* The vertex stage's own, which the draw module samples on the CPU:
 	 * the part has no vertex texture unit, so a vertex fetch is the
 	 * module's to do. Kept apart from the fragment stage's above. */
@@ -3289,6 +3293,9 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				}
 				ret = sgx_set_sampler_view(&c->ctx,
 							   start + i, &v);
+				if (start + i < SGX_MAX_TEX_UNITS)
+					c->view_base[start + i] =
+						r->r.bo.gpu_va;
 
 				sgx_dbg("view %u: va 0x%08x fmt %d %ux%u "
 					"stride %u levels %u tw %u size %llu "
@@ -8206,6 +8213,41 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 			      const struct pipe_draw_start_count_bias *draws,
 			      unsigned num_draws);
 
+/* Rebuild the descriptor of any unit whose resource has moved since it was
+ * bound.
+ *
+ * A texture keeps one address for its life, except when it is also a render
+ * target: taking the depth or target slot moves it there and giving the slot
+ * up moves it back. glmark2's shadow scene binds its shadow map to a unit
+ * while that map is still the depth attachment, so the descriptor named the
+ * depth slot - and by the pass that samples it the slot held the window's own
+ * depth buffer, a different surface entirely. The compare then answered the
+ * same thing for every pixel and the scene came out black.
+ *
+ * The view itself is unchanged, so re-applying it is a rebuild at the address
+ * the resource has now; nothing here flushes, because the unit's object is
+ * the same one. */
+static void sgx_pipe_resettle_views(struct sgx_pipe_context *c)
+{
+	unsigned i;
+
+	for (i = 0; i < c->ncur_views && i < SGX_MAX_TEX_UNITS; i++) {
+		struct pipe_sampler_view *pv = c->cur_views[i];
+		struct sgx_pipe_resource *r;
+
+		if (!pv || !pv->texture)
+			continue;
+		r = (struct sgx_pipe_resource *)pv->texture;
+		if (!r->r.bo.gpu_va || r->r.bo.gpu_va == c->view_base[i])
+			continue;
+		sgx_dbg("view %u: resource moved 0x%llx -> 0x%llx, rebuilt\n",
+			i, (unsigned long long)c->view_base[i],
+			(unsigned long long)r->r.bo.gpu_va);
+		sgx_pipe_set_sampler_views(&c->base, MESA_SHADER_FRAGMENT, i, 1,
+					   0, &c->cur_views[i]);
+	}
+}
+
 /* Timed as a whole - the transform the draw module runs for a program the part
  * cannot take is inside here, and the report has no other way to see it. */
 static void sgx_pipe_draw_vbo(struct pipe_context *pc,
@@ -8234,6 +8276,7 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 
 	sgx_dbg("draw_vbo: %u draw(s), mode %u, %u vertex buffer(s)\n",
 		num_draws, info ? info->mode : 0, c->nvb);
+	sgx_pipe_resettle_views(c);
 	/* A sample mask that selects no sample writes no fragment. The part
 	 * has no per-sample write mask to program, so it is honoured here -
 	 * see sgx_pipe_set_sample_mask() for what the three cases are and why
