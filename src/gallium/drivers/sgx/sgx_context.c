@@ -2352,6 +2352,23 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
 			     want);
+	/* The fixed address is a convention, not a requirement: the frame's
+	 * relocations read the target out of the object below, so anywhere in
+	 * the window serves. Refusing the framebuffer when something else
+	 * still holds 0x80000000 is what left glmark2's refract scene black -
+	 * its render-to-texture pass was never installed and every draw went
+	 * to the target before it. */
+	if (ret) {
+		int any = sgx_bo_bind(ctx->ws, bo,
+				      sgx_ctx_window[SGX_CTX_BO_TARGET]);
+
+		if (SGX_ENV("SGX_DEBUG"))
+			fprintf(sgx_log(), "sgx: target: 0x%llx refused (%d), "
+				"anywhere %d -> 0x%llx\n",
+				(unsigned long long)want, ret, any,
+				(unsigned long long)bo->gpu_va);
+		ret = any;
+	}
 	/* Back where it was if that address is still free, and anywhere if it
 	 * is not - but only after the incoming target holds the fixed address,
 	 * because "anywhere" is free to take that one otherwise. Ignoring the
@@ -3968,6 +3985,51 @@ static int ctx_damage_usable(const struct sgx_context *ctx)
 	if (ctx->clear_on)
 		return 0;
 	return !ctx->depth_stored || ctx->zclear_on || SGX_ENV("SGX_NO_ZLOAD");
+}
+
+/* Triangle corners the frame can still take, rounded down to a whole
+ * triangle. Zero means the frame has to go out first.
+ *
+ * A draw larger than a frame holds cannot be made smaller by splitting - the
+ * retry offers the same call again and it is refused again, which is how
+ * glmark2's refract scene, 69666 triangles in one call against a heap sized
+ * for 25600, drew nothing at all. The caller uses this to hand the draw over
+ * in pieces instead. The four bounds are the ones sgx_draw() and
+ * ctx_upload_vertices() apply, so a piece this reports fits all of them. */
+unsigned sgx_draw_room(const struct sgx_context *ctx)
+{
+	size_t room = (size_t)-1, s, cur, cap;
+
+	if (!ctx)
+		return 0;
+	if (ctx->max_prims) {
+		size_t used = ctx->nidx;
+
+		room = (size_t)ctx->max_prims * 3u;
+		room = room > used ? room - used : 0;
+	}
+	/* Where the vertices go, in floats, against where the indices start */
+	s = ctx->vtx_floats ? ctx->vtx_floats : 1u;
+	cur = (ctx->vtx_float_cursor + s - 1) / s * s;
+	cap = ((size_t)XPSB_IDX_OFF - XPSB_VTX_OFF) / 4u;
+	if (cur + s > cap)
+		return 0;
+	if ((cap - cur) / s < room)
+		room = (cap - cur) / s;
+	/* The index array behind them */
+	cap = ctx->bo[SGX_CTX_BO_VTX].size > (size_t)XPSB_IDX_OFF ?
+	      (ctx->bo[SGX_CTX_BO_VTX].size - XPSB_IDX_OFF) / 2u : 0;
+	if (cap <= ctx->vtx_uploaded)
+		return 0;
+	if (cap - ctx->vtx_uploaded < room)
+		room = cap - ctx->vtx_uploaded;
+	/* And what a sixteen-bit index reaches */
+	cur = cur / s;
+	if (cur >= 0xffffu)
+		return 0;
+	if (0xffffu - cur < room)
+		room = 0xffffu - cur;
+	return (unsigned)(room - room % 3u);
 }
 
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)

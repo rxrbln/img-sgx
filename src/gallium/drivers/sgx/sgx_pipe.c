@@ -8099,29 +8099,71 @@ attribs:
 	 * into. */
 
 
-	ret = sgx_set_vertex_buffers(&c->ctx, &sv, 1);
-	if (!ret)
-		ret = sgx_set_vertex_elements(&c->ctx, se, nel);
-	if (!ret)
-		ret = sgx_draw(&c->ctx, nout);
-	/* The continuation the draw module's path has had all along. A frame
-	 * with no room left, or one ending because the damage rectangle
-	 * moved, goes out and this draw opens the frame that follows;
-	 * sgx_draw() refuses before it uploads anything, so the record built
-	 * above is still the one to place. Without this the -ENOSPC reached a
-	 * caller that dropped the geometry where it stood - fifteen draws a
-	 * session under a display server, and nothing said so.
+	/* The record is in hardware layout and holds independent triangle
+	 * corners whatever the caller's mode was, so it can be handed over a
+	 * piece at a time: each piece is a slice of the same staging buffer
+	 * and every piece is whole triangles.
 	 *
-	 * Only sgx_draw() is retried, not the record: building it again would
-	 * re-run the viewport and uniform setup around it, which is not
+	 * A frame holds a bounded number of triangles and a bounded number of
+	 * vertices, and a draw past either used to be refused as a whole -
+	 * the retry offered the same call again and it was refused again, so
+	 * the geometry was simply lost. glmark2's refract scene draws 69666
+	 * triangles in one call against a heap sized for 25600 and rendered
+	 * nothing for it.
+	 *
+	 * Only sgx_draw() is repeated, not the record: building it again
+	 * would re-run the viewport and uniform setup around it, which is not
 	 * idempotent. */
-	if (ret == -ENOSPC && c->ctx.draws) {
-		sgx_perf_note("hwtcl frame vertex budget");
-		if (!sgx_flush(&c->ctx)) {
-			sgx_set_clear_enable(&c->ctx, 0);
-			if (!sgx_set_vertex_buffers(&c->ctx, &sv, 1) &&
-			    !sgx_set_vertex_elements(&c->ctx, se, nel))
-				ret = sgx_draw(&c->ctx, nout);
+	{
+		unsigned done = 0;
+
+		ret = 0;
+		while (done < nout) {
+			unsigned room = sgx_draw_room(&c->ctx);
+			unsigned len = nout - done;
+
+			if (room < 3u || (room < len && !room)) {
+				/* Nothing fits: the frame goes out and this
+				 * draw opens the one that follows. An empty
+				 * frame that still has no room cannot be made
+				 * to fit and the draw is refused. */
+				if (!c->ctx.draws) {
+					ret = -ENOSPC;
+					break;
+				}
+				sgx_perf_note("hwtcl frame vertex budget");
+				if (sgx_flush(&c->ctx)) {
+					ret = -ENOSPC;
+					break;
+				}
+				sgx_set_clear_enable(&c->ctx, 0);
+				continue;
+			}
+			if (len > room)
+				len = room;
+			len -= len % 3u;
+
+			sv.data = rec + (size_t)done * stride_dw;
+			sv.size = (uint64_t)len * sv.stride;
+			ret = sgx_set_vertex_buffers(&c->ctx, &sv, 1);
+			if (!ret)
+				ret = sgx_set_vertex_elements(&c->ctx, se, nel);
+			if (!ret)
+				ret = sgx_draw(&c->ctx, len);
+			if (ret == -ENOSPC && c->ctx.draws) {
+				sgx_perf_note("hwtcl frame vertex budget");
+				if (sgx_flush(&c->ctx))
+					break;
+				sgx_set_clear_enable(&c->ctx, 0);
+				continue;
+			}
+			if (ret)
+				break;
+			done += len;
+			if (done < nout)
+				sgx_dbg("hwtcl: %u of %u corner(s) placed, the "
+					"rest opens another frame\n", done,
+					nout);
 		}
 	}
 	if (sgx_debug()) {

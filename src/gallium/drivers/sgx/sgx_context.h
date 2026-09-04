@@ -709,6 +709,9 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
 
 /* pipe_context::draw_vbo, reduced to what the hardware needs to know */
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count);
+/* Triangle corners the frame can still take, a whole triangle at a time.
+ * Zero means it has to be sent first. */
+unsigned sgx_draw_room(const struct sgx_context *ctx);
 
 /* How many draw records the pending frame holds. */
 unsigned sgx_context_ranges(const struct sgx_context *ctx);
