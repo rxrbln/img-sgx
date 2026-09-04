@@ -211,12 +211,19 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 			d.max_level = (uint32_t)st->max_lod;
 			d.max_level_set = 1u;
 		}
-	} else if (v->cube && v->nlevels > 1) {
-		/* A cube that has levels in memory but is sampled without a
+	} else if ((v->cube && v->nlevels > 1) || v->levels_undescribed) {
+		/* A texture that has levels in memory but is sampled without a
 		 * mipmap filter must still be described as mipmapped, clamped
 		 * to level zero. The vendor does exactly this and avoids the
 		 * not-mipmapped code for that case; saturating the field on a
-		 * mipmapped cube is the shape it steps around. */
+		 * mipmapped cube is the shape it steps around.
+		 *
+		 * The same holds for a chain this view does not describe. Left
+		 * as not mipmapped the unit still worked out an LOD and
+		 * fetched against it, which is what washed out every minified
+		 * sample in glmark2's terrain: its bloom pass reduces 1280x720
+		 * to 256x256, an LOD of about 2.3, and read past the one level
+		 * it had been given. */
 		d.nlevels = 2u;
 		d.max_level = 0u;
 		d.max_level_set = 1u;

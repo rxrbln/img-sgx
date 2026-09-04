@@ -154,6 +154,11 @@ struct sgx_sampler_view {
 	 * gl-re/textures.md section 3.1 - so a view that does not start at
 	 * level 0 has to point gpu_va at its own base level instead. */
 	uint32_t nlevels;
+	/* The resource holds a mip chain that this view does not describe - a
+	 * linear chain without SGX_LINEAR_MIPS. The unit still minifies, so
+	 * such a view has to be described as mipmapped and clamped to level
+	 * zero rather than as not mipmapped; see sgx_sampler_words(). */
+	uint32_t levels_undescribed;
 	uint32_t twiddled;
 	/* A cube map: six faces in one object, which the unit reaches from
 	 * this one address. The faces must be square and a power of two -

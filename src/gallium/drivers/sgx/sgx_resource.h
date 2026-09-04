@@ -322,6 +322,12 @@ unsigned sgx_resource_slack_rows(void);
 
 int sgx_resource_can_twiddle(uint32_t w, uint32_t h);
 
+/* Lay the resource out linearly, keeping its contents. A resource that is
+ * rendered into cannot stay twiddled: the raster pass writes linearly. Call it
+ * the first time one is attached as a colour target. */
+enum sgx_resource_status
+sgx_resource_make_linear(struct sgx_resource *r, struct sgx_winsys *ws);
+
 void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws);
 
 /* pipe_context::buffer_map. Nested maps are counted so an unmap does not pull

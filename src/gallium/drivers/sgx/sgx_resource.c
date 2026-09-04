@@ -974,6 +974,114 @@ sgx_resource_create(struct sgx_resource *r, struct sgx_winsys *ws,
 	return sgx_resource_create_ms(r, ws, fmt, w, h, bind, 1u);
 }
 
+/* Lay a resource out linearly, keeping what it holds.
+ *
+ * The raster pass writes a linear surface whatever the resource says, so a
+ * twiddled one that is rendered into is written one way and sampled another -
+ * the texels come back moved about in blocks. Nothing can be decided at
+ * creation: Mesa gives every colour-renderable texture the render-target bind
+ * whether or not the caller ever attaches it, so a mipmapped texture and an
+ * FBO attachment arrive here identical. This is called the first time one is
+ * really attached.
+ *
+ * The chain comes with it, read through the staging path that de-twiddles and
+ * written back into the linear layout. A linear chain is not described to the
+ * unit, so the texture samples its base level from here on - correct texels,
+ * no minification quality, which is the trade the linear layout already makes
+ * everywhere else.
+ */
+enum sgx_resource_status
+sgx_resource_make_linear(struct sgx_resource *r, struct sgx_winsys *ws)
+{
+	struct sgx_resource n;
+	enum sgx_resource_status st;
+	unsigned char **keep;
+	uint32_t *keep_stride;
+	uint32_t l, nl;
+	int ok = 1;
+
+	if (!r || !ws)
+		return SGX_RESOURCE_BAD_SIZE;
+	if (!r->twiddled || r->nfaces > 1 || r->depth > 1 || r->nchunks > 1)
+		return SGX_RESOURCE_OK;	/* nothing to do, or not a form this moves */
+	nl = r->nlevels ? r->nlevels : 1u;
+	keep = calloc(nl, sizeof *keep);
+	keep_stride = calloc(nl, sizeof *keep_stride);
+	if (!keep || !keep_stride) {
+		free(keep);
+		free(keep_stride);
+		return SGX_RESOURCE_NOMEM;
+	}
+	/* Read the whole chain out before the object goes: one level at a
+	 * time, because a twiddled resource has a single staging buffer. */
+	for (l = 0; l < nl; l++) {
+		unsigned char *src = NULL;
+		uint32_t stride = 0;
+		size_t bytes;
+
+		if (sgx_resource_map_face_level(r, ws, 0u, l, (void **)&src,
+						&stride) != SGX_RESOURCE_OK) {
+			ok = 0;
+			break;
+		}
+		if (!stride)
+			stride = sgx_format_bytes(r->format) * r->level[l].width;
+		bytes = (size_t)stride * r->level[l].height;
+		keep[l] = malloc(bytes);
+		if (keep[l])
+			memcpy(keep[l], src, bytes);
+		else
+			ok = 0;
+		keep_stride[l] = stride;
+		sgx_resource_unmap_level(r);
+		if (!ok)
+			break;
+	}
+
+	memset(&n, 0, sizeof n);
+	st = sgx_resource_create_planes(&n, ws, r->format, r->width, r->height,
+					r->bind, nl, 0, 1u);
+	if (st != SGX_RESOURCE_OK) {
+		for (l = 0; l < nl; l++)
+			free(keep[l]);
+		free(keep);
+		free(keep_stride);
+		return st;
+	}
+	if (ok) {
+		for (l = 0; l < nl; l++) {
+			unsigned char *dst = NULL;
+			uint32_t dstride = 0;
+			uint32_t y, row;
+
+			if (!keep[l] ||
+			    sgx_resource_map_face_level(&n, ws, 0u, l,
+							(void **)&dst,
+							&dstride) !=
+			    SGX_RESOURCE_OK)
+				continue;
+			if (!dstride)
+				dstride = sgx_format_bytes(n.format) *
+					  n.level[l].width;
+			row = dstride < keep_stride[l] ? dstride :
+			      keep_stride[l];
+			for (y = 0; y < n.level[l].height; y++)
+				memcpy(dst + (size_t)y * dstride,
+				       keep[l] + (size_t)y * keep_stride[l],
+				       row);
+			sgx_resource_unmap_level(&n);
+		}
+	}
+	for (l = 0; l < nl; l++)
+		free(keep[l]);
+	free(keep);
+	free(keep_stride);
+
+	sgx_resource_destroy(r, ws);
+	*r = n;
+	return SGX_RESOURCE_OK;
+}
+
 void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
 {
 	if (!r)
