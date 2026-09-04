@@ -836,7 +836,16 @@ void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 	}
 
 	/* Park it rather than give it back, unless the cache is full or
-	 * already holding enough. The binding has just been dropped above and
+	 * already holding enough.
+	 *
+	 * A parked buffer keeps its mapping and the cache must not take it
+	 * away: the pointer can still be held elsewhere - the context's own
+	 * vertex buffer entries name it, and the draw module reads the
+	 * caller's arrays through it - so an entry closed to make room for
+	 * another faulted in JIT-compiled shader code reading a vertex array
+	 * that had just been unmapped. That is why the cache is bounded by
+	 * its slots and its byte cap and never evicts: the winsys cannot know
+	 * what still points into a mapping it handed out. The binding has just been dropped above and
 	 * the mapping is kept, so what comes back out is what a fresh buffer
 	 * looks like - unbound, with an address the caller chooses - which is
 	 * what callers expect: they bind only when gpu_va is zero, and a
