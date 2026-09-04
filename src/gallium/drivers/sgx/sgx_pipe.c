@@ -890,8 +890,17 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 	c->max_tex_indirections = 8;
 	c->max_control_flow_depth = 8;
 	c->max_inputs = 8;
-	c->max_outputs = 1;
-	c->max_temps = 32;
+	/* Two: the colour, and a dual source blend's second colour. The second
+	 * is a temporary the blend reads and never a pixel, but the program
+	 * declares it as an output and the count has to say so. */
+	c->max_outputs = 2;
+	/* What a task can name, less what a blend appended to the program
+	 * needs to stage: the constant, a pre-scaled destination and a masked
+	 * result, plus the temporary the closing move is redirected into.
+	 * Thirty-two was the old five-bit field's limit and outlived it - the
+	 * count rides in two DOUTU words now and sgx_fs_fits() has been
+	 * letting programs through at ninety-six all along. */
+	c->max_temps = sgx_temp_max() - SGX_BLEND_TEMP_HEADROOM;
 	/* The fragment stage's constants are not the vertex stage's, and this
 	 * used to be given the vertex figure: eighteen dwords, which is 72
 	 * components, less than half what GL asks for.
@@ -1020,6 +1029,12 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	 * so a state wanting both is refused - sgx_blend_build(). */
 	c->max_dual_source_render_targets =
 		SGX_ENVS("SGX_NO_DUAL_SRC") ? 0 : 1;
+	/* Sampling what an earlier draw wrote, without a copy in between.
+	 * sgx_pipe_texture_barrier() ends the frame, which is what makes the
+	 * writes visible here; the X server uses it to copy inside one pixmap
+	 * without allocating a temporary to bounce through
+	 * (glamor_copy_needs_temp). */
+	c->texture_barrier = !SGX_ENVS("SGX_NO_TEX_BARRIER");
 	c->npot_textures = sgx_screen_cap(SGX_CAP_NPOT_TEXTURES) != 0;
 	/* The part counts: eight ISP visibility registers, armed per object
 	 * through ISP word B (sgxdefs.h:1435-1438), read back by the kernel
@@ -1271,25 +1286,12 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		 * the stall is not the layout and is still open - see
 		 * work/feat-mipmap/README.md. A linear chain is only described
 		 * to the unit under SGX_LINEAR_MIPS, sgx_pipe_set_sampler_views(). */
-		/* Never one the part can render into: the raster pass writes
-		 * a linear surface whatever the resource says, so a twiddled
-		 * layout is written one way and sampled another. glmark2's
-		 * terrain blurs through a 256x256 mipmapped render target and
-		 * read its own output with the texels moved about in blocks.
-		 * Such a resource keeps the linear chain, which is sampled at
-		 * its base level - correct texels, no minification quality. */
 		if (nl > 1 && templ->target != PIPE_BUFFER &&
-		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
-		    !((bind & SGX_BIND_RENDER_TARGET) &&
-		      SGX_ENVS("SGX_RT_LINEAR"))) {
+		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h)) {
 			const char *e = SGX_ENVS("SGX_TWIDDLE_MIPS");
 
 			tw = !(e && *e && strtoul(e, NULL, 0) == 0);
 		}
-		if (nl > 1 && SGX_ENVS("SGX_DEBUG"))
-			fprintf(sgx_log(), "sgx: layout: %ux%u nl %u pipe bind "
-				"0x%x sgx bind 0x%x -> tw %d\n", w, h, nl,
-				templ->bind, bind, tw);
 		/* A single level was never twiddled either, so every sample of
 		 * an ordinary texture reads a linear surface - which is the
 		 * layout this part is worst at. The chain case stalls for a
@@ -2101,7 +2103,24 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	if (fb->nr_cbufs && fb->cbufs[0].texture) {
 		struct sgx_pipe_resource *r =
 			(struct sgx_pipe_resource *)fb->cbufs[0].texture;
-		int ret = sgx_use_target(&c->ctx, &r->r.bo);
+		int ret;
+
+		/* Settled here rather than at creation: Mesa gives every
+		 * colour-renderable texture the render-target bind whether or
+		 * not the caller ever attaches it, so a mipmapped texture and
+		 * an FBO attachment are indistinguishable until this. The
+		 * raster pass writes a linear surface, so one that is really
+		 * attached cannot stay twiddled. */
+		if (r->r.twiddled) {
+			enum sgx_resource_status rs =
+				sgx_resource_make_linear(&r->r, c->ctx.ws);
+
+			sgx_dbg("framebuffer: %ux%u relaid out linearly to be "
+				"rendered into: %s\n", r->r.width, r->r.height,
+				sgx_resource_status_name(rs));
+			r->r.stage_valid = 0;
+		}
+		ret = sgx_use_target(&c->ctx, &r->r.bo);
 
 		if (ret) {
 			sgx_dbg("framebuffer: the colour buffer would not take "
@@ -5030,9 +5049,27 @@ static bool sgx_pipe_generate_mipmap(struct pipe_context *pc,
 	return true;
 }
 
+/* "Flush any pending framebuffer writes and invalidate texture caches", which
+ * on this part is the frame boundary and nothing else.
+ *
+ * A scene's writes reach memory when its render ends, and the kernel fires one
+ * render at a time, so the scene that samples the result cannot start before
+ * the one that wrote it finished. The caches are invalidated by the kick
+ * itself - sgx_kick_preamble() flushes the bus interface and hands the USSE a
+ * cache invalidate before every scene - so there is nothing further to do than
+ * end the frame.
+ *
+ * It was a no-op while the cap was off, which is why nothing depended on it. */
 static void sgx_pipe_texture_barrier(struct pipe_context *pc, unsigned flags)
 {
-	(void)pc; (void)flags;
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	(void)flags;
+	if (!c || !c->ctx.draws)
+		return;
+	sgx_perf_note("texture barrier");
+	if (!sgx_flush(&c->ctx))
+		sgx_set_clear_enable(&c->ctx, 0);
 }
 
 static void sgx_pipe_memory_barrier(struct pipe_context *pc, unsigned flags)

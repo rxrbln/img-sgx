@@ -76,6 +76,10 @@ struct sgx_framebuffer {
 /* The task's temporary count is five bits, so this is the largest it can
  * describe - see sgx_temp_field(). */
 #define SGX_TEMP_FIELD_MAX		96u
+/* Temporaries kept back from a program so a blend appended to it has somewhere
+ * to stage: sgx_blend_build() takes at most three, and the closing move is
+ * redirected into a fourth. */
+#define SGX_BLEND_TEMP_HEADROOM		8u
 /* Registers in the secondary attribute bank. Measured: a shader whose only
  * variable is how many constants it reads is steady at 32 and unreliable at
  * 36 - see scratchpad note and the `manyconst` feature test. */
