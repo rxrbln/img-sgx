@@ -7070,14 +7070,24 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		for (q = 0; q < fs->attribs.nset && q < XPSB_NSET_MAX; q++)
 			sampled += fs->attribs.set[q].sampled ? 1 : 0;
 	}
-	int on = c->hwtcl && !c->hwtcl_unprofitable && v && v->hw &&
+	/* And never a vertex program that samples. The part has no vertex
+	 * texture unit at all - that is why the draw module does the fetch on
+	 * the CPU and why max_texture_samplers is reported from
+	 * SGX_MAX_VTX_SAMPLERS rather than from anything the hardware has. Sent
+	 * to the part anyway, such a program samples texture state nothing
+	 * wrote: the submit comes back -16 and the frame is lost with it.
+	 * sgx_egl_vtxnormal reproduces that in one quad. */
+	int vsamp = v && v->hw && v->hw->nsamp;
+
+	int on = c->hwtcl && !c->hwtcl_unprofitable && v && v->hw && !vsamp &&
 		 (!(fs && fs->nprimattr && sampled) || SGX_ENVS("SGX_SAMPITER")) &&
 		 (sgx_mte_viewport() || !(fs && fs->attribs.nset));
 
 	if (SGX_ENVS("SGX_DEBUG") && !on)
-		sgx_dbg("settle hwtcl: off - want %d vs %d hw %d nprimattr %u "
-			"sampled %d nset %u mte %d\n", c->hwtcl, v ? 1 : 0,
-			(v && v->hw) ? 1 : 0, fs ? fs->nprimattr : 0u, sampled,
+		sgx_dbg("settle hwtcl: off - want %d vs %d hw %d vsamp %d "
+			"nprimattr %u sampled %d nset %u mte %d\n", c->hwtcl,
+			v ? 1 : 0, (v && v->hw) ? 1 : 0, vsamp,
+			fs ? fs->nprimattr : 0u, sampled,
 			fs ? fs->attribs.nset : 0u, sgx_mte_viewport());
 
 	/* A fixed-function draw - a fragment program that passes an
