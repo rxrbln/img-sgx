@@ -114,6 +114,12 @@ struct sgx_shader {
 	/* What the driver must provide before the program runs. */
 	unsigned ntemps;		/* r registers it uses            */
 	unsigned nprimattr;		/* pa registers it reads          */
+	/* A dual source blend's second colour: the register the program left
+	 * it in, and whether it declared one at all. It is never written to
+	 * the pixel - the blend reads it as SOP3's src0 - so it costs a quad
+	 * of temporaries and nothing else. */
+	unsigned src1_reg;
+	int has_src1;
 	unsigned nsecattr;		/* sa registers it expects filled */
 	unsigned nuniform;		/* uniforms the program reads */
 	/* Where each uniform sits in the bank and how wide it is. Mesa lays

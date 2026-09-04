@@ -2947,6 +2947,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 	sh->ninsns = res.ninsns;
 	sh->ntemps = res.ntemps;
+	sh->src1_reg = res.src1_reg;
+	sh->has_src1 = res.has_src1 ? 1 : 0;
 	sh->nprimattr = res.nprimattr;
 	/* For the pixel data-master word: a task holding more temporaries
 	 * holds fewer pixels. Set here rather than beside the other attribs

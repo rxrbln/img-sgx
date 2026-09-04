@@ -361,6 +361,14 @@ struct uir_literal {
  * the driver must upload into the secondary attributes. */
 struct uir_codegen_result {
 	uint32_t ntemps;	/* r registers used                       */
+	/* Where a fragment program's second colour ended up, for a dual
+	 * source blend to name. A fragment output is a temporary here - the
+	 * pixel is written by the epilogue - so the second one is simply
+	 * another temporary, and it never reaches the pixel back end at all:
+	 * the blend reads it as SOP3's src0. has_src1 is zero for the usual
+	 * program, which declares one output. */
+	uint32_t src1_reg;
+	uint32_t has_src1;
 	uint32_t nprimattr;	/* pa registers read                      */
 	uint32_t nsecattr;	/* sa registers the driver must provide   */
 	uint32_t ninsns;

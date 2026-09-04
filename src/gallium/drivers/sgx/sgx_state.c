@@ -333,14 +333,16 @@ unsigned sgx_raster_flat_corner(uint32_t raster_word)
 
 /* A blend factor, taken apart: what it reads, which channel, complemented. */
 enum sgx_bf_kind { SGX_BK_ZERO, SGX_BK_SRC, SGX_BK_DST, SGX_BK_CONST,
-		   SGX_BK_ASAT };
+		   SGX_BK_ASAT, SGX_BK_SRC1 };
 
 struct sgx_bf {
 	unsigned char kind, alpha, inv;
 };
 
 /* PIPE_BLENDFACTOR_*: bit 4 is the complement, [3:0] the operand; ONE is
- * zero complemented. SRC1_* (dual source) has no register here. */
+ * zero complemented. SRC1_* is the fragment program's second colour, which
+ * reaches the blend in SOP3's src0 - the same slot the blend constant uses,
+ * so a state that wants both is refused rather than mis-encoded. */
 static int bf_decode(unsigned f, struct sgx_bf *b)
 {
 	b->inv = (f & 0x10u) != 0;
@@ -354,12 +356,15 @@ static int bf_decode(unsigned f, struct sgx_bf *b)
 	case 0x6: b->kind = SGX_BK_ASAT; return b->inv ? -1 : 0;
 	case 0x7: b->kind = SGX_BK_CONST; return 0;
 	case 0x8: b->kind = SGX_BK_CONST; b->alpha = 1; return 0;
+	case 0x9: b->kind = SGX_BK_SRC1; return 0;
+	case 0xa: b->kind = SGX_BK_SRC1; b->alpha = 1; return 0;
 	default:  return -1;
 	}
 }
 
 /* The ISP's translucent pass type: any factor that reads the destination.
- * A write mask or a logic op does not make an object translucent. */
+ * A write mask or a logic op does not make an object translucent, and neither
+ * does a dual-source factor - the second colour is the program's own. */
 int sgx_blend_translucent(unsigned rgb_src, unsigned rgb_dst,
 			  unsigned alpha_src, unsigned alpha_dst)
 {
@@ -408,6 +413,8 @@ static int sel_sop2(struct sgx_bf b, unsigned slot, unsigned *sel)
 	case SGX_BK_SRC:
 	case SGX_BK_DST:  *sel = (b.alpha ? 2u : 0u) + slot;
 			  return slot == 1 || slot == 2 ? 0 : -1;
+	/* SGX_BK_CONST and SGX_BK_SRC1 both live in src0, which this
+	 * instruction does not have. */
 	default:	  return -1;
 	}
 }
@@ -421,7 +428,7 @@ static int asel_sop2(struct sgx_bf b, unsigned slot, unsigned *sel)
 	}
 	if ((b.kind != SGX_BK_SRC && b.kind != SGX_BK_DST) ||
 	    (slot != 1 && slot != 2))
-		return -1;
+		return -1;		/* src0's factors, again */
 	*sel = slot;
 	return 0;
 }
@@ -762,14 +769,29 @@ static int bl_sop3(struct sgx_bl *l, struct sgx_bf fs, struct sgx_bf fd,
 	return l->err;
 }
 
+/* Whether the state names the fragment program's second colour. The caller
+ * has to have compiled one and to know which register it is in. */
+int sgx_blend_uses_src1(const struct sgx_blend_desc *d)
+{
+	struct sgx_bf a, b, c, e;
+
+	if (!d || !d->enable)
+		return 0;
+	return (!bf_decode(d->rgb_src, &a) && a.kind == SGX_BK_SRC1) ||
+	       (!bf_decode(d->rgb_dst, &b) && b.kind == SGX_BK_SRC1) ||
+	       (!bf_decode(d->alpha_src, &c) && c.kind == SGX_BK_SRC1) ||
+	       (!bf_decode(d->alpha_dst, &e) && e.kind == SGX_BK_SRC1);
+}
+
 int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
-		    unsigned src, unsigned tmp, unsigned ntmp, unsigned flags,
-		    uint64_t *out, unsigned cap, unsigned *n, unsigned *used)
+		    unsigned src, unsigned src1, unsigned tmp, unsigned ntmp,
+		    unsigned flags, uint64_t *out, unsigned cap, unsigned *n,
+		    unsigned *used)
 {
 	struct sgx_bf fs, fd, as, ad;
 	struct sgx_bl l = { out, 0, cap, 0 };
 	unsigned cop, crev, aop, arev, next = tmp;
-	unsigned rc = 0, rd = 0, rt = 0, has_const;
+	unsigned rc = 0, rd = 0, rt = 0, has_const, has_src1;
 	unsigned op2bank = SGX_BANK_OUTPUT, op2 = 0;
 	unsigned dbank = SGX_BANK_OUTPUT, dst = 0;
 	int split = (flags & SGX_BLEND_F_SPLIT) != 0;
@@ -808,7 +830,22 @@ int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
 		as = ad = bf_one;
 	has_const = fs.kind == SGX_BK_CONST || fd.kind == SGX_BK_CONST ||
 		    as.kind == SGX_BK_CONST || ad.kind == SGX_BK_CONST;
-	if (has_const) {
+	has_src1 = fs.kind == SGX_BK_SRC1 || fd.kind == SGX_BK_SRC1 ||
+		   as.kind == SGX_BK_SRC1 || ad.kind == SGX_BK_SRC1;
+	/* Both want SOP3's src0 and only one can have it. GL allows the pair;
+	 * the part cannot name three colours and a constant in one
+	 * instruction, and staging the constant into a temporary would need a
+	 * fourth operand this form has no slot for. */
+	if (has_const && has_src1)
+		return -ENOTSUP;
+	if (has_src1) {
+		if (src1 > 0x7fu)
+			return -EINVAL;
+		/* The second colour is already in a register - the fragment
+		 * program computed it - so src0 names it rather than staging
+		 * anything. */
+		rc = src1;
+	} else if (has_const) {
 		if (next - tmp >= ntmp)
 			return -ENOSPC;
 		rc = next++;
@@ -821,7 +858,7 @@ int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
 		dbank = SGX_BANK_TEMP;
 		dst = rt;
 	}
-	if (!has_const) {
+	if (!has_const && !has_src1) {
 		r = bl_equation(&l, fs, fd, as, ad, cop, crev, aop, arev,
 				SGX_BANK_TEMP, src, SGX_BANK_OUTPUT, 0,
 				dbank, dst, split);
@@ -829,6 +866,11 @@ int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
 		   !bl_sop3(&l, fs, fd, as, ad, cop, crev, aop, arev, src,
 			    rc, dbank, dst)) {
 		r = 0;
+	} else if (has_src1) {
+		/* The staged form below scales through src0, which is where
+		 * the second colour is; there is nowhere to put it. A dual
+		 * source blend is the one instruction or nothing. */
+		return -ENOTSUP;
 	} else {
 		/* Scale both operands by their factors first - the
 		 * destination before the source, which it may read - and
@@ -896,7 +938,7 @@ int sgx_blend_insn(unsigned rgb_src, unsigned rgb_dst, unsigned alpha_src,
 	d.alpha_func = (unsigned char)alpha_func;
 	d.mask = 0xf;
 	d.enable = 1;
-	if (sgx_blend_build(&d, 0, 0, 1, 1, 0, insn, SGX_BLEND_MAX_INSNS,
+	if (sgx_blend_build(&d, 0, 0, 0, 1, 1, 0, insn, SGX_BLEND_MAX_INSNS,
 			    &n, &used) || n != 1u ||
 	    ((insn[0] >> 59) & 0x1fu) != 0x10u)
 		return -1;

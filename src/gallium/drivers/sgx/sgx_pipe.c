@@ -1012,6 +1012,14 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	u_init_pipe_screen_caps(ps, 1);
 
 	c->max_render_targets = sgx_screen_cap(SGX_CAP_MAX_RENDER_TARGETS);
+	/* One, which is GL_ARB_blend_func_extended (st_extensions.c:1530).
+	 * The part has no fixed-function blend unit to lack the feature:
+	 * blending is SOP instructions at the end of the fragment program, so
+	 * the second colour is a register that program wrote and the blend
+	 * reads it as SOP3's src0. That slot also carries the blend constant,
+	 * so a state wanting both is refused - sgx_blend_build(). */
+	c->max_dual_source_render_targets =
+		SGX_ENVS("SGX_NO_DUAL_SRC") ? 0 : 1;
 	c->npot_textures = sgx_screen_cap(SGX_CAP_NPOT_TEXTURES) != 0;
 	/* The part counts: eight ISP visibility registers, armed per object
 	 * through ISP word B (sgxdefs.h:1435-1438), read back by the kernel
@@ -1272,11 +1280,16 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		 * its base level - correct texels, no minification quality. */
 		if (nl > 1 && templ->target != PIPE_BUFFER &&
 		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
-		    !(bind & SGX_BIND_RENDER_TARGET)) {
+		    !((bind & SGX_BIND_RENDER_TARGET) &&
+		      SGX_ENVS("SGX_RT_LINEAR"))) {
 			const char *e = SGX_ENVS("SGX_TWIDDLE_MIPS");
 
 			tw = !(e && *e && strtoul(e, NULL, 0) == 0);
 		}
+		if (nl > 1 && SGX_ENVS("SGX_DEBUG"))
+			fprintf(sgx_log(), "sgx: layout: %ux%u nl %u pipe bind "
+				"0x%x sgx bind 0x%x -> tw %d\n", w, h, nl,
+				templ->bind, bind, tw);
 		/* A single level was never twiddled either, so every sample of
 		 * an ordinary texture reads a linear surface - which is the
 		 * layout this part is worst at. The chain case stalls for a
@@ -2401,7 +2414,10 @@ static int sgx_blend_probe(const struct sgx_blend_state *s)
 	uint64_t insn[SGX_BLEND_MAX_INSNS];
 	unsigned n = 0, used = 0;
 
-	return sgx_blend_build(&s->desc, 0, 0, 1, SGX_BLEND_MAX_INSNS,
+	/* A placeholder second colour too: whether a dual source state builds
+	 * does not depend on which register holds it, only on there being
+	 * one. The program's own is used when the words are made for real. */
+	return sgx_blend_build(&s->desc, 0, 0, 1, 2, SGX_BLEND_MAX_INSNS,
 			       SGX_ENVS("SGX_BLEND_SPLIT") ? SGX_BLEND_F_SPLIT : 0,
 			       insn, SGX_BLEND_MAX_INSNS, &n, &used);
 }
@@ -2493,6 +2509,12 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 	s->desc.alpha_func = (unsigned char)b->rt[0].alpha_func;
 	s->desc.mask = (unsigned char)s->colormask;
 	s->desc.enable = b->rt[0].blend_enable ? 1 : 0;
+	if (SGX_ENVS("SGX_DEBUG"))
+		fprintf(sgx_log(), "sgx: create blend: factors %02x/%02x "
+			"%02x/%02x func %u/%u, src1 %d\n", s->desc.rgb_src,
+			s->desc.rgb_dst, s->desc.alpha_src, s->desc.alpha_dst,
+			s->desc.rgb_func, s->desc.alpha_func,
+			sgx_blend_uses_src1(&s->desc));
 	if (s->desc.enable || s->colormask != 0xfu) {
 		if (!sgx_blend_probe(s))
 			s->have_insn = 1;

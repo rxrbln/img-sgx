@@ -179,9 +179,17 @@ int sgx_blend_translucent(unsigned rgb_src, unsigned rgb_dst,
  * rather than one SOP2 with per-side selects - the alternative form, for
  * the hardware to decide between. */
 #define SGX_BLEND_F_SPLIT	1u
+/* `src1` is the register holding the fragment program's second colour, for a
+ * state whose factors name it; ignored otherwise. It reaches the blend as
+ * SOP3's src0, so a dual-source state cannot also carry a blend constant and
+ * is refused with -ENOTSUP rather than encoded wrongly. */
 int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
-		    unsigned src, unsigned tmp, unsigned ntmp, unsigned flags,
-		    uint64_t *out, unsigned cap, unsigned *n, unsigned *used);
+		    unsigned src, unsigned src1, unsigned tmp, unsigned ntmp,
+		    unsigned flags, uint64_t *out, unsigned cap, unsigned *n,
+		    unsigned *used);
+/* Whether any of a state's factors is a dual-source one, so the caller knows
+ * it has to have a second colour to give. */
+int sgx_blend_uses_src1(const struct sgx_blend_desc *d);
 
 /* The single SOP2 for a full-mask blend without a constant, its source
  * register left as zero: what the host checks and the logic-op path use. */

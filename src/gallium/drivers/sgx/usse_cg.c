@@ -111,6 +111,11 @@ struct cg {
 	uint8_t scratch_off[SCRATCH_QUADS];	/* logical quad -> offset    */
 	unsigned scratch_nreg;		/* registers handed out, this insn */
 	uint32_t fragout;		/* stand-in for the fragment output */
+	/* And for the second colour of a dual source blend, when the program
+	 * declares one. Never written to the output bank: the blend reads it
+	 * where it lies. */
+	uint32_t fragout1;
+	int has_fragout1;
 	uint32_t killreg;		/* discard condition, kept until EMIT */
 	int uses_kill, killed;
 
@@ -1210,7 +1215,12 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 	case UIR_REG_OUT:
 		if (c->fragment) {
 			o.bank = USSE_TEMP;
-			o.base = (uint8_t)c->fragout;
+			/* The index decides which colour: a dual source
+			 * program writes its second into its own quad, and
+			 * the two used to share one - both outputs landing on
+			 * the same registers. */
+			o.base = (uint8_t)((r->index && c->has_fragout1) ?
+					   c->fragout1 : c->fragout);
 		} else {
 			unsigned slot = r->index;
 
@@ -2623,6 +2633,16 @@ static int alloc_regs(struct cg *c)
 			c->fragout = peak;
 			if (!take_regs(c, &peak, QUAD, budget,
 				       "fragment output stand-in"))
+				return -1;
+		}
+		/* A second declared output is a dual source blend's other
+		 * colour. It needs a quad of its own, and it is not written
+		 * to the pixel: the blend names this register. */
+		if (c->nout > 1u) {
+			c->fragout1 = peak;
+			c->has_fragout1 = 1;
+			if (!take_regs(c, &peak, QUAD, budget,
+				       "second fragment colour"))
 				return -1;
 		}
 	}
@@ -4198,6 +4218,29 @@ smp_unpack:
 			 * register: the second pack reads +2 and +3, which
 			 * this does not disturb, and each pack reads its
 			 * sources before writing. */
+			/* The second colour first, and packed the same way:
+			 * a dual source blend reads it as a pixel beside the
+			 * destination, not as the four floats the program
+			 * computed. Left unpacked it is a float bit pattern
+			 * read as four bytes, which is why every factor that
+			 * named it came out as nothing at all. */
+			if (c->has_fragout1)
+				for (k = 0; k < 2; k++) {
+					memset(&proto, 0, sizeof proto);
+					proto.op = USSE_PCKU8F32;
+					proto.mask = 1;
+					proto.scale = 1;
+					proto.bytemask = (uint8_t)pk[k].bm;
+					proto.dst.bank = USSE_TEMP;
+					proto.dst.num = (uint8_t)c->fragout1;
+					proto.src[1].bank = USSE_TEMP;
+					proto.src[1].num =
+						(uint8_t)(c->fragout1 + pk[k].s1);
+					proto.src[2].bank = USSE_TEMP;
+					proto.src[2].num =
+						(uint8_t)(c->fragout1 + pk[k].s2);
+					emit(c, &proto);
+				}
 			for (k = 0; k < 2; k++) {
 				memset(&proto, 0, sizeof proto);
 				proto.op = USSE_PCKU8F32;
@@ -5444,6 +5487,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 	if (res) {
 		memset(res, 0, sizeof *res);
 		res->ntemps = c.ntemps;
+		res->src1_reg = c.fragout1;
+		res->has_src1 = c.has_fragout1 ? 1u : 0u;
 		res->nprimattr = c.npa;
 		/* Everything the driver must place in the sa bank: uniforms,
 		 * the per-sampler state blocks, then the literal pool. */

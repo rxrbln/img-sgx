@@ -5229,6 +5229,16 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	}
 	if (!fs || !fs->compiled || !fs->ninsns || fs->ninsns > cap)
 		return -EINVAL;
+	/* A state that names the second colour needs a program that wrote one.
+	 * The two are settled separately - the blend state is bound and the
+	 * program compiled without either knowing the other - so a mismatch is
+	 * refused here rather than reading a register nothing filled. */
+	if (sgx_blend_uses_src1(d) && !fs->has_src1) {
+		if (SGX_ENV("SGX_DEBUG"))
+			fprintf(sgx_log(), "sgx: notsup: the blend wants a "
+				"second colour and the program wrote none\n");
+		return -ENOTSUP;
+	}
 	/* Only a program whose last instruction is the move that writes the
 	 * pixel can have that move replaced.
 	 *
@@ -5286,7 +5296,8 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 						     &ln))
 					return -ENOTSUP;
 			} else {
-				r = sgx_blend_build(d, constant, reg, tmp,
+				r = sgx_blend_build(d, constant, reg,
+						    fs->src1_reg, tmp,
 						    SGX_TEMP_FIELD_MAX - tmp,
 						    flags, ins,
 						    SGX_BLEND_MAX_INSNS, &ln,
@@ -5333,7 +5344,8 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		*ntemps = fs->ntemps;
 		return 0;
 	}
-	r = sgx_blend_build(d, constant, reg, tmp, SGX_TEMP_FIELD_MAX - tmp,
+	r = sgx_blend_build(d, constant, reg, fs->src1_reg, tmp,
+			    SGX_TEMP_FIELD_MAX - tmp,
 			    flags, ins, SGX_BLEND_MAX_INSNS, &ln, &used);
 	if (r)
 		return r;
