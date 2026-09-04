@@ -5300,6 +5300,9 @@ static void ctx_check_record_fits(const struct sgx_context *ctx, unsigned k,
 
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
+	uint32_t pri_mir[XPSB_PRI_PDS_ALT_END / 4 - XPSB_PRI_PDS_ALT / 4];
+	unsigned pri_mir_off = ~0u, pri_mir_len = 0;
+
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 	unsigned first = 0u;
 	unsigned at = XPSB_USER_DRAW - first;	/* the template's index */
@@ -5633,9 +5636,31 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (pds + SGX_PDS_COPY_STEP >
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
-				memcpy(d, (char *)heap +
-				       ctx_rec_pri_pds_off(ctx, k),
-				       ctx_pri_pds_bytes(ctx, k));
+				{
+					unsigned so = ctx_rec_pri_pds_off(ctx, k);
+					unsigned sl = ctx_pri_pds_bytes(ctx, k);
+
+					/* The block is read out of the heap,
+					 * which is write-combining, so the
+					 * read is uncached - and it ran once
+					 * per record. A frame has at most two
+					 * of these blocks, so each is taken
+					 * once into cached memory and every
+					 * record copies from there. */
+					if (sl <= sizeof pri_mir) {
+						if (so != pri_mir_off ||
+						    sl != pri_mir_len) {
+							memcpy(pri_mir,
+							       (char *)heap + so,
+							       sl);
+							pri_mir_off = so;
+							pri_mir_len = sl;
+						}
+						memcpy(d, pri_mir, sl);
+					} else {
+						memcpy(d, (char *)heap + so, sl);
+					}
+				}
 				/* Every unit the record samples, rather than
 				 * unit 0 and then unit 1 spelled out again:
 				 * the PDS data carries a descriptor triple per
