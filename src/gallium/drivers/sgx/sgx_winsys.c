@@ -758,10 +758,20 @@ static void range_drop(struct sgx_winsys *ws, uint32_t window, uint64_t va)
 
 /* First fit above the window's dynamic start, in the gaps between what is
  * live. */
+/* How far past a refused address to look next, and how many times. The
+ * kernel's own reservations are megabytes wide, so a page at a time would
+ * cross the scenes in two thousand ioctls; the two together bound the search
+ * at a whole window. */
+#define SGX_BIND_STEP		0x10000ull
+#define SGX_BIND_MAX_TRIES	512u
+
 static uint64_t range_find(struct sgx_winsys *ws, uint32_t window,
-			   uint64_t size)
+			   uint64_t size, uint64_t above)
 {
 	uint64_t va = (win[window].dyn + 0xfff) & ~0xfffull;
+
+	if (above > va)
+		va = (above + 0xfff) & ~0xfffull;
 	uint64_t end = win[window].start + win[window].size;
 	const struct sgx_vm_range *r;
 
@@ -782,15 +792,31 @@ int sgx_bo_bind(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window)
 
 	if (!ws || !bo || window >= SGX_VM_COUNT)
 		return -EINVAL;
-	va = range_find(ws, window, bo->size);
-	if (!va)
-		return -ENOSPC;
-	ret = bind_at(ws, bo, window, va);
-	if (ret)
-		return ret;
-	if (va + bo->size > ws->next[window])
-		ws->next[window] = va + bo->size;
-	return 0;
+	/* The gap list is this file's own bindings, and the kernel reserves
+	 * address space nothing here ever asked for: the scenes, the DPM's
+	 * page table and the out-of-memory table all sit in the scene window.
+	 * So a gap that looks free can still come back EEXIST - and a refused
+	 * bind is a context that draws nothing at all, which is worth more
+	 * than one ioctl to avoid. Step over the reservation and take the next
+	 * gap instead of giving up. */
+	{
+		unsigned tries;
+
+		for (tries = 0, va = range_find(ws, window, bo->size, 0);
+		     va && tries < SGX_BIND_MAX_TRIES;
+		     tries++, va = range_find(ws, window, bo->size,
+					      va + SGX_BIND_STEP)) {
+			ret = bind_at(ws, bo, window, va);
+			if (!ret) {
+				if (va + bo->size > ws->next[window])
+					ws->next[window] = va + bo->size;
+				return 0;
+			}
+			if (ret != -EEXIST)
+				return ret;
+		}
+	}
+	return -ENOSPC;
 }
 
 /* Give an unbound buffer back to the kernel. The mapping goes with it:
