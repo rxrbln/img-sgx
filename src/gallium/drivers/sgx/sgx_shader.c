@@ -2431,9 +2431,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 * and taking those away stalls the render -
 				 * "composite varyings" and "a8 mask, two
 				 * varyings" went black for it. */
+				/* The unit count, not just the direct one: a
+				 * set several units read needs an issue each
+				 * whether or not any of them takes its
+				 * coordinate straight from the varying. Four
+				 * samplers on a computed coordinate - the
+				 * shape of glmark2's terrain, which scales
+				 * its uv in the program - were left with no
+				 * issue at all and stalled the core, no MMU
+				 * fault, thirteen lost renders in a fifth of
+				 * a second. */
 				else if (sampled &&
 					 !getenv("SGX_NO_SMP_TCSET") &&
 					 (tex_direct[i] > 1 ||
+					  sh->tex_units[i] > 1 ||
 					  getenv("SGX_NO_VALUE_GATE") ||
 					  !frag_in_outside(insns, n, i,
 							   sampled)))
@@ -2740,8 +2751,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		if (getenv("SGX_DEBUG")) {
 			unsigned q;
 
-			fprintf(sgx_log(), "sgx: bases: nin %u texin 0x%x "
-				"packed 0x%x f16 0x%x colour %u", io->nin,
+			fprintf(sgx_log(), "sgx: bases: fs %p nin %u texin 0x%x "
+				"packed 0x%x f16 0x%x colour %u",
+				(const void *)sh, io->nin,
 				(unsigned)sh->tex_inputs,
 				opts.frag_in_packed, opts.frag_in_f16, colour);
 			for (q = 0; q < sh->attribs.nset &&

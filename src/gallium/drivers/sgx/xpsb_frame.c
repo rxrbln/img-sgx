@@ -1668,6 +1668,22 @@ unsigned xpsb_pri_pds_off(const struct xpsb_attribs *a)
 	n = attrib_issues(a, issue);
 	if (!n)
 		return XPSB_PRI_PDS_OFF;
+	if (XPSB_ENVS("SGX_PDS_ROOM")) {
+		unsigned q, ntex = 0;
+
+		for (q = 0; q < n; q++)
+			if (issue[q].texissue != XPSB_DOUTI_NONE)
+				ntex++;
+		fprintf(stderr, "xpsb: pds: %u issue(s), %u texture, "
+			"captured %d, alt %d; nset %u", n, ntex,
+			pds_fits_captured(n, issue, use),
+			pds_fits_alt(n, issue, use), a->nset);
+		for (q = 0; q < a->nset; q++)
+			fprintf(stderr, " [w %u samp %u iter %u]",
+				a->set[q].width, a->set[q].sampled,
+				a->set[q].iterated);
+		fputc('\n', stderr);
+	}
 	/* The captured slot first, and shedding into it exactly as before, so
 	 * every frame that renders today is laid out where it always was. The
 	 * spare block is for the lists that have nowhere else to go. */
