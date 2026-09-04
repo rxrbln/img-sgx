@@ -7094,13 +7094,21 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * ioquake3 binds programs the part takes and programs it does not
 	 * throughout the frame, and used to split on every change in either
 	 * direction. SGX_SPLIT_BOTH_WAYS restores that. */
-	/* A frame may hold both kinds now: a record carries its own vertex
-	 * width and its own vertex PDS copy, and the copy's program slot is
-	 * the record's answer rather than the frame's. Before that last part
-	 * a mixed frame rendered a texture atlas instead of the scene.
-	 * SGX_NO_MIX_TRANSFORM keeps the frame on whichever path it started. */
+	/* A frame may hold both kinds - a record carries its own vertex width
+	 * and its own vertex PDS copy, and the copy's program slot is the
+	 * record's answer rather than the frame's; before that last part a
+	 * mixed frame rendered a texture atlas instead of the scene.
+	 *
+	 * It is still not worth doing. Taking the part's transform mid-frame
+	 * turns the vertex-program split back on for the rest of that frame -
+	 * that split is guarded on the frame's own hwtcl - and ioquake3 pays
+	 * two extra submits a swap for a handful of draws the part is slower
+	 * at anyway: 3.0 submits a swap and 21 fps against 1.0 and 23, with
+	 * the whole difference in flush and draw. So the frame's transform is
+	 * settled by the draw that opened it. SGX_MIX_TRANSFORM allows both
+	 * kinds in one frame again. */
 	if (on && !c->ctx.hwtcl && c->ctx.draws &&
-	    SGX_ENVS("SGX_NO_MIX_TRANSFORM") &&
+	    !SGX_ENVS("SGX_MIX_TRANSFORM") &&
 	    !SGX_ENVS("SGX_SPLIT_BOTH_WAYS")) {
 		sgx_dbg("settle hwtcl: staying on the draw module for the "
 			"rest of the frame rather than splitting it\n");
@@ -7108,7 +7116,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		c->hwtcl_ok = 0;
 	}
 	if (on != c->ctx.hwtcl && c->ctx.draws &&
-	    SGX_ENVS("SGX_NO_MIX_TRANSFORM")) {
+	    !SGX_ENVS("SGX_MIX_TRANSFORM")) {
 		sgx_dbg("settle hwtcl: %d -> %d with %u draw(s) in the frame; "
 			"sending them first\n", c->ctx.hwtcl, on,
 			c->ctx.draws);
