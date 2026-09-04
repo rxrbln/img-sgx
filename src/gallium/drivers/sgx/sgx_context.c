@@ -5647,12 +5647,26 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	/* SGX_FORCE_PER_RECORD takes the per-record path even when the frame
 	 * could serve the one record itself, which separates that path from
 	 * the addressing change that normally selects it. */
+	/* And only when this record actually samples the textures the frame's
+	 * template was built around. A texture stays bound after the draw that
+	 * used it, so a solid record following a textured one has a unit bound
+	 * at the frame's own address while sampling nothing - the va check
+	 * above passes, but the template's state block and primary PDS still
+	 * describe the textured draw, and the shortcut hands the solid record
+	 * that state. That is twm's menu: three records paint it, then its
+	 * border alone in the next frame takes the shortcut and runs the
+	 * fill's state over its own geometry, half the pixmap in the wrong
+	 * colour. When a texture is bound but the record's program reads no
+	 * sampled set, take the per-record path, which rebuilds both. */
 	if (!SGX_ENV("SGX_FORCE_PER_RECORD") &&
 	    ctx->nrange < 2 && !(ctx->hwtcl && ctx->vs && ctx->vs->nlimm) &&
 	    !(ctx->nrange && ctx->range[0].tex[0].bound &&
 	      ctx->range[0].tex[0].va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX].gpu_va) &&
 	    !(ctx->nrange && ctx->range[0].tex[1].bound &&
-	      ctx->range[0].tex[1].va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX2].gpu_va))
+	      ctx->range[0].tex[1].va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX2].gpu_va) &&
+	    !(ctx->nrange && ctx->range[0].fs &&
+	      ctx->range[0].fs->attribs.nset == 0 &&
+	      (ctx->range[0].tex[0].bound || ctx->range[0].tex[1].bound)))
 		return 0;		/* the frame already holds the one */
 	if ((ctx_ta_prefix(ctx) + (at + ctx->nrange + 1) * XPSB_DRAW_STRIDE) * 4 >
 	    XPSB_VTX_OFF)
