@@ -5219,6 +5219,11 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 static void sgx_shader_refuse(const struct pipe_shader_state *st,
 			      const char *why)
 {
+	/* Said whatever the caller asked for. The hardware vertex compile does
+	 * not ask - it takes the refusal as "the draw module runs this one" -
+	 * so every reason a vertex program was kept off the part used to go
+	 * nowhere, and "no hardware form" was all that could be seen. */
+	sgx_dbg("shader refused: %s\n", why);
 	if (!st || !st->report_compile_error || st->error_message)
 		return;
 	((struct pipe_shader_state *)st)->error_message = strdup(why);
