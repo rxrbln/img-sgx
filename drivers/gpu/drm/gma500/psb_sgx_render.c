@@ -170,6 +170,14 @@ module_param_named(sgx_poll_spin, sgx_poll_spin, uint, 0644);
 MODULE_PARM_DESC(sgx_poll_spin,
 		 "passes a register poll spins before it sleeps");
 
+/* The completion waits get their own budget. A render is milliseconds long, so
+ * spinning a handshake's worth of uncached reads out on the bus only takes the
+ * core away from the client that is drawing the next frame. */
+static unsigned int sgx_evt_spin = SGX_EVENT_SPIN_MAX;
+module_param_named(sgx_evt_spin, sgx_evt_spin, uint, 0644);
+MODULE_PARM_DESC(sgx_evt_spin,
+		 "passes a completion wait spins before it sleeps");
+
 /* How much graphics translation table a render node's clients may hold in
  * SGX_BO_SCANOUT objects between them. The GTT is a few megabytes the display
  * engine has to share, psb_gem_create() takes an object's share of it for the
@@ -669,6 +677,7 @@ static __maybe_unused void sgx_kick_env_init(struct sgx_kick_env *e, struct sgx_
 	e->now_us = sgx_reg_now;
 	e->use_ctrl = use_ctrl;
 	e->spin_max = sgx_poll_spin;
+	e->ev_spin_max = sgx_evt_spin;
 }
 
 /* Unnamed: the page index the DPM is handing out. It is what says how close

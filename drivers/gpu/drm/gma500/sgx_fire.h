@@ -133,7 +133,8 @@ static inline int sgx_wait_event(const struct sgx_kick_env *e,
 				 unsigned int ev, unsigned int timeout_us)
 {
 	unsigned int st;
-	int ret = sgx_poll_reg(e, SGX_K_EVENT_STATUS, ev, ev, timeout_us);
+	int ret = sgx_poll_reg_spin(e, SGX_K_EVENT_STATUS, ev, ev, timeout_us,
+				    sgx_ev_spin(e));
 
 	if (ret)
 		return ret;
@@ -164,6 +165,7 @@ static inline int sgx_wait_event_oom(const struct sgx_kick_env *e,
 				     unsigned int ev, unsigned int timeout_us)
 {
 	unsigned long long start = e->now_us(e->priv);
+	unsigned int smax = sgx_ev_spin(e);
 	unsigned int spins = 0;
 
 	for (;;) {
@@ -187,15 +189,16 @@ static inline int sgx_wait_event_oom(const struct sgx_kick_env *e,
 		/* Batched for the same reason as sgx_poll_reg(): the clock is
 		 * an uncached HPET read and one per pass cost more than the
 		 * wait. */
-		if ((spins >= 4096u || (spins & 0xffu) == 0u) &&
+		if ((spins >= smax || (spins & 0xffu) == 0u) &&
 		    e->now_us(e->priv) - start >= timeout_us)
 			return -16;	/* -EBUSY */
 		spins++;
 #ifdef __KERNEL__
 		cpu_relax();
-		if (spins >= 4096u)
+		if (spins >= smax) {
 			usleep_range(50, 200);
-		cond_resched();
+			cond_resched();
+		}
 #endif
 	}
 }

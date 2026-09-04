@@ -60,6 +60,11 @@
  * load fails outright if they sleep. */
 #define SGX_POLL_SPIN_MAX	4096u
 
+/* A completion wait is a different shape of wait. A render runs for
+ * milliseconds, so a handshake's budget of uncached reads buys nothing there
+ * and spends a core the frame could have drawn with. */
+#define SGX_EVENT_SPIN_MAX	64u
+
 struct sgx_kick_env {
 	void *priv;
 	unsigned int (*rd)(void *priv, unsigned int off);
@@ -69,6 +74,9 @@ struct sgx_kick_env {
 	/* Passes to spin before the poll below starts sleeping. Zero takes
 	 * the default. */
 	unsigned int spin_max;
+	/* The same for a completion wait, which gives up spinning far
+	 * sooner. Zero takes the default. */
+	unsigned int ev_spin_max;
 };
 
 /* Write then read back, which is how the binary orders every kick. The
@@ -84,9 +92,10 @@ static inline void sgx_wrb(const struct sgx_kick_env *e, unsigned int off,
 /* Xpsb_poll_reg_for_value at 0x4ca0. The binary also accumulates a histogram of
  * the two DPM state registers on every pass; that is instrumentation with no
  * effect on the hardware and is not reproduced. */
-static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
-			       unsigned int mask, unsigned int val,
-			       unsigned int timeout_us)
+static inline int sgx_poll_reg_spin(const struct sgx_kick_env *e,
+				    unsigned int off, unsigned int mask,
+				    unsigned int val, unsigned int timeout_us,
+				    unsigned int smax)
 {
 	unsigned long long start = e->now_us(e->priv);
 	unsigned int spins = 0;
@@ -100,9 +109,6 @@ static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
 		 * so checking once per batch is as good and costs nothing.
 		 * Every pass once the wait is a sleeping one, where it is
 		 * cheap beside the sleep. */
-		unsigned int smax = e->spin_max ? e->spin_max :
-				    SGX_POLL_SPIN_MAX;
-
 		if ((spins >= smax || (spins & 0xffu) == 0u) &&
 		    e->now_us(e->priv) - start >= timeout_us)
 			return -16;	/* -EBUSY */
@@ -129,6 +135,22 @@ static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
 		}
 #endif
 	}
+}
+
+/* The handshake budget. Several of these polls answer within microseconds and
+ * the DPM's heap load fails outright if they sleep, so it stays high. */
+static inline int sgx_poll_reg(const struct sgx_kick_env *e, unsigned int off,
+			       unsigned int mask, unsigned int val,
+			       unsigned int timeout_us)
+{
+	return sgx_poll_reg_spin(e, off, mask, val, timeout_us,
+				 e->spin_max ? e->spin_max :
+				 SGX_POLL_SPIN_MAX);
+}
+
+static inline unsigned int sgx_ev_spin(const struct sgx_kick_env *e)
+{
+	return e->ev_spin_max ? e->ev_spin_max : SGX_EVENT_SPIN_MAX;
 }
 
 /* Xpsb_er_kick_wait_clear at 0x4e10: optionally poke a register, wait for a
