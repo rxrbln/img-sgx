@@ -1715,15 +1715,16 @@ int sgx_set_viewport(struct sgx_context *ctx, const float *scale,
 /* Write the caller's viewport into group 8. Only under the MTE scheme: on the
  * epilogue path the group is inert and the vertex program reads the viewport
  * out of the record instead. */
-static void ctx_set_mte_viewport(struct sgx_context *ctx)
+/* Into one state block, with one answer about who transformed the geometry:
+ * a frame may hold records of both kinds and group 8 belongs to the record,
+ * not to the frame. */
+static void ctx_mte_viewport_into(struct sgx_context *ctx, uint32_t *heap,
+				  int hwtcl)
 {
-	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	uint32_t *g8;
 	unsigned i;
 
 	if (!heap || !ctx->vp_set || !sgx_mte_viewport())
-		return;
-	if (XPSB_HEAP_STATE_END * 4u > ctx->bo[SGX_CTX_BO_HEAP].size)
 		return;
 	g8 = heap + xpsb_heap_state_off(heap, XPSB_STATE_VIEWPORT);
 	for (i = 0; i < 3; i++) {
@@ -1739,7 +1740,7 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 		 * text that way - and vanished, as did the separator lines.
 		 * The damage shift below is already gated this way; group 8
 		 * itself was not. */
-		if (!ctx->hwtcl) {
+		if (!hwtcl) {
 			t = 0.0f;
 			sc = 1.0f;
 		}
@@ -1748,9 +1749,9 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 		 * move with it - which on this scheme is the translate, the
 		 * last thing applied, rather than the record dword the
 		 * epilogue scheme shifts (ctx_upload_vertices). */
-		if (ctx->hwtcl && ctx->dmg_on > 0 && i == 0)
+		if (hwtcl && ctx->dmg_on > 0 && i == 0)
 			t -= (float)ctx->dmg_x0;
-		if (ctx->hwtcl && ctx->dmg_on > 0 && i == 1)
+		if (hwtcl && ctx->dmg_on > 0 && i == 1)
 			t -= (float)ctx->dmg_y0;
 		memcpy(&g8[i * 2u], &t, 4);
 		memcpy(&g8[i * 2u + 1u], &sc, 4);
@@ -1764,8 +1765,17 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 			memcpy(&w[i], &g8[i], 4);
 		fprintf(sgx_log(), "sgx: mte viewport: %g+%g %g+%g %g+%g "
 			"(hwtcl %d)\n", w[0], w[1], w[2], w[3], w[4], w[5],
-			ctx->hwtcl);
+			hwtcl);
 	}
+}
+
+static void ctx_set_mte_viewport(struct sgx_context *ctx)
+{
+	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+	if (!heap || XPSB_HEAP_STATE_END * 4u > ctx->bo[SGX_CTX_BO_HEAP].size)
+		return;
+	ctx_mte_viewport_into(ctx, heap, ctx->hwtcl);
 }
 
 /* The record the part's transform writes and the frame's iterator reads.
@@ -3382,11 +3392,22 @@ static unsigned ctx_fs_uni_set(struct sgx_context *ctx)
 
 	if (!ctx->fs_const_dwords)
 		return 0;
+	/* The set this draw wants is nearly always the one the draw before
+	 * it wanted, and the scan below is every set against a memcmp each -
+	 * the hottest loop in sgx_draw() on a scene with many of them. */
+	i = ctx->fs_uni_set_last;
+	if (i < ctx->nfs_uni_set &&
+	    ctx->fs_uni_set_dwords[i] == ctx->fs_const_dwords &&
+	    !memcmp(ctx->fs_uni_set[i], ctx->fs_const,
+		    ctx->fs_const_dwords * sizeof ctx->fs_const[0]))
+		return i;
 	for (i = 0; i < ctx->nfs_uni_set; i++)
 		if (ctx->fs_uni_set_dwords[i] == ctx->fs_const_dwords &&
 		    !memcmp(ctx->fs_uni_set[i], ctx->fs_const,
-			    ctx->fs_const_dwords * sizeof ctx->fs_const[0]))
+			    ctx->fs_const_dwords * sizeof ctx->fs_const[0])) {
+			ctx->fs_uni_set_last = i;
 			return i;
+		}
 	if (ctx_uni_grow((void **)&ctx->fs_uni_set, &ctx->fs_uni_set_dwords,
 			 &ctx->fs_uni_set_cap, ctx->nfs_uni_set,
 			 sizeof *ctx->fs_uni_set, SGX_FS_MAX_UNI_SETS))
@@ -3394,6 +3415,7 @@ static unsigned ctx_fs_uni_set(struct sgx_context *ctx)
 	memcpy(ctx->fs_uni_set[ctx->nfs_uni_set], ctx->fs_const,
 	       ctx->fs_const_dwords * sizeof ctx->fs_const[0]);
 	ctx->fs_uni_set_dwords[ctx->nfs_uni_set] = ctx->fs_const_dwords;
+	ctx->fs_uni_set_last = ctx->nfs_uni_set;
 	return ctx->nfs_uni_set++;
 }
 
@@ -3505,7 +3527,7 @@ static int ctx_split(const char *why)
 	if (i < 16)
 		sgx_split_reason[i].n++;
 	sgx_perf_note(why);
-	if ((++sgx_split_total == 1u || !(sgx_split_total % 256u)) &&
+	if ((++sgx_split_total == 1u || !(sgx_split_total % 32u)) &&
 	    SGX_ENV("SGX_SPLIT_STATS")) {
 		fprintf(sgx_log(), "sgx: %u frame split(s):", sgx_split_total);
 		for (i = 0; i < sgx_split_nreason; i++)
@@ -3759,6 +3781,9 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].first = base;
 		ctx->range[ctx->nrange].count = count;
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
+		ctx->range[ctx->nrange].vpds_prog =
+			(ctx->hwtcl && ctx->vs && ctx->vs->nlimm) ? 1 : 0;
+		ctx->range[ctx->nrange].hwtcl = ctx->hwtcl ? 1 : 0;
 	ctx->range[ctx->nrange].vtx_floats = ctx->vtx_floats;
 		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS) {
 			sgx_ctx_dbg("upload: vertex uniform sets spent\n");
@@ -3908,6 +3933,20 @@ int sgx_frame_has_vistest(const struct sgx_context *ctx)
 	return 0;
 }
 
+/* Whether the scissor actually clips anything. A box that covers the surface
+ * is not a scissor: it removes no fragment, but taking it as one puts every
+ * draw on the draw module - the part's transform is given up because only the
+ * draw module clips - and clips every triangle against it on the CPU. A
+ * fullscreen client that scissors to its own viewport paid both. */
+int sgx_scissor_clips(const struct sgx_context *ctx)
+{
+	if (!ctx || !ctx->scissor_on || !ctx->scissor_enable)
+		return 0;
+	return ctx->scissor_x0 > 0.0f || ctx->scissor_y0 > 0.0f ||
+	       ctx->scissor_x1 < (float)ctx->fb.width ||
+	       ctx->scissor_y1 < (float)ctx->fb.height;
+}
+
 /* Whether the frame will really be built for its rectangle. The geometry is
  * moved into the rectangle as each draw is uploaded, so this has to answer the
  * same at the draw as at the flush: a frame that clears, or that loads depth
@@ -3980,24 +4019,33 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		y1 = (((unsigned)fy1 + 15u) / 16u) * 16u;
 		if (x1 > ctx->fb.width)  x1 = ctx->fb.width;
 		if (y1 > ctx->fb.height) y1 = ctx->fb.height;
-		if (x1 > x0 && y1 > y0) {
+		/* A rectangle that covers the surface is not a damage
+		 * rectangle: it saves the pass nothing and it makes every
+		 * unscissored draw after it end the frame, because the
+		 * geometry already in went in moved. A fullscreen client that
+		 * scissors to its own viewport hit that once a frame -
+		 * ioquake3 submitted two frames per swap for it. */
+		if (x1 > x0 && y1 > y0 &&
+		    !(x0 == 0 && y0 == 0 &&
+		      x1 >= ctx->fb.width && y1 >= ctx->fb.height)) {
 			if (!ctx->dmg_on) {
 				ctx->dmg_on = 1;
 				ctx->dmg_x0 = x0;
 				ctx->dmg_y0 = y0;
 				ctx->dmg_w = x1 - x0;
 				ctx->dmg_h = y1 - y0;
-			} else if (x0 >= ctx->dmg_x0 && y0 >= ctx->dmg_y0) {
-				/* The corner is what the vertices already in
-				 * the buffer were written against. Keeping it
-				 * and widening the extent covers the new
-				 * rectangle without displacing them. */
-				unsigned w = x1 - ctx->dmg_x0;
-				unsigned h = y1 - ctx->dmg_y0;
-
-				if (w > ctx->dmg_w) ctx->dmg_w = w;
-				if (h > ctx->dmg_h) ctx->dmg_h = h;
-			} else {
+			} else if (ctx->dmg_on > 0 &&
+				   (ctx->dmg_x0 != x0 || ctx->dmg_y0 != y0 ||
+				    ctx->dmg_w != x1 - x0 ||
+				    ctx->dmg_h != y1 - y0)) {
+				/* Only a frame that is being built for a
+				 * rectangle can have that rectangle move. One
+				 * that gave rectangles up renders the whole
+				 * surface and its geometry went in unmoved,
+				 * so a scissor that differs from the stale
+				 * corner is nothing to it - ending the frame
+				 * there cost ioquake3 a second submit of
+				 * every frame it drew. */
 				/* One frame renders one region, and every
 				 * vertex already in the buffer was written
 				 * relative to its corner. Giving the region
@@ -5422,6 +5470,11 @@ static void ctx_check_record_fits(const struct sgx_context *ctx, unsigned k,
 
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
+	uint32_t pri_mir[XPSB_PRI_PDS_ALT_END / 4 - XPSB_PRI_PDS_ALT / 4];
+	unsigned pri_mir_off = ~0u, pri_mir_len = 0;
+	uint32_t win_mir[SGX_STATE_WINDOW / 4];
+	int win_mir_ok = 0;
+
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 	unsigned first = 0u;
 	unsigned at = XPSB_USER_DRAW - first;	/* the template's index */
@@ -5623,8 +5676,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 			uint64_t end = (uint64_t)SGX_VPDS_REC_COPY_OFF +
 				(uint64_t)(k + 1) * SGX_HWTCL_VPDS_COPY_STRIDE;
-			unsigned slot = (ctx->hwtcl && ctx->vs &&
-					 ctx->vs->nlimm) ?
+			unsigned slot = ctx->range[k].vpds_prog ?
 					ctx->range[k].uni : SGX_VPDS_NO_PROG;
 
 			if (!heap || end > ctx->bo[SGX_CTX_BO_HEAP].size)
@@ -5687,8 +5739,18 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						&ctx->range[k].fs->attribs,
 						&dw)) {
 					rec_pri_dwords = dw;
+					/* The record's width, not the
+					 * frame's: group 10 is written into
+					 * the template and copied into this
+					 * record's own window below, and the
+					 * fetch's DMA control and stride ride
+					 * in the record's vertex PDS copy,
+					 * which sgx_vpds_rec_copy() already
+					 * patches with range[k].vtx_floats. */
 					xpsb_heap_set_record_width(heap,
-							ctx->vtx_floats, 0);
+						ctx->range[k].vtx_floats ?
+						ctx->range[k].vtx_floats :
+						ctx->vtx_floats, 0);
 					if (SGX_ENV("SGX_DEBUG"))
 						fprintf(sgx_log(), "sgx: record "
 							"%u: own attribs, %u "
@@ -5700,7 +5762,18 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						"%u set(s) REFUSED\n", k,
 						ctx->range[k].fs->attribs.nset);
 			}
-			memcpy((char *)heap + off, swin, SGX_STATE_WINDOW);
+			/* The frame's window is the same 256 bytes for every
+			 * record, and the heap is write-combining: reading it
+			 * back is uncached, and this read it once per record.
+			 * Taken once into cached memory instead - nothing in
+			 * the loop writes the template, only its copies. */
+			if (!win_mir_ok) {
+				memcpy(win_mir, (const char *)heap +
+				       SGX_STATE_WINDOW_OFF,
+				       SGX_STATE_WINDOW);
+				win_mir_ok = 1;
+			}
+			memcpy((char *)heap + off, win_mir, SGX_STATE_WINDOW);
 			/* This record's own ISP words, laid out in the copy -
 			 * which may move its block, so the copy's descriptor
 			 * is pointed at the block afterwards rather than
@@ -5710,6 +5783,12 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				int ret;
 
 				win = SGX_STATE_WINDOW_HEAP(heap, off);
+				/* Group 8 is the record's: the draw module
+				 * already applied the viewport and hands over
+				 * window coordinates, so a frame holding both
+				 * kinds cannot answer for both at once. */
+				ctx_mte_viewport_into(ctx, win,
+						      ctx->range[k].hwtcl);
 				ctx_isp_for_record(ctx, k, &ff, &bf);
 				ret = xpsb_heap_set_isp(win, &ff.a, &bf.a);
 				if (ret)
@@ -5766,9 +5845,31 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (pds + SGX_PDS_COPY_STEP >
 				    ctx->bo[SGX_CTX_BO_HEAP].size)
 					return -ENOSPC;
-				memcpy(d, (char *)heap +
-				       ctx_rec_pri_pds_off(ctx, k),
-				       ctx_pri_pds_bytes(ctx, k));
+				{
+					unsigned so = ctx_rec_pri_pds_off(ctx, k);
+					unsigned sl = ctx_pri_pds_bytes(ctx, k);
+
+					/* The block is read out of the heap,
+					 * which is write-combining, so the
+					 * read is uncached - and it ran once
+					 * per record. A frame has at most two
+					 * of these blocks, so each is taken
+					 * once into cached memory and every
+					 * record copies from there. */
+					if (sl <= sizeof pri_mir) {
+						if (so != pri_mir_off ||
+						    sl != pri_mir_len) {
+							memcpy(pri_mir,
+							       (char *)heap + so,
+							       sl);
+							pri_mir_off = so;
+							pri_mir_len = sl;
+						}
+						memcpy(d, pri_mir, sl);
+					} else {
+						memcpy(d, (char *)heap + so, sl);
+					}
+				}
 				/* Every unit the record samples, rather than
 				 * unit 0 and then unit 1 spelled out again:
 				 * the PDS data carries a descriptor triple per
@@ -7031,7 +7132,17 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		/* The vertex task's entry point is three USE records against
 		 * the frame's own pass-through program. A transforming one
 		 * does not fit that 32-byte slot, so they are pointed at the
-		 * program sgx_hwtcl_install() wrote instead. */
+		 * program sgx_hwtcl_install() wrote instead.
+		 *
+		 * Frame-wide, out of the relocation table, and this is what
+		 * stops a frame holding records of both kinds: every record's
+		 * vertex task is aimed at the transforming program, so a
+		 * record the draw module already transformed is transformed
+		 * twice. The record's own vertex PDS copy can say
+		 * SGX_VPDS_NO_PROG, but the entry point it runs comes from
+		 * here. Letting a mixed frame stand renders the scene as a
+		 * texture atlas; the settle path above is safe only because
+		 * the whole frame agrees. */
 		if (ctx->hwtcl) {
 			unsigned patched = 0;
 

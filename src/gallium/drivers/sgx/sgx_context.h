@@ -285,6 +285,15 @@ struct sgx_context {
 		 * a record that carries its own copy carries its own width
 		 * and the frame no longer has to end when one differs. */
 		unsigned vtx_floats;
+		/* Whether the part transformed this record, and whether the
+		 * program it ran carries literal immediates - the frame's own
+		 * answer is the last draw's, which is not this record's once a
+		 * frame may hold both kinds. */
+		unsigned char vpds_prog;
+		/* And whether the part transformed it at all, which decides
+		 * the record's own MTE viewport: the draw module hands over
+		 * window coordinates, so its records take the identity. */
+		unsigned char hwtcl;
 		/* The ISP state the record was opened with: the front set and,
 		 * under 2SIDED, the back one. */
 		struct sgx_isp_set isp, isp_bf;
@@ -467,6 +476,7 @@ struct sgx_context {
 	uint32_t (*fs_uni_set)[SGX_MAX_FS_CONST_DW];
 	unsigned *fs_uni_set_dwords;
 	unsigned nfs_uni_set, fs_uni_set_cap;
+	unsigned fs_uni_set_last;	/* the set the draw before matched */
 	unsigned fs_const_dwords;
 	unsigned scanout_pitch, scanout_w, scanout_h;
 	uint32_t *cmd;		/* the four streams, host side */
@@ -566,7 +576,7 @@ int sgx_use_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo);
  * caller's object leaves it, so the frame never samples an unmapped address. */
 int sgx_release_texture(struct sgx_context *ctx, unsigned unit);
 /* The kernel takes this many buffers in one submit. */
-#define SGX_SUBMIT_MAX_BO	64u
+#define SGX_SUBMIT_MAX_BO	256u
 int sgx_frame_add_tex(struct sgx_context *ctx, struct sgx_bo *bo);
 void sgx_frame_drop_tex(struct sgx_context *ctx, const struct sgx_bo *bo);
 int sgx_refresh_texture(struct sgx_context *ctx, struct sgx_bo *bo);
@@ -681,6 +691,7 @@ const struct xpsb_attribs *sgx_fs_attribs(const struct sgx_context *ctx);
 const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);
 void sgx_update_vtx_floats(struct sgx_context *ctx);
+int sgx_scissor_clips(const struct sgx_context *ctx);
 unsigned sgx_record_extra_dwords(const struct sgx_context *ctx);
 /* Whether the frame prepends the ISP's own coordinate set - the UV a point
  * object produces - ahead of the program's sets. */

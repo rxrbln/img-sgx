@@ -54,7 +54,13 @@ struct sgx_vm_range {
 /* Released buffers kept for reuse, and the most memory they may hold between
  * them. Both are policy rather than hardware: enough to cover a display
  * server's pixmap churn without hoarding. */
-#define SGX_BO_CACHE_NUM	64u
+/* Slots, bounded in bytes by SGX_BO_CACHE_BYTES below rather than by this.
+ * At sixty-four the slots filled with large one-off objects and then every
+ * streaming buffer a frame freed was closed instead of parked - a client that
+ * recycles two sizes missed on every allocation while megabytes sat parked,
+ * which for ioquake3 was thirty-eight fresh GEM objects a frame for the kernel
+ * to zero and set the cache attributes of. An entry is forty bytes. */
+#define SGX_BO_CACHE_NUM	512u
 #define SGX_BO_CACHE_BYTES	(24u * 1024u * 1024u)
 
 /* getenv() walks the environment, and the debug test below sits on a path
@@ -830,7 +836,16 @@ void sgx_bo_free(struct sgx_winsys *ws, struct sgx_bo *bo)
 	}
 
 	/* Park it rather than give it back, unless the cache is full or
-	 * already holding enough. The binding has just been dropped above and
+	 * already holding enough.
+	 *
+	 * A parked buffer keeps its mapping and the cache must not take it
+	 * away: the pointer can still be held elsewhere - the context's own
+	 * vertex buffer entries name it, and the draw module reads the
+	 * caller's arrays through it - so an entry closed to make room for
+	 * another faulted in JIT-compiled shader code reading a vertex array
+	 * that had just been unmapped. That is why the cache is bounded by
+	 * its slots and its byte cap and never evicts: the winsys cannot know
+	 * what still points into a mapping it handed out. The binding has just been dropped above and
 	 * the mapping is kept, so what comes back out is what a fresh buffer
 	 * looks like - unbound, with an address the caller chooses - which is
 	 * what callers expect: they bind only when gpu_va is zero, and a

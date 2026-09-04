@@ -739,7 +739,29 @@ static bool sgx_pipe_format_answer(struct pipe_screen *ps,
 			return format == PIPE_FORMAT_R8_UINT ||
 			       format == PIPE_FORMAT_R16_UINT ||
 			       format == PIPE_FORMAT_R32_UINT;
-		return sgx_pipe_float_comps_fmt((unsigned)format, NULL) != 0;
+		if (sgx_pipe_float_comps_fmt((unsigned)format, NULL))
+			return 1;
+		/* The draw module fetches these itself. Refusing them made
+		 * u_vbuf translate every vertex of every draw on the CPU
+		 * instead - unpacking each component to float, and scanning
+		 * the index buffer for its range to know what to translate.
+		 * ioquake3 keeps its normals and tangents as normalised
+		 * shorts, so that was four per cent of the process. The
+		 * part's own fetch reads none of them, which is why
+		 * sgx_hwtcl_can() asks the narrower question. */
+		return format == PIPE_FORMAT_R16_UNORM ||
+		       format == PIPE_FORMAT_R16G16_UNORM ||
+		       format == PIPE_FORMAT_R16G16B16_UNORM ||
+		       format == PIPE_FORMAT_R16G16B16A16_UNORM ||
+		       format == PIPE_FORMAT_R16_SNORM ||
+		       format == PIPE_FORMAT_R16G16_SNORM ||
+		       format == PIPE_FORMAT_R16G16B16_SNORM ||
+		       format == PIPE_FORMAT_R16G16B16A16_SNORM ||
+		       format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+		       format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+		       format == PIPE_FORMAT_R8G8B8A8_SNORM ||
+		       format == PIPE_FORMAT_R8_UNORM ||
+		       format == PIPE_FORMAT_R8G8_UNORM;
 	}
 	if (f == SGX_FMT_NONE)
 		return false;
@@ -5197,6 +5219,11 @@ static int sgx_vs_add_epilogue(struct tgsi_insn *insns, unsigned *n,
 static void sgx_shader_refuse(const struct pipe_shader_state *st,
 			      const char *why)
 {
+	/* Said whatever the caller asked for. The hardware vertex compile does
+	 * not ask - it takes the refusal as "the draw module runs this one" -
+	 * so every reason a vertex program was kept off the part used to go
+	 * nowhere, and "no hardware form" was all that could be seen. */
+	sgx_dbg("shader refused: %s\n", why);
 	if (!st || !st->report_compile_error || st->error_message)
 		return;
 	((struct pipe_shader_state *)st)->error_message = strdup(why);
@@ -7005,7 +7032,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		on = 0;
 	}
 
-	if (on && c->ctx.scissor_on && c->ctx.scissor_enable &&
+	if (on && sgx_scissor_clips(&c->ctx) &&
 	    !SGX_ENVS("SGX_HWTCL_SCISSOR")) {
 		sgx_dbg("settle hwtcl: a scissor is in force and only the "
 			"draw module applies one\n");
@@ -7054,14 +7081,21 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * ioquake3 binds programs the part takes and programs it does not
 	 * throughout the frame, and used to split on every change in either
 	 * direction. SGX_SPLIT_BOTH_WAYS restores that. */
+	/* A frame may hold both kinds now: a record carries its own vertex
+	 * width and its own vertex PDS copy, and the copy's program slot is
+	 * the record's answer rather than the frame's. Before that last part
+	 * a mixed frame rendered a texture atlas instead of the scene.
+	 * SGX_NO_MIX_TRANSFORM keeps the frame on whichever path it started. */
 	if (on && !c->ctx.hwtcl && c->ctx.draws &&
+	    SGX_ENVS("SGX_NO_MIX_TRANSFORM") &&
 	    !SGX_ENVS("SGX_SPLIT_BOTH_WAYS")) {
 		sgx_dbg("settle hwtcl: staying on the draw module for the "
 			"rest of the frame rather than splitting it\n");
 		on = 0;
 		c->hwtcl_ok = 0;
 	}
-	if (on != c->ctx.hwtcl && c->ctx.draws) {
+	if (on != c->ctx.hwtcl && c->ctx.draws &&
+	    SGX_ENVS("SGX_NO_MIX_TRANSFORM")) {
 		sgx_dbg("settle hwtcl: %d -> %d with %u draw(s) in the frame; "
 			"sending them first\n", c->ctx.hwtcl, on,
 			c->ctx.draws);
@@ -7645,6 +7679,13 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	}
 	if (info->instance_count > 1 || info->index_size > 4)
 		return 0;
+	/* Every element in a form the record's fetch can read. The screen
+	 * offers more than this for a vertex buffer because the draw module
+	 * reads them, and a format resolved to no components here would be
+	 * fetched as nothing at all. */
+	for (i = 0; i < c->velems->n; i++)
+		if (!sgx_pipe_float_comps((uint8_t)c->velems->el[i].src_format))
+			return 0;
 	/* A restart index is a value inside the index buffer, not a count, so
 	 * the fetch would take 0xffff or 0xffffffff for a vertex number and
 	 * read far outside the buffer - a bad submit, which on this part is a
