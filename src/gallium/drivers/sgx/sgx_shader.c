@@ -2443,6 +2443,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				    !getenv("SGX_NO_VALUE_GATE") &&
 				    frag_in_outside(insns, n, i, sampled))
 					sh->attribs.set[set].values = 1;
+				/* The units still need their issues even when
+				 * the set is not described as sampled. Kept
+				 * apart from `sampled`, which is what takes a
+				 * float out of the set and narrows the record:
+				 * a program that computes its own coordinate
+				 * reads the set's other components as values
+				 * and must keep them, but every unit reading
+				 * it wants the texture state its DOUTT
+				 * writes. Without this a program with four
+				 * such units stalled the core - no MMU fault,
+				 * nothing issued for three of them. */
+				if (!sh->attribs.set[set].sampled)
+					sh->attribs.set[set].units =
+						sh->tex_units[i];
 				if (getenv("SGX_DEBUG"))
 					fprintf(sgx_log(), "sgx: set %u in %u:"
 						" issue %d sampled %d units %u/%u"

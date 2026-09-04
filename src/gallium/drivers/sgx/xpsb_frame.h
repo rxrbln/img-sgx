@@ -1128,6 +1128,15 @@ struct xpsb_attribs {
 	struct {
 		uint8_t width;		/* floats in the record, 2..4      */
 		uint8_t sampled;	/* texture units reading it        */
+		/* Texture units reading it that the record does not carry a
+		 * coordinate for - a program that computes its own coordinate
+		 * and samples from a register. They take no float out of the
+		 * set, so `sampled` stays zero and the set keeps its full
+		 * width, but each still needs an issue of its own: SMP reads
+		 * the unit's texture state out of the primary attributes the
+		 * DOUTT wrote, so a unit with no issue samples state nothing
+		 * set up and stalls the core. */
+		uint8_t units;
 		uint8_t iterated;	/* the program reads it as floats  */
 		/* The program reads components of it past the coordinate, so
 		 * a texture issue must not take a register out of the set. */

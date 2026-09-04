@@ -697,14 +697,19 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 	 * second sampled unit reading state nothing ever wrote, and ioquake3
 	 * drew its lit surfaces black. */
 	for (i = 0; i < nset; i++) {
-		unsigned u, nu = a->set[i].sampled ? a->set[i].sampled : 1u;
+		/* Every unit reading the set, whether or not the set carries
+		 * its coordinate: each needs its own DOUTT for the texture
+		 * state SMP reads. */
+		unsigned ntex = a->set[i].sampled > a->set[i].units ?
+				a->set[i].sampled : a->set[i].units;
+		unsigned u, nu = ntex ? ntex : 1u;
 
-		if (!a->set[i].sampled && !a->set[i].iterated)
+		if (!ntex && !a->set[i].iterated)
 			continue;
 		/* Iterated-only sets are placed by the sampled ones below,
 		 * and only get an issue of their own if none is left to
 		 * carry them. */
-		if (!a->set[i].sampled)
+		if (!ntex)
 			continue;
 		/* One issue per unit reading the set - two units sharing a
 		 * coordinate set is two issues on the same texissue, each
@@ -724,7 +729,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 			 * issues are word-identical to the one-set frame that
 			 * works, and the second texel is still absent - so it
 			 * is not the field. A recorded negative. */
-			out[n].texissue = a->set[i].sampled ?
+			out[n].texissue = ntex ?
 					  (XPSB_ENVS("SGX_TEXISSUE_ZERO") ? 0u :
 					   (uint8_t)i) : XPSB_DOUTI_NONE;
 			/* Not a width: [9:8] of the word is the DDK's TEXPROJ,
@@ -779,7 +784,8 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 				else
 					for (j = carried; j < nset; j++)
 						if (a->set[j].iterated &&
-						    !a->set[j].sampled) {
+						    !a->set[j].sampled &&
+						    !a->set[j].units) {
 							it = j;
 							carried = j + 1;
 							break;
@@ -802,7 +808,8 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 	 * all, or with more iterated sets than sampled ones - still needs an
 	 * iterator, so it takes an issue of its own here. */
 	for (i = carried; i < nset && n < XPSB_PDS_MAX_ISSUE; i++) {
-		if (!a->set[i].iterated || a->set[i].sampled)
+		if (!a->set[i].iterated || a->set[i].sampled ||
+		    a->set[i].units)
 			continue;
 		memset(&out[n], 0, sizeof out[n]);
 				out[n].useset = 0xffu;
