@@ -942,6 +942,23 @@ sgx_resource_create_ms(struct sgx_resource *r, struct sgx_winsys *ws,
 			 (bind & SGX_BIND_SCANOUT) ? SGX_BO_SCANOUT : 0);
 	if (ret)
 		return SGX_RESOURCE_NOMEM;
+	/* One level, described the way a chain describes its first. Every
+	 * reader that asks a resource about level zero rather than about the
+	 * resource - the draw module's vertex textures do, through
+	 * sgx_pipe_map_vtx_textures() - was handed a width and height of zero
+	 * here, because only the multi-level path filled this in. A zero-sized
+	 * texture clamps every coordinate to its first texel, which is why
+	 * glmark2's terrain sampled one heightmap texel for every vertex and
+	 * drew a flat plane. */
+	if (!r->nlevels) {
+		r->nlevels = 1;
+		r->level[0].width = r->width;
+		r->level[0].height = r->height;
+		r->level[0].depth = r->depth > 1 ? r->depth : 1;
+		r->level[0].stride = r->stride;
+		r->level[0].offset = 0;
+	}
+
 	/* Vertex and index data never reach the part through an address of
 	 * their own: the context reads them with the CPU and copies what a
 	 * draw needs into the frame's own vertex object. Binding them anyway

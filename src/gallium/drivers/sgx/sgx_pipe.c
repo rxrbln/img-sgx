@@ -8359,6 +8359,9 @@ static unsigned sgx_pipe_map_vtx_textures(struct sgx_pipe_context *c)
 			continue;
 		row[0] = stride;
 		img[0] = stride * r->r.level[0].height;
+		sgx_dbg("vtx tex %u: %ux%u stride %u twiddled %u fmt %d\n", i,
+			r->r.level[0].width, r->r.level[0].height, stride,
+			r->r.twiddled, (int)r->r.format);
 		draw_set_mapped_texture(c->draw, MESA_SHADER_VERTEX, i,
 						r->r.level[0].width,
 						r->r.level[0].height, 1, 0, 0, 1, 0,
