@@ -817,7 +817,12 @@ static void sgx_vbuf_set_primitive(struct vbuf_render *r, enum mesa_prim prim)
 		want = SGX_ISP_OBJ_TRI;
 	if (want != v->ctx->prim_objtype) {
 		sgx_perf_note("primitive type");
-		if (v->ctx->draws && !sgx_flush(v->ctx))
+		/* A record carries its own ISP object type and its own VDM
+		 * command, so a frame can hold both shapes and the change
+		 * only has to open another record. Ending the frame for it
+		 * cost the X server two hundred submits painting one screen
+		 * of text, where it alternates glyph points with fills. */
+		if (v->ctx->draws && !sgx_mix_prim() && !sgx_flush(v->ctx))
 			sgx_set_clear_enable(v->ctx, 0);
 		v->ctx->prim_objtype = want;
 	}

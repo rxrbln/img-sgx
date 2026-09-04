@@ -301,6 +301,10 @@ struct sgx_context {
 		 * with whether the group is emitted at all. */
 		uint32_t cull;
 		int cull_on;
+		/* The shape the ISP rasterises from this record's vertices.
+		 * The record's own, so one frame can hold a point block and
+		 * a triangle block instead of ending between them. */
+		unsigned objtype;
 		/* The texture this group samples, as the PDS data needs it:
 		 * the two descriptor words and the address. A record after the
 		 * first carries its own copy of that data, so these are what
@@ -692,6 +696,7 @@ const struct sgx_shader *sgx_ctx_fs(const struct sgx_context *ctx);
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx);
 void sgx_update_vtx_floats(struct sgx_context *ctx);
 int sgx_scissor_clips(const struct sgx_context *ctx);
+int sgx_mix_prim(void);
 unsigned sgx_record_extra_dwords(const struct sgx_context *ctx);
 /* Whether the frame prepends the ISP's own coordinate set - the UV a point
  * object produces - ahead of the program's sets. */

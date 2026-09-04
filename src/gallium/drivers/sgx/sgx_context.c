@@ -96,6 +96,8 @@ int sgx_mte_viewport(void)
 }
 
 static uint32_t sgx_ctx_draw_cmd(const struct sgx_context *ctx, uint32_t n);
+static uint32_t sgx_ctx_draw_cmd_for(const struct sgx_context *ctx,
+				     unsigned objtype, uint32_t n);
 static unsigned sgx_ctx_prim_width(const struct sgx_context *ctx);
 
 static const struct sgx_cookie_caps sgx_caps = { 0, 0 };
@@ -1433,11 +1435,24 @@ int sgx_bind_sampler_state(struct sgx_context *ctx, unsigned unit,
  * match the ISP object type the same frame carries: the VDM decides how many
  * indices make a primitive, the ISP what shape to rasterise from them, and a
  * disagreement between the two is geometry read at the wrong stride. */
-static uint32_t sgx_ctx_draw_cmd(const struct sgx_context *ctx, uint32_t n)
+/* Whether one frame may rasterise more than one shape.
+ *
+ * It can: a record carries its own ISP object type and its own VDM command,
+ * so the two agree per block rather than per frame. Off by default until it
+ * has been measured against the suite. */
+int sgx_mix_prim(void)
 {
-	uint32_t t = ctx->prim_objtype == SGX_ISP_OBJ_LINE ? XPSB_VDM_LINES :
-		     ctx->prim_objtype == SGX_ISP_OBJ_TRI ? XPSB_VDM_TRIS :
-							    XPSB_VDM_POINTS;
+	const char *e = SGX_ENVS("SGX_MIX_PRIM");
+
+	return e && *e != '0';
+}
+
+static uint32_t sgx_ctx_draw_cmd_for(const struct sgx_context *ctx,
+				     unsigned objtype, uint32_t n)
+{
+	uint32_t t = objtype == SGX_ISP_OBJ_LINE ? XPSB_VDM_LINES :
+		     objtype == SGX_ISP_OBJ_TRI ? XPSB_VDM_TRIS :
+						  XPSB_VDM_POINTS;
 	uint32_t cmd = XPSB_DRAW_CMD_TAG | XPSB_VDM_TYPE(t) | n;
 	const char *e = SGX_ENVS("SGX_VDM_IDXPRES");
 
@@ -1452,6 +1467,13 @@ static uint32_t sgx_ctx_draw_cmd(const struct sgx_context *ctx, uint32_t n)
 		       XPSB_VDM_IDXPRES_MASK;
 	}
 	return cmd;
+}
+
+/* The frame's own, for the geometry that is not a record's: the built-in
+ * triangle and the clearing quad both take whatever shape the frame is on. */
+static uint32_t sgx_ctx_draw_cmd(const struct sgx_context *ctx, uint32_t n)
+{
+	return sgx_ctx_draw_cmd_for(ctx, ctx->prim_objtype, n);
 }
 
 /* What width the ISP should draw a line at, in pixels.
@@ -3830,6 +3852,9 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			      &ctx->range[ctx->nrange].isp_bf);
 		ctx_cull_word(ctx, &ctx->range[ctx->nrange].cull,
 			      &ctx->range[ctx->nrange].cull_on);
+		/* The shape this block rasterises, so a frame that changes
+		 * shape opens another record instead of ending. */
+		ctx->range[ctx->nrange].objtype = ctx->prim_objtype;
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: range %u isp %08x b %08x c %08x "
 				"bf %08x/%08x/%08x (blend %d, "
@@ -4322,6 +4347,17 @@ void sgx_context_drop_frame(struct sgx_context *ctx)
 	ctx->vtx_float_cursor = 0;
 	ctx->nidx = 0;
 	ctx->frame_invalid = 0;
+	/* The clear belonged to the frame that just went out. GL's clear is a
+	 * command, not state, so the frame after it loads the target back
+	 * instead of clearing again - which is what every caller that flushes
+	 * mid-frame already says by hand.
+	 *
+	 * Left set, a pass that draws into a target another pass had cleared
+	 * cleared it again: glmark2's terrain blends a bloom over the terrain
+	 * it just rendered, and wiped it instead. The overlay's own output was
+	 * all that reached the screen. */
+	ctx->clear_on = 0;
+	ctx->zclear_on = 0;
 }
 
 unsigned sgx_context_dropped(const struct sgx_context *ctx)
@@ -5717,7 +5753,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					    &base_frame))
 			nbase_off++;
 		memcpy(r, tmpl, sizeof tmpl);
-		r[2] = sgx_ctx_draw_cmd(ctx, ctx->range[k].count);
+		r[2] = sgx_ctx_draw_cmd_for(ctx, ctx->range[k].objtype,
+					     ctx->range[k].count);
 		r[3] = idx_base + ctx->range[k].first * 2u;
 		/* Word 6 counts the vertex record in four-dword granules. The
 		 * template carries the count the frame was built with, which
@@ -7079,6 +7116,11 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		/* Without a clear the target has to survive, so the tiles the
 		 * tiler did not bin load back instead of clearing. */
 		cfg.bg_load = !ctx->clear_on;
+		if (SGX_ENV("SGX_DEBUG"))
+			fprintf(sgx_log(), "sgx: frame: %ux%u bg_load %u "
+				"(clear_on %u), %u draw(s)\n", ctx->fb.width,
+				ctx->fb.height, cfg.bg_load, ctx->clear_on,
+				ctx->draws);
 		/* One unit unless the part runs the transform.
 		 *
 		 * The heap's own count follows nviews, but this one cannot yet:

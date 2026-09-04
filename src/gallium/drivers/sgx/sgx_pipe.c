@@ -168,6 +168,12 @@ struct sgx_pipe_context {
 	/* Hardware transform. Off unless the caller's vertex shader compiled
 	 * and its uniforms fit the primary attribute bank; see sgx_hwtcl.h. */
 	int hwtcl;
+	/* Frames that opened on the part and then met a draw it could not
+	 * take, so the frame had to be sent early. A caller whose frames keep
+	 * doing that pays a submit for a transform it barely uses, and is
+	 * better off staying on the draw module. */
+	unsigned hwtcl_fallbacks;
+	int hwtcl_unprofitable;
 	/* What the caller asked for, kept apart from `hwtcl` above: a draw the
 	 * part cannot take turns the transform off for the rest of the frame,
 	 * and this is what turns it back on for the next one. */
@@ -1257,8 +1263,16 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		 * the stall is not the layout and is still open - see
 		 * work/feat-mipmap/README.md. A linear chain is only described
 		 * to the unit under SGX_LINEAR_MIPS, sgx_pipe_set_sampler_views(). */
+		/* Never one the part can render into: the raster pass writes
+		 * a linear surface whatever the resource says, so a twiddled
+		 * layout is written one way and sampled another. glmark2's
+		 * terrain blurs through a 256x256 mipmapped render target and
+		 * read its own output with the texels moved about in blocks.
+		 * Such a resource keeps the linear chain, which is sampled at
+		 * its base level - correct texels, no minification quality. */
 		if (nl > 1 && templ->target != PIPE_BUFFER &&
-		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h)) {
+		    fmt != SGX_FMT_NONE && sgx_resource_can_twiddle(w, h) &&
+		    !(bind & SGX_BIND_RENDER_TARGET)) {
 			const char *e = SGX_ENVS("SGX_TWIDDLE_MIPS");
 
 			tw = !(e && *e && strtoul(e, NULL, 0) == 0);
@@ -3232,6 +3246,9 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			 * The hardware has no first-level field, so a view
 			 * that starts above level 0 is described by pointing
 			 * at that level and shortening the chain. */
+			v.levels_undescribed = r->r.nlevels > 1 &&
+					       !r->r.twiddled &&
+					       !sgx_linear_mips();
 			if (r->r.nlevels > 1 &&
 			    (r->r.twiddled || sgx_linear_mips()) &&
 			    pv->u.tex.first_level < r->r.nlevels) {
@@ -6944,6 +6961,18 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 	return sh;
 }
 
+/* How many frames have to open on the part and fall out of it before the
+ * offer is withdrawn. Low enough that a screen of text does not pay it twice,
+ * high enough that a frame or two of a caller warming up does not. */
+#define SGX_HWTCL_GIVEUP_MIN	8u
+
+static int sgx_hwtcl_adapt_off(void)
+{
+	const char *e = SGX_ENVS("SGX_HWTCL_ADAPT");
+
+	return e && *e == '0';
+}
+
 static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 {
 	const struct sgx_shader *fs = c->cur_fs;
@@ -6982,7 +7011,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		for (q = 0; q < fs->attribs.nset && q < XPSB_NSET_MAX; q++)
 			sampled += fs->attribs.set[q].sampled ? 1 : 0;
 	}
-	int on = c->hwtcl && v && v->hw &&
+	int on = c->hwtcl && !c->hwtcl_unprofitable && v && v->hw &&
 		 (!(fs && fs->nprimattr && sampled) || SGX_ENVS("SGX_SAMPITER")) &&
 		 (sgx_mte_viewport() || !(fs && fs->attribs.nset));
 
@@ -7121,8 +7150,29 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 			"sending them first\n", c->ctx.hwtcl, on,
 			c->ctx.draws);
 		sgx_perf_note("transform path");
+		/* The frame opened on the part and could not stay there.
+		 * Counted rather than only paid: see below. */
+		c->hwtcl_fallbacks++;
 		sgx_flush(&c->ctx);
 		sgx_set_clear_enable(&c->ctx, 0);
+	}
+	/* A caller that keeps opening frames on the part and falling out of
+	 * them is paying a submit each time for a transform it does not get
+	 * to keep. The X server is the case: its shaders sample and read
+	 * primary attributes of their own, which the part cannot transform,
+	 * but enough of its draws qualify to open a frame on it - a hundred
+	 * and twenty-two early submits painting one screen of text, which is
+	 * most of the two seconds that took. Measured rather than assumed,
+	 * and only once there is enough of a history to mean anything.
+	 *
+	 * SGX_HWTCL_ADAPT=0 keeps offering it however badly it does. */
+	if (!c->hwtcl_unprofitable &&
+	    c->hwtcl_fallbacks >= SGX_HWTCL_GIVEUP_MIN &&
+	    !sgx_hwtcl_adapt_off()) {
+		c->hwtcl_unprofitable = 1;
+		sgx_dbg("settle hwtcl: %u frame(s) opened on the part had to "
+			"be sent early; staying on the draw module\n",
+			c->hwtcl_fallbacks);
 	}
 	sgx_set_hwtcl(&c->ctx, on);
 }
@@ -7895,7 +7945,7 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 	 * followed by a transformed triangle would have done. */
 	if (c->ctx.prim_objtype != SGX_ISP_OBJ_TRI) {
 		sgx_perf_note("primitive type");
-		if (c->ctx.draws && !sgx_flush(&c->ctx))
+		if (c->ctx.draws && !sgx_mix_prim() && !sgx_flush(&c->ctx))
 			sgx_set_clear_enable(&c->ctx, 0);
 		c->ctx.prim_objtype = SGX_ISP_OBJ_TRI;
 	}
@@ -8576,7 +8626,11 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	     c->fs_const_serial != c->frame_fs_const_serial ||
 	     c->cur_dsa != c->frame_dsa || c->cur_rast != c->frame_rast ||
 	     memcmp(&c->stencil_ref, &c->frame_sref, sizeof c->frame_sref) ||
-	     c->blend_const_serial != c->frame_blend_const_serial)) {
+	     c->blend_const_serial != c->frame_blend_const_serial ||
+	     /* The shape too, now that a record carries its own: draws of
+	      * different shapes share their state but not their block. */
+	     (c->ctx.nrange &&
+	      c->ctx.range[c->ctx.nrange - 1].objtype != c->ctx.prim_objtype))) {
 		sgx_dbg("draw: the state changed, so this draw gets its own "
 			"record\n");
 		sgx_next_draw_record(&c->ctx);
