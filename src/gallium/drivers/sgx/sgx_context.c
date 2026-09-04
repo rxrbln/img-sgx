@@ -5569,8 +5569,18 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						&ctx->range[k].fs->attribs,
 						&dw)) {
 					rec_pri_dwords = dw;
+					/* The record's width, not the
+					 * frame's: group 10 is written into
+					 * the template and copied into this
+					 * record's own window below, and the
+					 * fetch's DMA control and stride ride
+					 * in the record's vertex PDS copy,
+					 * which sgx_vpds_rec_copy() already
+					 * patches with range[k].vtx_floats. */
 					xpsb_heap_set_record_width(heap,
-							ctx->vtx_floats, 0);
+						ctx->range[k].vtx_floats ?
+						ctx->range[k].vtx_floats :
+						ctx->vtx_floats, 0);
 					if (SGX_ENV("SGX_DEBUG"))
 						fprintf(sgx_log(), "sgx: record "
 							"%u: own attribs, %u "
