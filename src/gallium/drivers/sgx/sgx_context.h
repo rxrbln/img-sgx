@@ -285,6 +285,11 @@ struct sgx_context {
 		 * a record that carries its own copy carries its own width
 		 * and the frame no longer has to end when one differs. */
 		unsigned vtx_floats;
+		/* Whether the part transformed this record, and whether the
+		 * program it ran carries literal immediates - the frame's own
+		 * answer is the last draw's, which is not this record's once a
+		 * frame may hold both kinds. */
+		unsigned char vpds_prog;
 		/* The ISP state the record was opened with: the front set and,
 		 * under 2SIDED, the back one. */
 		struct sgx_isp_set isp, isp_bf;

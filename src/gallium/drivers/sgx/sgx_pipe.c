@@ -7076,14 +7076,21 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * ioquake3 binds programs the part takes and programs it does not
 	 * throughout the frame, and used to split on every change in either
 	 * direction. SGX_SPLIT_BOTH_WAYS restores that. */
+	/* A frame may hold both kinds now: a record carries its own vertex
+	 * width and its own vertex PDS copy, and the copy's program slot is
+	 * the record's answer rather than the frame's. Before that last part
+	 * a mixed frame rendered a texture atlas instead of the scene.
+	 * SGX_NO_MIX_TRANSFORM keeps the frame on whichever path it started. */
 	if (on && !c->ctx.hwtcl && c->ctx.draws &&
+	    SGX_ENVS("SGX_NO_MIX_TRANSFORM") &&
 	    !SGX_ENVS("SGX_SPLIT_BOTH_WAYS")) {
 		sgx_dbg("settle hwtcl: staying on the draw module for the "
 			"rest of the frame rather than splitting it\n");
 		on = 0;
 		c->hwtcl_ok = 0;
 	}
-	if (on != c->ctx.hwtcl && c->ctx.draws) {
+	if (on != c->ctx.hwtcl && c->ctx.draws &&
+	    SGX_ENVS("SGX_NO_MIX_TRANSFORM")) {
 		sgx_dbg("settle hwtcl: %d -> %d with %u draw(s) in the frame; "
 			"sending them first\n", c->ctx.hwtcl, on,
 			c->ctx.draws);

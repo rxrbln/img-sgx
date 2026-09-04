@@ -3637,6 +3637,8 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].first = base;
 		ctx->range[ctx->nrange].count = count;
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
+		ctx->range[ctx->nrange].vpds_prog =
+			(ctx->hwtcl && ctx->vs && ctx->vs->nlimm) ? 1 : 0;
 	ctx->range[ctx->nrange].vtx_floats = ctx->vtx_floats;
 		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS) {
 			sgx_ctx_dbg("upload: vertex uniform sets spent\n");
@@ -5493,8 +5495,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 			uint64_t end = (uint64_t)SGX_VPDS_REC_COPY_OFF +
 				(uint64_t)(k + 1) * SGX_HWTCL_VPDS_COPY_STRIDE;
-			unsigned slot = (ctx->hwtcl && ctx->vs &&
-					 ctx->vs->nlimm) ?
+			unsigned slot = ctx->range[k].vpds_prog ?
 					ctx->range[k].uni : SGX_VPDS_NO_PROG;
 
 			if (!heap || end > ctx->bo[SGX_CTX_BO_HEAP].size)
