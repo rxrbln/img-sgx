@@ -5302,6 +5302,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
 	uint32_t pri_mir[XPSB_PRI_PDS_ALT_END / 4 - XPSB_PRI_PDS_ALT / 4];
 	unsigned pri_mir_off = ~0u, pri_mir_len = 0;
+	uint32_t win_mir[SGX_STATE_WINDOW / 4];
+	int win_mir_ok = 0;
 
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 	unsigned first = 0u;
@@ -5568,9 +5570,18 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						"%u set(s) REFUSED\n", k,
 						ctx->range[k].fs->attribs.nset);
 			}
-			memcpy((char *)heap + off,
-			       (char *)heap + SGX_STATE_WINDOW_OFF,
-			       SGX_STATE_WINDOW);
+			/* The frame's window is the same 256 bytes for every
+			 * record, and the heap is write-combining: reading it
+			 * back is uncached, and this read it once per record.
+			 * Taken once into cached memory instead - nothing in
+			 * the loop writes the template, only its copies. */
+			if (!win_mir_ok) {
+				memcpy(win_mir, (const char *)heap +
+				       SGX_STATE_WINDOW_OFF,
+				       SGX_STATE_WINDOW);
+				win_mir_ok = 1;
+			}
+			memcpy((char *)heap + off, win_mir, SGX_STATE_WINDOW);
 			/* This record's own ISP words, laid out in the copy -
 			 * which may move its block, so the copy's descriptor
 			 * is pointed at the block afterwards rather than
