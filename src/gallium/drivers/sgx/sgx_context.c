@@ -6876,7 +6876,17 @@ int sgx_flush(struct sgx_context *ctx)
 		/* The vertex task's entry point is three USE records against
 		 * the frame's own pass-through program. A transforming one
 		 * does not fit that 32-byte slot, so they are pointed at the
-		 * program sgx_hwtcl_install() wrote instead. */
+		 * program sgx_hwtcl_install() wrote instead.
+		 *
+		 * Frame-wide, out of the relocation table, and this is what
+		 * stops a frame holding records of both kinds: every record's
+		 * vertex task is aimed at the transforming program, so a
+		 * record the draw module already transformed is transformed
+		 * twice. The record's own vertex PDS copy can say
+		 * SGX_VPDS_NO_PROG, but the entry point it runs comes from
+		 * here. Letting a mixed frame stand renders the scene as a
+		 * texture atlas; the settle path above is safe only because
+		 * the whole frame agrees. */
 		if (ctx->hwtcl) {
 			unsigned patched = 0;
 
