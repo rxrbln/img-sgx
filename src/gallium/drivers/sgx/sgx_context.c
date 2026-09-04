@@ -3545,7 +3545,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	const int trace = SGX_ENV("SGX_DMG_TRACE");
 	float *out;
 	uint16_t *idx;
-	unsigned k, e, base, u;
+	unsigned k, e, base, u, max_vtx;
 	struct {
 		const unsigned char *p;
 		unsigned stride, ncomp, slot;
@@ -3557,9 +3557,15 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		return 0;		/* keep the built-in triangle */
 	if (!b)
 		return -EINVAL;
-	if (count > XPSB_MAX_VTX) {
-		sgx_ctx_dbg("upload: %u vertices, past the %u a frame holds\n",
-			    count, (unsigned)XPSB_MAX_VTX);
+	/* Against this draw's own record width, not the widest the frame could
+	 * describe: at one coordinate set the record is twelve floats and a
+	 * draw of 43044 fits, while the widest-record bound refused it and no
+	 * number of splits could ever make a single draw smaller. */
+	max_vtx = ctx->vtx_floats ? XPSB_MAX_VTX_AT(ctx->vtx_floats)
+				  : XPSB_MAX_VTX;
+	if (count > max_vtx) {
+		sgx_ctx_dbg("upload: %u vertices at %u floats, past the %u a "
+			    "frame holds\n", count, ctx->vtx_floats, max_vtx);
 		return ctx_split("vertices past the frame's maximum");
 	}
 	if ((size_t)XPSB_IDX_OFF +
@@ -3570,9 +3576,9 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * per frame and each is appended, because a flush is a whole frame -
 	 * clear included - so one per draw would clear away the last. */
 	base = ctx->vtx_uploaded;
-	if (base + count > XPSB_MAX_VTX) {
+	if (base + count > max_vtx) {
 		sgx_ctx_dbg("upload: %u + %u vertices, past the %u a frame "
-			    "holds\n", base, count, (unsigned)XPSB_MAX_VTX);
+			    "holds\n", base, count, max_vtx);
 		return ctx_split("vertices past the frame's maximum");
 	}
 	/* XPSB_MAX_VTX is derived from an eleven-float record, but the write
