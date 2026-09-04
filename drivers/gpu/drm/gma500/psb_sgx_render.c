@@ -3244,6 +3244,14 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				      SGX_H_MEM_FLAG_HOSTA |
 				      SGX_H_MEM_FLAG_HOSTD |
 				      SGX_H_MEM_FLAG_INIT, sgx->dpm_cookie);
+		/* Once this starts it does not stop: a client that stalled the
+		 * render and went away leaves the DPM holding the heap, and
+		 * every later load is refused. Measured 2026-09-04: a module
+		 * reload does not clear it even though both resets do run -
+		 * the device reaches D3hot (PMCSR 0x0003, No_Soft_Reset clear)
+		 * and SGX_CS_RESET_DPM is in the mask. A warm reboot does
+		 * clear it, so the power cycle this asks for elsewhere is
+		 * more than it needs. */
 		if (ret) {
 			drm_err(dev, "the DPM did not take the heap\n");
 			sgx_stall_recover(sgx, sf, "a heap the DPM refused");
