@@ -1616,15 +1616,16 @@ int sgx_set_viewport(struct sgx_context *ctx, const float *scale,
 /* Write the caller's viewport into group 8. Only under the MTE scheme: on the
  * epilogue path the group is inert and the vertex program reads the viewport
  * out of the record instead. */
-static void ctx_set_mte_viewport(struct sgx_context *ctx)
+/* Into one state block, with one answer about who transformed the geometry:
+ * a frame may hold records of both kinds and group 8 belongs to the record,
+ * not to the frame. */
+static void ctx_mte_viewport_into(struct sgx_context *ctx, uint32_t *heap,
+				  int hwtcl)
 {
-	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	uint32_t *g8;
 	unsigned i;
 
 	if (!heap || !ctx->vp_set || !sgx_mte_viewport())
-		return;
-	if (XPSB_HEAP_STATE_END * 4u > ctx->bo[SGX_CTX_BO_HEAP].size)
 		return;
 	g8 = heap + xpsb_heap_state_off(heap, XPSB_STATE_VIEWPORT);
 	for (i = 0; i < 3; i++) {
@@ -1640,7 +1641,7 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 		 * text that way - and vanished, as did the separator lines.
 		 * The damage shift below is already gated this way; group 8
 		 * itself was not. */
-		if (!ctx->hwtcl) {
+		if (!hwtcl) {
 			t = 0.0f;
 			sc = 1.0f;
 		}
@@ -1649,9 +1650,9 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 		 * move with it - which on this scheme is the translate, the
 		 * last thing applied, rather than the record dword the
 		 * epilogue scheme shifts (ctx_upload_vertices). */
-		if (ctx->hwtcl && ctx->dmg_on > 0 && i == 0)
+		if (hwtcl && ctx->dmg_on > 0 && i == 0)
 			t -= (float)ctx->dmg_x0;
-		if (ctx->hwtcl && ctx->dmg_on > 0 && i == 1)
+		if (hwtcl && ctx->dmg_on > 0 && i == 1)
 			t -= (float)ctx->dmg_y0;
 		memcpy(&g8[i * 2u], &t, 4);
 		memcpy(&g8[i * 2u + 1u], &sc, 4);
@@ -1665,8 +1666,17 @@ static void ctx_set_mte_viewport(struct sgx_context *ctx)
 			memcpy(&w[i], &g8[i], 4);
 		fprintf(sgx_log(), "sgx: mte viewport: %g+%g %g+%g %g+%g "
 			"(hwtcl %d)\n", w[0], w[1], w[2], w[3], w[4], w[5],
-			ctx->hwtcl);
+			hwtcl);
 	}
+}
+
+static void ctx_set_mte_viewport(struct sgx_context *ctx)
+{
+	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+	if (!heap || XPSB_HEAP_STATE_END * 4u > ctx->bo[SGX_CTX_BO_HEAP].size)
+		return;
+	ctx_mte_viewport_into(ctx, heap, ctx->hwtcl);
 }
 
 /* The record the part's transform writes and the frame's iterator reads.
@@ -3639,6 +3649,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
 		ctx->range[ctx->nrange].vpds_prog =
 			(ctx->hwtcl && ctx->vs && ctx->vs->nlimm) ? 1 : 0;
+		ctx->range[ctx->nrange].hwtcl = ctx->hwtcl ? 1 : 0;
 	ctx->range[ctx->nrange].vtx_floats = ctx->vtx_floats;
 		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS) {
 			sgx_ctx_dbg("upload: vertex uniform sets spent\n");
@@ -5592,6 +5603,12 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				int ret;
 
 				win = SGX_STATE_WINDOW_HEAP(heap, off);
+				/* Group 8 is the record's: the draw module
+				 * already applied the viewport and hands over
+				 * window coordinates, so a frame holding both
+				 * kinds cannot answer for both at once. */
+				ctx_mte_viewport_into(ctx, win,
+						      ctx->range[k].hwtcl);
 				ctx_isp_for_record(ctx, k, &ff, &bf);
 				ret = xpsb_heap_set_isp(win, &ff.a, &bf.a);
 				if (ret)

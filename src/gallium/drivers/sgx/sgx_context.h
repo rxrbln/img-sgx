@@ -290,6 +290,10 @@ struct sgx_context {
 		 * answer is the last draw's, which is not this record's once a
 		 * frame may hold both kinds. */
 		unsigned char vpds_prog;
+		/* And whether the part transformed it at all, which decides
+		 * the record's own MTE viewport: the draw module hands over
+		 * window coordinates, so its records take the identity. */
+		unsigned char hwtcl;
 		/* The ISP state the record was opened with: the front set and,
 		 * under 2SIDED, the back one. */
 		struct sgx_isp_set isp, isp_bf;
