@@ -2075,6 +2075,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	if (stage == UIR_STAGE_FRAGMENT && io) {
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
 		unsigned tex_base[XPSB_MAX_TEX] = { 0 }, i, ntex = 0, nvary = 0;
+		unsigned ncoord = 0;
+		int v0_taken = 0;
 		unsigned pass;
 		/* The set a volume's sample must read its coordinate from,
 		 * and the input it belongs to. That set is an ordinary
@@ -2242,6 +2244,19 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * pattern as a coordinate. */
 			int issue = sampled && opts.frag_tex_preiterated;
 			unsigned set = nvary;
+			/* Past the coordinate sets a varying rides the V0
+			 * colour iterator: not a coordinate set, and carried
+			 * in the record's colour quad as four whole floats.
+			 * The packed colour register cannot hold one - it is
+			 * an 8888 dword clamped to zero..one, which is what a
+			 * colour is and what a position is not. glmark2's
+			 * terrain packs five varyings into four slots and the
+			 * fourth holds a view-space position, hundreds of
+			 * units that saturated to one and left every surface
+			 * lit by ambient alone. */
+			int on_v0 = !sampled && ncoord >= XPSB_NCOORD_MAX &&
+				    !v0_taken && nvary < XPSB_NSET_MAX &&
+				    !getenv("SGX_NO_V0_VARY");
 
 			if (!sampled && in_packed) {
 				/* Recorded here too, or the record's colour
@@ -2283,7 +2298,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			    (getenv("SGX_IN_UNPACK") ||
 			     (beside && io->in_semantic[i] == SGX_SEM_COLOR &&
 			      (int)i > last_sampled) ||
-			     nvary >= XPSB_NSET_MAX)) {
+			     (!on_v0 && ncoord >= XPSB_NCOORD_MAX &&
+			      io->in_semantic[i] == SGX_SEM_COLOR))) {
 				opts.frag_in_packed |= 1u << i;
 				if (sh->packed_in < 0)
 					sh->packed_in = (int)i;
@@ -2293,7 +2309,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * varying used to be given set 0's base and read the
 			 * wrong register, which is a shader that renders
 			 * wrongly with nothing said - so it is refused. */
-			if (set >= XPSB_NSET_MAX) {
+			if (set >= XPSB_NSET_MAX ||
+			    (!on_v0 && ncoord >= XPSB_NCOORD_MAX)) {
 				if (err && errn)
 					snprintf(err, errn, "%u varyings, and "
 						 "the frame carries %u "
@@ -2304,6 +2321,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				return SGX_SHADER_TRANSLATE_FAILED;
 			}
 			nvary++;
+			if (on_v0) {
+				sh->attribs.set[set].on_colour = 1;
+				v0_taken = 1;
+			} else
+				ncoord++;
 			/* Three registers is the texture unit's own coordinate
 			 * form. A varying the program samples with itself is
 			 * an ordinary four-component one - a projective
@@ -2985,6 +3007,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 
 		for (k = 0; k < sh->attribs.nset; k++)
 			if (sh->attribs.set[k].sampled ||
+			    sh->attribs.set[k].on_colour ||
 			    (k < XPSB_NSET_MAX && set_smp[k]))
 				c = 2u;	/* a sampled frame is left alone */
 		/* Three coordinate sets none of which the texture unit reads never

@@ -1114,7 +1114,12 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex);
  * and eye_direction, ten components across three sets, and with only two the
  * third never arrived, its lighting saturated and the logo and its cast shadow
  * rendered white instead of purple. The part addresses TC0..TC9. */
-#define XPSB_NSET_MAX	3
+/* Coordinate sets the part iterates. */
+#define XPSB_NCOORD_MAX	3
+/* Set entries a program may hold: the coordinate sets and one more
+ * carried on the V0 colour iterator, which is not a coordinate set and
+ * rides in the record's colour quad rather than widening it. */
+#define XPSB_NSET_MAX	(XPSB_NCOORD_MAX + 1)
 
 /* What a draw hands the fragment stage. The record is position, colour, then
  * each coordinate set in order at its own width; a set may be sampled by a

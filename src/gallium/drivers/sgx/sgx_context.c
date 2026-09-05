@@ -1256,8 +1256,8 @@ ctx_sprite_attribs(const struct xpsb_attribs *a, struct xpsb_attribs *spr)
 	unsigned q, n = a ? a->nset : 0u;
 
 	memset(spr, 0, sizeof *spr);
-	if (n + 1u > XPSB_NSET_MAX)
-		n = XPSB_NSET_MAX - 1u;
+	if (n + 1u > XPSB_NCOORD_MAX)
+		n = XPSB_NCOORD_MAX - 1u;
 	spr->set[0].width = 2;
 	/* Sampled, not iterated: a texture unit reads it, which is the issue
 	 * the vendor points at TC0. Declared as an iterated varying instead -
@@ -2006,8 +2006,8 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 	    ctx->vs->nvtxout > 2 && (!a || !a->nset)) {
 		unsigned n = ctx->vs->nvtxout - 2u;
 
-		if (n > XPSB_NSET_MAX)
-			n = XPSB_NSET_MAX;
+		if (n > XPSB_NCOORD_MAX)
+			n = XPSB_NCOORD_MAX;
 		memset(&hw, 0, sizeof hw);
 		hw.nset = n;
 		for (i = 0; i < n; i++) {
