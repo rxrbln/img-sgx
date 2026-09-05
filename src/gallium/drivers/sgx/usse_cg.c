@@ -4168,8 +4168,15 @@ smp_unpack:
 			static const struct pkstep pk_rgb[2] = {
 				{ 0x6, 1, 0 }, { 0x9, 2, 3 }
 			};
+			/* The step that reads component 0 goes first. Both
+			 * packs write the colour's first register, which is
+			 * component 0's own, so a step reading it after the
+			 * other has written must read a destroyed float: it
+			 * put a corrupted byte 0 - the pixel's blue - whose
+			 * value followed red and green. pk_rgb reads it in
+			 * its first step already. */
 			static const struct pkstep pk_bgr[2] = {
-				{ 0x6, 1, 2 }, { 0x9, 0, 3 }
+				{ 0x9, 0, 3 }, { 0x6, 1, 2 }
 			};
 			/* Which byte of the pixel each channel goes in.
 			 *
