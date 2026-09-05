@@ -2213,6 +2213,13 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * frame had fetched and the sample used its bit
 			 * pattern as a coordinate. */
 			int issue = sampled && opts.frag_tex_preiterated;
+			/* Two units reading one set need an issue each, but a
+			 * program that samples for itself reads that set's
+			 * registers as its own values, and a second unit
+			 * marked sampled writes its texel over them. They get
+			 * their issues as units instead. */
+			int smp_multi = !opts.frag_tex_preiterated &&
+					tex_direct[i] > 1;
 			unsigned set = nvary;
 			/* Past the coordinate sets a varying rides the V0
 			 * colour iterator: not a coordinate set, and carried
@@ -2422,8 +2429,10 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				 * units on one coordinate need an issue each,
 				 * and taking those away stalls the render -
 				 * "composite varyings" and "a8 mask, two
-				 * varyings" went black for it. */
-				else if (sampled &&
+				 * varyings" went black for it. On the
+				 * shader-issued path the issue is a unit, not
+				 * a sampled set: see smp_multi. */
+				else if (sampled && !smp_multi &&
 					 !getenv("SGX_NO_SMP_TCSET") &&
 					 (tex_direct[i] > 1 ||
 					  getenv("SGX_NO_VALUE_GATE") ||
