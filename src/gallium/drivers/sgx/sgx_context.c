@@ -758,31 +758,22 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * what the heap actually holds: glmark2's models are seven thousand
 	 * triangles and every scene using one was refused outright, so the
 	 * frame was dropped and the clear was all that reached the screen. */
-	if (!SGX_ENV("SGX_MAX_PRIMS")) {
-		uint64_t avail = (uint64_t)(SGX_PARAM_HEAP_PAGES /
-					    SGX_DPM_CAP_MULTIPLIER);
-
-		if (avail > SGX_DPM_RESERVE_PAGES) {
-			uint64_t bytes = (avail - SGX_DPM_RESERVE_PAGES) << 12;
-			uint64_t mt = (uint64_t)ctx->cookie[1] *
-				      SGX_DPM_BYTES_PER_MTILE;
-
-			bytes = bytes > mt ? bytes - mt : 0;
-			/* Not multiplied by the macrotile spread. That factor
-			 * sizes the heap for the worst case, where every
-			 * primitive lands in four macrotiles; it is not what
-			 * bounds a draw, because the heap is mapped four times
-			 * the size the DPM is told and that headroom is
-			 * exactly the overrun the spread describes. Going past
-			 * what the DPM was told raises an out-of-memory event,
-			 * which the kernel recovers from; going past the
-			 * mapping is the unrecoverable one, and this stays
-			 * well inside it. */
-			bytes /= SGX_DPM_BYTES_PER_PRIM;
-			if (bytes > SGX_DPM_DEFAULT_MAX_PRIMS)
-				ctx->max_prims = (uint32_t)bytes;
-		}
-	}
+	/* No enlargement from the mapping's size. The kernel sizes the DPM
+	 * heap for its own sgx_dpm_prims - SGX_DPM_MAX_PRIMS, four thousand
+	 * and ninety-six - and already multiplies that by the macrotile
+	 * spread, so that figure is what the heap holds and what a frame may
+	 * bin. Deriving a larger one here from the mapping let a frame bin ten
+	 * times it: no out-of-memory event follows, because the DPM was never
+	 * told the larger number, and the tiler simply writes past what is
+	 * there. The scene comes back with one triangle whose vertex reads as
+	 * w of zero - glmark2's refract drew a needle from the bunny's back to
+	 * the corner of the viewport, on every frame binning more than about
+	 * eleven thousand triangles.
+	 *
+	 * A model larger than the budget is split across frames by the loop in
+	 * sgx_pipe.c rather than refused, which is what the enlargement was
+	 * for before that loop existed. SGX_MAX_PRIMS still overrides, and the
+	 * two constants have to stay equal to the kernel's. */
 
 	/* The parameter heap is what the DPM bins into, and it is not the
 	 * scene: sizing it to scene_size gave two pages, which
