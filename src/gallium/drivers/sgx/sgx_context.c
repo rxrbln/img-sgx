@@ -772,13 +772,20 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * brings the needle straight back. The DPM budget is not what the
 	 * needle is bound to.
 	 *
-	 * What it is bound to is the frame's vertex region filling up. A chunk
-	 * of 33000 corners draws clean and one of 35700 or 35763 - the
-	 * XPSB_MAX_VTX_AT() cap at this record width - draws the needle, whose
-	 * far end is pixel (0,0) exactly, the signature of a vertex reaching
-	 * the rasteriser with w of zero. max_prims only decides whether a
-	 * chunk reaches that cap. So this bounds the budget correctly and
-	 * hides the defect; the defect itself is still open. */
+	 * What it is bound to is neither: a frame binding more than about
+	 * eleven and a half thousand triangles draws it, and that ceiling does
+	 * not move with the record width, with XPSB_MAX_VTX_AT()'s cap, or
+	 * with the heap. Padding the record to twenty-four dwords drops the
+	 * cap to 29802 and a chunk filling it exactly is clean, so it is not
+	 * the region's end; 34500 corners draw clean at either width and 35400
+	 * draw the needle, whose far end is pixel (0,0), a vertex reaching the
+	 * rasteriser with w of zero. The records this driver uploads are not
+	 * the source - every one of them scans with a good position - so the
+	 * part is producing it.
+	 *
+	 * Holding the budget to the kernel's figure keeps a frame well under
+	 * that ceiling, which is why the needle is gone. The ceiling itself is
+	 * not explained and is the open part. */
 
 	/* The parameter heap is what the DPM bins into, and it is not the
 	 * scene: sizing it to scene_size gave two pages, which
@@ -3811,6 +3818,35 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		memcpy(out + (size_t)k * ctx->vtx_floats, o,
 		       ctx->vtx_floats * sizeof *o);
 		idx[k] = (uint16_t)(first_v + k);
+	}
+
+	/* Which record the frame will read as degenerate. A vertex whose
+	 * position is all zero reaches the rasteriser with w of zero and
+	 * draws a sliver to the corner of the viewport; this says whether
+	 * one is in the block and where, so the search is not by picture. */
+	if (SGX_ENV("SGX_VTX_SCAN")) {
+		unsigned q, nz = 0, first = 0, last = 0;
+
+		for (q = 0; q < count; q++) {
+			const float *o = out + (size_t)q * ctx->vtx_floats;
+
+			if (o[0] != 0.0f || o[1] != 0.0f ||
+			    o[2] != 0.0f || o[3] != 0.0f)
+				continue;
+			if (!nz)
+				first = q;
+			last = q;
+			nz++;
+		}
+		if (nz)
+			fprintf(sgx_log(), "sgx: vtx scan: %u of %u record(s) "
+				"have a zero position, first %u last %u "
+				"(base %u, first_v %u, floats %u)\n",
+				nz, count, first, last, base,
+				(unsigned)first_v, ctx->vtx_floats);
+		else
+			fprintf(sgx_log(), "sgx: vtx scan: none of %u\n",
+				count);
 	}
 
 	/* The record as it was written, not as it arrived. Every dump this
