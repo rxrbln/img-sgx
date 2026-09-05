@@ -1561,10 +1561,6 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * itself rather than something computed from it. */
 	uint32_t tex_dsmp[16];
 	unsigned char tex_direct[16];
-	/* Which sets a texture unit takes its coordinate from directly. The
-	 * sampled flag above is cleared when the program also reads the set's
-	 * other components as values, so it cannot answer this on its own. */
-	unsigned char set_smp[XPSB_NSET_MAX];
 	unsigned io_nin;
 	int smp_and_read;
 	struct uir_codegen_opts opts;
@@ -1791,7 +1787,6 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	memset(tex_smp, 0, sizeof tex_smp);
 	memset(tex_dsmp, 0, sizeof tex_dsmp);
 	memset(tex_direct, 0, sizeof tex_direct);
-	memset(set_smp, 0, sizeof set_smp);
 	for (i = 0; i < n; i++) {
 		unsigned k, reach = 0;
 
@@ -2497,13 +2492,6 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				if (sh->attribs.set[set].values &&
 				    sh->attribs.set[set].width < 3)
 					sh->attribs.set[set].width = 3;
-				/* Only when this set is the whole of what a
-				 * unit reads: where a second sampler takes a
-				 * coordinate computed from it, moving it onto
-				 * a colour is what lets the frame render. */
-				if (tex_direct[i] && sh->tex_units[i] == 1u &&
-				    set < XPSB_NSET_MAX)
-					set_smp[set] = 1;
 				sh->attribs.set[set].iterated |=
 					(uint8_t)!issue;
 				/* Which set carries the vertex colour under
@@ -2991,38 +2979,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * fields above, because the count is not known until codegen has
 	 * run - reading it earlier is reading an uninitialised result. */
 	sh->attribs.ntemps = res.ntemps;
-	/* A frame renders nothing once more than one coordinate set precedes
-	 * the last and that one is wider than a UV pair - the group-14 rule,
-	 * work/iterated-component-limit. V0 and V1 are colour iterators, not
-	 * coordinate sets, and group 14 does not name them, so the leading
-	 * sets move onto them until what is left satisfies the rule. A set a
-	 * texture unit reads stays where it is: the unit takes its coordinate
-	 * from an iterated set and not from a colour. */
-	if (!getenv("SGX_NO_COLOUR_VARY")) {
-		unsigned k, tc = sh->attribs.nset;
-		/* V0 only. V1 needs the offset colour declared in group 10,
-		 * and that bit alone stalls the render - swept, and it is the
-		 * only bit of that word which does. */
-		unsigned c = sh->attribs.colour ? 1u : 0u;
-
-		for (k = 0; k < sh->attribs.nset; k++)
-			if (sh->attribs.set[k].sampled ||
-			    sh->attribs.set[k].on_colour ||
-			    (k < XPSB_NSET_MAX && set_smp[k]))
-				c = 2u;	/* a sampled frame is left alone */
-		/* Three coordinate sets none of which the texture unit reads never
-		 * draw, and a set carried on V0 is not a coordinate set - which is
-		 * what lets jellyfish render, its samples being shader-issued from
-		 * computed coordinates. Everything else is left alone: two-set
-		 * frames and three-set ones with an iterated texture coordinate
-		 * already work, and moving one of those into the record's colour
-		 * quad collides with the colour the draw module writes there -
-		 * three suite cases went black on it. */
-		for (k = 0; k + 1 < sh->attribs.nset && tc > 2u && c < 1u; k++) {
-			sh->attribs.set[k].on_colour = (uint8_t)++c;
-			tc--;
-		}
-	}
+	/* Coordinate sets stay on the coordinate iterators. The part has ten
+	 * of them - EURASIA_PDS_DOUTI_USEISSUE_TC0..TC9, sgxdefs.h:3709-3718 -
+	 * while V0 and V1 are the two *colour* iterators (:3719-3720), and a
+	 * general varying carried on one does not arrive whole: glmark2's
+	 * refract read MapCoord.x and vertex_position.z as exactly zero and
+	 * drew half its bunny in ImageMap's clamped edge texel.
+	 *
+	 * The leading sets used to migrate onto V0 to satisfy "at most one
+	 * coordinate set precedes the last", the rule recorded in
+	 * work/iterated-component-limit. That rule was the sixteen-dword
+	 * record truncation of the vertex copy program, fixed since, and with
+	 * it gone three coordinate sets draw: refract renders 110601 colours
+	 * where it had 23910, and jellyfish - the scene the migration was
+	 * kept for - gains detail at 124461 against 112082. */
 	sh->attribs.uses_kill = res.uses_kill;
 	sh->nsecattr = res.nsecattr;
 
