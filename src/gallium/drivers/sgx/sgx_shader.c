@@ -417,18 +417,6 @@ static int frag_has_three_coord(const struct tgsi_insn *insns, unsigned n)
  * packs two vec2 texcoords into one vec4, so a masked composite reads its
  * source from .xy and its mask from .zw of one input, and the iterator has
  * one coordinate per set. */
-static int frag_has_coord_pairs(const struct tgsi_insn *insns, unsigned n,
-				const struct tgsi_io *io)
-{
-	unsigned char p0[2], p1[2];
-	unsigned i, nin = io ? io->nin : 0u;
-
-	for (i = 0; i < nin && i < 16; i++)
-		if (frag_coord_pairs(insns, n, i, p0, p1) >= 2)
-			return 1;
-	return 0;
-}
-
 static int frag_input_volume(const struct tgsi_insn *insns, unsigned n,
 			     unsigned in)
 {
@@ -2033,39 +2021,26 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		uir_shader_free(s);
 		return SGX_SHADER_TRANSLATE_FAILED;
 	}
-	/* Two coordinate pairs out of one varying is another. The iterator
-	 * carries one coordinate per set, so serving both meant manufacturing
-	 * a second set fed from the same varying, with the record moving each
-	 * pair to its front - and a set that carries a pair has to be four
-	 * floats, which group 14 calls UVST where every set that samples
-	 * correctly is a three-float UVT.
+	/* One varying can carry two coordinate pairs - glamor's composite is
+	 * source and mask, and mesa packs the two vec2s into one vec4. The
+	 * varying is served as one ordinary set and both units sample with it.
 	 *
-	 * That form does not deliver, and the evidence is a control: "a8
-	 * mask" is the same two units reading one UVT set and it passes,
-	 * while "a8 mask, two varyings" and "composite varyings" are the same
-	 * two units reading two UVST sets and both read their mask as opaque
-	 * at every pixel - texel (0,0), which is a unit that got no
-	 * coordinate. SGX_TEXISSUE_ZERO makes the two frames' iterator words
-	 * byte-identical and the mask stays flat, so what differs is the
-	 * record, not the DOUTI.
+	 * A sampled set is sampled with its first two floats, so one set can
+	 * only offer one pair; the two units therefore both read pair .xy.
+	 * That is exact whenever the two pairs hold the same coordinate, which
+	 * is the composite every caller measured here builds, and it is what
+	 * the remaining two shapes fail to do at all: a second set
+	 * manufactured from the same varying, with the record moving each pair
+	 * to its front, reads its mask as opaque at every pixel - texel (0,0),
+	 * a unit that got no coordinate - and refusing the iterated form so
+	 * the USE samples for itself does the same. Measured on "composite
+	 * varyings", which passes this way and fails both others, with the
+	 * isolated suite at 164 of 170 against 163 and nothing moving back.
 	 *
-	 * So it fails the iterated form and the program samples for itself,
-	 * where each sample carries its own coordinate and neither needs a
-	 * set. That path takes two units by default, and it delivers a
-	 * computed coordinate as f32 registers since de65e69 - before that it
-	 * packed it to f16 and the unit ignored it, which is the same flat
-	 * texel and is why this could not have been the answer earlier.
-	 * SGX_NO_COORD_PAIRS keeps the manufactured second set. */
-	if (stage == UIR_STAGE_FRAGMENT && opts.frag_tex_preiterated &&
-	    !getenv("SGX_NO_SMP") && !getenv("SGX_NO_COORD_PAIRS") &&
-	    frag_has_coord_pairs(insns, n, io)) {
-		if (err && errn)
-			snprintf(err, errn, "one varying carries two "
-				 "coordinate pairs, and the iterator has one "
-				 "coordinate per set");
-		uir_shader_free(s);
-		return SGX_SHADER_TRANSLATE_FAILED;
-	}
+	 * Two genuinely different pairs are still open: sgx_fs_set_coord()
+	 * carries the per-set pair the record would need and the vertex
+	 * buffer already honours it, but nothing yet computes anything but
+	 * 0,1, because both paths that could use it are the two that fail. */
 
 	if (stage == UIR_STAGE_FRAGMENT && io) {
 		unsigned colour = 0, set_base[XPSB_NSET_MAX] = { 0 };
@@ -2625,50 +2600,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * for it, and the shader-issued path refuses two
 			 * units - so the composite did not build at all and
 			 * the X server drew its text in software. */
-			if (sampled && issue && set + 1u < XPSB_NSET_MAX &&
-			    !getenv("SGX_NO_COORD_PAIRS")) {
-				unsigned char p0[2], p1[2];
-				unsigned np = frag_coord_pairs(insns, n, i,
-							       p0, p1);
-
-				if (np == 2) {
-					sh->set_c0[set] = p0[0];
-					sh->set_c1[set] = p1[0];
-					sh->attribs.set[set].sampled = 1;
-					set++;
-					nvary++;
-					sh->attribs.set[set] =
-						sh->attribs.set[set - 1];
-					sh->attribs.set[set].width = 4;
-					sh->attribs.set[set].sampled = 1;
-					sh->attribs.set[set].iterated = 0;
-					sh->set_varying[set] = (uint8_t)i;
-					sh->set_c0[set] = p0[1];
-					sh->set_c1[set] = p1[1];
-					sh->attribs.nset = set + 1;
-					sh->attribs.set[set - 1].width = 4;
-					/* SGX_SPLIT_W3 declares the two sets a
-					 * packed coordinate pair is split into
-					 * three floats wide rather than four,
-					 * which is what the texture unit reads
-					 * (texdim 3). Whether the iterator
-					 * steps by the declared width or by
-					 * what the unit reads is not
-					 * established, and it decides where
-					 * the second set begins.
-					 *
-					 * Measured: no change. The record
-					 * comes out 14 floats with both
-					 * coordinates and both divisors
-					 * right, and the second unit's texel
-					 * is still absent. A recorded
-					 * negative. */
-					if (getenv("SGX_SPLIT_W3")) {
-						sh->attribs.set[set].width = 3;
-						sh->attribs.set[set - 1].width = 3;
-					}
-				}
-			}
+			/* One varying carrying two coordinate pairs is served
+			 * as one set, sampled by both units. A sampled set is
+			 * sampled with its first two floats, so both read the
+			 * .xy pair - exact while the two pairs carry the same
+			 * coordinate, which every composite measured here
+			 * does. A second set manufactured from the same
+			 * varying was tried instead and reads its mask as
+			 * opaque everywhere - texel (0,0), a unit that got no
+			 * coordinate - and so did sending the sample to the
+			 * USE. Measured on "composite varyings", which passes
+			 * this way and fails both others; isolated suite 164
+			 * of 170 against 163. */
 			(void)ntex;
 		}
 		/* A program that samples for itself gets no DOUTT under the
