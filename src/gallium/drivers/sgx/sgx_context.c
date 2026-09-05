@@ -774,34 +774,32 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * what the heap actually holds: glmark2's models are seven thousand
 	 * triangles and every scene using one was refused outright, so the
 	 * frame was dropped and the clear was all that reached the screen. */
-	/* No enlargement from the mapping's size. The kernel sizes the DPM
-	 * heap for its own sgx_dpm_prims - SGX_DPM_MAX_PRIMS - and already
-	 * multiplies it by the macrotile spread, so that figure is what the
-	 * heap holds and the two constants have to stay equal. Deriving a
-	 * larger one here let a frame bin ten times it.
+	/* The heap is mapped SGX_DPM_CAP_MULTIPLIER times the size the DPM is
+	 * told, and that headroom is exactly the overrun the macrotile spread
+	 * describes - so the spread is not multiplied in here. A flat 4096 was
+	 * a quarter of what the heap holds and refused a seven-thousand
+	 * triangle model outright.
 	 *
-	 * It also keeps glmark2's refract from drawing a needle from the
-	 * bunny's back to the corner of the viewport, but *not* because of the
-	 * heap: raising the kernel's sgx_dpm_prims to 16384 and the mapped
-	 * heap to 112 MiB with it, so the DPM is told 7168 pages against 4096
-	 * and the four-to-one headroom is kept, restores the frame rate and
-	 * brings the needle straight back. The DPM budget is not what the
-	 * needle is bound to.
-	 *
-	 * What it is bound to is neither: a frame binding more than about
-	 * eleven and a half thousand triangles draws it, and that ceiling does
-	 * not move with the record width, with XPSB_MAX_VTX_AT()'s cap, or
-	 * with the heap. Padding the record to twenty-four dwords drops the
-	 * cap to 29802 and a chunk filling it exactly is clean, so it is not
-	 * the region's end; 34500 corners draw clean at either width and 35400
-	 * draw the needle, whose far end is pixel (0,0), a vertex reaching the
-	 * rasteriser with w of zero. The records this driver uploads are not
-	 * the source - every one of them scans with a good position - so the
-	 * part is producing it.
-	 *
-	 * Holding the budget to the kernel's figure keeps a frame well under
-	 * that ceiling, which is why the needle is gone. The ceiling itself is
-	 * not explained and is the open part. */
+	 * 6d90f50 divided by the spread as well, on the reading that this was
+	 * what drew glmark2 refract's needle. It was not - bb7ce71 found the
+	 * needle in the frame's built-in triangle - and the division cost
+	 * build 17 fps to 12 and shading 11 to 7 for nothing, measured on one
+	 * binary from a clean boot with SGX_MAX_PRIMS either way. */
+	if (!SGX_ENV("SGX_MAX_PRIMS")) {
+		uint64_t avail = (uint64_t)(SGX_PARAM_HEAP_PAGES /
+					    SGX_DPM_CAP_MULTIPLIER);
+
+		if (avail > SGX_DPM_RESERVE_PAGES) {
+			uint64_t bytes = (avail - SGX_DPM_RESERVE_PAGES) << 12;
+			uint64_t mt = (uint64_t)ctx->cookie[1] *
+				      SGX_DPM_BYTES_PER_MTILE;
+
+			bytes = bytes > mt ? bytes - mt : 0;
+			bytes /= SGX_DPM_BYTES_PER_PRIM;
+			if (bytes > SGX_DPM_DEFAULT_MAX_PRIMS)
+				ctx->max_prims = (uint32_t)bytes;
+		}
+	}
 
 	/* The parameter heap is what the DPM bins into, and it is not the
 	 * scene: sizing it to scene_size gave two pages, which
