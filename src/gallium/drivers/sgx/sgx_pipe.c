@@ -687,14 +687,6 @@ static bool sgx_pipe_format_answer(struct pipe_screen *ps,
 	    target != PIPE_BUFFER && target != PIPE_TEXTURE_CUBE &&
 	    target != PIPE_TEXTURE_1D && target != PIPE_TEXTURE_3D)
 		return false;
-	/* A volume is described and sampled correctly on paper and reads one
-	 * slice on the part - the third coordinate does not reach the unit,
-	 * work/feat-texunit. Advertising it would give an application a
-	 * texture that samples the wrong thing rather than one it can plan
-	 * around, so it stays refused until the slice coordinate lands.
-	 * SGX_TEX3D=1 exposes it for the work on that. */
-	if (target == PIPE_TEXTURE_3D && !SGX_ENVS("SGX_TEX3D"))
-		return false;
 	/* A volume is sampled and nothing else: every 3D encoding is a
 	 * twiddled one, which the raster pass cannot write, and the packed
 	 * YUV pair has no twiddled form at all. */
@@ -1075,13 +1067,16 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	 * of one side, four bits, so each may be 4096 - the same ceiling a 2D
 	 * texture has. The levels count is that log2 plus one.
 	 *
-	 * Only while volumes are offered at all: sgx_pipe_is_format_supported()
-	 * refuses every 3D format until the slice coordinate reaches the unit,
-	 * and a non-zero count here has mesa/st advertise GL_TEXTURE_3D and
-	 * then assert in st_texture_create() on the refusal it was just
-	 * given. The two answers have to agree. */
-	c->max_texture_3d_levels = SGX_ENVS("SGX_TEX3D") ?
-		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1 : 0;
+	 * This and sgx_pipe_is_format_supported() have to agree: a non-zero
+	 * count with the format refused has mesa/st advertise GL_TEXTURE_3D
+	 * and then assert in st_texture_create() on the refusal it was just
+	 * given. Both say yes now. The slice reaches the unit through the USE
+	 * rather than the iterator - sgx_shader.c refuses the iterated form
+	 * for a volume or cube sample, because the iterator hands this core
+	 * two coordinates and a projection and the slice never arrived under
+	 * TEXPROJ_T or RHW. */
+	c->max_texture_3d_levels =
+		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
 	c->max_texture_cube_levels =
 		util_logbase2(sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE)) + 1;
 	/* Zero, and said rather than left to the struct: the descriptor has no
