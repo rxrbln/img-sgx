@@ -663,11 +663,27 @@ static int ctx_build_frame_inner(struct sgx_context *ctx)
 	{
 		unsigned ntex = ctx->hwtcl ? 2u : 1u;
 
+		unsigned gs = xpsb_vtx_stride(ntex);
+		unsigned rs = ctx->vtx_floats ? ctx->vtx_floats : gs;
+		unsigned kv, ncopy = gs < rs ? gs : rs;
+
 		memset(vtx, 0, sizeof vtx);
 		if (!xpsb_gen_quad_n(vtx, idx, &q, ntex, NULL))
 			return -EINVAL;
-		memcpy(v + XPSB_VTX_OFF, vtx,
-		       4 * xpsb_vtx_stride(ntex) * sizeof vtx[0]);
+		/* At the width the frame declares, not the generator's. The
+		 * quad comes out on xpsb_vtx_stride()'s three-float sets -
+		 * fourteen dwords - while a frame carrying three four-float
+		 * sets reads records twenty apart, so its corners were fetched
+		 * from the wrong offsets and one arrived with w of zero, which
+		 * the rasteriser runs to the corner of the viewport. Only a
+		 * frame with no record of its own draws this triangle, and a
+		 * clear with no draw behind it opens exactly one: that is the
+		 * needle glmark2's refract drew from its bunny on every frame
+		 * after the first. */
+		memset(v + XPSB_VTX_OFF, 0, 4u * rs * sizeof vtx[0]);
+		for (kv = 0; kv < 4u; kv++)
+			memcpy((float *)(v + XPSB_VTX_OFF) + kv * rs,
+			       vtx + kv * gs, ncopy * sizeof vtx[0]);
 	}
 	memcpy(v + XPSB_IDX_OFF, idx, sizeof idx);
 	ctx->nidx = 3;
