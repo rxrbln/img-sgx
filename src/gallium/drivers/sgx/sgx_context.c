@@ -759,21 +759,26 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	 * triangles and every scene using one was refused outright, so the
 	 * frame was dropped and the clear was all that reached the screen. */
 	/* No enlargement from the mapping's size. The kernel sizes the DPM
-	 * heap for its own sgx_dpm_prims - SGX_DPM_MAX_PRIMS, four thousand
-	 * and ninety-six - and already multiplies that by the macrotile
-	 * spread, so that figure is what the heap holds and what a frame may
-	 * bin. Deriving a larger one here from the mapping let a frame bin ten
-	 * times it: no out-of-memory event follows, because the DPM was never
-	 * told the larger number, and the tiler simply writes past what is
-	 * there. The scene comes back with one triangle whose vertex reads as
-	 * w of zero - glmark2's refract drew a needle from the bunny's back to
-	 * the corner of the viewport, on every frame binning more than about
-	 * eleven thousand triangles.
+	 * heap for its own sgx_dpm_prims - SGX_DPM_MAX_PRIMS - and already
+	 * multiplies it by the macrotile spread, so that figure is what the
+	 * heap holds and the two constants have to stay equal. Deriving a
+	 * larger one here let a frame bin ten times it.
 	 *
-	 * A model larger than the budget is split across frames by the loop in
-	 * sgx_pipe.c rather than refused, which is what the enlargement was
-	 * for before that loop existed. SGX_MAX_PRIMS still overrides, and the
-	 * two constants have to stay equal to the kernel's. */
+	 * It also keeps glmark2's refract from drawing a needle from the
+	 * bunny's back to the corner of the viewport, but *not* because of the
+	 * heap: raising the kernel's sgx_dpm_prims to 16384 and the mapped
+	 * heap to 112 MiB with it, so the DPM is told 7168 pages against 4096
+	 * and the four-to-one headroom is kept, restores the frame rate and
+	 * brings the needle straight back. The DPM budget is not what the
+	 * needle is bound to.
+	 *
+	 * What it is bound to is the frame's vertex region filling up. A chunk
+	 * of 33000 corners draws clean and one of 35700 or 35763 - the
+	 * XPSB_MAX_VTX_AT() cap at this record width - draws the needle, whose
+	 * far end is pixel (0,0) exactly, the signature of a vertex reaching
+	 * the rasteriser with w of zero. max_prims only decides whether a
+	 * chunk reaches that cap. So this bounds the budget correctly and
+	 * hides the defect; the defect itself is still open. */
 
 	/* The parameter heap is what the DPM bins into, and it is not the
 	 * scene: sizing it to scene_size gave two pages, which
