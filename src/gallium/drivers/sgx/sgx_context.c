@@ -443,9 +443,18 @@ static uint64_t ctx_tex_fallback_size(const struct sgx_context *ctx,
 {
 	enum sgx_ctx_bo slot = unit ? SGX_CTX_BO_TEX2 : SGX_CTX_BO_TEX;
 	uint64_t want = sgx_ctx_size[slot];
+	unsigned u;
 
-	if (unit < SGX_MAX_TEX_UNITS && ctx->tex_need[unit] > want)
-		want = (ctx->tex_need[unit] + 0xfffull) & ~0xfffull;
+	/* The largest extent named at any unit, not only at this one. Eight
+	 * units share two fixed addresses, so every unit above the first
+	 * names the second object, and a record outliving its caller's
+	 * texture can name any of their extents at whatever is mapped there.
+	 * Sized from one unit's own need the object was a fifth of what a
+	 * record asked for, and the texture cache faulted at 0x82555000 on
+	 * every glmark2 terrain frame. */
+	for (u = 0; u < SGX_MAX_TEX_UNITS; u++)
+		if (ctx->tex_need[u] > want)
+			want = (ctx->tex_need[u] + 0xfffull) & ~0xfffull;
 	return want;
 }
 
@@ -1374,8 +1383,30 @@ int sgx_set_sampler_view(struct sgx_context *ctx, unsigned unit,
 		 * the texture cache. Remember the largest extent described
 		 * here so the fallback object can cover it. */
 		if (unit < SGX_MAX_TEX_UNITS) {
-			uint64_t need = (uint64_t)v->height * v->stride;
-
+			/* The whole object, not the base level: a descriptor
+			 * names a mip chain, six cube faces or a volume's
+			 * slices at this address and the unit reads all of
+			 * them. The chain runs to one texel however many
+			 * levels the view reports, because that count is what
+			 * it exposes rather than what the resource holds.
+			 * height * stride alone left the object a third
+			 * short and the cache faulted at 0x82555000, the
+			 * base plus the tail of a 512x512 chain. Erring
+			 * large here costs a third of one texture. */
+			uint64_t need = 0;
+			uint32_t h = v->height, w = v->stride;
+			for (;;) {
+				need += (uint64_t)(h ? h : 1u) * (w ? w : 1u);
+				if (h <= 1u && w <= 1u)
+					break;
+				h >>= 1;
+				w >>= 1;
+			}
+			if (v->cube)
+				need *= 6u;
+			if (v->depth > 1u)
+				need *= v->depth;
+			need += v->border_map;
 			if (need > ctx->tex_need[unit])
 				ctx->tex_need[unit] = need;
 		}
@@ -6040,17 +6071,53 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				{
 					unsigned char iof[XPSB_MAX_TEX];
 					unsigned ni = 0, nu, u;
+					struct sgx_sampler_state dst;
+					struct sgx_sampler_view dv;
+					uint32_t dw0 = 0, dw1 = 0;
+					int dok;
 
+					/* Described as well as addressed. A
+					 * mapped address alone left the issue's
+					 * own control words naming whatever
+					 * extent the record was built with, and
+					 * the fetch then ran off the end of
+					 * this object: the cache faulted at
+					 * 0x82555000, more than a megabyte past
+					 * a buffer of 256 KiB, on every
+					 * glmark2 terrain frame. A 32x1
+					 * texture fits inside whatever is
+					 * mapped and nothing reads the texel. */
+					memset(&dv, 0, sizeof dv);
+					memset(&dst, 0, sizeof dst);
+					dv.gpu_va = (uint32_t)
+						sgx_ctx_va[SGX_CTX_BO_TEX];
+					dv.width = 32u;
+					dv.height = 1u;
+					dv.stride = 32u * 4u;
+					dv.format = SGX_FMT_A8R8G8B8;
+					dv.nlevels = 1;
+					dok = sgx_sampler_words(&dv, &dst, &dw0,
+								&dw1) ==
+					      SGX_SAMPLER_OK;
 					nu = ctx->range[k].fs ?
 					     xpsb_attrib_issues(
 						&ctx->range[k].fs->attribs,
 						&ni, iof) : 0;
 					for (u = 0; u < nu && u < XPSB_MAX_TEX;
-					     u++)
-						d[xpsb_texaddr_dw_at(0,
-						   (unsigned)iof[u])] =
+					     u++) {
+						unsigned ds = (unsigned)iof[u];
+
+						d[xpsb_texaddr_dw_at(0, ds)] =
 							(uint32_t)
 							sgx_ctx_va[SGX_CTX_BO_TEX];
+						if (!dok ||
+						    SGX_ENV("SGX_NO_DUMMY_DESC"))
+							continue;
+						d[xpsb_texctl_dw_at(0, ds)] =
+							dw0;
+						d[xpsb_texstate_dw_at(0, ds)] =
+							dw1;
+					}
 				}
 				for (t = 0; t < SGX_MAX_TEX_UNITS; t++) {
 					unsigned ds;
