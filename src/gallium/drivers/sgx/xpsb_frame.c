@@ -1968,12 +1968,46 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	return 0;
 }
 
+/* The record the vertex DMA fetched, emitted by this program. The repeat
+ * count is four bits, so one mov carries sixteen dwords and no more: a record
+ * of twenty had 19 masked to 3 and emitted four, which is the position and
+ * nothing else, and every varying past it reached the iterator as whatever
+ * the register last held. That is glmark2's terrain drawn in one flat colour
+ * - it needs twenty - and it is why a record wider than sixteen "does not
+ * draw". Wide records take a mov apiece, the same shape
+ * xpsb_usse_state_copy() already uses, and the template's own emit follows
+ * them. The slot is thirty-two bytes, which holds three movs and the emit. */
+#define XPSB_VTX_COPY_MOV_W0	0xa0000000u
+#define XPSB_VTX_COPY_MOV_W1	0x28a10001u
+#define XPSB_VTX_COPY_EMIT_W0	0xa0200000u
+#define XPSB_VTX_COPY_EMIT_W1	0xfb275000u
+
 void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords)
 {
 	uint32_t *w = u + XPSB_USSE_VTX_OFF / 4;
+	unsigned at = 0, from = 0;
 
-	w[1] = (w[1] & ~XPSB_USSE_VTX_MASK) |
-	       (((dwords - 1u) << 12) & XPSB_USSE_VTX_MASK);
+	if (!dwords)
+		return;
+	if (dwords <= 16u || XPSB_ENVS("SGX_NO_WIDE_VTX")) {
+		w[1] = (w[1] & ~XPSB_USSE_VTX_MASK) |
+		       (((dwords - 1u) << 12) & XPSB_USSE_VTX_MASK);
+		return;
+	}
+	/* Three movs and the emit is the whole slot; a record past that would
+	 * run into the next program, so it keeps the narrow form and the
+	 * caller's own width check refuses it. */
+	if (dwords > 48u)
+		return;
+	while (from < dwords) {
+		unsigned k = dwords - from > 16u ? 16u : dwords - from;
+
+		w[at++] = XPSB_VTX_COPY_MOV_W0 | (from << 21) | (from << 7);
+		w[at++] = XPSB_VTX_COPY_MOV_W1 | ((k - 1u) << 12);
+		from += k;
+	}
+	w[at++] = XPSB_VTX_COPY_EMIT_W0;
+	w[at++] = XPSB_VTX_COPY_EMIT_W1;
 }
 
 /* ---- caller-supplied surfaces ---- */
