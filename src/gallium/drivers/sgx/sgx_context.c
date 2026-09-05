@@ -4862,6 +4862,15 @@ static int ctx_upload_pools(struct sgx_context *ctx)
 			return -ENOSPC;
 		memcpy(dst + base, sh[i]->pool,
 		       sh[i]->pool_dwords * sizeof(uint32_t));
+		if (SGX_ENV("SGX_DEBUG") && i == 1) {
+			unsigned q;
+
+			fprintf(sgx_log(), "sgx: pool: %u dword(s) at sa%u:",
+				sh[i]->pool_dwords, sh[i]->pool_base);
+			for (q = 0; q < sh[i]->pool_dwords && q < 12; q++)
+				fprintf(sgx_log(), " %08x", sh[i]->pool[q]);
+			fputc('\n', sgx_log());
+		}
 		ctx->uploads++;
 	}
 	return 0;
