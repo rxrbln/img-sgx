@@ -1165,12 +1165,24 @@ Three things kept ioquake3's frames off the part. Two are gone:
    **And with both lifted the frame renders wrongly** - geometry blown up, the
    colours shifted to green. Captured 2026-09-06 and isolated: not the
    per-vertex records landed after it (`SGX_NO_HWTCL_INDEX=1` renders the same
-   green), but this change letting through a draw shape the part then gets
-   wrong. `SGX_SAMPITER=1` alone rendered a correct frame before it, captured
-   at the time. It was landed on the isolated suite and on the default path
-   being unchanged, and neither covers the transform path, which is gated off
-   and so appears in neither. Inert by default; anyone lifting the first gate
-   needs this fixed first.
+   green). It was landed on the isolated suite and on the default path being
+   unchanged, and neither covers the transform path, which is gated off and so
+   appears in neither.
+
+   **The widening itself is not the fault.** The format is 84, resolved from
+   Mesa's generated enum as `PIPE_FORMAT_R8G8B8A8_UNORM` - four normalised
+   bytes in RGBA order, which is what the widening reads and needs no swap.
+   What the change does is put *many more* draws on the part, and that is what
+   exposes gate 3 from the inside: the program the part runs is picked from the
+   pairing, so a fragment bind can swap the vertex program with no `bind_vs`
+   between, and the frame's single entry point then runs one program's
+   transform over another's geometry. Same signature as forcing
+   `SGX_NO_VS_SPLIT=1`, which is the same hazard reached the obvious way.
+
+   So the fix is `SGX_VS_PAIR_SPLIT` (`7c508dc`), which splits on the picked
+   program rather than the pipe object - written, opt-in, and **unproven**: the
+   run that first carried it took the machine down hard. Reproduce on a machine
+   you can power cycle.
 3. **One vertex program to a frame.** This is what is left, and it is the
    expensive one: with the first two lifted the frame splits **5.0 times a
    swap** (256 `vertex program` splits per 64 swaps) where it used to fall
