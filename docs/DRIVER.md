@@ -1081,6 +1081,17 @@ this driver". Mesa's EGL/DRI3 path and the X server do the copy, and the block
 is the frontend asking for a fence at the swap. So it is a frontend change, not
 a driver one.
 
+**One lead not yet tried.** `sgx_hwtcl_draw()` builds a record per triangle
+*corner*; the software path builds one per *vertex* and writes an index array
+beside it. For indexed geometry with reuse that is about three times the
+records. The corner decomposition is there to put GL's provoking vertex where
+the MTE's flat-shade field expects it - which a smooth-shaded scene does not
+need, so an indexed form could be taken whenever the shade model allows it.
+Worth roughly 8 ms of a 45 ms frame on the arithmetic, and it is what would
+make the transform path pay; it still needs the vertex-program gate solved
+alongside, and the two together are predicted to land near 28 fps rather than
+30.
+
 **What that leaves.** Every route costed here is now either measured too small
 (the transform path, 2.26% of the machine), blocked behind the frame format
 (vertex DMA, which only helps that path), measured as a regression (the
