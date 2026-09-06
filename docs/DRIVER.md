@@ -956,21 +956,42 @@ only writer of RENDBOX is the transfer queue, which is never multisampled
 worse for an application than withholding it - it gets a corrupted frame where
 it could have got a documented absence.
 
-## 2. `rendermask` renders a wrong picture under glamor
+## 2. An eight-bit render target is packed as 8888
 
-Under glamor, `driver/test/x_prims.c` leaves `rendermask` - an `XRenderComposite`
-with an A8 mask - wrong in every client, the first included. The other eighteen
-cells match `AccelMethod "none"`.
+`rendermask` - `XRenderComposite` through a half-alpha A8 mask - comes out
+mostly unmasked, on every client including the first. The composite is
+innocent. `driver/test/x_a8mask.c` reads the mask back before anything is
+composited: it holds 560 bytes of 0x80 where it should hold 1600, and the
+composite reproduces exactly that. Rendering *into* an A8 picture is what is
+broken, which is why `compa8v` passes - it uploads its mask with
+`glTexImage2D` rather than drawing into one.
+
+`1f086b0` fixed two of the three descriptions: the format (SGX_FMT_A8 is zero,
+and the frame's `cbuf_format ? ... : XPSB_FMT_8888` read that as "unset") and
+the line stride (in dwords, not pixels - the same thing only on a four-byte
+target). What is left is the **pack mode**: `EURASIA_PIXELBES0LO_PACKMODE`,
+shift 28, `U8888` (0) against `MONO8` (8). Nothing in the frame sets it from
+the target's format, so the back end still steps four bytes a pixel and writes
+two of them.
+
+**What would settle it:** find where the eight pixel-back-end state dwords
+(`EURASIA_PIXELBE_NUM_STATE_DWORDS`) live in this frame's heap, and set
+PACKMODE from the target format. The shader's output packing has to agree -
+MONO8 takes one channel, and `ctx_upload_fs()` currently emits a packed 8888
+dword whatever the target is. `x_a8mask.c` gives the address mapping directly:
+fill row y with y+1 and every byte that arrives names the row it came from.
+
 
 **The reproducer.** Eight successive `x_prims` clients against one server, each
 cell compared per-colour-histogram against an unaccelerated reference. The
 reference is identical across all eight, so any variation is the driver's.
 
-Being wrong on the *first* client is what separates this from the frame-width
-defect closed in `b3f266b`: it is not a state-survival problem and no amount of
-splitting or damage-region work touches it. Nothing further is established;
-`compa8v` in the feature suite covers the same mask path and passes, so start by
-finding what the X case does that the feature case does not.
+Being wrong on the *first* client is what separated this from the frame-width
+defect closed in `b3f266b`: it is not a state-survival problem, and no amount of
+splitting or damage-region work touches it.
+
+`driver/test/x_a8mask.c` is the smaller reproducer and needs no window manager:
+it fills an A8 picture a row at a time and prints where each byte landed.
 
 **The control is `AccelMethod "none"`**, never `SGX_NO_2D` - with that set the
 whole screen renders black on this build, so it compares a working path against
