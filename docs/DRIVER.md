@@ -955,29 +955,55 @@ only writer of RENDBOX is the transfer queue, which is never multisampled
 worse for an application than withholding it - it gets a corrupted frame where
 it could have got a documented absence.
 
-## 2. X output degrades after the first client
+## 2. A damaged pass loses one cell's geometry
 
-Under glamor, running one client repeatedly against a single server renders
-differently each time. `driver/test/x_prims.c`, four runs, against
-`AccelMethod "none"` for a reference:
+Under glamor, `driver/test/x_prims.c` run repeatedly against one server renders
+differently each time. Against `AccelMethod "none"` for a reference, eight
+successive clients leave `fillrect` - a plain black `XFillRectangle` - wrong in
+seven of them, and `rendermask` wrong in all eight. The other seventeen cells
+match. `rendermask` is a separate defect: it is wrong on the first client too.
 
-    run   fillrect (want 1600x000000)   rendermask (want 1600xff7f7f)
-    1     1600x000000  correct          1544xffffff + 56xff7f7f
-    2     1600xffffff  fill lost        1544xffffff + 56xff7f7f
-    3     1600xffffff  fill lost        1286xffffff + 258xff0000
-    4     1600xffffff  fill lost        1432xffffff + 112xff0000
+**The reproducer.** The full `x_prims`, eight successive clients against one
+server. Use nothing smaller: a two-cell client fails 2 of 12, which has no
+power to distinguish anything, and single runs of it produced several wrong
+conclusions before this was understood. Twelve runs minimum for any comparison.
 
-The reference is identical on all four. `fillrect` is a plain black
-`XFillRectangle`: right for the first client after the server starts and lost
-for every client after it. `rendermask` is wrong every time and differently
-each time - its colour changes between ff7f7f and ff0000. The other seventeen
-cells match the reference exactly. So this is state surviving between clients,
-not a defect in a primitive.
+**Established, each measured on the part:**
 
-The control is `AccelMethod "none"`. **Not** `SGX_NO_2D`: with that set the
+* It is the **software transform**. `SGX_HWTCL=0` makes it 8 of 8; by default
+  only the first client passes, and the trace shows that is the client running
+  `hwtcl 1`. Hardware transform with a damage region is correct.
+* **Narrowing the region loses content, and the axis decides which cell.** Full
+  width with a narrowed height leaves `fillrect` correct 0 of 8 and loses
+  `stipple` 7 of 8; a narrowed width loses `fillrect` and keeps `stipple`.
+* Either width consumer is enough on its own: the ISP render box and the extent
+  the submit carries were forced to the full width separately and both still
+  fail. Only both at full width is clean.
+* The vertices are uploaded correctly - `SGX_VTX_SCAN` reports no zero
+  positions in any record - and the frame is submitted with a region that
+  contains them. The geometry simply does not appear.
+
+**Measured null, do not retry:** `sgx_async` (7 of 8 either way), the frame
+split itself (regions made to split and change nothing else render correctly),
+the heap tile grid at 0x05a, the ZLS extent at 0x0480, pinning the rectangle's
+left edge while keeping its right, the `ctx_damage_usable()` gate, the MTE
+viewport, and the built-in template triangle.
+
+**Not worth shipping:** damage as row bands - full width, narrowed height. It
+trades `fillrect` for `stipple` and is slower than rectangles (fill 8x8 47.7 us
+against 27.2, a scroll 7565 against 5384). `SGX_DMG_RECT` was the switch for it
+and is not in the tree.
+
+**Instruments.** `SGX_DUMP_SUBMIT` writes the target after every submit,
+including the ones a split makes, which `SGX_DUMP_RT` cannot see - it is what
+found the stride in 6ab0c48. `SGX_DMG_TRACE` prints each draw's box, region and
+transform. Heavy logging to a file perturbs the timing enough to hide the
+failure; log to stderr and discard it, or use the trace alone.
+
+**The control is `AccelMethod "none"`**, never `SGX_NO_2D` - with that set the
 whole screen renders black on this build, so it compares a working path against
 a dead one. Both switches are read by the driver inside Xorg and must be set on
-the server - setting them on the client measures nothing at all.
+the server; setting them on the client measures nothing.
 
 ## 3. Light effects are not occluded by geometry
 
