@@ -417,6 +417,12 @@ struct sgx_context {
 	/* one record staged in ordinary memory before it is written */
 	float *vtx_row;
 	unsigned vtx_row_cap;
+	/* An indexed draw's own indices, for a caller that has already
+	 * de-duplicated its vertices. NULL means the upload writes the
+	 * sequential ones it always did. Consumed by the next sgx_draw() and
+	 * cleared by it, so it cannot leak into the draw after. */
+	const uint16_t *draw_idx;
+	unsigned draw_nidx;
 	unsigned pri_pds_dwords;
 	/* Where the frame's primary PDS program was built, when that is not
 	 * the captured slot. The per-record copies are taken from it. */

@@ -3636,7 +3636,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	const int trace = SGX_ENV("SGX_DMG_TRACE");
 	float *out;
 	uint16_t *idx;
-	unsigned k, e, base, u, max_vtx;
+	unsigned k, e, base, u, max_vtx, nidx;
 	struct {
 		const unsigned char *p;
 		unsigned stride, ncomp, slot;
@@ -3659,15 +3659,19 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			    "frame holds\n", count, ctx->vtx_floats, max_vtx);
 		return ctx_split("vertices past the frame's maximum");
 	}
+	/* Vertices and indices are separate counts once the caller supplies
+	 * its own: a de-duplicated draw uploads fewer records than it names,
+	 * and the index array is sized by the names. */
+	nidx = ctx->draw_idx ? ctx->draw_nidx : count;
 	if ((size_t)XPSB_IDX_OFF +
-	    ((size_t)ctx->vtx_uploaded + count) * 2 > ctx->bo[SGX_CTX_BO_VTX].size)
+	    ((size_t)ctx->vtx_uploaded + nidx) * 2 > ctx->bo[SGX_CTX_BO_VTX].size)
 		return ctx_split("the index array does not fit the buffer");
 
 	/* Draws accumulate into one frame: the state tracker issues several
 	 * per frame and each is appended, because a flush is a whole frame -
 	 * clear included - so one per draw would clear away the last. */
 	base = ctx->vtx_uploaded;
-	if (base + count > max_vtx) {
+	if (base + nidx > max_vtx) {
 		sgx_ctx_dbg("upload: %u + %u vertices, past the %u a frame "
 			    "holds\n", base, count, max_vtx);
 		return ctx_split("vertices past the frame's maximum");
@@ -3830,8 +3834,15 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		}
 		memcpy(out + (size_t)k * ctx->vtx_floats, o,
 		       ctx->vtx_floats * sizeof *o);
-		idx[k] = (uint16_t)(first_v + k);
+		if (!ctx->draw_idx)
+			idx[k] = (uint16_t)(first_v + k);
 	}
+	/* The caller's own indices, moved onto this draw's vertices. Its
+	 * values name records within the draw, so first_v is added to each -
+	 * the same offset the sequential form applies. */
+	if (ctx->draw_idx)
+		for (k = 0; k < nidx; k++)
+			idx[k] = (uint16_t)(first_v + ctx->draw_idx[k]);
 
 	/* Which record the frame will read as degenerate. A vertex whose
 	 * position is all zero reaches the rasteriser with w of zero and
@@ -3894,12 +3905,12 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			bx0, by0, bx1, by1, ctx->dmg_on, ctx->dmg_w,
 			ctx->dmg_h, ctx->dmg_x0, ctx->dmg_y0, ctx->hwtcl,
 			count);
-	ctx->vtx_uploaded = base + count;
+	ctx->vtx_uploaded = base + nidx;
 	ctx->nidx = ctx->vtx_uploaded;
 	/* Extend the open record rather than opening another: draws that share
 	 * their state share a primitive block. */
 	if (ctx->range_open && ctx->nrange)
-		ctx->range[ctx->nrange - 1].count += count;
+		ctx->range[ctx->nrange - 1].count += nidx;
 	else if (ctx_range_room(ctx)) {
 		/* The vertices are already written and the frame's records
 		 * cannot describe them, so the frame is wrong whatever
@@ -3911,7 +3922,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	}
 	else {
 		ctx->range[ctx->nrange].first = base;
-		ctx->range[ctx->nrange].count = count;
+		ctx->range[ctx->nrange].count = nidx;
 		ctx->range[ctx->nrange].uni = ctx->hwtcl ? ctx_uni_set(ctx) : 0;
 		ctx->range[ctx->nrange].vpds_prog =
 			(ctx->hwtcl && ctx->vs && ctx->vs->nlimm) ? 1 : 0;
@@ -4388,6 +4399,11 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			return ret;
 		ctx->frame_vtx_floats = ctx->vtx_floats;
 	}
+	/* One draw's worth, whatever happened to it: a retry after a split
+	 * re-enters through sgx_draw() and must not pick these up a second
+	 * time, and neither must the draw after. */
+	ctx->draw_idx = NULL;
+	ctx->draw_nidx = 0;
 	ctx->draws++;
 	return 0;
 }

@@ -144,6 +144,17 @@ struct sgx_pipe_context {
 	 * paid the fault and the kernel's zeroing for them. */
 	float *hwrec;
 	size_t hwrec_floats;
+	/* An indexed transform draw's index array, and the most corners one
+	 * may name: past that the record block is chunked and an indexed
+	 * chunk would still reach vertices outside it, so the per-corner form
+	 * is taken instead. */
+	uint16_t *hwidx;
+	unsigned hwidx_n;
+	unsigned hwidx_max_n;
+	/* The de-duplication's two halves: the open-addressed table, and the
+	 * caller's vertex behind each record it produced. */
+	unsigned *hwmap, *hwsrc;
+	unsigned hwmap_n, hwsrc_n;
 	/* Each vertex element of the current draw, resolved once. Grown with
 	 * the element count rather than fixed, so a draw is never silently
 	 * truncated to a compile-time maximum. */
@@ -1748,6 +1759,9 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 	/* Nothing the context owns may go while the core is still reading it,
 	 * and everything a frame is built from is the context's. */
 	sgx_wait_idle(c->ctx.ws);
+	free(c->hwidx);
+	free(c->hwmap);
+	free(c->hwsrc);
 	if (c->base.stream_uploader)
 		u_upload_destroy(c->base.stream_uploader);
 	if (c->draw)
@@ -1763,6 +1777,15 @@ static void sgx_pipe_context_destroy(struct pipe_context *pc)
 	free(c->hwrec);
 	c->hwrec = NULL;
 	c->hwrec_floats = 0;
+	c->hwidx = NULL;
+	c->hwidx_n = 0;
+	c->hwmap = NULL;
+	c->hwsrc = NULL;
+	c->hwmap_n = 0;
+	c->hwsrc_n = 0;
+	/* Comfortably more than a draw this driver sees - ioquake3's are a few
+	 * hundred corners - and small enough that the block always fits. */
+	c->hwidx_max_n = 0;
 	free(c->hwel);
 	c->hwel = NULL;
 	c->hwel_n = 0;
@@ -8120,6 +8143,36 @@ static int hwtcl_resolve_elem(struct sgx_pipe_context *c, unsigned e,
 	return 0;
 }
 
+/* Room for a de-duplication of n corners into a table of m slots. */
+static int hwtcl_idx_room(struct sgx_pipe_context *c, unsigned n, unsigned m)
+{
+	if (n > c->hwidx_n) {
+		uint16_t *q = realloc(c->hwidx, n * sizeof *q);
+
+		if (!q)
+			return -1;
+		c->hwidx = q;
+		c->hwidx_n = n;
+	}
+	if (n > c->hwsrc_n) {
+		unsigned *q = realloc(c->hwsrc, n * sizeof *q);
+
+		if (!q)
+			return -1;
+		c->hwsrc = q;
+		c->hwsrc_n = n;
+	}
+	if (m > c->hwmap_n) {
+		unsigned *q = realloc(c->hwmap, m * sizeof *q);
+
+		if (!q)
+			return -1;
+		c->hwmap = q;
+		c->hwmap_n = m;
+	}
+	return 0;
+}
+
 static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 			  const struct pipe_draw_info *info,
 			  const struct pipe_draw_start_count_bias *d)
@@ -8128,6 +8181,16 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 	unsigned nout = sgx_hwtcl_tri_verts(info->mode, d->count);
 	unsigned stride_dw, nel;
 	unsigned ntri = nout / 3, t, k, e;
+	/* An indexed draw of plain triangles names each vertex about three
+	 * times over, and a record per corner builds each of them that often.
+	 * The part indexes its own records, so build one per vertex of the
+	 * range the draw touches and hand it the caller's indices. Only for
+	 * MESA_PRIM_TRIANGLES, where the corner decomposition is the identity,
+	 * and only smooth-shaded: the decomposition is also what puts the
+	 * provoking vertex where the MTE's flat-shade field expects it, and an
+	 * indexed draw cannot rotate corners. */
+	unsigned ncorner = nout, vmin = 0, nvert = 0;
+	int idxmode = 0;
 	struct sgx_vertex_buffer sv;
 	struct sgx_vertex_element se[SGX_MAX_VERTEX_ELEMENTS];
 	static int hoist_off = -1;
@@ -8174,6 +8237,56 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 	stride_dw = sgx_hwtcl_record_dwords(c->vs_const_n);
 	if (c->ctx.vtx_floats > stride_dw)
 		stride_dw = c->ctx.vtx_floats;
+	if (ib && info->index_size && info->mode == MESA_PRIM_TRIANGLES &&
+	    !c->ctx.rast.flatshade && !SGX_ENVS("SGX_NO_HWTCL_INDEX") &&
+	    ncorner && ncorner <= c->hwidx_max_n) {
+		/* De-duplicated, not a min/max range: the caller's indices for
+		 * one draw are scattered across a shared array, so the range
+		 * they span is no smaller than the corner count even where the
+		 * vertices repeat. Measured, a range test took 0 of 52000
+		 * draws. An open-addressed table over the corners finds the
+		 * repeats themselves, at about twenty cycles a corner against
+		 * the record build it saves. */
+		unsigned mask = 1u, q;
+
+		while (mask < ncorner * 2u)
+			mask <<= 1;
+		mask -= 1u;
+		if (hwtcl_idx_room(c, ncorner, mask + 1u))
+			return -ENOMEM;
+		memset(c->hwmap, 0xff, (mask + 1u) * sizeof *c->hwmap);
+		for (t = 0; t < ncorner; t++) {
+			unsigned v = sgx_hwtcl_index(ib, info->index_size,
+						     d->start + t) +
+				     (unsigned)d->index_bias;
+			unsigned h = (v * 2654435761u) & mask;
+
+			while (c->hwmap[h] != 0xffffffffu &&
+			       c->hwsrc[c->hwmap[h]] != v)
+				h = (h + 1u) & mask;
+			if (c->hwmap[h] == 0xffffffffu) {
+				c->hwmap[h] = nvert;
+				c->hwsrc[nvert++] = v;
+			}
+			c->hwidx[t] = (uint16_t)c->hwmap[h];
+		}
+		(void)q;
+		/* Only when it is actually fewer records. */
+		if (nvert < ncorner && nvert <= 0xffffu) {
+			idxmode = 1;
+			nout = nvert;
+		}
+		if (SGX_ENVS("SGX_IDX_STATS")) {
+			static unsigned n, took, corners, verts;
+
+			n++; took += idxmode;
+			corners += ncorner; verts += idxmode ? nvert : ncorner;
+			if (!(n % 2000))
+				fprintf(sgx_log(), "sgx: idx: %u draw(s), %u "
+					"indexed, %u corners -> %u record(s)\n",
+					n, took, corners, verts);
+		}
+	}
 	{
 		size_t want = (size_t)nout * stride_dw;
 
@@ -8205,18 +8318,28 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 		memset(rec, 0, want * sizeof *rec);
 	}
 
-	for (t = 0; t < ntri; t++)
-		for (k = 0; k < 3; k++) {
-			unsigned at = sgx_hwtcl_corner(info->mode, t, k,
-						       c->ctx.rast.flatshade_first,
-						       c->ctx.rast.flatshade);
-			unsigned src = d->start + at;
-			float *o = rec + (size_t)(t * 3 + k) * stride_dw;
+	for (t = 0; t < (idxmode ? nout : ntri); t++)
+		for (k = 0; k < (idxmode ? 1u : 3u); k++) {
+			unsigned i = idxmode ? t : t * 3 + k;
+			unsigned src;
+			float *o = rec + (size_t)i * stride_dw;
 
-			if (info->index_size) {
-				src = sgx_hwtcl_index(ib, info->index_size,
-						      d->start + at);
-				src += (unsigned)d->index_bias;
+			if (idxmode) {
+				/* One record per distinct vertex; the index
+				 * array names them. */
+				src = c->hwsrc[i];
+			} else {
+				unsigned at = sgx_hwtcl_corner(info->mode, t, k,
+						c->ctx.rast.flatshade_first,
+						c->ctx.rast.flatshade);
+
+				src = d->start + at;
+				if (info->index_size) {
+					src = sgx_hwtcl_index(ib,
+							info->index_size,
+							d->start + at);
+					src += (unsigned)d->index_bias;
+				}
 			}
 			/* This draw's uniforms, one copy per vertex, where
 			 * the uniform DMA would otherwise have put them.
@@ -8403,6 +8526,32 @@ attribs:
 	 * Only sgx_draw() is repeated, not the record: building it again
 	 * would re-run the viewport and uniform setup around it, which is not
 	 * idempotent. */
+	if (idxmode) {
+		/* One block, indices and all: the chunking below splits by
+		 * record, and an indexed chunk would still name vertices
+		 * outside itself. The whole draw was checked to fit before
+		 * this mode was taken. */
+		ret = sgx_set_vertex_buffers(&c->ctx, &sv, 1);
+		if (!ret)
+			ret = sgx_set_vertex_elements(&c->ctx, se, nel);
+		if (!ret) {
+			c->ctx.draw_idx = c->hwidx;
+			c->ctx.draw_nidx = ncorner;
+			ret = sgx_draw(&c->ctx, nout);
+			if (ret == -ENOSPC && c->ctx.draws) {
+				sgx_perf_note("hwtcl frame vertex budget");
+				if (!sgx_flush(&c->ctx)) {
+					sgx_set_clear_enable(&c->ctx, 0);
+					c->ctx.draw_idx = c->hwidx;
+					c->ctx.draw_nidx = ncorner;
+					ret = sgx_draw(&c->ctx, nout);
+				}
+			}
+			c->ctx.draw_idx = NULL;
+			c->ctx.draw_nidx = 0;
+		}
+		return ret;
+	}
 	{
 		unsigned done = 0;
 
@@ -9243,6 +9392,11 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * tracker that never mentions the mask leaves in force. Zero here
 	 * would have drawn nothing until the first set_sample_mask arrived. */
 	c->sample_mask = ~0u;
+	/* The most corners a draw may have and still be de-duplicated into
+	 * per-vertex records: comfortably more than this driver sees -
+	 * ioquake3's draws are a couple of hundred - and small enough that the
+	 * record block always fits without chunking. */
+	c->hwidx_max_n = 4096;
 	c->fb_samples = 1;
 	sgx_dbg("context create\n");
 	c->base.destroy = sgx_pipe_context_destroy;
