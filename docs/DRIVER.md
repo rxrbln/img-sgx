@@ -924,11 +924,12 @@ register. The sets are packed by width.
 Ordered by how much each one blocks. Each says what is established, what is
 still hypothesis, and what would settle it.
 
-**Reviewed 2026-09-06.** The list below this line had not been touched for
-fifty commits and several entries were closed in that time; three were re-tested
-against the part on that date and did not reproduce. Where an entry says
-*unverified*, it means the report predates those fifty commits and nobody has
-run it since - treat it as a lead, not as a finding.
+**Reviewed 2026-09-06.** The list had not been touched for fifty commits and
+several entries were closed in that time. Where an entry says *unverified*, the
+report predates those commits and nobody has run it since - treat it as a lead,
+not a finding. Check an entry's date against the git log before working it: the
+depth-occlusion entry sat here marked "unverified since 2026-08-31" when
+`805ab6f` had fixed it on that very day.
 
 ## 1. 4x multisampling renders a wrong picture
 
@@ -955,150 +956,97 @@ only writer of RENDBOX is the transfer queue, which is never multisampled
 worse for an application than withholding it - it gets a corrupted frame where
 it could have got a documented absence.
 
-## 2. A frame boundary between draws loses a draw
+## 2. `rendermask` renders a wrong picture under glamor
 
-Under glamor, `driver/test/x_prims.c` run repeatedly against one server renders
-differently each time. Against `AccelMethod "none"` for a reference, eight
-successive clients leave `fillrect` - a plain black `XFillRectangle` - wrong in
-seven of them, and `rendermask` wrong in all eight. The other seventeen cells
-match. `rendermask` is a separate defect: it is wrong on the first client too.
+Under glamor, `driver/test/x_prims.c` leaves `rendermask` - an `XRenderComposite`
+with an A8 mask - wrong in every client, the first included. The other eighteen
+cells match `AccelMethod "none"`.
 
-**The reproducer.** The full `x_prims`, eight successive clients against one
-server. Use nothing smaller: a two-cell client fails 2 of 12, which has no
-power to distinguish anything, and single runs of it produced several wrong
-conclusions before this was understood. Twelve runs minimum for any comparison.
+**The reproducer.** Eight successive `x_prims` clients against one server, each
+cell compared per-colour-histogram against an unaccelerated reference. The
+reference is identical across all eight, so any variation is the driver's.
 
-**It is not the damage regions.** With the regions off and `SGX_SPLIT_EVERY=1`
-- which ends the frame at every draw and touches nothing else - `x_prims` loses
-its fill in five clients of six, the same rate as the regions produce on their
-own. Flushing *before* each draw instead of letting one fail and be retried
-does the same, so it is not the `-ENOSPC` retry either. The regions are simply
-what makes a desktop split frames; the defect is in splitting them.
-
-That supersedes the framing this entry carried until 2026-09-06, and the
-measurements below that were taken with the regions on describe the same defect
-reached the other way.
-
-**Established, each measured on the part:**
-
-* It is the **software transform**. `SGX_HWTCL=0` makes it 8 of 8; by default
-  only the first client passes, and the trace shows that is the client running
-  `hwtcl 1`. Hardware transform with a damage region is correct.
-* **Narrowing the region loses content, and the axis decides which cell.** Full
-  width with a narrowed height leaves `fillrect` correct 0 of 8 and loses
-  `stipple` 7 of 8; a narrowed width loses `fillrect` and keeps `stipple`.
-* Either width consumer is enough on its own: the ISP render box and the extent
-  the submit carries were forced to the full width separately and both still
-  fail. Only both at full width is clean.
-* The vertices are uploaded correctly - `SGX_VTX_SCAN` reports no zero
-  positions in any record - and the frame is submitted with a region that
-  contains them. The geometry simply does not appear.
-
-**Measured null, do not retry:** `sgx_async` (7 of 8 either way), the frame
-split itself (regions made to split and change nothing else render correctly),
-the heap tile grid at 0x05a, the ZLS extent at 0x0480, pinning the rectangle's
-left edge while keeping its right, the `ctx_damage_usable()` gate, the MTE
-viewport, and the built-in template triangle.
-
-**Four schemes have been built and each trades one cell for another**, which is
-the strongest hint about the shape of this. Eight clients, cells wrong:
-
-    translating rectangles (shipped)   fillrect
-    translating row bands              stipple
-    in-place rectangles                fillrect
-    in-place row bands                 stipple, clippix
-
-"Translating" moves the target to the rectangle's corner and the geometry with
-it; "in place" leaves both alone and only narrows the ISP's tile range. The
-shipped one is kept because it loses the fewest and is the fastest - row bands
-cost fill 8x8 47.7 us against 27.2 and a scroll 7565 against 5384.
-
-**Any width below the surface's fails, not just a narrow one:** a minimum box
-of 8 tiles and of 32 tiles were both 7 of 8. Narrowing the height alone never
-loses `fillrect`. That fits the ISP taking its tile stride from the render
-box's own width rather than the scene's, which would misaddress every row after
-the first - but the heap's tile grid at 0x05a is not what carries it, since
-setting that to the rectangle changes nothing.
-
-**It is the first draw of a client, and the frame is built at the wrong record
-width.** Reversing the order x_prims draws its cells in moves the loss with the
-order, not with the position: `fillrect` drawn last is correct, and whatever is
-drawn first is lost. `SGX_DUMP_STREAMS` writes each submit's TA stream, raster
-stream and heap, and diffing the same draw when it is lost against when it
-renders leaves one thing standing - the record is **12 floats when the draw is
-lost and 11 when it renders**, and every heap difference follows from that:
-
-    heap 0e9  ...000b  against ...000a      the stride in dwords, less one
-    heap 0f0  00000030 against 0000002c     the same in bytes, 48 against 44
-    heap 1153 0c001800 against 0b001800
-
-The frame is internally consistent at 12 - written and fetched alike - so it is
-not a mismatch inside the frame. The width comes from
-`sgx_update_vtx_floats()`, which takes it from the bound fragment program's
-attribute sets, and a solid fill has none. So the frame carrying the first draw
-is sized for a program that is not the one the draw uses.
-
-The point size was the other thing that widens a record and was tried first:
-clearing `point_size_in_record` when the object type is not a point changes
-nothing here, so that is not it, and the change was not kept.
-
-**Where to look next.** Why the bound program at the time that frame is built
-is not the draw's own. `sgx_pipe_bind_fs()` already ends the frame on a program
-change, so the guard exists - what is wanted is to see it not firing, with
-`SGX_DUMP_STREAMS` and the `box` in each frame's header naming the draw.
-
-Bisection is exhausted as a method here - the failure is probabilistic, so
-every point costs eight runs, and sweeping the sequence length gives
-`OK WRONG OK WRONG OK OK OK OK` with no threshold. What is wanted next is the
-state a frame carries that a continuation does not rebuild, read out of the
-frame rather than guessed at: the submit streams of a frame that renders its
-draw and one that does not, diffed.
-
-**Instruments.** `SGX_DUMP_SUBMIT` writes the target after every submit,
-including the ones a split makes, which `SGX_DUMP_RT` cannot see - it is what
-found the stride in 6ab0c48. `SGX_DMG_TRACE` prints each draw's box, region and
-transform. Heavy logging to a file perturbs the timing enough to hide the
-failure; log to stderr and discard it, or use the trace alone.
+Being wrong on the *first* client is what separates this from the frame-width
+defect closed in `b3f266b`: it is not a state-survival problem and no amount of
+splitting or damage-region work touches it. Nothing further is established;
+`compa8v` in the feature suite covers the same mask path and passes, so start by
+finding what the X case does that the feature case does not.
 
 **The control is `AccelMethod "none"`**, never `SGX_NO_2D` - with that set the
 whole screen renders black on this build, so it compares a working path against
 a dead one. Both switches are read by the driver inside Xorg and must be set on
-the server; setting them on the client measures nothing.
+the server; setting them on the client measures nothing. Discard the first
+capture of any X run: it is stale on this stack and has produced phantom
+defects.
 
-## 3. Light effects are not occluded by geometry
+## 3. ioquake3's menu text is lost by the per-record state path
 
-*Unverified since 2026-08-31.* ioquake3's fires draw through walls. Not the
-per-draw depth state: each record carries its own ISP word, captured when its
-group opened.
+`SGX_NO_COORD_FOLD=1` restores it - 13814 menu-yellow pixels against none - but
+the fold is also most of a forty-seven-fold gain in render time, so it cannot
+simply be reverted. That was the 2026-08-31 framing; the defect has since been
+localised further and the fold is not where to work.
 
-Hypothesis, unconfirmed: depth is not preserved across the submits a split
-frame is broken into. Count the submits per frame and check whether depth
-survives one. Note that the frame-splitting behaviour this rests on has changed
-since the report.
+**It is the per-record fragment-uniform copy.** A frame with one record takes an
+early-out and runs the *frame's* own state; a frame with more gives each record
+its own copy of the state block, the PDS data and the constant block. The same
+draw renders on the first path and not on the second:
 
-## 4. The menu text is lost by the coordinate fold
+    SGX_ONLY_RECORD=2                    DEMO row 4861 - renders
+    + SGX_FORCE_PER_RECORD=1                          0
+    + SGX_NO_PER_RECORD_UNI=1                      4861 - renders
+    + SGX_NO_PER_RECORD_ATTRIBS=1 or _NO_VPDS_COPY    0
 
-*Unverified since 2026-08-31.* `SGX_NO_COORD_FOLD=1` restores it - 13814
-menu-yellow pixels against none. The vertex records are provably correct, so it
-is lost on the pre-iterated path. The fold is also most of a forty-seven-fold
-gain in render time, so it cannot simply be reverted.
+Everything the record owns is byte-identical between the two paths - draw entry,
+vertices, indices, state block, PDS copy, ISP word - verified with
+`SGX_DUMP_VTX` and `SGX_DUMP_RECORDS`. The vertex records being provably correct
+is the same observation the coordinate-fold framing rested on.
 
-## 5. The loading screen draws no progress textures
+**The next step is one command:** the full menu with `SGX_NO_PER_RECORD_UNI=1`.
+`work/q3-menu/README.md` has the whole picture and the dozen causes already ruled
+out - do not re-run those.
+
+The per-record path re-derives the block layout in four places - uniforms,
+literal pool, sampler slots, secondary-program descriptor - and each has been got
+wrong independently. The end state is one routine used for the frame and for
+every record.
+
+An older note that fixing this unblocks ~32% of the gameplay frame rate is
+**superseded**: it rested on the viewport split costing 5 of 10 submits a frame,
+and the frame is 1.0 submits a swap now. Treat this as correctness only.
+
+## 4. The loading screen draws no progress textures
 
 *Unverified since 2026-08-31.* One lead: the loading screen samples B8G8R8A8
 (format 12) where gameplay samples R8G8B8A8 (format 13). Which of the two
 matches the texel bytes in memory was not established.
 
-## 6. ioquake3 is CPU bound
+## 5. ioquake3 is CPU bound
 
-Measured 2026-09-04: 245 ms a frame at 640x480 on q3dm1, **1.0 submits a swap**,
-and a flat profile - no single symbol to remove. This supersedes the earlier
-"nineteen frames a second, and the splits are the lever": there are no longer
-ten submits a frame to remove. Which renderer is in use changes the number by
-about four times, so a figure without `opengl1` or `opengl2` beside it says
-nothing.
+Which renderer is in use changes the number by about four times, so a figure
+without `opengl1` or `opengl2` beside it says nothing. Both, at 640x480 on
+q3dm1, `r_mode 3`, fullscreen:
 
-## 7. Closed since this list was last written
+    opengl2  2026-09-04   245 ms a frame (4 fps),  1.0 submits a swap
+    opengl1  2026-09-06    41 ms a frame (24 fps), 1.0 submits a swap
+
+The opengl1 figure is two runs from a fresh boot, both 24, with the com_speeds
+frame counter and the independent swap counter agreeing in each, 0 faults and 0
+lost renders. Where its 41 ms goes, per 64 swaps: draw 955 ms in 6259 calls
+(36%), flush 402 ms (15%), build 3 ms, **wait 0 ms**.
+
+This supersedes the earlier "nineteen frames a second, and the splits are the
+lever": there are no longer ten submits a frame to remove. `wait 0 ms` with 1.0
+submits a swap says the client is not blocked on the part either - the cost is
+client-side draw submission, and the profile is flat, the largest symbol
+`sgx_draw` at 7.5%. Reaching 30 fps on opengl2 needs an architecture change, not
+tuning; see the three bounding findings in the `ioquake3-cpu-ceiling` note (zero
+draws reach the part's transform, the heap is write-combining and read back, and
+81 records a frame is legitimate).
+
+Measure with `/root/tmp/q3bench.sh` (opengl2) or `/root/tmp/q3bench-gl1.sh`
+(opengl1): com_speeds frames over a settled window, never a wall-clock rate.
+
+## 6. Closed since this list was last written
 
 * **The 2D engine blackening pixmap sources.** Does not reproduce: all nineteen
   `x_prims` cells are correct with the engine on, and the harness no longer
@@ -1117,21 +1065,43 @@ nothing.
 * **The iterated set's base register**, and the blue tint and status-bar flicker
   it was paying for: the colour iterators are `V0`/`V1` and are not coordinate
   sets, fixed in `83c60a9`.
-* **Records fetched at a width they were not written at.** Each record carries
-  its own vertex PDS program copy now, so a record whose program asks for ten
-  floats is fetched at ten inside a frame whose others are eleven. The warning
-  survives only behind `SGX_NO_VPDS_COPY` and `SGX_WIDTH_SPLIT`.
+* **Records fetched at a width they were not written at.** Two halves. Each
+  record carries its own vertex PDS program copy, so a record whose program asks
+  for ten floats is fetched at ten inside a frame whose others are eleven. The
+  *frame's* own width is not covered by that copy - the MTE reads it from three
+  fields outside the per-record state window - and it belongs to the vertices in
+  the buffer, not to whatever program is bound at flush. `ctx->vtx_floats`
+  follows the binding, so glamor binding the next operation's program while the
+  frame is still open moved it: a frame holding eleven-float records was fetched
+  at twelve and the draw rasterised nothing. `ctx_emit_samplers()` had the rescue
+  on both paths but the software one was gated behind `SGX_NO_VPDS_COPY` and
+  `SGX_WIDTH_SPLIT` while the hardware-transform branch was not; `b3f266b`
+  removes the gate. `SGX_NO_FRAME_STRIDE` still turns the rule off on both.
+* **A frame boundary between draws losing a draw.** The above was it. X's first
+  fill of every client after the first went missing; eight successive `x_prims`
+  clients lost `fillrect` in seven and now lose it in none. The four damage
+  schemes that each traded one cell for another were all reaching the same
+  frame-width defect by different routes, which is why none of them could win.
+* **Light effects not occluded by geometry** - ioquake3's fires drawing through
+  walls, the `GL_EQUAL` additive pass. Depth survives a frame split as of
+  `805ab6f`: `EUR_CR_ISP_ZLSCTL` (0x0480) needs both ZLOADEN and FORCEZLOAD, and
+  `EUR_CR_ISP_BGOBJ` (0x04bc) bit 8, the SPM mask plane, has to be clear or the
+  background object resets the depth the load brought back. `SGX_NO_ZLOAD`
+  disables it.
 * **Perspective correction**, `terrain`'s flat lighting (`b49d6fb`), the
   built-in triangle's stride (`bb7ce71`), twm's menu from the second posting
   (`d19a88b`), volume textures (`c6f80df`), and the two composite-varying
   defects (`3120184`, `7fcc75b`).
 
-## 8. Known, and left alone deliberately
+## 7. Known, and left alone deliberately
 
-*Unverified since 2026-08-31 except where noted.*
+*Unverified since 2026-08-31 except where noted. Re-read against the source
+2026-09-06: every item below still describes the code as it stands.*
 
 * `hwtcl_ok` is not re-settled after `sgx_shader_retarget_srgb()` rebuilds
-  `cur_fs`. glamor only.
+  `cur_fs`. glamor only. `sgx_shader_retarget_depth()`, added since, mutates
+  `cur_fs` the same way in the same block of `sgx_pipe_draw_vbo()` and has the
+  same gap - neither is followed by `sgx_pipe_settle_hwtcl()`.
 * `ctx->fs_use_off` and `fs_use_size` are stale when `ctx_upload_fs()` returns
   early. Inert: only a clear-only frame reaches it, and it carries no indices.
 * `ctx->draw_cmd_off` grows eight bytes a frame and is never reset, and the
