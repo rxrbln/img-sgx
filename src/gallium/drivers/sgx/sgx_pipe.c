@@ -7395,6 +7395,22 @@ static void sgx_pipe_apply_vs(struct sgx_pipe_context *c)
 		if (!pick)
 			pick = (fs && fs->packed_in >= 0 && v->hw_packed) ?
 			       v->hw_packed : v->hw;
+		/* What the part will actually run, against what it is running.
+		 * The frame ends on a change of pipe object, but two objects
+		 * can compile to the same code - which is the whole question
+		 * of whether the split is needed as often as it fires. */
+		if (SGX_ENVS("SGX_VS_IDENT")) {
+			uint32_t h = 2166136261u;
+			unsigned q;
+
+			for (q = 0; pick && pick->code && q < pick->ninsns * 2u;
+			     q++)
+				h = (h ^ ((const uint32_t *)pick->code)[q]) *
+				    16777619u;
+			fprintf(sgx_log(), "sgx: vs ident: %p code %08x "
+				"insns %u\n", (const void *)pick, h,
+				pick ? pick->ninsns : 0u);
+		}
 		sgx_bind_vs(&c->ctx, pick);
 	}
 	else
