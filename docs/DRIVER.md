@@ -1060,11 +1060,31 @@ eleven-float one per vertex. The whole trade is worth **2.26% of a two-core
 machine - about 4% of the client, or 23 fps against 23.**
 
 So the transform path replaces the upload cost rather than removing it, and
-perfecting it caps out near 29 fps even if `sgx_hwtcl_draw` were free. **No
-lever found so far reaches 30 fps.** What would is not building a record on the
-CPU at all - pointing the vertex DMA at the caller's own arrays with a stride
-and a component format, so neither path pays per vertex. That is the
-architecture change, and it is the one worth costing.
+perfecting it caps out near 29 fps even if `sgx_hwtcl_draw` were free.
+
+**The route that does reach it is the presentation path, and it is two pieces
+of which one is done.** The frame is 45.5 ms: about 33.9 ms of CPU and 11.6 ms
+of render that the windowed SwapBuffers waits for, because the window copy
+needs the render finished (`swap-fence-is-the-serialisation` - do not redo the
+frame double-buffering, the build wait and the swap wait were always the same
+render).
+
+    today                            45.5 ms   22 fps
+    threaded context alone           45.5 ms   22 fps   measured, pure overhead
+    asynchronous present alone       33.9 ms   29.5 fps
+    both                             22.3 ms   44.9 fps
+
+The threaded context is in (`4327d64`, `SGX_THREAD=1`, correct at 169 of 170)
+and gains nothing on its own: it splits the work into a 33.6% driver thread and
+a 17.6% caller thread, but the caller waits on the swap fence with the driver,
+so the machine stays 41% idle and only the overhead lands. **An asynchronous
+present is what makes both of them pay** - present the frame the part has
+finished while the next one builds - and it is the last piece.
+
+Not building a record on the CPU at all - pointing the vertex DMA at the
+caller's arrays with a stride and a component format - remains worth costing
+and would take the CPU side down further, but it is no longer the shortest
+route.
 
 **Measured dead ends, do not retry:** a loop interchange staging records whole
 (`sgx_draw` 8.26% -> 8.56%; the hot instructions were sample skid, not
