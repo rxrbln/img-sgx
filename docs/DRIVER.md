@@ -1072,11 +1072,34 @@ correctness blocker is gone; the entry below is what is left.
 
 ## 6. Hardware transform costs more than it saves, for now
 
-With the gate lifted ioquake3 measures **13.69 frames/Gcycle against 14.94**:
-frames split (2.0 submits a swap against 1.0) and `draw` doubles (2088 ms
-against 1017 per 64 swaps). Stopping the split and bringing `sgx_hwtcl_draw`
-down is the work between here and 30 fps, and both are now performance
-problems rather than correctness ones.
+Three things kept ioquake3's frames off the part. Two are gone:
+
+1. *A sampling program with primary attributes.* `SGX_SAMPITER=1` lifts it and
+   the picture is correct now - see above.
+2. *A byte colour attribute.* The fetch took float32 and float16 only, and one
+   draw a frame carries four normalised bytes. `8a828a5` widens them into the
+   record. Every draw reaches the part with both lifted.
+3. **One vertex program to a frame.** This is what is left, and it is the
+   expensive one: with the first two lifted the frame splits **5.0 times a
+   swap** (256 `vertex program` splits per 64 swaps) where it used to fall
+   back once, and ioquake3 drops to 14 fps. The frame-wide vertex task entry
+   point is patched out of the relocation table, so a record cannot carry its
+   own - `mixed-transform-breaks-the-frame` in the session notes settled that
+   by capture, and it is a frame format change rather than a driver fix.
+
+So the order is: make the frame carry several vertex programs, then the
+transform path is worth having. Until then it costs more than it saves -
+13.69 frames/Gcycle against 14.94 with the first gate alone, and less again
+with both.
+
+Diagnostics: every refusal in `sgx_hwtcl_can()` says why under `SGX_DEBUG`
+now. Several were silent `return 0`, and the only message that did print named
+the primitive mode - which is `TRIANGLES` for almost every draw and was never
+the reason.
+
+A further thought not yet tried: the widening is done on the CPU because the
+record is floats. If the fetch's DMA can be told a component format, the part
+could take the bytes directly and the copy would go away with it.
 
 Which renderer is in use changes the number by about four times, so a figure
 without `opengl1` or `opengl2` beside it says nothing. Both, at 640x480 on
