@@ -1024,48 +1024,13 @@ record's word 5 points at it, so the mechanism looks right and does not work -
 so the copy is either not reached or not the whole story. Instrument with
 `SGX_DUMP_STREAMS`, which now prints each range's width beside the vertices.
 
-## 4. ioquake3's menu text is lost by the per-record state path
-
-`SGX_NO_COORD_FOLD=1` restores it - 13814 menu-yellow pixels against none - but
-the fold is also most of a forty-seven-fold gain in render time, so it cannot
-simply be reverted. That was the 2026-08-31 framing; the defect has since been
-localised further and the fold is not where to work.
-
-**It is the per-record fragment-uniform copy.** A frame with one record takes an
-early-out and runs the *frame's* own state; a frame with more gives each record
-its own copy of the state block, the PDS data and the constant block. The same
-draw renders on the first path and not on the second:
-
-    SGX_ONLY_RECORD=2                    DEMO row 4861 - renders
-    + SGX_FORCE_PER_RECORD=1                          0
-    + SGX_NO_PER_RECORD_UNI=1                      4861 - renders
-    + SGX_NO_PER_RECORD_ATTRIBS=1 or _NO_VPDS_COPY    0
-
-Everything the record owns is byte-identical between the two paths - draw entry,
-vertices, indices, state block, PDS copy, ISP word - verified with
-`SGX_DUMP_VTX` and `SGX_DUMP_RECORDS`. The vertex records being provably correct
-is the same observation the coordinate-fold framing rested on.
-
-**The next step is one command:** the full menu with `SGX_NO_PER_RECORD_UNI=1`.
-`work/q3-menu/README.md` has the whole picture and the dozen causes already ruled
-out - do not re-run those.
-
-The per-record path re-derives the block layout in four places - uniforms,
-literal pool, sampler slots, secondary-program descriptor - and each has been got
-wrong independently. The end state is one routine used for the frame and for
-every record.
-
-An older note that fixing this unblocks ~32% of the gameplay frame rate is
-**superseded**: it rested on the viewport split costing 5 of 10 submits a frame,
-and the frame is 1.0 submits a swap now. Treat this as correctness only.
-
-## 5. The loading screen draws no progress textures
+## 4. The loading screen draws no progress textures
 
 *Unverified since 2026-08-31.* One lead: the loading screen samples B8G8R8A8
 (format 12) where gameplay samples R8G8B8A8 (format 13). Which of the two
 matches the texel bytes in memory was not established.
 
-## 6. ioquake3 is CPU bound
+## 5. ioquake3 is CPU bound
 
 Which renderer is in use changes the number by about four times, so a figure
 without `opengl1` or `opengl2` beside it says nothing. Both, at 640x480 on
@@ -1091,7 +1056,7 @@ draws reach the part's transform, the heap is write-combining and read back, and
 Measure with `/root/tmp/q3bench.sh` (opengl2) or `/root/tmp/q3bench-gl1.sh`
 (opengl1): com_speeds frames over a settled window, never a wall-clock rate.
 
-## 7. Closed since this list was last written
+## 6. Closed since this list was last written
 
 * **The 2D engine blackening pixmap sources.** Does not reproduce: all nineteen
   `x_prims` cells are correct with the engine on, and the harness no longer
@@ -1133,6 +1098,14 @@ Measure with `/root/tmp/q3bench.sh` (opengl2) or `/root/tmp/q3bench-gl1.sh`
   `EUR_CR_ISP_BGOBJ` (0x04bc) bit 8, the SPM mask plane, has to be clear or the
   background object resets the depth the load brought back. `SGX_NO_ZLOAD`
   disables it.
+* **ioquake3's menu text, and its title screen.** Does not reproduce: captured
+  2026-09-06 at the main menu, the flame-textured QUAKE III ARENA logo, the
+  ARENA subtitle, every menu item, the age line and the copyright line all
+  render correctly. The entry had it lost on the pre-iterated path and then
+  localised to the per-record fragment-uniform copy; whichever of the fifty-odd
+  commits since fixed it, the screen is right now. `test/q3menu.sh` captures it
+  windowed at the window's own geometry - it is the same shape as `q3shot.sh`
+  without a map, so the client stops at the menu.
 * **The white rectangle beside an xterm's menu.** A frame holding records of
   two vertex widths fetched the narrower one at the wider width; `d752a3e`
   ends the frame instead. What is left of it is defect 3.
@@ -1141,7 +1114,7 @@ Measure with `/root/tmp/q3bench.sh` (opengl2) or `/root/tmp/q3bench-gl1.sh`
   (`d19a88b`), volume textures (`c6f80df`), and the two composite-varying
   defects (`3120184`, `7fcc75b`).
 
-## 8. Known, and left alone deliberately
+## 7. Known, and left alone deliberately
 
 *Unverified since 2026-08-31 except where noted. Re-read against the source
 2026-09-06: every item below still describes the code as it stands.*
