@@ -1074,6 +1074,26 @@ render).
     asynchronous present alone       33.9 ms   29.5 fps
     both                             22.3 ms   44.9 fps
 
+**And the asynchronous present is not in this driver.** The winsys has no
+present, swap or frontbuffer path, and `flush_resource` - called once a swap -
+only submits what is pending before handing the buffer "to something outside
+this driver". Mesa's EGL/DRI3 path and the X server do the copy, and the block
+is the frontend asking for a fence at the swap. So it is a frontend change, not
+a driver one.
+
+**What that leaves.** Every route costed here is now either measured too small
+(the transform path, 2.26% of the machine), blocked behind the frame format
+(vertex DMA, which only helps that path), measured as a regression (the
+threaded context), or outside this driver (the async present). **30 fps is not
+reachable by incremental work inside this driver**, and the entry says so
+rather than leaving each route to be re-tried.
+
+There is also a measurement floor. Three runs of one unchanged binary gave
+15.42, 14.91 and 18.18 frames per Gcycle - a 22% spread with the clock already
+taken out - so a change worth less than about 20% cannot be told from noise on
+this machine whatever the metric. Accumulating small wins is not verifiable
+here.
+
 The threaded context is in (`4327d64`, `SGX_THREAD=1`, correct at 169 of 170)
 and gains nothing on its own: it splits the work into a 33.6% driver thread and
 a 17.6% caller thread, but the caller waits on the swap fence with the driver,
