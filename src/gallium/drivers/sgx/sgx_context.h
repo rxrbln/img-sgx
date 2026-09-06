@@ -264,6 +264,7 @@ struct sgx_context {
 	 * the scene, the extent and the target base all follow it, and the
 	 * geometry is moved into it as the record is written. */
 	unsigned dmg_x0, dmg_y0, dmg_w, dmg_h;
+	float last_box[4];	/* the last draw's bounding box, for dumps */
 	int dmg_on;
 
 	int scissor_on;		/* a rectangle has been set */

@@ -3785,7 +3785,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 				o[0] -= (float)ctx->dmg_x0;
 				o[1] -= (float)ctx->dmg_y0;
 			}
-			if (src[e].is_pos && trace) {
+			if (src[e].is_pos) {
 				if (o[0] < bx0) bx0 = o[0];
 				if (o[1] < by0) by0 = o[1];
 				if (o[0] > bx1) bx1 = o[0];
@@ -3883,6 +3883,10 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		}
 	}
 
+	if (bx1 >= bx0) {
+		ctx->last_box[0] = bx0; ctx->last_box[1] = by0;
+		ctx->last_box[2] = bx1; ctx->last_box[3] = by1;
+	}
 	if (trace && bx1 >= bx0)
 		fprintf(sgx_log(), "sgx: dmg trace: box %.0f,%.0f..%.0f,%.0f "
 			"dmg_on %d region %ux%u at %u,%u hwtcl %d n %u\n",
@@ -7897,6 +7901,55 @@ drop:
 		}
 	}
 	ctx->last_fence = fence;
+	/* The streams as they were submitted, next to the picture the submit
+	 * produced, so a frame that renders its draw and one that does not can
+	 * be diffed rather than guessed at. Register/value pairs, which is how
+	 * both streams are built. */
+	{
+		const char *sp = SGX_ENVS("SGX_DUMP_STREAMS");
+
+		if (sp && *sp) {
+			static unsigned sn;
+			char nm[256];
+			FILE *f;
+
+			snprintf(nm, sizeof nm, "%s-%03u.txt", sp, sn++);
+			f = fopen(nm, "we");
+			if (f) {
+				const uint32_t *ta = cmd + XPSB_TA_TA_OFF / 4;
+				const uint32_t *ra = cmd + XPSB_TA_CMD_OFF / 4;
+				unsigned q;
+
+				fprintf(f, "box %.0f,%.0f..%.0f,%.0f "
+					"draws %u nidx %u nrange %u "
+					"vtx_floats %u hwtcl %d dmg %d "
+					"%ux%u+%u+%u sub %ux%u\n",
+					ctx->last_box[0], ctx->last_box[1],
+					ctx->last_box[2], ctx->last_box[3],
+					ctx->draws, ctx->nidx, ctx->nrange,
+					ctx->vtx_floats, ctx->hwtcl,
+					ctx->dmg_on, ctx->dmg_w, ctx->dmg_h,
+					ctx->dmg_x0, ctx->dmg_y0, sub_w, sub_h);
+				for (q = 0; q + 1 < nta; q += 2)
+					fprintf(f, "ta   %04x %08x\n",
+						ta[q], ta[q + 1]);
+				for (q = 0; q + 1 < nta_ras; q += 2)
+					fprintf(f, "ras  %04x %08x\n",
+						ra[q], ra[q + 1]);
+				if (ctx->bo[SGX_CTX_BO_HEAP].map) {
+					const uint32_t *h =
+						ctx->bo[SGX_CTX_BO_HEAP].map;
+
+					for (q = 0; q < 0x1400; q++)
+						if (h[q])
+							fprintf(f, "heap %03x "
+								"%08x\n", q,
+								h[q]);
+				}
+				fclose(f);
+			}
+		}
+	}
 	/* Every submit, including the ones a split makes - SGX_DUMP_RT is on
 	 * the pipe flush and never sees those. */
 	{

@@ -1020,11 +1020,32 @@ box's own width rather than the scene's, which would misaddress every row after
 the first - but the heap's tile grid at 0x05a is not what carries it, since
 setting that to the rectangle changes nothing.
 
-**Where to look next.** Not the regions, and not another region scheme - they
-all trade one cell for another because they are not where the fault is. The
-reproducer to work from is `SGX_NO_DAMAGE=1 SGX_SPLIT_EVERY=1`, which has no
-region machinery in it at all: a client's drawing spread over one frame per
-draw loses one of them.
+**It is the first draw of a client, and the frame is built at the wrong record
+width.** Reversing the order x_prims draws its cells in moves the loss with the
+order, not with the position: `fillrect` drawn last is correct, and whatever is
+drawn first is lost. `SGX_DUMP_STREAMS` writes each submit's TA stream, raster
+stream and heap, and diffing the same draw when it is lost against when it
+renders leaves one thing standing - the record is **12 floats when the draw is
+lost and 11 when it renders**, and every heap difference follows from that:
+
+    heap 0e9  ...000b  against ...000a      the stride in dwords, less one
+    heap 0f0  00000030 against 0000002c     the same in bytes, 48 against 44
+    heap 1153 0c001800 against 0b001800
+
+The frame is internally consistent at 12 - written and fetched alike - so it is
+not a mismatch inside the frame. The width comes from
+`sgx_update_vtx_floats()`, which takes it from the bound fragment program's
+attribute sets, and a solid fill has none. So the frame carrying the first draw
+is sized for a program that is not the one the draw uses.
+
+The point size was the other thing that widens a record and was tried first:
+clearing `point_size_in_record` when the object type is not a point changes
+nothing here, so that is not it, and the change was not kept.
+
+**Where to look next.** Why the bound program at the time that frame is built
+is not the draw's own. `sgx_pipe_bind_fs()` already ends the frame on a program
+change, so the guard exists - what is wanted is to see it not firing, with
+`SGX_DUMP_STREAMS` and the `box` in each frame's header naming the draw.
 
 Bisection is exhausted as a method here - the failure is probabilistic, so
 every point costs eight runs, and sweeping the sequence length gives
