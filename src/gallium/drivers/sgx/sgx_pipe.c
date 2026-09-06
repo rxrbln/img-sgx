@@ -2060,6 +2060,7 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 		}
 	}
 	memset(&f, 0, sizeof(f));
+	f.cbuf_format = SGX_CBUF_FMT_NONE;
 	f.width = fb->width;
 	f.height = fb->height;
 	f.has_zsbuf = fb->zsbuf.texture != NULL;

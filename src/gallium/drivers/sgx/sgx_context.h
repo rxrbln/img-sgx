@@ -43,6 +43,12 @@ enum sgx_ctx_bo {
 	SGX_CTX_BO_COUNT
 };
 
+/* No colour buffer bound. Not zero: zero is SGX_FMT_A8, and testing the
+ * format for truth made an eight-bit target - the X server's glyph mask -
+ * indistinguishable from an unset one, so the frame programmed 8888 over it
+ * and wrote four bytes a pixel into a one-byte surface. */
+#define SGX_CBUF_FMT_NONE	(~0u)
+
 struct sgx_framebuffer {
 	uint32_t width, height;
 	uint32_t cbuf_format;

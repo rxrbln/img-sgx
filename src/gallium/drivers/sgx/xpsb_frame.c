@@ -280,7 +280,7 @@ static void heap_dest_fields(uint32_t *h, int w, int hgt, unsigned sp,
 	unsigned i;
 
 	h[0x000] = (sp - 1u) << 15;
-	h[0x003] = ((unsigned)(hgt - 1) << 12) | (sp - 1u);
+	h[0x003] = ((unsigned)(hgt - 1) << 12) | (unsigned)(w - 1);
 	h[0x04b] = XPSB_SURF_FMT(fmt) |
 		   ((unsigned)(w - 1) << 12) | (unsigned)(hgt - 1);
 	h[0x05a] = ((((unsigned)w + 15u) / 16u) << 16) |
@@ -2516,7 +2516,11 @@ int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d)
 	unsigned bpp = xpsb_format_bpp(d->format);
 
 	if (xpsb_surface_check(d)) return -1;
-	heap_dest_fields(h, (int)d->w, (int)d->h, d->stride / bpp, d->format);
+	/* The line-stride register counts dwords, not pixels; the two are the
+	 * same only on a four-byte target, which is every target the capture
+	 * had. */
+	(void)bpp;
+	heap_dest_fields(h, (int)d->w, (int)d->h, d->stride / 4u, d->format);
 	return 0;
 }
 

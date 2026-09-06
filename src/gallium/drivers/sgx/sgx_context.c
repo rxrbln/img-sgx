@@ -189,6 +189,7 @@ int sgx_context_init(struct sgx_context *ctx, struct sgx_winsys *ws)
 	if (!ctx || !ws)
 		return -EINVAL;
 	memset(ctx, 0, sizeof(*ctx));
+	ctx->fb.cbuf_format = SGX_CBUF_FMT_NONE;
 	ctx->ws = ws;
 	ctx->isp_dirty = 1;
 	ctx->colormask = 0xfu;
@@ -588,8 +589,8 @@ static int ctx_build_frame_inner(struct sgx_context *ctx)
 	 * XPSB_FMT_8888 and XPSB_FMT_BGR8888 are the same numbering as
 	 * SGX_FMT_A8R8G8B8 and SGX_FMT_A8B8G8R8, so it passes straight
 	 * through. */
-	dest.format = ctx->fb.cbuf_format ? ctx->fb.cbuf_format :
-		      XPSB_FMT_8888;
+	dest.format = ctx->fb.cbuf_format != SGX_CBUF_FMT_NONE ?
+		      ctx->fb.cbuf_format : XPSB_FMT_8888;
 	{
 		unsigned bpp = xpsb_format_bpp(dest.format);
 
