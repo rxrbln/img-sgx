@@ -924,91 +924,126 @@ register. The sets are packed by width.
 Ordered by how much each one blocks. Each says what is established, what is
 still hypothesis, and what would settle it.
 
-## 1. The iterated set's base register, and the two symptoms it pays for
+**Reviewed 2026-09-06.** The list below this line had not been touched for
+fifty commits and several entries were closed in that time; three were re-tested
+against the part on that date and did not reproduce. Where an entry says
+*unverified*, it means the report predates those fifty commits and nobody has
+run it since - treat it as a lead, not as a finding.
 
-The whole scene is sometimes tinted blue and the status bar flickers. These
-are one defect: the fragment program's base for its iterated set does not
-match where the frame's iterator put it.
+## 1. 4x multisampling renders a wrong picture
 
-**[done 2026-08-31]** Perspective correction was on this list and turned out
-not to belong to it: the record's fourth position float is the RHW plane
-(`WPRESENT`, G10 bit 12 - already declared in every captured frame), and
-writing the draw module's 1/w there corrects every iterated quantity in
-hardware, no fourth set float needed. Verified by
-`driver/test/sgx_egl_persp.c` and on ioquake3, whose walls stopped swimming.
-See the correction note in GL-IMPLEMENTATION.md's record-layout section.
+`GL_EXT_multisampled_render_to_texture` is exposed, `GL_MAX_SAMPLES_EXT` is 4,
+and the driver really does receive the multisampled framebuffer -
+`util_framebuffer_get_num_samples()` returns 4 and the surface carries it. The
+render is nevertheless wrong: the triangle that covers 1711 pixels at one
+sample covers 2081-2518 at four, its edge is a staircase quantised to about the
+16-pixel tile, there are **zero** intermediate pixels, and the covered count
+**changes between identical runs**. `msaaedge` is the feature suite's one
+remaining failure for it.
 
-Established:
+Established, each measured on the part 2026-09-06:
 
-* The world is blue-dominant at set width three and green-only at width four -
-  `SGX_ITER_PROJ=1` renders the level black but for one green polygon, and
-  `SGX_SET_ALIGN4=1` produces the same picture. Blue to green is one channel
-  step, so the width of the set decides how far the read is displaced.
-* On the status bar the displacement is one register in either direction, and
-  exactly one of the ammo and health groups is right in any frame although both
-  are records of the same submit running the same fragment program. So it is
-  per record, not per frame.
-* `ctx_record_bases_differ()` counts zero over a run, which does not clear the
-  base: both the program's expectation and the frame's iterator are computed by
-  `xpsb_attrib_bases()`, so a model that is off by one for a three-wide set
-  makes the two agree and both wrong.
+* Both settings of `XPSB_MSAA_RENDBOX` - the render box in sample tiles and in
+  pixel tiles - give a wrong picture.
+* Handing the draw module a viewport scaled into sample space changes the
+  coverage, so it takes effect, and does not antialias.
+* Softpipe does not expose the extension, so it cannot arbitrate this one.
 
-Next: `driver/test/sgx_egl_glyph.c` reports what a shader actually received
-rather than what we predicted. Pin the true base for a three- and a four-wide
-set against it.
+The multisampled ISP programming is inferred rather than recovered: the DDK's
+only writer of RENDBOX is the transfer queue, which is never multisampled
+(`sgxtransfer_utils.c:3270-3273`). Until it works, exposing the extension is
+worse for an application than withholding it - it gets a corrupted frame where
+it could have got a documented absence.
 
-## 2. Records fetched at a width they were not written at
+## 2. X output degrades after the first client
 
-`sgx: attribs: the records are 14 floats, not the 11 this program asks for`
-fires seven to sixteen times in an ioquake3 run. Those draws' vertices were
-written at eleven floats and are fetched at fourteen, so every attribute after
-the first is read from the wrong place. Confirmed on hardware; the cause is not
-traced. Distinct from defect 1 - three floats, not one register.
+Under glamor, running one client repeatedly against a single server renders
+differently each time. `driver/test/x_prims.c`, four runs, against
+`AccelMethod "none"` for a reference:
+
+    run   fillrect (want 1600x000000)   rendermask (want 1600xff7f7f)
+    1     1600x000000  correct          1544xffffff + 56xff7f7f
+    2     1600xffffff  fill lost        1544xffffff + 56xff7f7f
+    3     1600xffffff  fill lost        1286xffffff + 258xff0000
+    4     1600xffffff  fill lost        1432xffffff + 112xff0000
+
+The reference is identical on all four. `fillrect` is a plain black
+`XFillRectangle`: right for the first client after the server starts and lost
+for every client after it. `rendermask` is wrong every time and differently
+each time - its colour changes between ff7f7f and ff0000. The other seventeen
+cells match the reference exactly. So this is state surviving between clients,
+not a defect in a primitive.
+
+The control is `AccelMethod "none"`. **Not** `SGX_NO_2D`: with that set the
+whole screen renders black on this build, so it compares a working path against
+a dead one. Both switches are read by the driver inside Xorg and must be set on
+the server - setting them on the client measures nothing at all.
 
 ## 3. Light effects are not occluded by geometry
 
-ioquake3's fires draw through walls. Not the per-draw depth state: each record
-carries its own ISP word, captured when its group opened.
+*Unverified since 2026-08-31.* ioquake3's fires draw through walls. Not the
+per-draw depth state: each record carries its own ISP word, captured when its
+group opened.
 
 Hypothesis, unconfirmed: depth is not preserved across the submits a split
-frame is broken into. The kernel's Z load and store - `SGX_TA_ZLS_BASE` and
-`SGX_R_DPM_ZLS_ENABLE` - appear to serve the out-of-memory resume rather than
-ordinary splits, and a transparent pass submitted after the world would then
-have nothing to test against. Count the submits per frame and check whether
-depth survives one.
+frame is broken into. Count the submits per frame and check whether depth
+survives one. Note that the frame-splitting behaviour this rests on has changed
+since the report.
 
 ## 4. The menu text is lost by the coordinate fold
 
-`SGX_NO_COORD_FOLD=1` restores it - 13814 menu-yellow pixels against none. The
-vertex records are provably correct, so it is lost on the pre-iterated path.
-The fold is also most of a forty-seven-fold gain in render time, so it cannot
-simply be reverted.
+*Unverified since 2026-08-31.* `SGX_NO_COORD_FOLD=1` restores it - 13814
+menu-yellow pixels against none. The vertex records are provably correct, so it
+is lost on the pre-iterated path. The fold is also most of a forty-seven-fold
+gain in render time, so it cannot simply be reverted.
 
 ## 5. The loading screen draws no progress textures
 
-Unresolved. One lead: the loading screen samples B8G8R8A8 (format 12) where
-gameplay samples R8G8B8A8 (format 13). Which of the two matches the texel bytes
-in memory was not established. See also the sampler unit limit below - a third
-unit would explain it too.
+*Unverified since 2026-08-31.* One lead: the loading screen samples B8G8R8A8
+(format 12) where gameplay samples R8G8B8A8 (format 13). Which of the two
+matches the texel bytes in memory was not established.
 
-## 6. Nineteen frames a second against a target of sixty
+## 6. ioquake3 is CPU bound
 
-The frame splits - fifteen thousand in a run - are the lever that has not been
-pulled. Per-record attributes was tried and reverted: it removed the splits and
-cost frame rate either way.
+Measured 2026-09-04: 245 ms a frame at 640x480 on q3dm1, **1.0 submits a swap**,
+and a flat profile - no single symbol to remove. This supersedes the earlier
+"nineteen frames a second, and the splits are the lever": there are no longer
+ten submits a frame to remove. Which renderer is in use changes the number by
+about four times, so a figure without `opengl1` or `opengl2` beside it says
+nothing.
 
-## 7. X with glamor, reported visually regressed, not reproduced
+## 7. Closed since this list was last written
 
-`dragbench` measures 8.6 ms/step against a known-good of about ten, and
-captures of a scrolling xterm look correct with and without hardware transform.
-The reported distortion was not reproduced here and needs a description of what
-it looks like before more capture-guessing is worth anything.
+* **The 2D engine blackening pixmap sources.** Does not reproduce: all nineteen
+  `x_prims` cells are correct with the engine on, and the harness no longer
+  reaches the driver's copy path at all - one CPU copy and no 2D copies for a
+  whole run, and a 512x256 `XCopyArea` from a pixmap produces none either,
+  because glamor serves it with draws. What remains at those cells is defect 2.
+* **X copies as a CPU memcpy over write-combining memory.** Fixed by `3b6674e`
+  (the copy as a textured draw) and `22a6ede`/`dae32c0` (the 2D block). A window
+  move now performs **zero** CPU copies and `util_copy_rect` is not in the
+  profile. What is left there is `set_pages_array_wc()` from
+  `sgx_ioctl_vm_bind()` at 17.9% of the server, and `clflush_cache_range` at
+  12-17%; a per-file deferred pin was built for it and measured not to pay -
+  over eight interleaved pairs, 2077M cycles against 2248M - so it was not
+  landed. The next thing to try there is a device-wide write-combining page
+  pool, not more binding care.
+* **The iterated set's base register**, and the blue tint and status-bar flicker
+  it was paying for: the colour iterators are `V0`/`V1` and are not coordinate
+  sets, fixed in `83c60a9`.
+* **Records fetched at a width they were not written at.** Each record carries
+  its own vertex PDS program copy now, so a record whose program asks for ten
+  floats is fetched at ten inside a frame whose others are eleven. The warning
+  survives only behind `SGX_NO_VPDS_COPY` and `SGX_WIDTH_SPLIT`.
+* **Perspective correction**, `terrain`'s flat lighting (`b49d6fb`), the
+  built-in triangle's stride (`bb7ce71`), twm's menu from the second posting
+  (`d19a88b`), volume textures (`c6f80df`), and the two composite-varying
+  defects (`3120184`, `7fcc75b`).
 
 ## 8. Known, and left alone deliberately
 
-* `ctx_write_sampler_slots()` carries captured words for units zero and one
-  only, so a unit at two or above samples the binding present at flush rather
-  than its record's. Deterministic. Possibly defect 5.
+*Unverified since 2026-08-31 except where noted.*
+
 * `hwtcl_ok` is not re-settled after `sgx_shader_retarget_srgb()` rebuilds
   `cur_fs`. glamor only.
 * `ctx->fs_use_off` and `fs_use_size` are stale when `ctx_upload_fs()` returns
@@ -1020,3 +1055,5 @@ it looks like before more capture-guessing is worth anything.
 * `SGX_VS_BGRA` corrects a real disagreement between the two vertex paths about
   the record colour's channel order, and is off because no workload could be
   found that reaches the part with an iterated colour to confirm it.
+* ~~`ctx_write_sampler_slots()` carries captured words for units zero and one
+  only~~ - no longer true: it loops over `ctx_smp_units()`.
