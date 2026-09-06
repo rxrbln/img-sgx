@@ -4179,8 +4179,26 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * Worth having: the twm menu goes from 831 ms to 525, ioquake3 from
 	 * 9.6 fps to 12.8, and the feature suite, glmark2-drm build, texture
 	 * and shading do not move. SGX_NO_DAMAGE puts it back. */
+	/* Off by default since 2026-09-06: it renders the wrong picture in
+	 * ordinary X use. From the second client a server sees, a plain black
+	 * XFillRectangle is lost while the draws around it land -
+	 * driver/test/x_prims.c, cells 0..2, against a server with
+	 * AccelMethod "none" for a reference. The frame carrying the fill is
+	 * built and submitted for its own region and the composite that
+	 * follows does not carry it.
+	 *
+	 * Every part of the region machinery was suppressed on its own and
+	 * none of them accounts for it - the split, the corner move on either
+	 * side or both, the surface extent, the tile range, the submitted
+	 * extent - and only turning the whole thing off renders correctly.
+	 * Since it is the whole thing or nothing, it is off until the cause
+	 * is found.
+	 *
+	 * SGX_DAMAGE=1 puts it back. It is worth having when it works: the
+	 * twm menu goes from 831 ms to 525 and ioquake3 from 9.6 fps to 12.8,
+	 * which is why this is a switch rather than a deletion. */
 	if (ctx->scissor_on && ctx->scissor_enable && ctx_damage_usable(ctx) &&
-	    !SGX_ENV("SGX_NO_DAMAGE")) {
+	    SGX_ENV("SGX_DAMAGE") && !SGX_ENV("SGX_NO_DAMAGE")) {
 		unsigned x0 = (unsigned)(ctx->scissor_x0 < 0.0f ? 0.0f :
 					 ctx->scissor_x0) / 16u * 16u;
 		unsigned y0 = (unsigned)(ctx->scissor_y0 < 0.0f ? 0.0f :
