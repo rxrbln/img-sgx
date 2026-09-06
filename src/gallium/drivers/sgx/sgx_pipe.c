@@ -7484,6 +7484,35 @@ static void sgx_pipe_apply_vs(struct sgx_pipe_context *c)
 		 * The frame ends on a change of pipe object, but two objects
 		 * can compile to the same code - which is the whole question
 		 * of whether the split is needed as often as it fires. */
+		/* The frame ends here, not only in bind_vs. The program the
+		 * part actually runs is picked from the *pairing* - a
+		 * different fragment program can select a different vertex
+		 * variant with no bind_vs between - and a frame carries one
+		 * vertex entry point, patched frame-wide out of the
+		 * relocation table. Watching the pipe object alone let two
+		 * programs share a frame whenever the pairing changed, and
+		 * what came out was the second program's transform over the
+		 * first program's geometry.
+		 *
+		 * Behind SGX_VS_PAIR_SPLIT and NOT yet shown to work: the run
+		 * that first carried it took the machine down hard - no ping,
+		 * a power cycle to recover - and whether that was this or
+		 * something the run happened to reach is unestablished. A
+		 * flush per pairing change may simply be far more submits than
+		 * the part will take. Reproduce on a machine you can power
+		 * cycle, and watch the submit count before the frame rate. */
+		if (SGX_ENVS("SGX_VS_PAIR_SPLIT") &&
+		    c->ctx.draws && pick && c->ctx.vs && pick != c->ctx.vs &&
+		    c->ctx.hwtcl && !SGX_ENVS("SGX_NO_VS_SPLIT")) {
+			unsigned nd = c->ctx.draws;
+
+			sgx_perf_note("vertex program");
+			sgx_flush(&c->ctx);
+			if (nd)
+				sgx_set_clear_enable(&c->ctx, 0);
+			sgx_dbg("apply vs: sent %u draw(s) first; the frame "
+				"carries one vertex program\n", nd);
+		}
 		if (SGX_ENVS("SGX_VS_IDENT")) {
 			uint32_t h = 2166136261u;
 			unsigned q;
