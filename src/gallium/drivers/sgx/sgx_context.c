@@ -7890,6 +7890,26 @@ drop:
 		}
 	}
 	ctx->last_fence = fence;
+	/* Every submit, including the ones a split makes - SGX_DUMP_RT is on
+	 * the pipe flush and never sees those. */
+	{
+		const char *dp = SGX_ENVS("SGX_DUMP_SUBMIT");
+
+		if (dp && *dp) {
+			static unsigned sq;
+			char nm[256];
+
+			snprintf(nm, sizeof nm, "%s-%03u-%ux%u+%u+%u.ppm", dp,
+				 sq++, ctx->dmg_on > 0 ? ctx->dmg_w : ctx->fb.width,
+				 ctx->dmg_on > 0 ? ctx->dmg_h : ctx->fb.height,
+				 ctx->dmg_on > 0 ? ctx->dmg_x0 : 0u,
+				 ctx->dmg_on > 0 ? ctx->dmg_y0 : 0u);
+			ctx_damage_restore(ctx, dmg_off, dmg_extent);
+			dmg_off = 0;
+			dmg_extent = 0;
+			sgx_dump_target(ctx, nm);
+		}
+	}
 	ctx_damage_restore(ctx, dmg_off, dmg_extent);
 	ctx->dmg_on = 0;
 	/* A clearing pass covered every region with its background object, so
