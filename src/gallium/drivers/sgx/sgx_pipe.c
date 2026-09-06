@@ -9032,7 +9032,24 @@ static void *sgx_pipe_buffer_map(struct pipe_context *pc,
 		*out = NULL;
 	if (!r || !out || !box)
 		return NULL;
-	if (sgx_resource_map(&r->r, c->ctx.ws, &p) != SGX_RESOURCE_OK)
+	if (SGX_ENVS("SGX_MAP_STATS")) {
+		static unsigned n, uns, disc, wr;
+
+		n++;
+		uns += (usage & PIPE_MAP_UNSYNCHRONIZED) != 0;
+		disc += (usage & (PIPE_MAP_DISCARD_RANGE |
+				  PIPE_MAP_DISCARD_WHOLE_RESOURCE)) != 0;
+		wr += (usage & PIPE_MAP_WRITE) != 0;
+		if (!(n % 500))
+			fprintf(sgx_log(), "sgx: buffer_map %u: unsync %u "
+				"discard %u write %u\n", n, uns, disc, wr);
+	}
+	/* An unsynchronized map does not wait: the caller has said the part is
+	 * not reading what it is about to write, and Mesa's stream uploader
+	 * says it for every client array it uploads. */
+	if (sgx_resource_map_nowait(&r->r, c->ctx.ws, &p,
+				    (usage & PIPE_MAP_UNSYNCHRONIZED) != 0) !=
+	    SGX_RESOURCE_OK)
 		return NULL;
 	/* A caller that gets a pointer and no transfer has nothing to unmap
 	 * with, so the mapping would be leaked and the unmap would fault. */

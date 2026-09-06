@@ -1118,7 +1118,8 @@ void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws)
 }
 
 enum sgx_resource_status
-sgx_resource_map(struct sgx_resource *r, struct sgx_winsys *ws, void **out)
+sgx_resource_map_nowait(struct sgx_resource *r, struct sgx_winsys *ws,
+			void **out, int nowait)
 {
 	/* On the object existing, not on it having an address: a render
 	 * target has no address until it is the bound framebuffer's, and is
@@ -1129,8 +1130,16 @@ sgx_resource_map(struct sgx_resource *r, struct sgx_winsys *ws, void **out)
 	 * a subdata upload, a copy, an export - so this is where a deferred
 	 * render is waited for. Reading before it has ended returns the frame
 	 * before; writing into a texture it is still sampling corrupts the
-	 * frame on the core. A no-op unless a frame is outstanding. */
-	sgx_wait_idle(ws);
+	 * frame on the core. A no-op unless a frame is outstanding.
+	 *
+	 * Unless the caller says it does not need one. PIPE_MAP_UNSYNCHRONIZED
+	 * is a promise that what is about to be written is not what the part
+	 * is reading - Mesa's stream uploader appends into a region it has
+	 * just taken, and every upload of a client array is one of those. The
+	 * wait is not merely wasted there: it drains the part on every upload,
+	 * which is a frame's worth of serialisation for nothing. */
+	if (!nowait)
+		sgx_wait_idle(ws);
 	if (!r->map) {
 		if (sgx_bo_map(ws, &r->bo))
 			return SGX_RESOURCE_NOMEM;
@@ -1139,6 +1148,12 @@ sgx_resource_map(struct sgx_resource *r, struct sgx_winsys *ws, void **out)
 	r->map_count++;
 	*out = r->map;
 	return SGX_RESOURCE_OK;
+}
+
+enum sgx_resource_status
+sgx_resource_map(struct sgx_resource *r, struct sgx_winsys *ws, void **out)
+{
+	return sgx_resource_map_nowait(r, ws, out, 0);
 }
 
 enum sgx_resource_status sgx_resource_unmap(struct sgx_resource *r)

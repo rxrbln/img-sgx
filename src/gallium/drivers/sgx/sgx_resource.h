@@ -334,6 +334,13 @@ void sgx_resource_destroy(struct sgx_resource *r, struct sgx_winsys *ws);
  * the mapping out from under another user. */
 enum sgx_resource_status
 sgx_resource_map(struct sgx_resource *r, struct sgx_winsys *ws, void **out);
+/* The same, but without draining the part first. Only for a caller that has
+ * promised the memory is not what the part is reading - PIPE_MAP_UNSYNCHRONIZED
+ * - because the wait here is what keeps every upload of a client array behind
+ * the previous frame's render. */
+enum sgx_resource_status
+sgx_resource_map_nowait(struct sgx_resource *r, struct sgx_winsys *ws,
+			void **out, int nowait);
 enum sgx_resource_status
 sgx_resource_unmap(struct sgx_resource *r);
 
