@@ -39,6 +39,8 @@
 #include "compiler/nir/nir.h"
 #include "tgsi/tgsi_dump.h"
 #include "util/u_upload_mgr.h"
+#include "util/u_threaded_context.h"
+#include "util/slab.h"
 #include "util/u_transfer.h"
 #include "util/u_framebuffer.h"
 #include "util/u_helpers.h"
@@ -79,10 +81,22 @@
 })
 
 
+struct sgx_transfer {
+	/* threaded_transfer for the same reason the resource is a
+	 * threaded_resource: pipe_transfer is its first member. */
+	struct threaded_transfer b;
+	unsigned face;
+	void *level_base;
+	uint32_t level_stride, level_rows;
+};
+
 struct sgx_pipe_screen {
 	struct pipe_screen base;
 	int fd;
 	struct sgx_winsys *ws;
+	/* The threaded context allocates every transfer from this, so it is
+	 * sized for the driver's own transfer and not for pipe_transfer. */
+	struct slab_parent_pool transfer_pool;
 	/* Its contexts, so a resource being destroyed can be taken out of
 	 * whatever still names it. Single-threaded, as this driver is. */
 	struct sgx_pipe_context *ctxs;
@@ -265,6 +279,9 @@ struct sgx_pipe_context {
  * may use the register in between. Eight of them, so eight queries may be in
  * flight; see sgx_pipe_begin_query() for what a ninth is told. */
 struct sgx_pipe_query {
+	/* First, and zeroed: the threaded context keeps its own state for
+	 * every query and reads it from the front of the driver's. */
+	struct threaded_query tq;
 	unsigned type;			/* PIPE_QUERY_OCCLUSION_* */
 	int reg;			/* -1 until begin_query takes one */
 	uint64_t base;			/* the running total when it began */
@@ -301,7 +318,10 @@ static int sgx_twod_no(enum sgx_twod_why why)
  * particular the stride, which the hardware derives from the width rather than
  * being told - is entirely the layer below's business. */
 struct sgx_pipe_resource {
-	struct pipe_resource base;
+	/* threaded_resource, not pipe_resource: the threaded context requires
+	 * a buffer to carry its own bookkeeping, and pipe_resource is its
+	 * first member so every cast through this stays what it was. */
+	struct threaded_resource b;
 	struct sgx_resource r;
 	struct sgx_winsys *ws;
 	/* The caller's format has no alpha while the one it is stored in
@@ -1095,7 +1115,12 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->glsl_feature_level_compatibility = 120;
 
 	/* All from the draw module, which is what runs the vertex stage. */
-	c->user_vertex_buffers = true;
+	/* Not while the threaded context is in circuit: a user buffer is a
+	 * pointer into the caller's memory, and the caller is free to write
+	 * over it as soon as the call returns - which under a deferred driver
+	 * thread is long before the draw is executed. Mesa uploads them for
+	 * us instead. */
+	c->user_vertex_buffers = !SGX_ENVS("SGX_THREAD");
 	c->vertex_element_instance_divisor = true;
 	c->primitive_restart = true;
 	c->primitive_restart_fixed_index = true;
@@ -1226,10 +1251,16 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		FREE(r);
 		return NULL;
 	}
-	r->base = *templ;
-	r->base.screen = ps;
+	r->b.b = *templ;
+	r->b.b.screen = ps;
 	r->ws = s->ws;
-	pipe_reference_init(&r->base.reference, 1);
+	pipe_reference_init(&r->b.b.reference, 1);
+	/* Buffers only: the threaded context tracks a buffer's valid range and
+	 * its reallocations, and a texture carries none of that. No CPU
+	 * storage - a buffer here is already a mapping the caller writes
+	 * through, so a second copy would only be another thing to keep. */
+	if (templ->target == PIPE_BUFFER)
+		threaded_resource_init(&r->b.b, false);
 
 	if (templ->target == PIPE_BUFFER) {
 		fmt = SGX_FMT_NONE;
@@ -1395,7 +1426,7 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 			util_format_short_name(templ->format),
 			!r->no_alpha, templ->width0, templ->height0,
 			templ->bind);
-	return &r->base;
+	return &r->b.b;
 }
 
 /* Exporting a resource is what lets anything outside this driver see it: gbm
@@ -1506,10 +1537,12 @@ sgx_pipe_resource_from_handle(struct pipe_screen *ps,
 	r = CALLOC_STRUCT(sgx_pipe_resource);
 	if (!r)
 		return NULL;
-	r->base = *templ;
-	r->base.screen = ps;
+	r->b.b = *templ;
+	r->b.b.screen = ps;
 	r->ws = s->ws;
-	pipe_reference_init(&r->base.reference, 1);
+	pipe_reference_init(&r->b.b.reference, 1);
+	if (templ->target == PIPE_BUFFER)
+		threaded_resource_init(&r->b.b, false);
 	r->r.format = fmt;
 	r->r.width = templ->width0;
 	r->r.height = templ->height0;
@@ -1534,7 +1567,38 @@ sgx_pipe_resource_from_handle(struct pipe_screen *ps,
 	r->r.bound = 1;
 	sgx_dbg("import: %ux%u stride %u handle %u -> 0x%08x\n", r->r.width,
 		r->r.height, r->r.stride, gem, (uint32_t)r->r.bo.gpu_va);
-	return &r->base;
+	return &r->b.b;
+}
+
+/* Give dst src's storage and take src's away. The threaded context queues
+ * buffer invalidations, so it allocates a fresh buffer, replays the writes
+ * into it and then asks for the two to be swapped - which is why a mapping
+ * taken before the swap must not be written through afterwards.
+ *
+ * Nothing is rebound. A binding holds the pipe_resource, and that object is
+ * unchanged here; only the storage behind it moves, and every path in this
+ * driver reads sgx_resource out of the resource at the point it uses it. */
+static void sgx_pipe_replace_buffer_storage(struct pipe_context *pc,
+					    struct pipe_resource *dst,
+					    struct pipe_resource *src,
+					    unsigned num_rebinds,
+					    uint32_t rebind_mask,
+					    uint32_t delete_buffer_id)
+{
+	struct sgx_pipe_resource *d = (struct sgx_pipe_resource *)dst;
+	struct sgx_pipe_resource *o = (struct sgx_pipe_resource *)src;
+	struct sgx_resource tmp;
+
+	(void)pc; (void)num_rebinds; (void)rebind_mask; (void)delete_buffer_id;
+	if (!d || !o)
+		return;
+	/* The part may still be reading what dst names. */
+	sgx_wait_idle(d->ws);
+	tmp = d->r;
+	d->r = o->r;
+	o->r = tmp;
+	d->write_mapped = 0;
+	o->write_mapped = 0;
 }
 
 static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
@@ -1545,6 +1609,8 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 	(void)ps;
 	if (!r)
 		return;
+	if (pres->target == PIPE_BUFFER)
+		threaded_resource_deinit(pres);
 	/* Before anything is unbound or freed: the render on the core names
 	 * this buffer by address, and taking the address away underneath it
 	 * faults rather than skips. */
@@ -1717,6 +1783,7 @@ static void sgx_pipe_screen_destroy(struct pipe_screen *ps)
 
 	if (!s)
 		return;
+	slab_destroy_parent(&s->transfer_pool);
 	if (s->ws)
 		sgx_winsys_destroy(s->ws);
 	free(s);
@@ -1759,6 +1826,7 @@ struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws)
 		return NULL;
 	s->fd = ws ? sgx_winsys_fd(ws) : -1;
 	s->ws = ws;
+	slab_create_parent(&s->transfer_pool, sizeof(struct sgx_transfer), 16);
 	s->base.destroy = sgx_pipe_screen_destroy;
 	s->base.get_name = sgx_pipe_get_name;
 	s->base.get_vendor = sgx_pipe_get_vendor;
@@ -3677,12 +3745,6 @@ static void sgx_pipe_submit_pending_why(struct sgx_pipe_context *c,
 /* A texture transfer. The level's own mapping is kept so the unmap can walk
  * exactly the level - the staging copy of a twiddled one, the padded rows of
  * a linear one - rather than the whole object. */
-struct sgx_transfer {
-	struct pipe_transfer base;
-	unsigned face;
-	void *level_base;
-	uint32_t level_stride, level_rows;
-};
 
 static void *sgx_pipe_texture_map(struct pipe_context *pc,
 				  struct pipe_resource *pres, unsigned level,
@@ -3744,19 +3806,19 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 		sgx_resource_unmap_level(&r->r);
 		return NULL;
 	}
-	t->base.resource = NULL;
-	pipe_resource_reference(&t->base.resource, pres);
-	t->base.level = level;
-	t->base.usage = usage;
-	t->base.box = *box;
+	t->b.b.resource = NULL;
+	pipe_resource_reference(&t->b.b.resource, pres);
+	t->b.b.level = level;
+	t->b.b.usage = usage;
+	t->b.b.box = *box;
 	if (!lstride)
 		lstride = r->r.stride ? r->r.stride : pres->width0;
-	t->base.stride = lstride;
+	t->b.b.stride = lstride;
 	/* A cube's faces are a face stride apart in the object, but the
 	 * pointer handed back is one face's level, so the caller cannot step
 	 * to the next; the depth check above makes sure it does not try. */
-	t->base.layer_stride = r->r.nfaces ? r->r.face_stride :
-			       t->base.stride *
+	t->b.b.layer_stride = r->r.nfaces ? r->r.face_stride :
+			       t->b.b.stride *
 			       (r->r.depth && level < r->r.nlevels ?
 				r->r.level[level].height : pres->height0);
 	t->face = face;
@@ -3766,7 +3828,7 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 			r->r.height;
 	if (r->r.depth && level < r->r.nlevels)
 		t->level_rows *= r->r.level[level].depth;
-	*out = &t->base;
+	*out = &t->b.b;
 	/* A depth resource is one float a pixel however the caller named
 	 * it, so the CPU sees it through a copy in its own format: what a
 	 * glTexImage2D of GL_DEPTH_COMPONENT writes and glReadPixels reads.
@@ -3780,7 +3842,7 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 
 			if (!z) {
 				sgx_resource_unmap_level(&r->r);
-				pipe_resource_reference(&t->base.resource, NULL);
+				pipe_resource_reference(&t->b.b.resource, NULL);
 				FREE(t);
 				return NULL;
 			}
@@ -3793,7 +3855,7 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 
 			if (!f) {
 				sgx_resource_unmap_level(&r->r);
-				pipe_resource_reference(&t->base.resource, NULL);
+				pipe_resource_reference(&t->b.b.resource, NULL);
 				FREE(t);
 				return NULL;
 			}
@@ -3823,8 +3885,8 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 		}
 		r->zbox = *box;
 		r->zlevel = level;
-		t->base.stride = bs * box->width;
-		t->base.layer_stride = t->base.stride * box->height;
+		t->b.b.stride = bs * box->width;
+		t->b.b.layer_stride = t->b.b.stride * box->height;
 		t->level_base = NULL;
 		return r->zstage;
 	}
@@ -3835,13 +3897,13 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 		/* A block format's box is in texels; its rows are blocks. */
 		if (sgx_format_block(r->r.format, &bw, &bh, &bb))
 			return (char *)p +
-			       (size_t)(box->y / bh) * t->base.stride +
+			       (size_t)(box->y / bh) * t->b.b.stride +
 			       (size_t)(box->x / bw) * bb;
 		/* The staging copy interleaves the planes. */
 		if (r->r.nchunks > 1)
 			bpp = sgx_resource_texel_bytes(&r->r);
-		return (char *)p + (size_t)slice * t->base.layer_stride +
-		       (size_t)box->y * t->base.stride +
+		return (char *)p + (size_t)slice * t->b.b.layer_stride +
+		       (size_t)box->y * t->b.b.stride +
 		       (size_t)box->x * (bpp ? bpp : 1);
 	}
 }
@@ -8974,7 +9036,14 @@ static void *sgx_pipe_buffer_map(struct pipe_context *pc,
 		return NULL;
 	/* A caller that gets a pointer and no transfer has nothing to unmap
 	 * with, so the mapping would be leaked and the unmap would fault. */
-	t = CALLOC_STRUCT(pipe_transfer);
+	/* A threaded_transfer even here: the threaded context frees every
+	 * transfer through its own slab and reads the fields past
+	 * pipe_transfer, so a bare one is too small. */
+	{
+		struct threaded_transfer *tt = CALLOC_STRUCT(threaded_transfer);
+
+		t = tt ? &tt->b : NULL;
+	}
 	if (!t) {
 		sgx_resource_unmap(&r->r);
 		return NULL;
@@ -9226,6 +9295,29 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	if (!draw_install_pstipple_stage(c->draw, &c->base))
 		fprintf(sgx_log(), "sgx: no polygon stipple stage; "
 			"glPolygonStipple will draw unstippled\n");
+	/* And last, wrapped. The client is one thread saturating one core with
+	 * the other idle, and this is what puts the driver's half of the frame
+	 * on the second: the caller queues into a batch and a driver thread
+	 * executes it, so frame N's driver work overlaps frame N+1's caller
+	 * work. Off by default: it is correct (169 of 170 isolated) but it
+	 * does not overlap yet, because sgx_pipe_fence_finish() waits for the
+	 * part at every swap and the caller's thread waits with it. The work
+	 * splits - a 33.6% driver thread against a 17.6% caller thread - and
+	 * the machine is as idle as before, so it is 20% of pure overhead
+	 * until the swap fence stops blocking. SGX_THREAD=1 turns it on. */
+	if (SGX_ENVS("SGX_THREAD")) {
+		struct pipe_screen *sc = &s->base;
+		struct pipe_context *tc;
+
+		tc = threaded_context_create(&c->base, &s->transfer_pool,
+					     sgx_pipe_replace_buffer_storage,
+					     NULL, NULL);
+		if (tc && tc != &c->base) {
+			sgx_dbg("context: threaded\n");
+			(void)sc;
+			return tc;
+		}
+	}
 	return &c->base;
 }
 
