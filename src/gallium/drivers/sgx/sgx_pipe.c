@@ -105,6 +105,8 @@ struct sgx_hwtcl_elem {
 	unsigned stride;
 	unsigned ncomp;
 	unsigned char half;		/* components are half floats */
+	unsigned char u8n;		/* components are normalised bytes */
+	unsigned char bgra;		/* ... and in B, G, R, A order */
 	size_t limit;			/* 0 when the buffer carries no size */
 };
 
@@ -7493,6 +7495,37 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 /* Takes either a whole enum pipe_format or the low byte a
  * pipe_vertex_element carries: every format named here is below 256, so the
  * two are the same value. */
+/* What the part's vertex fetch can be handed, which is wider than what the
+ * draw module ever emits. The draw module transforms on the CPU and hands over
+ * floats, so sgx_pipe_float_comps_fmt() below stays float-only and the software
+ * path is untouched; this one is the transform path's, and it also takes the
+ * normalised byte colour every GL application sends. Refusing that was what
+ * kept ioquake3 off the part: one lightmapped draw a frame carries a
+ * four-byte colour, and the first draw that cannot go to the part takes the
+ * rest of the frame back to the draw module with it. */
+static unsigned sgx_pipe_attr_comps_fmt(unsigned f, int *half, int *u8n,
+					int *bgra)
+{
+	unsigned n = sgx_pipe_float_comps_fmt(f, half);
+
+	if (u8n)
+		*u8n = 0;
+	if (bgra)
+		*bgra = 0;
+	if (n)
+		return n;
+	if (f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_B8G8R8A8_UNORM) {
+		if (half)
+			*half = 0;
+		if (u8n)
+			*u8n = 1;
+		if (bgra)
+			*bgra = f == PIPE_FORMAT_B8G8R8A8_UNORM;
+		return 4;
+	}
+	return 0;
+}
+
 static unsigned sgx_pipe_float_comps_fmt(unsigned f, int *half)
 {
 	unsigned n = 0, h = 0;
@@ -7813,23 +7846,35 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 				"");
 		return 0;
 	}
-	if (info->instance_count > 1 || info->index_size > 4)
+	if (info->instance_count > 1 || info->index_size > 4) {
+		sgx_dbg("hwtcl: refused - %u instance(s), index size %u\n",
+			info->instance_count, info->index_size);
 		return 0;
+	}
 	/* Every element in a form the record's fetch can read. The screen
 	 * offers more than this for a vertex buffer because the draw module
 	 * reads them, and a format resolved to no components here would be
 	 * fetched as nothing at all. */
 	for (i = 0; i < c->velems->n; i++)
-		if (!sgx_pipe_float_comps((uint8_t)c->velems->el[i].src_format))
+		if (!sgx_pipe_attr_comps_fmt((unsigned)c->velems->el[i].src_format,
+					     NULL, NULL, NULL)) {
+			sgx_dbg("hwtcl: refused - attribute %u is format %u, "
+				"which the fetch cannot take\n", i,
+				(unsigned)c->velems->el[i].src_format);
 			return 0;
+		}
 	/* A restart index is a value inside the index buffer, not a count, so
 	 * the fetch would take 0xffff or 0xffffffff for a vertex number and
 	 * read far outside the buffer - a bad submit, which on this part is a
 	 * lock that needs the power button. The draw module honours it. */
-	if (info->primitive_restart)
+	if (info->primitive_restart) {
+		sgx_dbg("hwtcl: refused - primitive restart\n");
 		return 0;
-	if (!sgx_hwtcl_prim_ok(info->mode))
+	}
+	if (!sgx_hwtcl_prim_ok(info->mode)) {
+		sgx_dbg("hwtcl: refused - primitive mode %u\n", info->mode);
 		return 0;
+	}
 	/* State the draw module applies in its own pipeline
 	 * (draw_need_pipeline()) and the part's transform has no path for:
 	 * an unfilled polygon mode, two-sided lighting and the user clip
@@ -7868,8 +7913,13 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	sgx_dbg("hwtcl: %u attribute(s), %u vertex constant(s)\n",
 		c->velems->n, c->vs_const_n);
 	if (c->vs_const_n > (sgx_hwtcl_limm_uniforms() ?
-			     SGX_HWTCL_MAX_UNI_LIMM : SGX_HWTCL_MAX_UNI))
+			     SGX_HWTCL_MAX_UNI_LIMM : SGX_HWTCL_MAX_UNI)) {
+		sgx_dbg("hwtcl: refused - %u vertex constant(s), the bank "
+			"carries %u\n", c->vs_const_n,
+			sgx_hwtcl_limm_uniforms() ? SGX_HWTCL_MAX_UNI_LIMM :
+			SGX_HWTCL_MAX_UNI);
 		return 0;
+	}
 	/* The buffer the caller set was longer than what is carried, so the
 	 * program would read compiled-in values for the dwords past the end -
 	 * a shading defect rather than a limit. The draw module has the whole
@@ -7922,10 +7972,19 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 	for (i = 0; i < c->velems->n; i++) {
 		const struct pipe_vertex_element *e = &c->velems->el[i];
 
-		if (!sgx_pipe_float_comps((uint8_t)e->src_format))
+		if (!sgx_pipe_attr_comps_fmt((unsigned)e->src_format,
+					     NULL, NULL, NULL)) {
+			sgx_dbg("hwtcl: refused - element %u is format %u, "
+				"which the fetch cannot take\n", i,
+				(unsigned)e->src_format);
 			return 0;
-		if (e->instance_divisor || e->vertex_buffer_index >= c->nvb)
+		}
+		if (e->instance_divisor || e->vertex_buffer_index >= c->nvb) {
+			sgx_dbg("hwtcl: refused - element %u has divisor %u, "
+				"buffer %u of %u\n", i, e->instance_divisor,
+				e->vertex_buffer_index, c->nvb);
 			return 0;
+		}
 	}
 	/* A shader with no uniforms would need nothing bound, but letting it
 	 * through would put frames with several draw records on the hardware
@@ -7969,11 +8028,13 @@ static int hwtcl_resolve_elem(struct sgx_pipe_context *c, unsigned e,
 	o->off = vb->buffer_offset + el->src_offset;
 	o->stride = el->src_stride;
 	{
-		int h = 0;
+		int h = 0, u = 0, bg = 0;
 
-		o->ncomp = sgx_pipe_float_comps_fmt((uint8_t)el->src_format,
-						    &h);
+		o->ncomp = sgx_pipe_attr_comps_fmt((unsigned)el->src_format,
+						   &h, &u, &bg);
 		o->half = (unsigned char)h;
+		o->u8n = (unsigned char)u;
+		o->bgra = (unsigned char)bg;
 	}
 	/* A resource knows its size; a user buffer does not carry one, and the
 	 * draw module bounds its own fetch, so those go unbounded. */
@@ -8142,7 +8203,8 @@ attribs:
 				 * the fetch reads outside the vertex buffer
 				 * and the record it builds locks the part. */
 				if (le->limit &&
-				    at + le->ncomp * (le->half ? 2u : 4u) >
+				    at + le->ncomp * (le->half ? 2u :
+						      le->u8n ? 1u : 4u) >
 				    le->limit)
 					return -EINVAL;
 				/* Four floats at most, and the count is not a
@@ -8157,13 +8219,33 @@ attribs:
 						(le->base + at);
 					const uint16_t *hv = (const uint16_t *)
 						(le->base + at);
+					const unsigned char *bv =
+						(const unsigned char *)
+						(le->base + at);
 					float *dv = o + 4 * e;
 					unsigned q;
 
-					for (q = 0; q < le->ncomp; q++)
-						dv[q] = le->half ?
-							sgx_half_to_float(hv[q]) :
-							sv[q];
+					if (le->u8n) {
+						/* The record is floats
+						 * whatever the caller sent, so
+						 * the byte colour is widened
+						 * here rather than described
+						 * to the fetch. */
+						for (q = 0; q < le->ncomp; q++)
+							dv[q] = bv[q] *
+								(1.0f / 255.0f);
+						if (le->bgra) {
+							float t = dv[0];
+
+							dv[0] = dv[2];
+							dv[2] = t;
+						}
+					} else {
+						for (q = 0; q < le->ncomp; q++)
+							dv[q] = le->half ?
+							  sgx_half_to_float(hv[q])
+							  : sv[q];
+					}
 				}
 				/* A three-component position still needs its
 				 * w, and the program reads all four. */
