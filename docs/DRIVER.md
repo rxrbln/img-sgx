@@ -1161,6 +1161,16 @@ Three things kept ioquake3's frames off the part. Two are gone:
 2. *A byte colour attribute.* The fetch took float32 and float16 only, and one
    draw a frame carries four normalised bytes. `8a828a5` widens them into the
    record. Every draw reaches the part with both lifted.
+
+   **And with both lifted the frame renders wrongly** - geometry blown up, the
+   colours shifted to green. Captured 2026-09-06 and isolated: not the
+   per-vertex records landed after it (`SGX_NO_HWTCL_INDEX=1` renders the same
+   green), but this change letting through a draw shape the part then gets
+   wrong. `SGX_SAMPITER=1` alone rendered a correct frame before it, captured
+   at the time. It was landed on the isolated suite and on the default path
+   being unchanged, and neither covers the transform path, which is gated off
+   and so appears in neither. Inert by default; anyone lifting the first gate
+   needs this fixed first.
 3. **One vertex program to a frame.** This is what is left, and it is the
    expensive one: with the first two lifted the frame splits **5.0 times a
    swap** (256 `vertex program` splits per 64 swaps) where it used to fall
