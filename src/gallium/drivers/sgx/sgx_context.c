@@ -2156,25 +2156,23 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * alone is provisional and comparing it reported a mismatch
 		 * on every glmark2 build frame that was rendering correctly.
 		 * The branch below owns the width on that path. */
-		/* Only while the records share one width. Each carries its own
-		 * vertex PDS program copy now, and the fetch's DMA control and
-		 * byte stride are that program's data, so a record whose
-		 * program asks for ten floats is fetched at ten inside a frame
-		 * whose others are eleven - and forcing them together is what
-		 * put every attribute after the first at the wrong register.
-		 * That is glamor's "the records are 11 floats, not the 10 this
-		 * program asks for", three times per wmaker start. */
+		/* The record width is three fields outside the per-record
+		 * window, so it is the one thing a per-record vertex PDS copy
+		 * does not carry - and it belongs to the vertices in the
+		 * buffer, not to whatever program happens to be bound now.
+		 * Binding the next operation's program lays it out and moves
+		 * vtx_floats before the frame is flushed, so a frame holding
+		 * eleven-float records was fetched at twelve: X's first fill
+		 * of every client after the first went missing. The hardware
+		 * transform branch below has always had this rule; the
+		 * software path had it behind an environment variable. */
 		if (!ctx->hwtcl && ctx->frame_vtx_floats &&
 		    ctx->frame_vtx_floats != ctx->vtx_floats &&
-		    (SGX_ENV("SGX_NO_VPDS_COPY") || SGX_ENV("SGX_WIDTH_SPLIT")) &&
 		    !SGX_ENV("SGX_NO_FRAME_STRIDE")) {
-			/* Rate limited rather than behind SGX_DEBUG: joining
-			 * at another width puts every attribute after the
-			 * first at the wrong register for the draws written
-			 * at this program's width. */
-			static unsigned said;
-
-			if (said++ < 16u)
+			/* Behind SGX_DEBUG now that this is the rule rather
+			 * than the exception: any bind after the frame's last
+			 * draw reaches it, which under glamor is most frames. */
+			if (SGX_ENV("SGX_DEBUG"))
 				fprintf(sgx_log(), "sgx: attribs: the records are "
 					"%u floats, not the %u this program "
 					"asks for\n", ctx->frame_vtx_floats,
