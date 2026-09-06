@@ -339,14 +339,28 @@ uint32_t xpsb_heap_extent(const uint32_t *h)
 	return h ? h[XPSB_HEAP_EXTENT] : 0u;
 }
 
-/* Inclusive, so a rectangle of w by h pixels writes w-1 and h-1. The stride at
- * 0x000 is not touched: the rectangle sits inside a surface whose rows are
- * still the surface's rows apart. */
+/* Inclusive, so a rectangle of h pixels writes h-1.
+ *
+ * Word 0x003 is the height in [23:12] and the **stride** in [11:0]: the
+ * generator writes (hgt - 1) << 12 | (sp - 1), and 0x000 carries the stride
+ * again. It is not the extent - that is 0x04b, which holds the format with the
+ * width and the height. Writing the rectangle's width here put it in the
+ * stride, so a pass rendering a rectangle read the surface's rows at the
+ * rectangle's width: a 48 wide damage rectangle addressed a 1600 wide surface
+ * 48 pixels a row, and the picture sheared back to the top left corner, one
+ * pixel further every row. A whole-surface pass never showed it because there
+ * the width and the stride are the same number.
+ *
+ * The stride is kept and only the height is narrowed. What bounds the far edge
+ * sideways is the ISP's render box, which xpsb_ta_raster_set_range() sets from
+ * the same rectangle. */
 void xpsb_heap_set_extent(uint32_t *h, unsigned w, unsigned hgt)
 {
-	if (!h || !w || !hgt)
+	(void)w;
+	if (!h || !hgt)
 		return;
-	h[XPSB_HEAP_EXTENT] = ((hgt - 1u) << 12) | (w - 1u);
+	h[XPSB_HEAP_EXTENT] = ((hgt - 1u) << 12) |
+			      (h[XPSB_HEAP_EXTENT] & 0xfffu);
 }
 
 /* The enable is the whole of blending in the heap: captures with ONE/ONE,
