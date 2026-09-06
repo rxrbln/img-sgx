@@ -1030,7 +1030,53 @@ so the copy is either not reached or not the whole story. Instrument with
 (format 12) where gameplay samples R8G8B8A8 (format 13). Which of the two
 matches the texel bytes in memory was not established.
 
-## 5. ioquake3 is CPU bound
+## 5. ioquake3 is CPU bound, and 30 fps needs the hardware transform
+
+**Measure it in cycles.** vaiop's core is dragged between the 800 MHz LFM and
+2000 MHz by an external PROCHOT# assertion - the die is at 57 C, so it is the
+platform pin and not heat - and it engages under load and releases at idle. The
+same build reads 12 fps or 23 depending on where the window falls, and a spot
+reading of `/proc/cpuinfo` says 2000 MHz at both ends of a window averaging 1.2
+GHz. `test/q3fair.sh` cools, measures a short window and reports **frames per
+Gcycle**. Three A/B comparisons were run against fps before this was noticed and
+all three were worthless.
+
+Baseline 2026-09-06, opengl1 windowed, q3dm1: **14.94 frames/Gcycle**, 23 fps at
+2000 MHz, 1.0 submits a swap, `wait 0 ms`. ioquake3 is 52% of a two-core machine
+with 40% idle: one core saturated, the other spare, and not waiting on the part.
+
+Of the client's CPU: driver 51%, draw-module JIT 19%, game renderer 10%, kernel
+9%. At 45 ms a frame the two that matter are `ctx_upload_vertices` (inlined into
+`sgx_draw`) at 7.3 ms and the draw module's JIT pipeline at 7.1 ms.
+
+**The arithmetic decides the approach.** Deleting the vertex copy loop entirely
+gives 26 fps; deleting it *and* the JIT gives 32. Only the hardware transform
+removes both - it stops the draw module running and uploads raw attributes
+instead of eleven-float post-transform records. There is no route to 30 fps
+through the upload loop.
+
+**Measured dead ends, do not retry:** a loop interchange staging records whole
+(`sgx_draw` 8.26% -> 8.56%; the hot instructions were sample skid, not
+descriptor reloads); prefetching the caller's arrays four vertices ahead (draw
+1048 -> 1115 ms); and a cpu-cached vertex buffer, disproved before any flush
+plumbing was written - write-combined measures **741 MB/s** against 519 cached
+and 505 for ordinary malloc, so the upload's effective 86 MB/s is not a write
+limit but the strided cold reads of the caller's own arrays.
+
+**What is unblocked:** `SGX_SAMPITER=1` lifts the gate in
+`sgx_pipe_settle_hwtcl()` that keeps a sampling program with primary attributes
+off the part. That gate's comment records a 2026-09-01 retest where lifting it
+rendered "geometry blown up across the middle of the screen". **It does not any
+more** - captured 2026-09-06, ioquake3 renders correctly with it lifted. The
+correctness blocker is gone; the entry below is what is left.
+
+## 6. Hardware transform costs more than it saves, for now
+
+With the gate lifted ioquake3 measures **13.69 frames/Gcycle against 14.94**:
+frames split (2.0 submits a swap against 1.0) and `draw` doubles (2088 ms
+against 1017 per 64 swaps). Stopping the split and bringing `sgx_hwtcl_draw`
+down is the work between here and 30 fps, and both are now performance
+problems rather than correctness ones.
 
 Which renderer is in use changes the number by about four times, so a figure
 without `opengl1` or `opengl2` beside it says nothing. Both, at 640x480 on
@@ -1056,7 +1102,7 @@ draws reach the part's transform, the heap is write-combining and read back, and
 Measure with `/root/tmp/q3bench.sh` (opengl2) or `/root/tmp/q3bench-gl1.sh`
 (opengl1): com_speeds frames over a settled window, never a wall-clock rate.
 
-## 6. Closed since this list was last written
+## 7. Closed since this list was last written
 
 * **The 2D engine blackening pixmap sources.** Does not reproduce: all nineteen
   `x_prims` cells are correct with the engine on, and the harness no longer
@@ -1114,7 +1160,7 @@ Measure with `/root/tmp/q3bench.sh` (opengl2) or `/root/tmp/q3bench-gl1.sh`
   (`d19a88b`), volume textures (`c6f80df`), and the two composite-varying
   defects (`3120184`, `7fcc75b`).
 
-## 7. Known, and left alone deliberately
+## 8. Known, and left alone deliberately
 
 *Unverified since 2026-08-31 except where noted. Re-read against the source
 2026-09-06: every item below still describes the code as it stands.*
