@@ -989,10 +989,31 @@ the heap tile grid at 0x05a, the ZLS extent at 0x0480, pinning the rectangle's
 left edge while keeping its right, the `ctx_damage_usable()` gate, the MTE
 viewport, and the built-in template triangle.
 
-**Not worth shipping:** damage as row bands - full width, narrowed height. It
-trades `fillrect` for `stipple` and is slower than rectangles (fill 8x8 47.7 us
-against 27.2, a scroll 7565 against 5384). `SGX_DMG_RECT` was the switch for it
-and is not in the tree.
+**Four schemes have been built and each trades one cell for another**, which is
+the strongest hint about the shape of this. Eight clients, cells wrong:
+
+    translating rectangles (shipped)   fillrect
+    translating row bands              stipple
+    in-place rectangles                fillrect
+    in-place row bands                 stipple, clippix
+
+"Translating" moves the target to the rectangle's corner and the geometry with
+it; "in place" leaves both alone and only narrows the ISP's tile range. The
+shipped one is kept because it loses the fewest and is the fastest - row bands
+cost fill 8x8 47.7 us against 27.2 and a scroll 7565 against 5384.
+
+**Any width below the surface's fails, not just a narrow one:** a minimum box
+of 8 tiles and of 32 tiles were both 7 of 8. Narrowing the height alone never
+loses `fillrect`. That fits the ISP taking its tile stride from the render
+box's own width rather than the scene's, which would misaddress every row after
+the first - but the heap's tile grid at 0x05a is not what carries it, since
+setting that to the rectangle changes nothing.
+
+**Where to look next.** Not another scheme: they all trade. The DDK does write
+RENDBOX, in the transfer queue (`sgxtransfer_utils.c:3259-3273`,
+`SGXTQ_SetupTransferRenderBox`), which is the only vendor code that renders a
+sub-rectangle. Reading what else that path programs alongside it is likely to
+name the register this is missing, and is cheaper than more bisection here.
 
 **Instruments.** `SGX_DUMP_SUBMIT` writes the target after every submit,
 including the ones a split makes, which `SGX_DUMP_RT` cannot see - it is what
