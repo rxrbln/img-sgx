@@ -955,7 +955,7 @@ only writer of RENDBOX is the transfer queue, which is never multisampled
 worse for an application than withholding it - it gets a corrupted frame where
 it could have got a documented absence.
 
-## 2. A damaged pass loses one cell's geometry
+## 2. A frame boundary between draws loses a draw
 
 Under glamor, `driver/test/x_prims.c` run repeatedly against one server renders
 differently each time. Against `AccelMethod "none"` for a reference, eight
@@ -967,6 +967,17 @@ match. `rendermask` is a separate defect: it is wrong on the first client too.
 server. Use nothing smaller: a two-cell client fails 2 of 12, which has no
 power to distinguish anything, and single runs of it produced several wrong
 conclusions before this was understood. Twelve runs minimum for any comparison.
+
+**It is not the damage regions.** With the regions off and `SGX_SPLIT_EVERY=1`
+- which ends the frame at every draw and touches nothing else - `x_prims` loses
+its fill in five clients of six, the same rate as the regions produce on their
+own. Flushing *before* each draw instead of letting one fail and be retried
+does the same, so it is not the `-ENOSPC` retry either. The regions are simply
+what makes a desktop split frames; the defect is in splitting them.
+
+That supersedes the framing this entry carried until 2026-09-06, and the
+measurements below that were taken with the regions on describe the same defect
+reached the other way.
 
 **Established, each measured on the part:**
 
@@ -1009,11 +1020,18 @@ box's own width rather than the scene's, which would misaddress every row after
 the first - but the heap's tile grid at 0x05a is not what carries it, since
 setting that to the rectangle changes nothing.
 
-**Where to look next.** Not another scheme: they all trade. The DDK does write
-RENDBOX, in the transfer queue (`sgxtransfer_utils.c:3259-3273`,
-`SGXTQ_SetupTransferRenderBox`), which is the only vendor code that renders a
-sub-rectangle. Reading what else that path programs alongside it is likely to
-name the register this is missing, and is cheaper than more bisection here.
+**Where to look next.** Not the regions, and not another region scheme - they
+all trade one cell for another because they are not where the fault is. The
+reproducer to work from is `SGX_NO_DAMAGE=1 SGX_SPLIT_EVERY=1`, which has no
+region machinery in it at all: a client's drawing spread over one frame per
+draw loses one of them.
+
+Bisection is exhausted as a method here - the failure is probabilistic, so
+every point costs eight runs, and sweeping the sequence length gives
+`OK WRONG OK WRONG OK OK OK OK` with no threshold. What is wanted next is the
+state a frame carries that a continuation does not rebuild, read out of the
+frame rather than guessed at: the submit streams of a frame that renders its
+draw and one that does not, diffed.
 
 **Instruments.** `SGX_DUMP_SUBMIT` writes the target after every submit,
 including the ones a split makes, which `SGX_DUMP_RT` cannot see - it is what

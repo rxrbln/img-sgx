@@ -4155,6 +4155,13 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 				(ctx->nidx + vertex_count) / 3u, ctx->max_prims);
 		return ctx_split("past the triangles the heap is sized for");
 	}
+	/* SGX_SPLIT_EVERY ends the frame at every draw that has one under it,
+	 * with no damage involved. It is how the defect below was shown not to
+	 * belong to the damage regions at all: with the regions off and this
+	 * on, x_prims loses its fill in five clients of six, the same as with
+	 * the regions on and this off. */
+	if (ctx->draws && SGX_ENV("SGX_SPLIT_EVERY"))
+		return ctx_split("forced every draw");
 	/* The rectangle this frame is built for, taken from the first draw
 	 * that has one. A later draw wanting a different one gives it up and
 	 * the frame goes back to the whole surface, because the geometry
