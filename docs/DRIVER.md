@@ -1049,11 +1049,22 @@ Of the client's CPU: driver 51%, draw-module JIT 19%, game renderer 10%, kernel
 9%. At 45 ms a frame the two that matter are `ctx_upload_vertices` (inlined into
 `sgx_draw`) at 7.3 ms and the draw module's JIT pipeline at 7.1 ms.
 
-**The arithmetic decides the approach.** Deleting the vertex copy loop entirely
-gives 26 fps; deleting it *and* the JIT gives 32. Only the hardware transform
-removes both - it stops the draw module running and uploads raw attributes
-instead of eleven-float post-transform records. There is no route to 30 fps
-through the upload loop.
+**The arithmetic looked like it decided the approach, and it was wrong.**
+Deleting the vertex copy loop entirely gives 26 fps, and deleting it *and* the
+draw-module JIT would give 32 - so the hardware transform, which stops the draw
+module running, looked like the route. **Measured with every draw on the part
+it is not.** The JIT does fall away, 9.91% of the machine to 3.03%, but the
+driver grows 26.81% to 31.93% in the same breath, because `sgx_hwtcl_draw`
+builds a fourteen-float record per corner where the software path built an
+eleven-float one per vertex. The whole trade is worth **2.26% of a two-core
+machine - about 4% of the client, or 23 fps against 23.**
+
+So the transform path replaces the upload cost rather than removing it, and
+perfecting it caps out near 29 fps even if `sgx_hwtcl_draw` were free. **No
+lever found so far reaches 30 fps.** What would is not building a record on the
+CPU at all - pointing the vertex DMA at the caller's own arrays with a stride
+and a component format, so neither path pays per vertex. That is the
+architecture change, and it is the one worth costing.
 
 **Measured dead ends, do not retry:** a loop interchange staging records whole
 (`sgx_draw` 8.26% -> 8.56%; the hot instructions were sample skid, not
@@ -1087,10 +1098,16 @@ Three things kept ioquake3's frames off the part. Two are gone:
    own - `mixed-transform-breaks-the-frame` in the session notes settled that
    by capture, and it is a frame format change rather than a driver fix.
 
-So the order is: make the frame carry several vertex programs, then the
-transform path is worth having. Until then it costs more than it saves -
-13.69 frames/Gcycle against 14.94 with the first gate alone, and less again
-with both.
+So the order *was* going to be: make the frame carry several vertex programs,
+then the transform path is worth having. Measured with the split forced off -
+one submit a swap, every draw on the part, picture wrong but the CPU structure
+sound - it is worth 2.26% of the machine and nothing more. **Do that frame
+format work for correctness or for glxgears if it helps them; do not do it for
+ioquake3's frame rate.**
+
+Three distinct vertex programs are bound per frame, two of 33 instructions and
+one of 5, with genuinely different code - so they cannot be collapsed by
+comparing the compiled program instead of the pipe object, which was tried.
 
 Diagnostics: every refusal in `sgx_hwtcl_can()` says why under `SGX_DEBUG`
 now. Several were silent `return 0`, and the only message that did print named
