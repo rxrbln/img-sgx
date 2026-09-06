@@ -979,7 +979,31 @@ the server; setting them on the client measures nothing. Discard the first
 capture of any X run: it is stale on this stack and has produced phantom
 defects.
 
-## 3. ioquake3's menu text is lost by the per-record state path
+## 3. A record's own vertex width does not carry
+
+`xpsb_heap_set_record_width()` writes three fields: the fetch's DMA control
+(heap 0xe9), its byte stride (0xf0) and group 10's width. Only group 10 is
+inside the per-record state window. The other two are frame-global, so running
+it per record leaves them holding whatever the last record set, and a record
+carries its own width only inside its vertex PDS copy at `SGX_VPDS_REC_COPY_OFF`.
+
+`d752a3e` works around it by ending the frame when a wider record arrives - so
+a frame never holds two widths - and that is what fixed the white rectangle
+beside an xterm's menu. The narrower case is genuinely safe: it is widened onto
+the frame and its vertices are written at the frame's width.
+
+The workaround costs a split. It measures free on ioquake3, which never has two
+widths in a frame, but a caller that alternates widths pays a frame each time.
+`SGX_NO_WIDTH_SPLIT=1` puts them back in one frame to work on this.
+
+**What would settle it:** find whether the part reads the fetch stride from the
+record's vertex PDS copy at all on the software path, or only from the global
+0xe9/0xf0. `sgx_vpds_rec_copy()` patches dwords 1 and 8 of the copy and the
+record's word 5 points at it, so the mechanism looks right and does not work -
+so the copy is either not reached or not the whole story. Instrument with
+`SGX_DUMP_STREAMS`, which now prints each range's width beside the vertices.
+
+## 4. ioquake3's menu text is lost by the per-record state path
 
 `SGX_NO_COORD_FOLD=1` restores it - 13814 menu-yellow pixels against none - but
 the fold is also most of a forty-seven-fold gain in render time, so it cannot
@@ -1014,13 +1038,13 @@ An older note that fixing this unblocks ~32% of the gameplay frame rate is
 **superseded**: it rested on the viewport split costing 5 of 10 submits a frame,
 and the frame is 1.0 submits a swap now. Treat this as correctness only.
 
-## 4. The loading screen draws no progress textures
+## 5. The loading screen draws no progress textures
 
 *Unverified since 2026-08-31.* One lead: the loading screen samples B8G8R8A8
 (format 12) where gameplay samples R8G8B8A8 (format 13). Which of the two
 matches the texel bytes in memory was not established.
 
-## 5. ioquake3 is CPU bound
+## 6. ioquake3 is CPU bound
 
 Which renderer is in use changes the number by about four times, so a figure
 without `opengl1` or `opengl2` beside it says nothing. Both, at 640x480 on
@@ -1046,7 +1070,7 @@ draws reach the part's transform, the heap is write-combining and read back, and
 Measure with `/root/tmp/q3bench.sh` (opengl2) or `/root/tmp/q3bench-gl1.sh`
 (opengl1): com_speeds frames over a settled window, never a wall-clock rate.
 
-## 6. Closed since this list was last written
+## 7. Closed since this list was last written
 
 * **The 2D engine blackening pixmap sources.** Does not reproduce: all nineteen
   `x_prims` cells are correct with the engine on, and the harness no longer
@@ -1088,12 +1112,15 @@ Measure with `/root/tmp/q3bench.sh` (opengl2) or `/root/tmp/q3bench-gl1.sh`
   `EUR_CR_ISP_BGOBJ` (0x04bc) bit 8, the SPM mask plane, has to be clear or the
   background object resets the depth the load brought back. `SGX_NO_ZLOAD`
   disables it.
+* **The white rectangle beside an xterm's menu.** A frame holding records of
+  two vertex widths fetched the narrower one at the wider width; `d752a3e`
+  ends the frame instead. What is left of it is defect 3.
 * **Perspective correction**, `terrain`'s flat lighting (`b49d6fb`), the
   built-in triangle's stride (`bb7ce71`), twm's menu from the second posting
   (`d19a88b`), volume textures (`c6f80df`), and the two composite-varying
   defects (`3120184`, `7fcc75b`).
 
-## 7. Known, and left alone deliberately
+## 8. Known, and left alone deliberately
 
 *Unverified since 2026-08-31 except where noted. Re-read against the source
 2026-09-06: every item below still describes the code as it stands.*
