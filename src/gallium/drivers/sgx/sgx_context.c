@@ -3869,9 +3869,11 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * the frame will actually be read from, which is the other end of
 	 * that comparison. */
 	if (SGX_ENV("SGX_DUMP_RECORD")) {
+		const char *rn = SGX_ENVS("SGX_DUMP_RECORD_N");
+		unsigned lim = rn && *rn ? (unsigned)atoi(rn) : 6u;
 		unsigned q, e;
 
-		for (q = 0; q < count && q < 6u; q++) {
+		for (q = 0; q < count && q < lim; q++) {
 			const float *o = out + (size_t)q * ctx->vtx_floats;
 
 			fprintf(sgx_log(), "sgx: record vtx %u:", base + q);
@@ -7949,6 +7951,44 @@ drop:
 				for (q = 0; q + 1 < nta_ras; q += 2)
 					fprintf(f, "ras  %04x %08x\n",
 						ra[q], ra[q + 1]);
+				/* What the part will actually fetch. Written
+				 * here rather than logged per vertex: a line
+				 * per vertex slows the client enough to change
+				 * what the caller draws. */
+				if (ctx->bo[SGX_CTX_BO_VTX].map &&
+				    ctx->vtx_floats) {
+					const char *vb =
+						ctx->bo[SGX_CTX_BO_VTX].map;
+					const float *v = (const float *)
+						(vb + XPSB_VTX_OFF);
+					const uint16_t *ix = (const uint16_t *)
+						(vb + XPSB_IDX_OFF);
+					unsigned n = ctx->vtx_float_cursor /
+						ctx->vtx_floats, e;
+
+					for (q = 0; q < n; q++) {
+						fprintf(f, "vtx %u:", q);
+						for (e = 0; e < ctx->vtx_floats;
+						     e++)
+							fprintf(f, " %g",
+								v[(size_t)q *
+								  ctx->vtx_floats
+								  + e]);
+						fputc('\n', f);
+					}
+					fprintf(f, "idx");
+					for (q = 0; q < ctx->nidx; q++)
+						fprintf(f, " %u", ix[q]);
+					fputc('\n', f);
+					for (q = 0; q < ctx->nrange; q++)
+						fprintf(f, "range %u: first %u "
+							"count %u vtx_floats "
+							"%u objtype %u\n", q,
+							ctx->range[q].first,
+							ctx->range[q].count,
+							ctx->range[q].vtx_floats,
+							ctx->range[q].objtype);
+				}
 				if (ctx->bo[SGX_CTX_BO_HEAP].map) {
 					const uint32_t *h =
 						ctx->bo[SGX_CTX_BO_HEAP].map;
