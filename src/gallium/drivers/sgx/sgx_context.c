@@ -7952,13 +7952,18 @@ drop:
 	 * the pipe flush and never sees those. */
 	{
 		const char *dp = SGX_ENVS("SGX_DUMP_SUBMIT");
+		const char *df = SGX_ENVS("SGX_DUMP_SUBMIT_FROM");
+		const char *dt = SGX_ENVS("SGX_DUMP_SUBMIT_TO");
+		static unsigned sq;
 
-		if (dp && *dp) {
-			static unsigned sq;
+		/* A whole-target dump per submit fills the disk in one run, so
+		 * a range keeps it to the submits under examination. */
+		if (dp && *dp && (!df || !*df || sq >= (unsigned)atoi(df)) &&
+		    (!dt || !*dt || sq <= (unsigned)atoi(dt))) {
 			char nm[256];
 
 			snprintf(nm, sizeof nm, "%s-%03u-%ux%u+%u+%u.ppm", dp,
-				 sq++, ctx->dmg_on > 0 ? ctx->dmg_w : ctx->fb.width,
+				 sq, ctx->dmg_on > 0 ? ctx->dmg_w : ctx->fb.width,
 				 ctx->dmg_on > 0 ? ctx->dmg_h : ctx->fb.height,
 				 ctx->dmg_on > 0 ? ctx->dmg_x0 : 0u,
 				 ctx->dmg_on > 0 ? ctx->dmg_y0 : 0u);
@@ -7967,6 +7972,8 @@ drop:
 			dmg_extent = 0;
 			sgx_dump_target(ctx, nm);
 		}
+		if (dp && *dp)
+			sq++;
 	}
 	ctx_damage_restore(ctx, dmg_off, dmg_extent);
 	ctx->dmg_on = 0;
