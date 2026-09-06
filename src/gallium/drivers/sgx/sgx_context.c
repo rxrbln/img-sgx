@@ -4351,13 +4351,28 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	    ctx->frame_vtx_floats > ctx->vtx_floats &&
 	    !SGX_ENV("SGX_WIDTH_SPLIT"))
 		ctx->vtx_floats = ctx->frame_vtx_floats;
+	/* A wider record cannot join: the vertices already in the buffer were
+	 * written at the frame's width and cannot be re-read at another, and
+	 * the fetch's DMA control and byte stride are frame-global - a record
+	 * carries its own only in its vertex PDS copy, and the frame's own
+	 * fields end up holding whatever the last record set. So an eleven
+	 * float record followed by a thirteen leaves the eleven fetched at
+	 * thirteen: its w arrives as another vertex's data and the triangles
+	 * land far from where they were drawn. That is the white rectangle
+	 * beside an xterm's menu.
+	 *
+	 * Only wider. A narrower record is widened onto the frame above,
+	 * which writes its vertices at the frame's width and is safe.
+	 * SGX_NO_WIDTH_SPLIT keeps them in one frame for anyone working on
+	 * making the per-record width actually carry. */
 	if (ctx->draws && ctx->frame_vtx_floats &&
 	    ctx->frame_vtx_floats != ctx->vtx_floats &&
-	    (SGX_ENV("SGX_WIDTH_SPLIT") || SGX_ENV("SGX_NO_VPDS_COPY"))) {
+	    !SGX_ENV("SGX_NO_WIDTH_SPLIT")) {
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: draw: the record is %u floats "
 				"and the frame is %u, so the frame ends\n",
 				ctx->vtx_floats, ctx->frame_vtx_floats);
+		sgx_perf_note("record width");
 		return ctx_split("the record is another width");
 	}
 	{
