@@ -1081,16 +1081,36 @@ this driver". Mesa's EGL/DRI3 path and the X server do the copy, and the block
 is the frontend asking for a fence at the swap. So it is a frontend change, not
 a driver one.
 
-**One lead not yet tried.** `sgx_hwtcl_draw()` builds a record per triangle
-*corner*; the software path builds one per *vertex* and writes an index array
-beside it. For indexed geometry with reuse that is about three times the
-records. The corner decomposition is there to put GL's provoking vertex where
-the MTE's flat-shade field expects it - which a smooth-shaded scene does not
-need, so an indexed form could be taken whenever the shade model allows it.
-Worth roughly 8 ms of a 45 ms frame on the arithmetic, and it is what would
-make the transform path pay; it still needs the vertex-program gate solved
-alongside, and the two together are predicted to land near 28 fps rather than
-30.
+**The route that does reach 30, in two pieces, both inside this driver.**
+Corrected arithmetic: the draw module is 11.8 ms of the 45.5 ms frame, not the
+8.6 the JIT alone suggested - its C half (`generic_run`, vsplit, clip, cull,
+`vbuf_tri`, interp) is linked into libgallium and was being counted as driver
+time. Software path total: draw module 11.8 + upload 7.5 = **19.3 ms**.
+
+1. **Per-vertex records on the transform path.** `sgx_hwtcl_draw()` builds a
+   record per triangle *corner*; the software path builds one per *vertex* and
+   writes an index array beside it. For indexed geometry that is about three
+   times the records, and it is why the transform path measured no better than
+   software. The corner decomposition exists to put GL's provoking vertex where
+   the MTE's flat-shade field expects it, which a smooth-shaded scene does not
+   need; for `MESA_PRIM_TRIANGLES` the decomposition is the identity anyway.
+   Emit records for the index range (Mesa already computes min/max) and hand
+   `sgx_draw()` the caller's indices instead of the sequential ones
+   `ctx_upload_vertices()` generates. **12.0 ms of build becomes ~4.0.**
+
+2. **One vertex program to a frame, without changing the frame format.** The
+   recorded dead end is that the vertex task entry point is patched frame-wide
+   out of the relocation table, so a record cannot carry its own - true, and
+   settled by capture. But it does not have to: **concatenate the frame's
+   vertex programs into one and branch on a per-record uniform.** One entry
+   point, one frame, and the uniform sets that select it already exist
+   (`range[k].uni`, one program copy per set). ioquake3 binds three programs a
+   frame - two of 33 instructions, one of 5 - so the combined program is small,
+   and the extra branch is GPU work where there is headroom (`wait 0 ms`).
+
+Together: 19.3 ms becomes 6.7, the frame 32.9 ms, **30.4 fps**. Either alone
+falls short - piece 1 without piece 2 pays 8.4 ms a frame in extra submits and
+lands at 24.
 
 **What that leaves.** Every route costed here is now either measured too small
 (the transform path, 2.26% of the machine), blocked behind the frame format
