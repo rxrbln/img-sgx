@@ -4056,7 +4056,7 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 	/* The CPU's texel: every plane's, or a block's. */
 	unsigned bpp = r ? sgx_resource_texel_bytes(&r->r) : 0;
 	unsigned nfaces = r ? (r->r.nfaces ? r->r.nfaces : 1u) : 0u;
-	unsigned bw = 1, bh = 1, z, faces;
+	unsigned bw = 1, bh = 1, z, faces, face0;
 	int y;
 
 	(void)usage;
@@ -4067,7 +4067,9 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 	 * deep. A face is mapped on its own because a twiddled one has a
 	 * single staging copy. */
 	faces = r->r.nfaces ? (unsigned)box->depth : 1u;
-	if ((unsigned)box->z + faces > nfaces)
+	/* A volume's box->z is a slice, and it has one face. */
+	face0 = r->r.nfaces ? (unsigned)box->z : 0u;
+	if (face0 + faces > nfaces)
 		return;
 	for (z = 0; z < faces; z++) {
 		uint32_t dstride = 0;
@@ -4075,7 +4077,7 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 		const char *src = (const char *)data + (size_t)z * layer_stride;
 
 		if (sgx_resource_map_face_level(&r->r, c->ctx.ws,
-						(uint32_t)box->z + z, level,
+						face0 + z, level,
 						&p, &dstride) !=
 		    SGX_RESOURCE_OK)
 			return;
@@ -4088,11 +4090,10 @@ static void sgx_pipe_texture_subdata(struct pipe_context *pc,
 		int slices = r->r.depth ? box->depth : 1;
 
 		sgx_dbg("subdata: face %u level %u box %d,%d,%d %dx%dx%d "
-			"stride %u -> off %u\n", (unsigned)box->z + z, level,
+			"stride %u -> off %u\n", face0 + z, level,
 			box->x, box->y, box->z, box->width, box->height,
 			box->depth, dstride,
-			sgx_resource_face_offset(&r->r, (uint32_t)box->z + z,
-						 level));
+			sgx_resource_face_offset(&r->r, face0 + z, level));
 		if (r->r.depth && (unsigned)box->z + (unsigned)slices >
 		    r->r.level[level].depth) {
 			sgx_resource_unmap_level(&r->r);

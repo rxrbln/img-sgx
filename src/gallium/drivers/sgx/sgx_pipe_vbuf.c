@@ -726,17 +726,23 @@ static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 	if (getenv("SGX_DUMP_DRAWVTX")) {
 		struct sgx_vbuf *dv = (struct sgx_vbuf *)r;
 
-		if (dv->verts && dv->vertex_size >= 16u) {
+		unsigned vi;
+
+		/* SGX_DUMP_DRAWVTX=all prints every vertex of the range. */
+		for (vi = min; dv->verts && dv->vertex_size >= 16u &&
+			       vi <= max; vi++) {
 			const float *f = (const float *)
 				((const char *)dv->verts +
-				 (size_t)min * dv->vertex_size);
+				 (size_t)vi * dv->vertex_size);
 			unsigned q, nf = dv->vertex_size / 4u;
 
 			fprintf(sgx_log(), "sgx: drawvtx %u (stride %u):",
-				(unsigned)min, dv->vertex_size);
+				vi, dv->vertex_size);
 			for (q = 0; q < nf && q < 12u; q++)
 				fprintf(sgx_log(), " %g", f[q]);
 			fprintf(sgx_log(), "\n");
+			if (strcmp(getenv("SGX_DUMP_DRAWVTX"), "all"))
+				break;
 		}
 	}
 	sgx_vbuf_pair_coords((struct sgx_vbuf *)r, min, max);
