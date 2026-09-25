@@ -3316,10 +3316,9 @@ unsigned xpsb_gen_ta_raster_stream(uint32_t *p, int w, int h)
 	 * xpsb_ta_raster_set_z_load() for the decode. [17:16] is the load
 	 * format and [19:18] the store format, both 1 (I24ZI8S) here; [15:8]
 	 * is the extent in sixteen-pixel tiles, one less than the width in
-	 * them; bits 4 and 6 enable the store and bit 22 comes from the
-	 * vendor's scene terminate. (w - 3) << 4 is that extent plus the
-	 * constant 0xd0 low byte, for any width that divides by sixteen. */
-	s[21] = 0x00450000u | ((uint32_t)((w - 3) << 4) & 0xffffu);
+	 * them; the 0xd0 low byte enables and forces the depth and stencil
+	 * store, and bit 22 comes from the vendor's scene terminate. */
+	s[21] = 0x004500d0u | ((((uint32_t)w + 15u) / 16u - 1u) & 0xffu) << 8;
 	/* SGX_RASTER_SET=reg:val[,reg:val] overrides a register of this stream
 	 * in place, to sweep for the one that makes a pass load the depth it
 	 * stored rather than start from the background at 0x4b8. */
@@ -3414,14 +3413,8 @@ int xpsb_ta_raster_set_msaa(uint32_t *p, unsigned n, int w, int h,
 	 * inclusive, so the sample-tile count carries the same less one. */
 	uint32_t tx = (uint32_t)((w + 15) / 16) * axis - 1u;
 	uint32_t ty = (uint32_t)((h + 15) / 16) * axis - 1u;
-	/* w - 3 underflows below three pixels, which is the whole of why this
-	 * refused small targets: the bound was set at a tile rather than at
-	 * the arithmetic's real edge. A target narrower than a tile still
-	 * occupies one, and glamor renders into pixmaps of every size - a
-	 * glyph, a cursor, an 8x8 tile - so refusing them dropped whole
-	 * frames, which is what wmaker's start does through glamor. */
-	uint32_t ext = ((w > 3 ? (((uint32_t)(w - 3)) >> 4) : 0u) + 1u) *
-		       axis - 1u;
+	/* A target narrower than a tile still occupies one */
+	uint32_t ext = (uint32_t)((w + 15) / 16) * axis - 1u;
 	unsigned i;
 
 	if (!p || !axis || w < 1 || h < 1)
@@ -3529,10 +3522,10 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on)
  * psb_dri.so builds the word at 0x2ab70: ((depth_rb->width >> 4) - 1) << 8,
  * then 0x50000 for a four-byte depth buffer, 0xa0000 for a narrower one and a
  * literal 0xf0000 when there is no depth buffer at all; psb_scene_terminate
- * (0x2a3c2) ORs 0x004000d0 into the emitted word. The captured 0x004507d0 at
- * 128 pixels and this generator's (w - 3) << 4 are the same number for any
- * width that divides by sixteen - the low byte is that 0xd0, not part of the
- * extent - so the stream always carries the terminate bits.
+ * (0x2a3c2) ORs 0x004000d0 into the emitted word, as the captured 0x004507d0
+ * at 128 pixels shows. The generator used to fold the extent and that 0xd0
+ * into one (w - 3) << 4, which is right only for widths dividing by sixteen:
+ * a 100 pixel target got 0x10 and stored no depth at all.
  *
  * Measured against the depth buffer read back after a render, with
  * SGX_DEPTH_DUMP, at 64x64 and a window depth of 0.25, then confirmed field

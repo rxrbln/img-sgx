@@ -359,6 +359,7 @@ struct sgx_pipe_resource {
 	void *zstage;
 	unsigned zstage_size;
 	float *zrow;
+	uint8_t *srow;
 	unsigned zrow_n;
 	struct pipe_box zbox;
 	unsigned zlevel;
@@ -1682,6 +1683,7 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 	sgx_resource_destroy(&r->r, r->ws);
 	free(r->zstage);
 	free(r->zrow);
+	free(r->srow);
 	FREE(r);
 }
 
@@ -3882,7 +3884,7 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 	/* A depth resource is one float a pixel however the caller named
 	 * it, so the CPU sees it through a copy in its own format: what a
 	 * glTexImage2D of GL_DEPTH_COMPONENT writes and glReadPixels reads.
-	 * Depth only; the stencil byte of a packed format reads as zero. */
+	 * A packed format carries the stencil byte through srow. */
 	if (r->zfmt != PIPE_FORMAT_NONE) {
 		unsigned bs = util_format_get_blocksize(r->zfmt);
 		size_t need = (size_t)bs * box->width * box->height;
@@ -3902,14 +3904,19 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 		if ((unsigned)box->width > r->zrow_n) {
 			float *f = realloc(r->zrow,
 					   (size_t)box->width * sizeof *f);
+			uint8_t *sr = f ? realloc(r->srow,
+						  (size_t)box->width) : NULL;
 
-			if (!f) {
+			if (f)
+				r->zrow = f;
+			if (sr)
+				r->srow = sr;
+			if (!f || !sr) {
 				sgx_resource_unmap_level(&r->r);
 				pipe_resource_reference(&t->b.b.resource, NULL);
 				FREE(t);
 				return NULL;
 			}
-			r->zrow = f;
 			r->zrow_n = (unsigned)box->width;
 		}
 		if (usage & PIPE_MAP_READ) {
@@ -3929,8 +3936,18 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 					(char *)r->zstage +
 					(size_t)y * bs * box->width,
 					r->zrow, box->width);
+				if (util_format_has_stencil(
+					    util_format_description(r->zfmt))) {
+					util_format_unpack_s_8uint(
+						SGX_DEPTH_SURF_FMT, r->srow,
+						src, box->width);
+					util_format_pack_s_8uint(r->zfmt,
+						(char *)r->zstage +
+						(size_t)y * bs * box->width,
+						r->srow, box->width);
+				}
 			}
-		} else if (!(usage & PIPE_MAP_WRITE)) {
+		} else {
 			memset(r->zstage, 0, need);
 		}
 		r->zbox = *box;
@@ -4026,6 +4043,15 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 				(size_t)y * bs * r->zbox.width, r->zbox.width);
 			util_format_pack_z_float(SGX_DEPTH_SURF_FMT, dst,
 				r->zrow, r->zbox.width);
+			if (util_format_has_stencil(
+				    util_format_description(r->zfmt))) {
+				util_format_unpack_s_8uint(r->zfmt, r->srow,
+					(const char *)r->zstage +
+					(size_t)y * bs * r->zbox.width,
+					r->zbox.width);
+				util_format_pack_s_8uint(SGX_DEPTH_SURF_FMT,
+					dst, r->srow, r->zbox.width);
+			}
 		}
 	}
 	if (r)
