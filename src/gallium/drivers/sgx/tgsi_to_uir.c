@@ -49,12 +49,53 @@
 #define T_DIV	70
 #define T_TRUNC	86
 #define T_CEIL	83
+#define T_ROUND	27
 #define T_CMP	66
 #define T_TXB	68
 #define T_TXL	72
 #define T_KILL_IF 116
 #define T_KILL	39
+/* integers */
+#define T_I2F	84
+#define T_NOT	85
+#define T_SHL	87
+#define T_AND	89
+#define T_OR	90
+#define T_MOD	91
+#define T_XOR	92
+#define T_FSEQ	108
+#define T_FSGE	109
+#define T_FSLT	110
+#define T_FSNE	111
+#define T_F2I	119
+#define T_IDIV	120
+#define T_IMAX	121
+#define T_IMIN	122
+#define T_INEG	123
+#define T_ISGE	124
+#define T_ISHR	125
+#define T_ISLT	126
+#define T_F2U	127
+#define T_U2F	128
+#define T_UADD	129
+#define T_UDIV	130
+#define T_UMAD	131
+#define T_UMAX	132
+#define T_UMIN	133
+#define T_UMOD	134
+#define T_UMUL	135
+#define T_USEQ	136
+#define T_USGE	137
+#define T_USHR	138
+#define T_USLT	139
+#define T_USNE	140
+#define T_UCMP	158
+#define T_TXF	94
+#define T_TXQ	95
+#define T_IABS	159
+#define T_ISSG	160
 /* control flow */
+#define T_UIF	75
 #define T_IF	74
 #define T_ELSE	77
 #define T_ENDIF	78
@@ -93,6 +134,45 @@ static const struct tgsi_uir_map direct[] = {
 	 * that is the same position with two sources. */
 	{ "TEX", T_TEX, UIR_TEX, 2 },
 	{ "TXP", T_TXP, UIR_TEXPROJ, 2 },
+	/* integers; TGSI's I and U forms of add and multiply are one op */
+	{ "UADD", T_UADD, UIR_IADD, 2 },
+	{ "UMUL", T_UMUL, UIR_IMUL, 2 },
+	{ "UMAD", T_UMAD, UIR_UMAD, 3 },
+	{ "INEG", T_INEG, UIR_INEG, 1 },
+	{ "IABS", T_IABS, UIR_IABS, 1 },
+	{ "ISSG", T_ISSG, UIR_ISSG, 1 },
+	{ "AND", T_AND, UIR_AND, 2 },
+	{ "OR", T_OR, UIR_OR, 2 },
+	{ "XOR", T_XOR, UIR_XOR, 2 },
+	{ "NOT", T_NOT, UIR_NOT, 1 },
+	{ "SHL", T_SHL, UIR_SHL, 2 },
+	{ "ISHR", T_ISHR, UIR_ISHR, 2 },
+	{ "USHR", T_USHR, UIR_USHR, 2 },
+	{ "IMIN", T_IMIN, UIR_IMIN, 2 },
+	{ "IMAX", T_IMAX, UIR_IMAX, 2 },
+	{ "UMIN", T_UMIN, UIR_UMIN, 2 },
+	{ "UMAX", T_UMAX, UIR_UMAX, 2 },
+	{ "ISLT", T_ISLT, UIR_ISLT, 2 },
+	{ "ISGE", T_ISGE, UIR_ISGE, 2 },
+	{ "USLT", T_USLT, UIR_USLT, 2 },
+	{ "USGE", T_USGE, UIR_USGE, 2 },
+	{ "USEQ", T_USEQ, UIR_USEQ, 2 },
+	{ "USNE", T_USNE, UIR_USNE, 2 },
+	{ "UDIV", T_UDIV, UIR_UDIV, 2 },
+	{ "UMOD", T_UMOD, UIR_UMOD, 2 },
+	{ "IDIV", T_IDIV, UIR_IDIV, 2 },
+	{ "MOD", T_MOD, UIR_IMOD, 2 },
+	{ "I2F", T_I2F, UIR_I2F, 1 },
+	{ "U2F", T_U2F, UIR_U2F, 1 },
+	{ "F2I", T_F2I, UIR_F2I, 1 },
+	{ "F2U", T_F2U, UIR_F2U, 1 },
+	{ "FSLT", T_FSLT, UIR_FSLT, 2 },
+	{ "FSGE", T_FSGE, UIR_FSGE, 2 },
+	{ "FSEQ", T_FSEQ, UIR_FSEQ, 2 },
+	{ "FSNE", T_FSNE, UIR_FSNE, 2 },
+	{ "UCMP", T_UCMP, UIR_UCMP, 3 },
+	{ "TXF", T_TXF, UIR_TXF, 2 },
+	{ "TXQ", T_TXQ, UIR_TXQ, 2 },
 	/* TXL and TXB take the level or bias in the coordinate's w and are
 	 * mapped below, where that becomes UIR's third source. */
 };
@@ -224,7 +304,7 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 		return TGSI_XLAT_CF_NEEDS_CONTEXT;
 
 	switch (in->opcode) {
-	case T_IF: {
+	case T_IF: case T_UIF: {
 		uint32_t body;
 
 		if (in->nsrc != 1)
@@ -240,7 +320,7 @@ static enum tgsi_xlat_status xlat_cf(struct uir_shader *s,
 		b = uir_emit(s, UIR_BRC);
 		if (!b)
 			return TGSI_XLAT_BAD_OPERANDS;
-		b->type = UIR_F32;
+		b->type = in->opcode == T_UIF ? UIR_I32 : UIR_F32;
 		b->writemask = 0xf;
 		if (map_src(s, &in->src[0], &b->src[0]))
 			return TGSI_XLAT_UNSUPPORTED_FILE;
@@ -424,7 +504,7 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		in = &sv;
 
 	switch (in->opcode) {
-	case T_IF: case T_ELSE: case T_ENDIF:
+	case T_IF: case T_UIF: case T_ELSE: case T_ENDIF:
 	case T_BGNLOOP: case T_ENDLOOP: case T_BRK: case T_CONT:
 		return xlat_cf(s, ctx, in);
 	/* The part samples 2D surfaces, volumes and cubes: a 1D one is a
@@ -436,7 +516,7 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 	 * before the tokens get here (nir_lower_tex_shadow), and one that
 	 * still arrives would sample the depth as a colour. Volumes,
 	 * arrays and multisampled targets have no descriptor at all. */
-	case T_TEX: case T_TXP: case T_TXL: case T_TXB:
+	case T_TEX: case T_TXP: case T_TXL: case T_TXB: case T_TXF: case T_TXQ:
 		switch (in->tex_target) {
 		/* BUFFER is Mesa's zero, which is also what a decoded
 		 * instruction built without a texture token carries; no
@@ -463,7 +543,7 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		out = uir_emit(s, (enum uir_op)direct[i].uir);
 		if (!out)
 			return TGSI_XLAT_BAD_OPERANDS;
-		out->type = UIR_F32;
+		out->type = out->op >= UIR_IADD ? UIR_I32 : UIR_F32;
 		out->saturate = in->saturate;
 		out->writemask = in->dst.writemask ? in->dst.writemask : 0xf;
 		if (map_dst(s, &in->dst, &out->dst))
@@ -473,7 +553,8 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 				return TGSI_XLAT_UNSUPPORTED_FILE;
 		out->nsrc = in->nsrc;
 		if (out->op == UIR_TEX || out->op == UIR_TEXPROJ ||
-		    out->op == UIR_TEXLOD)
+		    out->op == UIR_TEXLOD || out->op == UIR_TXF ||
+		    out->op == UIR_TXQ)
 			out->tex_dim = (uint8_t)tgsi_tex_coord_dim(in->tex_target);
 		return TGSI_XLAT_OK;
 	}
@@ -881,6 +962,62 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		cm->src[2].index = t;
 		cm->src[2].swizzle = 0xe4;
 		cm->nsrc = 3;
+		return TGSI_XLAT_OK;
+	}
+
+	/* ROUND is round half to even: f = floor(x + 0.5), less one on a tie
+	 * with f odd; from 2^23 up every float is an integer and x stands. */
+	if (in->opcode == T_ROUND) {
+		struct uir_ref x, v[8];
+		static const enum uir_op op[9] = {
+			UIR_ADD, UIR_FLOOR, UIR_FRC, UIR_SEQ, UIR_MUL, UIR_FRC,
+			UIR_MUL, UIR_MAD, UIR_SGE
+		};
+		struct uir_insn *o;
+		unsigned k, m = in->dst.writemask ? in->dst.writemask : 0xf;
+
+		if (in->nsrc != 1 || map_src(s, &in->src[0], &x))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		for (k = 0; k < 8; k++)
+			v[k] = uir_reg(UIR_REG_VIRT, uir_alloc_virt(s));
+		for (k = 0; k < 11; k++) {
+			o = uir_emit(s, k < 9 ? op[k] : k == 9 ? UIR_SUB : UIR_MAD);
+			if (!o)
+				return TGSI_XLAT_BAD_OPERANDS;
+			o->type = UIR_F32;
+			o->writemask = (uint8_t)m;
+			o->nsrc = 2;
+			switch (k) {
+			case 0: o->dst = v[0]; o->src[0] = x;	/* t = x + .5 */
+				o->src[1] = uir_imm1(0.5f); break;
+			case 1: o->dst = v[1]; o->src[0] = v[0];	/* f */
+				o->nsrc = 1; break;
+			case 2: o->dst = v[2]; o->src[0] = v[0];	/* frc t */
+				o->nsrc = 1; break;
+			case 3: o->dst = v[2]; o->src[0] = v[2];	/* tie */
+				o->src[1] = uir_imm1(0.0f); break;
+			case 4: o->dst = v[3]; o->src[0] = v[1];	/* f / 2 */
+				o->src[1] = uir_imm1(0.5f); break;
+			case 5: o->dst = v[3]; o->src[0] = v[3];	/* odd / 2 */
+				o->nsrc = 1; break;
+			case 6: o->dst = v[3]; o->src[0] = v[2];
+				o->src[1] = v[3]; break;
+			case 7: o->dst = v[4]; o->src[0] = v[3];	/* r */
+				o->src[1] = uir_imm1(-2.0f);
+				o->src[2] = v[1]; o->nsrc = 3; break;
+			case 8: o->dst = v[5]; o->src[0] = x;	/* big */
+				o->src[0].absolute = 1; o->src[0].negate = 0;
+				o->src[1] = uir_imm1(8388608.0f); break;
+			case 9: o->dst = v[6]; o->src[0] = x;
+				o->src[1] = v[4]; break;
+			default:
+				if (map_dst(s, &in->dst, &o->dst))
+					return TGSI_XLAT_UNSUPPORTED_FILE;
+				o->saturate = in->saturate;
+				o->src[0] = v[5]; o->src[1] = v[6];
+				o->src[2] = v[4]; o->nsrc = 3; break;
+			}
+		}
 		return TGSI_XLAT_OK;
 	}
 

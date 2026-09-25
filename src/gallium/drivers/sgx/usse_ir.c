@@ -34,7 +34,14 @@ static const char *const op_name[UIR_OP_COUNT] = {
 	"rcp", "rsq", "log2", "exp2", "sqrt", "dp3", "dp4", "cross", "nrm",
 	"slt", "sge", "seq", "sne", "cmp", "tex", "texproj", "texlod", "kill",
 	"emit", "br", "brc", "label", "ret", "ddx", "ddy", "face",
-	"texbias"
+	"texbias",
+	"iadd", "imul", "umad", "ineg", "iabs", "issg",
+	"and", "or", "xor", "not", "shl", "ishr", "ushr",
+	"imin", "imax", "umin", "umax",
+	"islt", "isge", "uslt", "usge", "useq", "usne",
+	"udiv", "umod", "idiv", "imod",
+	"i2f", "u2f", "f2i", "f2u",
+	"fslt", "fsge", "fseq", "fsne", "ucmp", "txf", "txq"
 };
 
 static const unsigned char op_nsrc[UIR_OP_COUNT] = {
@@ -44,7 +51,15 @@ static const unsigned char op_nsrc[UIR_OP_COUNT] = {
 	0, 0, 1, 0, 0,
 	1, 1,				/* ddx, ddy */
 	0,				/* face */
-	3				/* texbias */
+	3,				/* texbias */
+	2, 2, 3, 1, 1, 1,		/* iadd imul umad ineg iabs issg */
+	2, 2, 2, 1, 2, 2, 2,		/* and or xor not shl ishr ushr */
+	2, 2, 2, 2,			/* imin imax umin umax */
+	2, 2, 2, 2, 2, 2,		/* islt isge uslt usge useq usne */
+	2, 2, 2, 2,			/* udiv umod idiv imod */
+	1, 1, 1, 1,			/* i2f u2f f2i f2u */
+	2, 2, 2, 2, 3,			/* fslt fsge fseq fsne ucmp */
+	2, 2				/* txf txq */
 };
 
 static const char *const type_name[] = { "f32", "i32", "i16", "i8", "i10" };
@@ -67,7 +82,7 @@ static int op_has_dst(enum uir_op op)
 static int op_is_tex(enum uir_op op)
 {
 	return op == UIR_TEX || op == UIR_TEXPROJ || op == UIR_TEXLOD ||
-	       op == UIR_TEXBIAS;
+	       op == UIR_TEXBIAS || op == UIR_TXF || op == UIR_TXQ;
 }
 
 static const char *op_str(enum uir_op op)
@@ -338,7 +353,21 @@ static void ob_comment(struct obuf *o, const char *s)
 		ob_putc(o, *s == '\n' ? ' ' : *s);
 }
 
-static void print_ref(struct obuf *o, const struct uir_ref *r)
+/* Whether an immediate's lanes survive the float text form unchanged. */
+static int imm_prints_as_float(const struct uir_ref *r)
+{
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		uint32_t e = (r->immu[i] >> 23) & 0xffu;
+
+		if (e == 0xffu || (e == 0u && (r->immu[i] & 0x7fffffu)))
+			return 0;
+	}
+	return 1;
+}
+
+static void print_ref(struct obuf *o, const struct uir_ref *r, int int_imm)
 {
 	int i;
 
@@ -346,7 +375,15 @@ static void print_ref(struct obuf *o, const struct uir_ref *r)
 		ob_putc(o, '-');
 	if (r->absolute)
 		ob_putc(o, '|');
-	if (r->cls == UIR_REG_IMM) {
+	if (r->cls == UIR_REG_IMM && (int_imm || !imm_prints_as_float(r))) {
+		ob_puts(o, "#i(");
+		for (i = 0; i < 4; i++) {
+			if (i)
+				ob_putc(o, ',');
+			ob_printf(o, "0x%08lx", (unsigned long)r->immu[i]);
+		}
+		ob_putc(o, ')');
+	} else if (r->cls == UIR_REG_IMM) {
 		ob_puts(o, "#(");
 		for (i = 0; i < 4; i++) {
 			if (i)
@@ -396,12 +433,12 @@ static void print_insn(struct obuf *o, const struct uir_insn *in)
 	}
 	if (hd) {
 		ob_putc(o, ' ');
-		print_ref(o, &in->dst);
+		print_ref(o, &in->dst, 0);
 	}
 	n = in->nsrc < UIR_MAX_SRC ? in->nsrc : UIR_MAX_SRC;
 	for (i = 0; i < n; i++) {
 		ob_puts(o, (i || hd) ? ", " : " ");
-		print_ref(o, &in->src[i]);
+		print_ref(o, &in->src[i], uir_op_int_src(in->op));
 	}
 	if (in->op == UIR_BR || in->op == UIR_BRC) {
 		ob_puts(o, (hd || n) ? ", " : " ");
@@ -612,14 +649,23 @@ static const char *parse_ref(const char *p, const char *e, struct uir_ref *r)
 	}
 
 	if (p < e && *p == '#') {
-		if (++p >= e || *p++ != '(')
+		int bits = 0;
+
+		if (++p < e && *p == 'i') {
+			bits = 1;
+			p++;
+		}
+		if (p >= e || *p++ != '(')
 			return NULL;
 		r->cls = UIR_REG_IMM;
 		for (i = 0; i < 4; i++) {
 			char *end;
 
 			p = skip_ws(p, e);
-			r->imm[i] = strtof(p, &end);
+			if (bits)
+				r->immu[i] = (uint32_t)strtoul(p, &end, 0);
+			else
+				r->imm[i] = strtof(p, &end);
 			if (end == p || end > e)
 				return NULL;
 			p = skip_ws(end, e);

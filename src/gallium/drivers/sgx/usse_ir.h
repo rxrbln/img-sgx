@@ -60,7 +60,12 @@ struct uir_ref {
 	uint8_t swizzle;	/* 0xe4 = .xyzw identity                 */
 	uint8_t negate;		/* apply unary minus after swizzle       */
 	uint8_t absolute;	/* apply abs() before negate             */
-	float imm[4];		/* valid only when cls == UIR_REG_IMM    */
+	/* Valid only when cls == UIR_REG_IMM. Integer ops read immu: a float
+	 * copy can quiet an int that happens to be a signalling NaN pattern. */
+	union {
+		float imm[4];
+		uint32_t immu[4];
+	};
 };
 
 enum uir_op {
@@ -96,8 +101,31 @@ enum uir_op {
 	/* As TEX, src2.x = a LOD bias the unit adds to the level it computed
 	 * (the SMP's LODM_BIAS mode; TEXLOD is LODM_REPLACE). */
 	UIR_TEXBIAS,
+	/* 32-bit integer ops, per channel, no source modifiers. Compares
+	 * write ~0 or 0, the Gallium boolean. */
+	UIR_IADD, UIR_IMUL, UIR_UMAD, UIR_INEG, UIR_IABS, UIR_ISSG,
+	UIR_AND, UIR_OR, UIR_XOR, UIR_NOT,
+	UIR_SHL, UIR_ISHR, UIR_USHR,
+	UIR_IMIN, UIR_IMAX, UIR_UMIN, UIR_UMAX,
+	UIR_ISLT, UIR_ISGE, UIR_USLT, UIR_USGE, UIR_USEQ, UIR_USNE,
+	UIR_UDIV, UIR_UMOD, UIR_IDIV, UIR_IMOD,
+	UIR_I2F, UIR_U2F, UIR_F2I, UIR_F2U,
+	/* float compares with an integer boolean result */
+	UIR_FSLT, UIR_FSGE, UIR_FSEQ, UIR_FSNE,
+	UIR_UCMP,		/* src0 != 0 ? src1 : src2, bitwise      */
+	/* Lowered by the driver, which knows the sizes: texelFetch at the
+	 * integer coordinate and level in src0 (xyz, w), textureSize at the
+	 * level in src0.x. src1 is the sampler. */
+	UIR_TXF, UIR_TXQ,
 	UIR_OP_COUNT
 };
+
+/* Whether an op reads its sources as integers. */
+static inline int uir_op_int_src(enum uir_op op)
+{
+	return (op >= UIR_IADD && op <= UIR_IMOD) || op == UIR_I2F ||
+	       op == UIR_U2F || op == UIR_UCMP;
+}
 
 struct uir_insn {
 	enum uir_op op;

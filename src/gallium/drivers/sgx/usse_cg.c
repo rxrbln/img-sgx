@@ -985,12 +985,12 @@ static int hwconst_wanted(void)
 	return on;
 }
 
-static int hw_const_scalar(float f, unsigned *num)
+static int hw_const_scalar(uint32_t f, unsigned *num)
 {
 	unsigned k;
 
 	for (k = 0; k < sizeof hw_const / sizeof hw_const[0]; k++)
-		if (hw_const[k].v == f) {
+		if (!memcmp(&hw_const[k].v, &f, sizeof f)) {
 			*num = hw_const[k].num;
 			return 1;
 		}
@@ -1011,7 +1011,7 @@ static int hw_const_scalar(float f, unsigned *num)
 static int imm_hw_const(const struct uir_ref *r, int fragment, unsigned *num,
 			unsigned *swz)
 {
-	float e[4];
+	uint32_t e[4];
 	int one = 1, zero = 1, same = 1;
 	unsigned k;
 
@@ -1019,17 +1019,19 @@ static int imm_hw_const(const struct uir_ref *r, int fragment, unsigned *num,
 	 * comes last - so work out what each channel of this read is actually
 	 * worth and look *that* up. Folding the value and dropping the
 	 * modifiers reads -1.0 as +1.0, which is how varyuni turned black. */
+	/* As bits, abs and negate being the sign bit, so -0 and an integer
+	 * are never mistaken for another value. */
 	for (k = 0; k < 4; k++) {
-		float f = r->imm[chan(r->swizzle, k)];
+		uint32_t f = r->immu[chan(r->swizzle, k)];
 
 		if (r->absolute)
-			f = f < 0.0f ? -f : f;
+			f &= 0x7fffffffu;
 		if (r->negate)
-			f = -f;
+			f ^= 0x80000000u;
 		e[k] = f;
-		if (f != 1.0f)
+		if (f != 0x3f800000u)
 			one = 0;
-		if (f != 0.0f)
+		if (f != 0u)
 			zero = 0;
 		if (f != e[0])
 			same = 0;
@@ -1121,7 +1123,9 @@ static unsigned uni_span(const struct cg *c)
 
 /* Returns the entry index, not the register: a spilled entry has no register.
  * Callers that want one read pool[index].sa_base. */
-static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
+/* Compared and copied as bits: a float compare merges 0 and -0 and a float
+ * copy can quiet an integer that looks like a signalling NaN. */
+static uint32_t pool_add_c(struct cg *c, const uint32_t v[4], unsigned *comp)
 {
 	struct uir_literal *e;
 	uint32_t i, k;
@@ -1129,7 +1133,7 @@ static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 
 	*comp = 4;
 	for (i = 0; i < c->npool; i++)
-		if (!memcmp(c->pool[i].v, v, 4 * sizeof(float)))
+		if (!memcmp(c->pool[i].bits, v, 4 * sizeof(uint32_t)))
 			return i;
 	if (scalar)
 		for (i = 0; i < c->npool; i++) {
@@ -1137,15 +1141,15 @@ static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 				continue;
 			for (k = 0; k < 4; k++)
 				if (c->pool_used[i] & (1u << k)) {
-					if (c->pool[i].v[k] == v[0]) {
+					if (c->pool[i].bits[k] == v[0]) {
 						*comp = k;
 						return i;
 					}
 				} else {
-					c->pool[i].v[k] = v[0];
-					memcpy(&c->pool[i].bits[k],
-					       &c->pool[i].v[k],
-					       sizeof c->pool[i].bits[k]);
+					c->pool[i].bits[k] = v[0];
+					memcpy(&c->pool[i].v[k],
+					       &c->pool[i].bits[k],
+					       sizeof c->pool[i].v[k]);
 					c->pool_used[i] |= 1u << k;
 					*comp = k;
 					return i;
@@ -1156,9 +1160,8 @@ static uint32_t pool_add_c(struct cg *c, const float v[4], unsigned *comp)
 		return 0;
 	}
 	e = &c->pool[c->npool];
-	memcpy(e->v, v, 4 * sizeof(float));
-	for (k = 0; k < 4; k++)
-		memcpy(&e->bits[k], &e->v[k], sizeof e->bits[k]);
+	memcpy(e->bits, v, 4 * sizeof(uint32_t));
+	memcpy(e->v, v, 4 * sizeof(uint32_t));
 	e->sa_base = c->pool_base + QUAD * c->nkept++;
 	e->sa_count = QUAD;
 	c->pool_scalar[c->npool] = (uint8_t)scalar;
@@ -1310,7 +1313,7 @@ static struct opnd resolve(struct cg *c, const struct uir_ref *r)
 			unsigned comp;
 
 			o.bank = USSE_SA;
-			o.base = (uint8_t)c->pool[pool_add_c(c, r->imm,
+			o.base = (uint8_t)c->pool[pool_add_c(c, r->immu,
 							     &comp)].sa_base;
 			/* A scalar sharing a quad is read from its own
 			 * component; every channel of it held the same value
@@ -2084,7 +2087,7 @@ static void scan(struct cg *c)
 				    (!c->fragment && c->vtx_no_pool))
 					break;
 				if (!imm_hw_const(r, c->fragment, &hw, &hwswz))
-					c->pool_reads[pool_add_c(c, r->imm,
+					c->pool_reads[pool_add_c(c, r->immu,
 								 &comp)]++;
 				break;
 			}
@@ -3104,7 +3107,7 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
 		if (!c->vtx_imm) {
 			if (imm_hw_const(&n->src[s], c->fragment, &hw, &hwswz))
 				continue;
-			if (!c->pool_spill[pool_add_c(c, n->src[s].imm,
+			if (!c->pool_spill[pool_add_c(c, n->src[s].immu,
 						      &comp)])
 				continue;
 		}
@@ -3200,12 +3203,14 @@ static void emit_modulate(struct cg *c, const struct opnd *d, unsigned mask,
  * over its two iterations; src2 is the second feedback word. */
 static void emit_pt_preamble(struct cg *c)
 {
-	static const float mark[4] = { -1.5e30f, 2.5e29f, -3.5e28f, 4.5e27f };
+	static const float markf[4] = { -1.5e30f, 2.5e29f, -3.5e28f, 4.5e27f };
+	uint32_t mark[4];
 	struct usse_insn in;
 	unsigned comp, p = c->opts.frag_pt_pa;
 
 	if (!c->pt)
 		return;
+	memcpy(mark, markf, sizeof mark);
 	c->pt_poolidx = pool_add_c(c, mark, &comp);
 	if (c->failed)
 		return;
@@ -3534,6 +3539,499 @@ halves:
 	}
 }
 
+/* ---- 32-bit integers ------------------------------------------------------
+ *
+ * The part has no 32-bit integer ALU: sums and products are built from the
+ * 16x16+32 IMAE and a PCKUNPCK that joins two halves, per channel, the way
+ * the vendor's compiler does on this core (work/int32/VENDOR-INT.md). */
+
+/* One register of an operand, for the channel the destination's k reads. */
+static struct usse_operand iop(const struct opnd *o, unsigned k)
+{
+	struct usse_operand r;
+
+	memset(&r, 0, sizeof r);
+	r.bank = o->bank;
+	r.num = (uint8_t)(o->base + chan(o->swz, k));
+	return r;
+}
+
+static struct usse_operand ireg(unsigned num)
+{
+	struct usse_operand r;
+
+	memset(&r, 0, sizeof r);
+	r.bank = USSE_TEMP;
+	r.num = (uint8_t)num;
+	return r;
+}
+
+static struct usse_operand iimm(unsigned v)
+{
+	struct usse_operand r;
+
+	memset(&r, 0, sizeof r);
+	r.bank = USSE_IMMB;
+	r.num = (uint8_t)v;
+	return r;
+}
+
+static struct usse_operand ihalf(struct usse_operand r, int hi)
+{
+	r.comp = hi ? 2 : 0;
+	return r;
+}
+
+/* Emit one single-channel instruction. */
+static void ione(struct cg *c, struct usse_insn *in)
+{
+	static const uint16_t want[4] = {
+		MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+	};
+
+	in->mask = 1;
+	in->repeat = 0;
+	moe_need(c, want);
+	emit(c, in);
+}
+
+static void iemit(struct cg *c, unsigned op, struct usse_operand d,
+		  struct usse_operand s0, struct usse_operand s1,
+		  struct usse_operand s2)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = (uint8_t)op;
+	in.dst = d;
+	in.src[0] = s0;
+	in.src[1] = s1;
+	in.src[2] = s2;
+	ione(c, &in);
+}
+
+static void ilimm(struct cg *c, unsigned num, uint32_t v)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = USSE_LIMM;
+	in.dst = ireg(num);
+	in.imm = v;
+	emit(c, &in);
+}
+
+/* d = hilo(s0) * hilo(s1) + s2 as the given type; s0 must be temp or pa */
+static void iimae(struct cg *c, struct usse_operand d, struct usse_operand s0,
+		  struct usse_operand s1, struct usse_operand s2, unsigned type)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = USSE_IMAE;
+	in.dst = d;
+	in.src[0] = s0;
+	in.src[1] = s1;
+	in.src[2] = s2;
+	in.imae_src2type = (uint8_t)type;
+	ione(c, &in);
+}
+
+static void ibit(struct cg *c, unsigned op, struct usse_operand d,
+		 struct usse_operand a, struct usse_operand b)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = (uint8_t)op;
+	in.dst = d;
+	in.src[1] = a;
+	in.src[2] = b;
+	/* a bitwise src2 immediate is read from the full-width field */
+	if (b.bank == USSE_IMMB)
+		in.imm = b.num;
+	ione(c, &in);
+}
+
+/* A bitwise op against a full 32-bit constant, fitted as a rotated one */
+static void ibitk(struct cg *c, unsigned op, struct usse_operand d,
+		  struct usse_operand a, uint32_t k)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = (uint8_t)op;
+	in.dst = d;
+	in.src[1] = a;
+	in.src[2].bank = USSE_IMMB;
+	in.imm = k;
+	ione(c, &in);
+}
+
+/* d = the low halves of lo and hi joined: lo[15:0] | hi[15:0] << 16 */
+static void ijoin(struct cg *c, struct usse_operand d, struct usse_operand lo,
+		  struct usse_operand hi)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = USSE_PCK;
+	in.pck_dfmt = USSE_PCK_U16;
+	in.pck_sfmt = USSE_PCK_U16;
+	in.bytemask = 0xf;
+	in.dst = d;
+	in.src[1] = ihalf(lo, 0);
+	in.src[2] = ihalf(hi, 0);
+	ione(c, &in);
+}
+
+static void imovc(struct cg *c, unsigned test, struct usse_operand d,
+		  struct usse_operand s0, struct usse_operand s1,
+		  struct usse_operand s2)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = USSE_MOVC;
+	in.movc_test = (uint8_t)test;
+	in.movc_type = USSE_MOVC_I32;
+	in.dst = d;
+	in.src[0] = s0;
+	in.src[1] = s1;
+	in.src[2] = s2;
+	ione(c, &in);
+}
+
+/* A source src0 can name: temp or pa, else copied into register num */
+static struct usse_operand ilegal0(struct cg *c, struct usse_operand s,
+				   unsigned num)
+{
+	struct usse_operand none;
+
+	if (s.bank == USSE_TEMP || s.bank == USSE_PA)
+		return s;
+	memset(&none, 0, sizeof none);
+	iemit(c, USSE_MOV, ireg(num), none, s, none);
+	return ireg(num);
+}
+
+/* d = a + b; t is three working registers, a must be src0-legal */
+static void iadd(struct cg *c, struct usse_operand d, struct usse_operand a,
+		 struct usse_operand b, unsigned t)
+{
+	iimae(c, ireg(t), ihalf(a, 0), iimm(1), ihalf(b, 0), USSE_IMAE_Z16);
+	iimae(c, ireg(t + 1), ihalf(a, 1), iimm(1), ihalf(b, 1),
+	      USSE_IMAE_Z16);
+	iimae(c, ireg(t + 2), ihalf(ireg(t), 1), iimm(1), ireg(t + 1),
+	      USSE_IMAE_U32);
+	ijoin(c, d, ireg(t), ireg(t + 2));
+}
+
+/* d = ~0 where a < b unsigned, else 0: the carry of b + ~a is b > a */
+static void iult(struct cg *c, struct usse_operand d, struct usse_operand a,
+		 struct usse_operand b, unsigned t)
+{
+	struct usse_operand na = ireg(t + 3);
+
+	ibitk(c, USSE_XOR, na, a, 0xffffffffu);
+	b = ilegal0(c, b, t + 2);
+	iimae(c, ireg(t), ihalf(b, 0), iimm(1), ihalf(na, 0), USSE_IMAE_Z16);
+	iimae(c, ireg(t + 1), ihalf(b, 1), iimm(1), ihalf(na, 1),
+	      USSE_IMAE_Z16);
+	iimae(c, ireg(t + 2), ihalf(ireg(t), 1), iimm(1), ireg(t + 1),
+	      USSE_IMAE_U32);
+	ibit(c, USSE_SHL, ireg(t + 2), ireg(t + 2), iimm(15));
+	ibit(c, USSE_ASR, d, ireg(t + 2), iimm(31));
+}
+
+/* d = ~0 where a < b signed: the unsigned compare with the signs flipped */
+static void islt(struct cg *c, struct usse_operand d, struct usse_operand a,
+		 struct usse_operand b, unsigned t, unsigned u)
+{
+	ibitk(c, USSE_XOR, ireg(u), a, 0x80000000u);
+	ibitk(c, USSE_XOR, ireg(u + 1), b, 0x80000000u);
+	iult(c, d, ireg(u), ireg(u + 1), t);
+}
+
+/* d = a * b, the low 32 bits */
+static void imul(struct cg *c, struct usse_operand d, struct usse_operand a,
+		 struct usse_operand b, unsigned t, unsigned u)
+{
+	a = ilegal0(c, a, u);
+	b = ilegal0(c, b, u + 1);
+	iimae(c, ireg(t), ihalf(a, 0), ihalf(b, 0), iimm(0), USSE_IMAE_U32);
+	iimae(c, ireg(t + 1), ihalf(a, 1), ihalf(b, 0), ihalf(ireg(t), 1),
+	      USSE_IMAE_Z16);
+	iimae(c, ireg(t + 2), ihalf(b, 1), ihalf(a, 0), ireg(t + 1),
+	      USSE_IMAE_U32);
+	ijoin(c, d, ireg(t), ireg(t + 2));
+}
+
+/* d = -a: ~a + 1 */
+static void ineg(struct cg *c, struct usse_operand d, struct usse_operand a,
+		 unsigned t)
+{
+	ibitk(c, USSE_XOR, ireg(t + 3), a, 0xffffffffu);
+	iimae(c, ireg(t), ihalf(ireg(t + 3), 0), iimm(1), iimm(1),
+	      USSE_IMAE_Z16);
+	iimae(c, ireg(t + 2), ihalf(ireg(t), 1), iimm(1), ihalf(ireg(t + 3), 1),
+	      USSE_IMAE_Z16);
+	ijoin(c, d, ireg(t), ireg(t + 2));
+}
+
+/* d = float(a), signed or not: hi * 65536 + lo, both halves exact */
+static void itof(struct cg *c, struct usse_operand d, struct usse_operand a,
+		 int sgn, unsigned t)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = USSE_PCK;
+	in.pck_dfmt = USSE_PCK_F32;
+	in.pck_sfmt = USSE_PCK_U16;
+	in.bytemask = 0xf;
+	in.dst = ireg(t);
+	in.src[1] = ihalf(a, 0);
+	in.src[2] = ihalf(a, 0);
+	ione(c, &in);
+	in.pck_sfmt = (uint8_t)(sgn ? USSE_PCK_S16 : USSE_PCK_U16);
+	in.dst = ireg(t + 1);
+	in.src[1] = ihalf(a, 1);
+	in.src[2] = ihalf(a, 1);
+	ione(c, &in);
+	ilimm(c, t + 2, 0x47800000u);			/* 65536.0 */
+	iemit(c, USSE_MAD, d, ireg(t + 1), ireg(t + 2), ireg(t));
+}
+
+/* d = int(a) toward zero (sgn) or uint(a) toward -inf (floor, a >= 0).
+ * Out of range and NaN are undefined in GLSL and are not clamped. */
+static void ftoi(struct cg *c, struct usse_operand d, struct usse_operand a,
+		 int sgn, unsigned t)
+{
+	struct usse_operand x = ilegal0(c, a, t + 3), zero;
+	struct usse_insn in;
+
+	memset(&zero, 0, sizeof zero);
+	zero.bank = USSE_CONST;
+	zero.num = USSE_C_ZERO;
+	/* t0 = -floor(|x|), t1 = floor(|x|), t = x < 0 ? t0 : t1 */
+	memset(&in, 0, sizeof in);
+	in.op = USSE_SUBFLR;
+	in.dst = ireg(t);
+	in.src[1] = zero;
+	in.src[2] = x;
+	in.src[2].abs = (uint8_t)sgn;
+	ione(c, &in);
+	memset(&in, 0, sizeof in);
+	in.op = USSE_MIN;
+	in.dst = ireg(t + 1);
+	in.src[1] = ireg(t);
+	in.src[1].neg = 1;
+	in.src[2] = ireg(t);
+	in.src[2].neg = 1;
+	ione(c, &in);
+	if (sgn) {
+		memset(&in, 0, sizeof in);
+		in.op = USSE_MOVC;
+		in.movc_test = USSE_MOVC_TN;
+		in.dst = ireg(t + 2);
+		in.src[0] = x;
+		in.src[1] = ireg(t);
+		in.src[2] = ireg(t + 1);
+		ione(c, &in);
+	} else {
+		iemit(c, USSE_MOV, ireg(t + 2), zero, ireg(t + 1), zero);
+	}
+	/* s = v / 65536; hi = floor(s); lo = (s - hi) * 65536 */
+	ilimm(c, t + 3, 0x37800000u);			/* 1/65536 */
+	iemit(c, USSE_MAD, ireg(t), ireg(t + 2), ireg(t + 3), zero);
+	memset(&in, 0, sizeof in);
+	in.op = USSE_SUBFLR;
+	in.dst = ireg(t + 1);
+	in.src[1] = ireg(t);
+	in.src[2] = ireg(t);
+	ione(c, &in);
+	ilimm(c, t + 3, 0x47800000u);			/* 65536.0 */
+	memset(&in, 0, sizeof in);
+	in.op = USSE_MAD;
+	in.dst = ireg(t + 2);
+	in.src[0] = ireg(t);
+	in.src[1] = iimm(0);
+	in.src[1].bank = USSE_CONST;
+	in.src[1].num = USSE_C_ONE;
+	in.src[2] = ireg(t + 1);
+	in.src[2].neg = 1;
+	ione(c, &in);					/* hi = s - frac */
+	iemit(c, USSE_MAD, ireg(t + 1), ireg(t + 1), ireg(t + 3), zero);
+	memset(&in, 0, sizeof in);
+	in.op = USSE_PCK;
+	in.pck_dfmt = (uint8_t)(sgn ? USSE_PCK_S16 : USSE_PCK_U16);
+	in.pck_sfmt = USSE_PCK_F32;
+	in.bytemask = 0xc;
+	in.dst = d;
+	in.src[1] = ireg(t + 2);
+	in.src[2] = ireg(t + 2);
+	ione(c, &in);
+	in.pck_dfmt = USSE_PCK_U16;
+	in.bytemask = 0x3;
+	in.src[1] = ireg(t + 1);
+	in.src[2] = ireg(t + 1);
+	ione(c, &in);
+}
+
+static void lower_int(struct cg *c, const struct uir_insn *n)
+{
+	struct opnd a, b, e, d, r;
+	unsigned mask = n->writemask ? n->writemask : 0xf, k, i;
+	unsigned t, u, x;
+
+	int fsrc = n->op == UIR_F2I || n->op == UIR_F2U ||
+		   (n->op >= UIR_FSLT && n->op <= UIR_FSNE);
+
+	for (i = 0; !fsrc && i < n->nsrc && i < UIR_MAX_SRC; i++)
+		if (n->src[i].negate || n->src[i].absolute) {
+			fail(c, "integer op %d takes no source modifier",
+			     (int)n->op);
+			return;
+		}
+	a = resolve(c, &n->src[0]);
+	b = n->nsrc > 1 ? resolve(c, &n->src[1]) : a;
+	/* float sources keep their modifiers, applied by a copy first */
+	if (fsrc && (a.neg || a.abs))
+		a = flatten(c, a, 4, mask);
+	if (fsrc && n->nsrc > 1 && (b.neg || b.abs))
+		b = flatten(c, b, 2, mask);
+	e = n->nsrc > 2 ? resolve(c, &n->src[2]) : a;
+	d = resolve(c, &n->dst);
+	r = scratch_qw(c, 0, mask_width(mask));
+	t = scratch_q(c, 1).base;
+	u = scratch_q(c, 2).base;
+	x = scratch_q(c, 3).base;
+
+	for (k = 0; k < 4; k++) {
+		struct usse_operand R = ireg(r.base + k);
+		struct usse_operand A = iop(&a, k), B = iop(&b, k);
+		struct usse_operand E = iop(&e, k);
+
+		if (!(mask & (1u << k)))
+			continue;
+		switch (n->op) {
+		case UIR_IADD:
+			iadd(c, R, ilegal0(c, A, x), B, t);
+			break;
+		case UIR_IMUL:
+			imul(c, R, A, B, t, u);
+			break;
+		case UIR_UMAD:
+			imul(c, ireg(x + 1), A, B, t, u);
+			iadd(c, R, ireg(x + 1), E, t);
+			break;
+		case UIR_INEG:
+			ineg(c, R, A, t);
+			break;
+		case UIR_IABS:
+			ineg(c, ireg(u), A, t);
+			imovc(c, USSE_MOVC_TN, R, ilegal0(c, A, x), ireg(u), A);
+			break;
+		case UIR_ISSG:
+			ilimm(c, u, 0xffffffffu);
+			A = ilegal0(c, A, x);
+			imovc(c, USSE_MOVC_TZ, ireg(u + 1), A, iimm(0), iimm(1));
+			imovc(c, USSE_MOVC_TN, R, A, ireg(u), ireg(u + 1));
+			break;
+		case UIR_AND: ibit(c, USSE_AND, R, A, B); break;
+		case UIR_OR:  ibit(c, USSE_OR, R, A, B); break;
+		case UIR_XOR: ibit(c, USSE_XOR, R, A, B); break;
+		case UIR_NOT: ibitk(c, USSE_XOR, R, A, 0xffffffffu); break;
+		case UIR_SHL: case UIR_ISHR: case UIR_USHR:
+			/* NIR masks the amount to the bit size */
+			ibit(c, USSE_AND, ireg(u), B, iimm(31));
+			ibit(c, n->op == UIR_SHL ? USSE_SHL :
+				n->op == UIR_ISHR ? USSE_ASR : USSE_SHR,
+			     R, A, ireg(u));
+			break;
+		case UIR_USLT: iult(c, R, A, B, t); break;
+		case UIR_USGE:
+			iult(c, ireg(u), A, B, t);
+			ibitk(c, USSE_XOR, R, ireg(u), 0xffffffffu);
+			break;
+		case UIR_ISLT: islt(c, R, A, B, t, u); break;
+		case UIR_ISGE:
+			islt(c, ireg(u + 2), A, B, t, u);
+			ibitk(c, USSE_XOR, R, ireg(u + 2), 0xffffffffu);
+			break;
+		case UIR_USEQ: case UIR_USNE:
+			/* TESTMASK's lane sense is not established on the part */
+			ibit(c, USSE_XOR, ireg(u), A, B);
+			ilimm(c, u + 1, 0xffffffffu);
+			imovc(c, n->op == UIR_USEQ ? USSE_MOVC_TZ : USSE_MOVC_TNZ,
+			      R, ireg(u), ireg(u + 1), iimm(0));
+			break;
+		case UIR_IMIN: case UIR_IMAX: case UIR_UMIN: case UIR_UMAX:
+			if (n->op == UIR_IMIN || n->op == UIR_IMAX)
+				islt(c, ireg(u + 2), A, B, t, u);
+			else
+				iult(c, ireg(u + 2), A, B, t);
+			imovc(c, USSE_MOVC_TNZ, R, ireg(u + 2),
+			      n->op == UIR_IMIN || n->op == UIR_UMIN ? A : B,
+			      n->op == UIR_IMIN || n->op == UIR_UMIN ? B : A);
+			break;
+		case UIR_UCMP:
+			imovc(c, USSE_MOVC_TNZ, R, ilegal0(c, A, x), B, E);
+			break;
+		case UIR_I2F: case UIR_U2F:
+			itof(c, R, A, n->op == UIR_I2F, t);
+			break;
+		case UIR_F2I: case UIR_F2U:
+			ftoi(c, R, A, n->op == UIR_F2I, t);
+			break;
+		case UIR_FSLT: case UIR_FSGE: case UIR_FSEQ: case UIR_FSNE: {
+			struct usse_insn in;
+
+			/* v = a - b, then a float MOVC between ~0 and 0 */
+			memset(&in, 0, sizeof in);
+			in.op = USSE_MAD;
+			in.dst = ireg(t);
+			in.src[0] = ilegal0(c, A, x);
+			in.src[1].bank = USSE_CONST;
+			in.src[1].num = USSE_C_ONE;
+			in.src[2] = B;
+			in.src[2].neg = 1;
+			ione(c, &in);
+			ilimm(c, t + 1, 0xffffffffu);
+			memset(&in, 0, sizeof in);
+			in.op = USSE_MOVC;
+			in.movc_test = n->op == UIR_FSLT || n->op == UIR_FSGE ?
+				       USSE_MOVC_TN : n->op == UIR_FSEQ ?
+				       USSE_MOVC_TZ : USSE_MOVC_TNZ;
+			in.dst = R;
+			in.src[0] = ireg(t);
+			in.src[1] = n->op == UIR_FSGE ? iimm(0) : ireg(t + 1);
+			in.src[2] = n->op == UIR_FSGE ? ireg(t + 1) : iimm(0);
+			ione(c, &in);
+			break;
+		}
+		default:
+			fail(c, "integer op %d has no lowering yet",
+			     (int)n->op);
+			return;
+		}
+		if (c->failed)
+			return;
+	}
+	/* Every channel read before any is written: the result goes out last */
+	{
+		struct opnd s[3];
+		struct usse_insn proto;
+
+		memset(s, 0, sizeof s);
+		memset(&proto, 0, sizeof proto);
+		s[1] = r;
+		s[1].swz = UIR_SWZ_XYZW;
+		emit_vec(c, USSE_MOV, &d, mask, s, 0x2, &proto);
+	}
+}
+
 static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx);
 
 /* Each instruction claims its scratch afresh, and how much it reaches differs -
@@ -3606,6 +4104,17 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		s[1] = resolve(c, &n->src[0]);
 		emit_vec(c, USSE_MOV, &d, mask, s, 0x2, &proto);
 		break;
+
+	case UIR_IADD: case UIR_IMUL: case UIR_UMAD: case UIR_INEG:
+	case UIR_IABS: case UIR_ISSG: case UIR_AND: case UIR_OR:
+	case UIR_XOR: case UIR_NOT: case UIR_SHL: case UIR_ISHR:
+	case UIR_USHR: case UIR_IMIN: case UIR_IMAX: case UIR_UMIN:
+	case UIR_UMAX: case UIR_ISLT: case UIR_ISGE: case UIR_USLT:
+	case UIR_USGE: case UIR_USEQ: case UIR_USNE: case UIR_I2F:
+	case UIR_U2F: case UIR_F2I: case UIR_F2U: case UIR_FSLT:
+	case UIR_FSGE: case UIR_FSEQ: case UIR_FSNE: case UIR_UCMP:
+		lower_int(c, n);
+		return;
 
 	case UIR_ADD:
 	case UIR_SUB:
@@ -4319,6 +4828,13 @@ smp_unpack:
 		proto.skipinv = 1;
 		proto.test_type = USSE_TEST_TANZ;
 		proto.test_alu = USSE_TEST_ALU_FADD;
+		/* An integer condition, ~0 read as a float, is a NaN: and it
+		 * with itself; the bitwise form must write its result. */
+		if (n->type == UIR_I32) {
+			s[2] = s[1];
+			proto.test_alu = USSE_TEST_ALU_AND;
+			proto.test_wr = 1;
+		}
 		proto.test_chan = 0;
 		proto.test_pdst = 0;		/* p0 */
 		/* The vector write is suppressed, so the destination is only
