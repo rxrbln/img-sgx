@@ -149,8 +149,11 @@ static int sgx_target_slots(void)
 {
 	static int on = -1;
 
-	if (on < 0)
-		on = SGX_ENV("SGX_TARGET_SLOTS");
+	if (on < 0) {
+		const char *e = SGX_ENVS("SGX_TARGET_SLOTS");
+
+		on = !(e && *e == '0');
+	}
 	return on;
 }
 
@@ -2346,6 +2349,31 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 		ctx->bo[SGX_CTX_BO_TARGET] = *bo;
 		return 0;
 	}
+	/* Under SGX_TARGET_SLOTS a double buffered client's two targets take
+	 * the two target addresses and keep them: one already in a slot is
+	 * used where it is, and the busy outgoing one is left in its own, so
+	 * a swap neither moves nor waits for anything. Decided before anything
+	 * is unbound - the outgoing target's address is what says it holds a
+	 * slot. */
+	uint64_t want = sgx_ctx_va[SGX_CTX_BO_TARGET];
+	int two_slots = sgx_target_slots() && !ctx->bound[SGX_CTX_BO_TARGET] &&
+			ctx->bo[SGX_CTX_BO_TARGET].size <= SGX_CTX_TARGET_SLOT &&
+			bo->size <= SGX_CTX_TARGET_SLOT;
+
+	if (two_slots && bo->window == sgx_ctx_window[SGX_CTX_BO_TARGET] &&
+	    (bo->gpu_va == sgx_ctx_va[SGX_CTX_BO_TARGET] ||
+	     bo->gpu_va == SGX_CTX_TARGET_VA2)) {
+		ctx->target_prev_va = bo->gpu_va;
+		ctx->target_bo = bo;
+		ctx->target_is_scanout = 0;
+		ctx->bo[SGX_CTX_BO_TARGET] = *bo;
+		return 0;
+	}
+	if (two_slots && ctx->target_bo && ctx->target_bo != bo &&
+	    ctx->target_bo->gpu_va == want &&
+	    sgx_bo_is_busy(ctx->ws, ctx->target_bo))
+		want = SGX_CTX_TARGET_VA2;
+
 	/* Whatever holds the target address gives it up first: the context's
 	 * own allocation, or the object bound last time. The one bound last
 	 * time goes back where it was, because a resource that was a render
@@ -2354,7 +2382,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	if (ctx->bound[SGX_CTX_BO_TARGET]) {
 		sgx_bo_free(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET]);
 		ctx->bound[SGX_CTX_BO_TARGET] = 0;
-	} else if (ctx->target_bo &&
+	} else if (want == sgx_ctx_va[SGX_CTX_BO_TARGET] && ctx->target_bo &&
 		   ctx->target_bo->gpu_va == sgx_ctx_va[SGX_CTX_BO_TARGET]) {
 		/* Only if it is still here. A pixmap that was the target and
 		 * has since become a texture sits at the unit's address now,
@@ -2395,28 +2423,25 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 	 * submitted, and only a buffer that a fired render may still be using
 	 * makes this wait. Everything else moves without one.
 	 */
-	/* The outgoing target being busy is the common case for a double
-	 * buffered client, and waiting for it is what stops frame N+1 being
-	 * built while frame N renders. It only has to move because the
-	 * incoming one wants its address; give the incoming one the other slot
-	 * and nothing moves, so nothing has to be waited for. Only when the
-	 * target fits a slot, and only under SGX_TARGET_SLOTS - the frame then
-	 * carries whichever address the object actually has, which it already
-	 * reads from the object rather than from the table. */
-	uint64_t want = sgx_ctx_va[SGX_CTX_BO_TARGET];
-	int two_slots = sgx_target_slots() &&
-			ctx->bo[SGX_CTX_BO_TARGET].size <= SGX_CTX_TARGET_SLOT;
-
-	if (two_slots && ctx->target_bo && ctx->target_bo != bo &&
-	    sgx_bo_is_busy(ctx->ws, ctx->target_bo) &&
-	    ctx->target_bo->gpu_va == want)
-		want = SGX_CTX_TARGET_VA2;
-
-	if (sgx_bo_is_busy(ctx->ws, bo) ||
-	    (want == sgx_ctx_va[SGX_CTX_BO_TARGET] &&
-	     (sgx_bo_is_busy(ctx->ws, ctx->target_bo) ||
-	      sgx_bo_is_busy(ctx->ws, prev))))
+	/* Only what moves has to be idle: the incoming target, and the
+	 * outgoing one when it gives up the address. */
+	if (sgx_bo_is_busy(ctx->ws, bo) || sgx_bo_is_busy(ctx->ws, prev)) {
+		if (SGX_ENV("SGX_WAIT_STATS"))
+			fprintf(sgx_log(), "sgx: target wait: in %p %llu busy %d, "
+				"out %p %llu busy %d at %llx, prev busy %d, "
+				"slots %d want %llx\n", (void *)bo,
+				(unsigned long long)bo->size,
+				sgx_bo_is_busy(ctx->ws, bo),
+				(void *)ctx->target_bo,
+				ctx->target_bo ? (unsigned long long)
+				ctx->target_bo->size : 0ull,
+				sgx_bo_is_busy(ctx->ws, ctx->target_bo),
+				ctx->target_bo ? (unsigned long long)
+				ctx->target_bo->gpu_va : 0ull,
+				sgx_bo_is_busy(ctx->ws, prev), two_slots,
+				(unsigned long long)want);
 		sgx_wait_idle(ctx->ws);
+	}
 	if (bo->gpu_va)
 		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
