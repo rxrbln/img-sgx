@@ -870,7 +870,7 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
 		out[0].dummy = 1;
 		n = 1;
 	}
-	if (n && !XPSB_ENVS("SGX_NO_DUMMY_TEX")) {
+	if (n && !a->no_dummy && !XPSB_ENVS("SGX_NO_DUMMY_TEX")) {
 		unsigned q;
 
 		for (q = 0; q < n; q++)

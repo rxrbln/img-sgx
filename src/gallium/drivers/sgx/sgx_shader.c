@@ -238,9 +238,16 @@ static int frag_is_passthrough(const struct tgsi_insn *insns, unsigned n)
 
 		if (in->dst.file != TGSI_F_OUTPUT)
 			continue;
-		/* TGSI_OPCODE_MOV, in Mesa's numbering. */
+		/* TGSI_OPCODE_MOV, in Mesa's numbering. Only as a whole
+		 * copy: the packed path reorders the bytes on the way out,
+		 * so a swizzle or a partial write chose channels in the
+		 * wrong order - foo.yxzw came out x, z, y, w. */
 		if (in->opcode == 1 && in->nsrc == 1 &&
 		    in->src[0].file == TGSI_F_INPUT) {
+			if (in->src[0].swizzle != 0xe4 || in->src[0].negate ||
+			    in->src[0].absolute || in->dst.writemask != 0xf ||
+			    in->saturate)
+				return 0;
 			moved_in = 1;
 			continue;
 		}
@@ -339,6 +346,12 @@ static int frag_in_is_packed_colour(const struct tgsi_insn *insns, unsigned n)
 			continue;
 		if (in->opcode != 1 || in->nsrc != 1 ||
 		    in->src[0].file != TGSI_F_INPUT)
+			return 0;
+		/* A whole copy only, as frag_is_passthrough() asks: the
+		 * dword's byte order is only right forwarded unchanged. */
+		if (in->src[0].swizzle != 0xe4 || in->src[0].negate ||
+		    in->src[0].absolute || in->dst.writemask != 0xf ||
+		    in->saturate)
 			return 0;
 		moved_in = 1;
 	}
@@ -3067,6 +3080,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		memcpy(sh->smp_slot, res.smp_slot, res.nsamp);
 	}
 	sh->nuniform = res.nuniform;
+	sh->attribs.no_dummy = stage == UIR_STAGE_FRAGMENT &&
+			       sh->attribs.nset && !sh->pool_dwords &&
+			       !sh->nuniform && !sh->pool_base;
 	free(sh->uni_base);
 	free(sh->uni_width);
 	sh->uni_base = NULL;

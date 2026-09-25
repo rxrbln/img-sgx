@@ -1184,6 +1184,11 @@ struct xpsb_attribs {
 	 * type that already knows about it - and a punch-through object is
 	 * shaded in two passes, so the task has to be told which it is. */
 	unsigned uses_kill;
+	/* No dummy texture issue: a program iterating a set that loads no
+	 * secondary attributes stops the core with one (piglit
+	 * vs-float-main-return, any move-only program reading a float
+	 * varying), where the same list with a single constant renders. */
+	unsigned no_dummy;
 	/* Which triangle corner a flat-shaded colour comes from, as 1 + the
 	 * corner, or 0 to interpolate. It reaches the DOUTI FLATSHADE field of
 	 * whichever issue carries the colour - the packed one, or the
