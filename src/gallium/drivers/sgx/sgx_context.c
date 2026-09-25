@@ -3654,6 +3654,14 @@ static int ctx_split(const char *why)
 	return -ENOSPC;
 }
 
+/* Records assembled in cached memory before one copy out. */
+#define SGX_VTX_RUN	256u
+
+/* Position, colour and the first coordinate set of an unsupplied record. */
+static const float rec_default[11] = {
+	0.0f, 0.0f, 0.0f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 0.0f, 1.0f
+};
+
 static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 {
 	char *b = ctx->bo[SGX_CTX_BO_VTX].map;
@@ -3769,35 +3777,46 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * defaults and then overwrites part of them with the attributes: read
 	 * back and scattered, which write combining cannot merge. Each record
 	 * is assembled in ordinary memory and goes out in one run. */
-	if (ctx->vtx_floats > ctx->vtx_row_cap) {
-		float *n = realloc(ctx->vtx_row,
-				   ctx->vtx_floats * sizeof *n);
+	/* Records are assembled a run at a time in cached memory and each run
+	 * goes out in one copy: one per record left the write-combining buffer
+	 * flushed short at every record boundary, and the per-attribute copies
+	 * of eight or twelve bytes compiled to the string move, whose start-up
+	 * outweighs the copy on this core. A run of 256 records stays in the
+	 * first-level cache at any width. */
+	{
+		size_t need = (size_t)ctx->vtx_floats * SGX_VTX_RUN;
 
-		if (!n)
-			return -ENOMEM;
-		ctx->vtx_row = n;
-		ctx->vtx_row_cap = ctx->vtx_floats;
+		if (need > ctx->vtx_row_cap) {
+			float *n = realloc(ctx->vtx_row, need * sizeof *n);
+
+			if (!n)
+				return -ENOMEM;
+			ctx->vtx_row = n;
+			ctx->vtx_row_cap = (unsigned)need;
+		}
 	}
 	for (k = 0; k < count; k++) {
-		float *o = ctx->vtx_row;
+		float *o = ctx->vtx_row +
+			   (size_t)(k % SGX_VTX_RUN) * ctx->vtx_floats;
 		float oow;
 
-		/* what the caller does not supply, the record still needs */
-		o[0] = o[1] = o[2] = 0.0f; o[3] = 1.0f;
-		o[4] = o[5] = o[6] = o[7] = 1.0f;
-		o[8] = o[9] = 0.0f; o[10] = 1.0f;
-		/* the wide record's second coordinate set */
-		for (e = 11; e < ctx->vtx_floats; e++)
-			o[e] = 0.0f;
+		/* What the caller does not supply, the record still needs - up
+		 * to its own width: a ten-float record was written an eleventh
+		 * default past its end. */
+		for (e = 0; e < ctx->vtx_floats; e++)
+			o[e] = e < 11u ? rec_default[e] : 0.0f;
 
 		for (e = 0; e < ctx->nve; e++) {
 			const unsigned char *p = src[e].p +
 						 (size_t)k * src[e].stride;
 			float *d = &o[src[e].slot];
 
-			if (!src[e].half)
-				memcpy(d, p, (size_t)src[e].ncomp * 4);
-			else {
+			if (!src[e].half) {
+				unsigned i;
+
+				for (i = 0; i < src[e].ncomp; i++)
+					memcpy(&d[i], p + i * 4, 4);
+			} else {
 				unsigned i;
 
 				for (i = 0; i < src[e].ncomp; i++) {
@@ -3857,8 +3876,13 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			o[SGX_HWTCL_VP_AO + 1] -= (float)ctx->dmg_x0;
 			o[SGX_HWTCL_VP_AO + 3] -= (float)ctx->dmg_y0;
 		}
-		memcpy(out + (size_t)k * ctx->vtx_floats, o,
-		       ctx->vtx_floats * sizeof *o);
+		if (k % SGX_VTX_RUN == SGX_VTX_RUN - 1 || k + 1 == count) {
+			unsigned r0 = k - k % SGX_VTX_RUN;
+
+			memcpy(out + (size_t)r0 * ctx->vtx_floats, ctx->vtx_row,
+			       (size_t)(k - r0 + 1) * ctx->vtx_floats *
+			       sizeof(float));
+		}
 		if (!ctx->draw_idx)
 			idx[k] = (uint16_t)(first_v + k);
 	}
