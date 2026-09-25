@@ -9114,13 +9114,15 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	if (c->hwtcl && c->ctx.hwtcl) {
 		unsigned nd = c->ctx.draws;
 
-		sgx_perf_note("transform fallback");
-		sgx_flush(&c->ctx);
-		/* Only when something went: a flush with nothing in it leaves
-		 * the caller's pending clear pending, and turning clearing off
-		 * then loses it. */
-		if (nd)
+		/* Only geometry has to go out before the width changes. A frame
+		 * holding nothing but a pending clear keeps it across the
+		 * switch: flushing it rendered the clear as a pass of its own,
+		 * so every frame that cleared and then drew cost two. */
+		if (nd) {
+			sgx_perf_note("transform fallback");
+			sgx_flush(&c->ctx);
 			sgx_set_clear_enable(&c->ctx, 0);
+		}
 		sgx_dbg("draw_vbo: mode %u cannot go to the part, so the draw "
 			"module takes this frame\n", info->mode);
 		c->hwtcl = 0;
