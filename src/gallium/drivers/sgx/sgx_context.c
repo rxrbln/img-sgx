@@ -5861,6 +5861,10 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	unsigned pri_mir_off = ~0u, pri_mir_len = 0;
 	uint32_t win_mir[SGX_STATE_WINDOW / 4];
 	int win_mir_ok = 0;
+	/* What the template held when the mirrors were taken */
+	struct xpsb_attribs mir_attribs;
+	unsigned mir_width = 0;
+	int mir_attribs_ok = 0;
 
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
 	unsigned first = 0u;
@@ -6158,10 +6162,24 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					 * in the record's vertex PDS copy,
 					 * which sgx_vpds_rec_copy() already
 					 * patches with range[k].vtx_floats. */
-					xpsb_heap_set_record_width(heap,
-						ctx->range[k].vtx_floats ?
+					unsigned rw = ctx->range[k].vtx_floats ?
 						ctx->range[k].vtx_floats :
-						ctx->vtx_floats, 0);
+						ctx->vtx_floats;
+
+					xpsb_heap_set_record_width(heap, rw, 0);
+					/* Both calls rewrite the template, so a
+					 * record that changed it drops the mirrors. */
+					if (!mir_attribs_ok || mir_width != rw ||
+					    memcmp(&mir_attribs,
+						   &ctx->range[k].fs->attribs,
+						   sizeof mir_attribs)) {
+						mir_attribs =
+							ctx->range[k].fs->attribs;
+						mir_width = rw;
+						mir_attribs_ok = 1;
+						win_mir_ok = 0;
+						pri_mir_off = ~0u;
+					}
 					if (SGX_ENV("SGX_DEBUG"))
 						fprintf(sgx_log(), "sgx: record "
 							"%u: own attribs, %u "
@@ -6176,8 +6194,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			/* The frame's window is the same 256 bytes for every
 			 * record, and the heap is write-combining: reading it
 			 * back is uncached, and this read it once per record.
-			 * Taken once into cached memory instead - nothing in
-			 * the loop writes the template, only its copies. */
+			 * Taken once into cached memory instead, and again
+			 * whenever a record's own attribs rewrote the template. */
 			if (!win_mir_ok) {
 				memcpy(win_mir, (const char *)heap +
 				       SGX_STATE_WINDOW_OFF,
