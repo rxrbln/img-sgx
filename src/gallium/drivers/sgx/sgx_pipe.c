@@ -5470,7 +5470,7 @@ static int sgx_fs_is_cf(unsigned op)
  * render. That is what a shadow map came back as. */
 static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 			    unsigned char *c0, unsigned char *c1,
-			    int skip_unread)
+			    unsigned char *cq, int skip_unread)
 {
 	const struct tgsi_src *c = &insns[at].src[0];
 	unsigned char s0, s1, s2;
@@ -5489,6 +5489,8 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 	if (c->file == TGSI_F_INPUT) {
 		*c0 = s0;
 		*c1 = s1;
+		if (cq)
+			*cq = (unsigned char)((c->swizzle >> 6) & 3u);
 		return (int)c->index;
 	}
 	if (c->file != TGSI_F_TEMPORARY)
@@ -5534,6 +5536,16 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 		 * component each of those holds. */
 		*c0 = (unsigned char)((w->src[0].swizzle >> (2u * s0)) & 3u);
 		*c1 = (unsigned char)((w->src[0].swizzle >> (2u * s1)) & 3u);
+		/* And a projected sample's divisor, when the same move wrote
+		 * it: the program divides by it on the shader-issued path. */
+		if (cq) {
+			unsigned s3 = (c->swizzle >> 6) & 3u;
+
+			if (!(w->dst.writemask & (1u << s3)))
+				return -1;
+			*cq = (unsigned char)((w->src[0].swizzle >>
+					       (2u * s3)) & 3u);
+		}
 		/* The third has to follow the second in the varying: the set
 		 * carries the coordinate as three consecutive floats and the
 		 * record moves only a pair to the front. */
@@ -5579,7 +5591,7 @@ static int sgx_fs_lay_coord(struct tgsi_insn *insns, unsigned n, int *in_out,
 
 		if (insns[i].opcode != 52 || !insns[i].nsrc)
 			continue;
-		t = sgx_fs_coord_src(insns, i, &a, &b, 0);
+		t = sgx_fs_coord_src(insns, i, &a, &b, NULL, 0);
 		if (t < 0)
 			return 0;
 		if (in >= 0 && (in != t || a != c0 || b != c1))
@@ -5755,7 +5767,7 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 	if (SGX_ENVS("SGX_NO_COORD_FOLD"))
 		return;
 	for (i = 0; i < n; i++) {
-		unsigned char c0 = 0, c1 = 0;
+		unsigned char c0 = 0, c1 = 0, cq = 3;
 		struct tgsi_src lod;
 		int in, lodop = insns[i].opcode == 68 || insns[i].opcode == 72;
 		/* Every form but the projective one has channels the sample
@@ -5778,7 +5790,9 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 			continue;
 		if (lodop && sgx_fs_lod_src(insns, i, &lod))
 			continue;
-		in = sgx_fs_coord_src(insns, i, &c0, &c1, spare);
+		in = sgx_fs_coord_src(insns, i, &c0, &c1,
+				      insns[i].opcode == 54 ? &cq : NULL,
+				      spare);
 		if (in < 0)
 			continue;
 		if (lodop) {
@@ -5809,6 +5823,11 @@ static void sgx_fs_fold_coord(struct tgsi_insn *insns, unsigned n)
 			insns[i].src[0].swizzle = (unsigned char)
 				(c0 | (c1 << 2) | ((c1 + 1u) << 4) |
 				 ((c1 + 1u) << 6));
+		else if (insns[i].opcode == 54)
+			/* The divisor stays in w, where the projected sample
+			 * reads it; (c0, c1, c1, c1) divided by y. */
+			insns[i].src[0].swizzle = (unsigned char)
+				(c0 | (c1 << 2) | (cq << 4) | (cq << 6));
 		else
 			insns[i].src[0].swizzle = (unsigned char)
 				(c0 | (c1 << 2) | (c1 << 4) | (c1 << 6));
