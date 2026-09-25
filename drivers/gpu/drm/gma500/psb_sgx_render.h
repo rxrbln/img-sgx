@@ -90,6 +90,8 @@ struct sgx_device {
 	 * hard. Count consecutive failures and stop submitting instead. */
 	unsigned int stalls;
 	u64 recoveries;		/* partial renders since the core came up */
+	u64 t_rec0;		/* recoveries at the start of the timing window */
+	unsigned long t_ovl0;	/* overlaps at the start of the timing window */
 
 	/* The DPM's heap load is device-wide, not per file. It is a handshake
 	 * carrying SGX_H_MEM_FLAG_INIT that the hardware accepts once per

@@ -2581,13 +2581,18 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 			 * came back for it, and the caller's own CPU work is
 			 * inside that. */
 			drm_info(dev,
-				 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us (min %lld max %lld, %ux%u, %s wait)\n",
+				 "timing over %u frames: setup %llu us, tiler %llu us, render %llu us (min %lld max %lld, %ux%u, %s wait), %llu partial render(s), %llu overlapped\n",
 				 sgx->t_n, div_u64(sgx->t_pre, sgx->t_n),
 				 div_u64(sgx->t_ta, sgx->t_n),
 				 div_u64(sgx->t_ras, sgx->t_n),
 				 sgx->t_ras_min, sgx->t_ras_max,
 				 width, height,
-				 sgx_async ? "deferred" : "in-line");
+				 sgx_async ? "deferred" : "in-line",
+				 (unsigned long long)(sgx->recoveries - sgx->t_rec0),
+				 (unsigned long long)(sgx->ctx.overlaps - sgx->t_ovl0));
+			/* Per window: both counters run for the life of the device. */
+			sgx->t_rec0 = sgx->recoveries;
+			sgx->t_ovl0 = sgx->ctx.overlaps;
 			sgx->t_pre = sgx->t_ta = sgx->t_ras = 0;
 			sgx->t_n = 0;
 		}
