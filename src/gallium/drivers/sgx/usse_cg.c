@@ -116,6 +116,10 @@ struct cg {
 	 * where it lies. */
 	uint32_t fragout1;
 	int has_fragout1;
+	/* frag_modulate: the temporary the texel would have been unpacked
+	 * into, or -1, and the primary attribute it arrived in. */
+	int mod_texel, mod_done;
+	uint8_t mod_pa;
 	uint32_t killreg;		/* discard condition, kept until EMIT */
 	int uses_kill, killed;
 
@@ -3104,6 +3108,68 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
  * discards selects between it and o0's incoming value first - the destination,
  * which the read-modify-write object type preloads - so a discarded fragment
  * leaves the pixel it found. */
+/* The texel held back by frag_modulate times the other operand, as one
+ * 8-bit multiply: the operand's floats packed in the texel's byte order,
+ * then sop2wm with src2 selecting the product. The result is the packed
+ * output, so the program ends as a pass-through does. */
+static void emit_modulate(struct cg *c, const struct opnd *d, unsigned mask,
+			  const struct opnd *s)
+{
+	static const uint16_t reset[4] = {
+		MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+	};
+	static const unsigned char pk[2][3] = { { 0x6, 1, 0 }, { 0x9, 2, 3 } };
+	struct usse_insn p;
+	struct opnd o, t;
+	unsigned k, i;
+
+	i = (s[0].bank == USSE_TEMP && s[0].base == (unsigned)c->mod_texel) ?
+	    0u : 1u;
+	o = s[i ^ 1u];
+	if (s[i].bank != USSE_TEMP || s[i].base != (unsigned)c->mod_texel ||
+	    s[i].swz != UIR_SWZ_XYZW || s[i].neg || s[i].abs ||
+	    d->bank != USSE_TEMP || d->base != c->fragout || mask != 0xF ||
+	    (o.bank != USSE_PA && o.bank != USSE_SA && o.bank != USSE_TEMP) ||
+	    o.neg || o.abs) {
+		fail(c, "the modulate is not texel times a colour");
+		return;
+	}
+	moe_need(c, reset);
+	t = scratch_qw(c, 0, 1);
+	for (k = 0; k < 2; k++) {
+		memset(&p, 0, sizeof p);
+		p.op = USSE_PCKU8F32;
+		p.mask = 1;
+		p.scale = 1;
+		p.bytemask = pk[k][0];
+		p.dst.bank = USSE_TEMP;
+		p.dst.num = t.base;
+		p.src[1].bank = o.bank;
+		p.src[1].num = (uint8_t)(o.base + chan(o.swz, pk[k][1]));
+		p.src[2].bank = o.bank;
+		p.src[2].num = (uint8_t)(o.base + chan(o.swz, pk[k][2]));
+		emit(c, &p);
+	}
+	memset(&p, 0, sizeof p);
+	p.op = USSE_SOPWM;
+	p.mask = 1;
+	p.dst.bank = USSE_TEMP;
+	p.dst.num = (uint8_t)c->fragout;
+	p.src[1].bank = USSE_PA;
+	p.src[1].num = c->mod_pa;
+	p.src[2].bank = USSE_TEMP;
+	p.src[2].num = t.base;
+	p.sop_sel1 = USSE_SOP_SRC2;
+	p.sop_sel2 = USSE_SOP_ZERO;
+	p.sop_cop = USSE_SOP_ADD;
+	p.sop_aop = USSE_SOP_ADD;
+	p.sop_wmask = USSE_SOP_WM_R | USSE_SOP_WM_G | USSE_SOP_WM_B |
+		      USSE_SOP_WM_A;
+	emit(c, &p);
+	c->mod_done = 1;
+	c->mod_texel = -1;
+}
+
 static void emit_frag_tail(struct cg *c)
 {
 	struct usse_insn proto;
@@ -3447,6 +3513,10 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		d = resolve(c, &n->dst);
 		s[0] = resolve(c, &n->src[0]);
 		s[1] = resolve(c, &n->src[1]);
+		if (c->mod_texel >= 0) {
+			emit_modulate(c, &d, mask, s);
+			break;
+		}
 		if (s[0].bank != USSE_TEMP && s[0].bank != USSE_PA &&
 		    (s[1].bank == USSE_TEMP || s[1].bank == USSE_PA)) {
 			struct opnd tmp = s[0]; s[0] = s[1]; s[1] = tmp;
@@ -3756,6 +3826,13 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			src[1].swz = UIR_SWZ_XYZW;
 			if (c->frag_out_packed) {
 				emit_vec(c, USSE_MOV, &d, 1, src, 0x2, &p2);
+				break;
+			}
+			/* Left where it landed: the modulate reads the dword. */
+			if (c->opts.frag_modulate && d.bank == USSE_TEMP &&
+			    c->mod_texel < 0) {
+				c->mod_texel = d.base;
+				c->mod_pa = src[1].base;
 				break;
 			}
 			/* The texel arrives as one packed 8888 dword, which a
@@ -4161,7 +4238,7 @@ smp_unpack:
 		break;
 
 	case UIR_EMIT:
-		if (c->fragment && c->frag_out_packed) {
+		if (c->fragment && (c->frag_out_packed || c->mod_done)) {
 			emit_frag_tail(c);
 		} else if (c->fragment) {
 			struct pkstep { unsigned bm, s1, s2; };
@@ -4388,6 +4465,8 @@ static void reset_emit(struct cg *c)
 	c->npa = 0;
 	c->nsa = 0;
 	c->killed = 0;
+	c->mod_texel = -1;
+	c->mod_done = 0;
 	c->uni_used = 0;
 	c->scratch_used = 0;
 	scratch_reset(c);
@@ -5273,6 +5352,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.allow_unlowered = allow_unlowered;
 	c.fragment = s->stage == UIR_STAGE_FRAGMENT;
 	c.frag_out_packed = opts && opts->frag_out_packed;
+	c.mod_texel = -1;
 	c.frag_out_rgba = opts && opts->frag_out_rgba;
 	c.uses_kill = c.fragment && s->uses_kill;
 	c.frag_tex_preiterated = opts && opts->frag_tex_preiterated;

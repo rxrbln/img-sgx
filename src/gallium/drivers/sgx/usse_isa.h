@@ -77,8 +77,24 @@ enum usse_op {
 	 * the internal registers i0 and i1. sgxdefs.h:5141 EURASIA_USE1_OP_EFO
 	 * and the EURASIA_USE1_EFO_* fields at 5398-5427. */
 	USSE_EFO,
+	/* Sum of products on four 8-bit channels with a channel write mask:
+	 * dst = src1 * sel1 cop src2 * sel2, alpha through aop. sgxdefs.h
+	 * EURASIA_USE1_OP_SOPWM and the EURASIA_USE1_SOP2WM_* fields. */
+	USSE_SOPWM,
 	USSE_OP_COUNT
 };
+
+/* SOPWM selectors, operators and the channel write mask. On this core the
+ * mask's bits are A, B, G, R from bit 0 (not SGX_FEATURE_USE_VEC34). */
+enum usse_sop_sel { USSE_SOP_ZERO = 0, USSE_SOP_SRCALPHASAT, USSE_SOP_SRC1,
+		    USSE_SOP_SRC1ALPHA, USSE_SOP_SRC2 = 6,
+		    USSE_SOP_SRC2ALPHA };
+enum usse_sop_op { USSE_SOP_ADD = 0, USSE_SOP_SUB, USSE_SOP_MIN,
+		   USSE_SOP_MAX };
+#define USSE_SOP_WM_A	1u
+#define USSE_SOP_WM_B	2u
+#define USSE_SOP_WM_G	4u
+#define USSE_SOP_WM_R	8u
 
 /* EFO wiring. The four selects name what feeds the two multipliers, the two
  * adders, the two internal registers and the unified-store destination; the
@@ -174,6 +190,11 @@ struct usse_insn {
 	uint8_t efo_dsrc, efo_isrc, efo_asrc, efo_msrc;
 	uint8_t efo_wi0, efo_wi1;
 	uint8_t efo_a1lneg;
+
+	/* SOPWM: the two selectors, their complement modifiers, the colour
+	 * and alpha operators and the channel write mask. */
+	uint8_t sop_sel1, sop_sel2, sop_mod1, sop_mod2;
+	uint8_t sop_cop, sop_aop, sop_wmask;
 
 	uint32_t imm;		/* LIMM */
 	int32_t offset;		/* BA/BR, in instructions */

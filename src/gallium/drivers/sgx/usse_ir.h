@@ -194,6 +194,10 @@ struct uir_codegen_opts {
 	 * captured frame hands the fragment program a packed 8888 dword in a
 	 * primary attribute, and packing that again produces nonsense. */
 	int frag_out_packed;
+	/* The program is a pre-fetched 8888 texel times a colour known to lie
+	 * in [0,1]: the colour is packed and one sop2wm multiplies the two
+	 * dwords, instead of unpacking the texel to floats and packing back. */
+	int frag_modulate;
 	/* The value came out of the record's packed colour, which the MTE
 	 * packs in the opposite byte order to the one the pack path writes
 	 * for the target - so this program's pack runs reversed. Only a

@@ -52,7 +52,8 @@ static const uint8_t op_srcs[] = {
 	0x6, 0x0,			/* TEST WDF             */
 	0x6,				/* PCKF16F32            */
 	0x6, 0x6, 0x6,			/* UNPCKF32F16 U16 S16  */
-	0x7				/* EFO                  */
+	0x7,				/* EFO                  */
+	0x6				/* SOPWM                */
 };
 
 _Static_assert(sizeof op_srcs / sizeof op_srcs[0] == USSE_OP_COUNT,
@@ -66,7 +67,7 @@ static const char *const op_names[] = {
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
 	"ba", "br", "fadd", "wdf", "pckf16f32",
 	"unpckf32f16", "unpckf32u16", "unpckf32s16",
-	"efo"
+	"efo", "sop2wm"
 };
 _Static_assert(sizeof op_names / sizeof op_names[0] == USSE_OP_COUNT,
 	       "op_names[] must have one entry per opcode");
@@ -145,6 +146,7 @@ int usse_op_has_dst(unsigned op)
 	case USSE_PCKU8F32: case USSE_UNPCKF32U8: case USSE_PCKF16F32:
 	case USSE_UNPCKF32F16: case USSE_UNPCKF32U16: case USSE_UNPCKF32S16:
 	case USSE_SMP: case USSE_LIMM: case USSE_TEST: case USSE_EFO:
+	case USSE_SOPWM:
 		return 1;
 	default:
 		return 0;
@@ -177,6 +179,10 @@ static unsigned op_feat(unsigned op)
 	 * count alone, so it has no write mask either. */
 	case USSE_EFO:
 		return F_NOSCH | F_PRED;
+	/* No repeat and no .syncs: w1[21:20] and w1[14:11] carry the colour
+	 * operator and the write mask, and the predicate is the short one. */
+	case USSE_SOPWM:
+		return F_NOSCH | F_END | F_PRED;
 	case USSE_WDF:
 		return 0;
 	case USSE_BA: case USSE_BR:
@@ -515,6 +521,43 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 	}
 
 	switch (in->op) {
+	case USSE_SOPWM: {
+		static const int8_t spred[8] = { 0, 1, 2, -1, -1, 3, -1, -1 };
+
+		if (in->repeat || in->syncstart) {
+			*err = "a sop2wm has no repeat and no .syncs";
+			return -1;
+		}
+		if (in->pred > 7 || spred[in->pred] < 0) {
+			*err = "a sop2wm takes p0, p1 or !p0 only";
+			return -1;
+		}
+		if (in->sop_sel1 > 7 || in->sop_sel2 > 7 || in->sop_cop > 3 ||
+		    in->sop_aop > 3 || in->sop_wmask > 0xF) {
+			*err = "sop2wm field out of range";
+			return -1;
+		}
+		putf(&w1, 31, 27, 0x12);
+		if (enc_dst(&w0, &w1, &in->dst, err) ||
+		    enc_src(&w0, &w1, 1, &in->src[1], err) ||
+		    enc_src(&w0, &w1, 2, &in->src[2], err))
+			return -1;
+		/* After the sources: their modifier bits are the selectors. */
+		putf(&w1, 26, 25, (uint32_t)spred[in->pred]);
+		putf(&w1, 24, 24, in->sop_mod1);
+		putf(&w1, 23, 23, in->skipinv);
+		putf(&w1, 22, 22, in->nosched);
+		putf(&w1, 21, 20, in->sop_cop);
+		putf(&w1, 18, 18, in->end);
+		putf(&w1, 15, 15, in->sop_mod2);
+		putf(&w1, 14, 11, in->sop_wmask);
+		putf(&w1, 10, 9, in->sop_aop);
+		putf(&w1, 8, 6, in->sop_sel1);
+		putf(&w1, 5, 3, in->sop_sel2);
+		putf(&w1, 2, 2, 0);
+		break;
+	}
+
 	case USSE_MOV:
 		putf(&w1, 31, 27, 0x05);
 		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err) ||
@@ -901,6 +944,31 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 		}
 		return 0;
 	}
+	case 0x12: {
+		static const uint8_t pred_of[4] = { 0, 1, 2, 5 };
+
+		o->op = USSE_SOPWM;
+		o->pred = pred_of[getf(w1, 26, 25)];
+		o->sop_mod1 = (uint8_t)getf(w1, 24, 24);
+		o->skipinv = (uint8_t)getf(w1, 23, 23);
+		o->nosched = (uint8_t)getf(w1, 22, 22);
+		o->sop_cop = (uint8_t)getf(w1, 21, 20);
+		o->end = (uint8_t)getf(w1, 18, 18);
+		o->sop_mod2 = (uint8_t)getf(w1, 15, 15);
+		o->sop_wmask = (uint8_t)getf(w1, 14, 11);
+		o->sop_aop = (uint8_t)getf(w1, 10, 9);
+		o->sop_sel1 = (uint8_t)getf(w1, 8, 6);
+		o->sop_sel2 = (uint8_t)getf(w1, 5, 3);
+		o->mask = 1;
+		dec_src(w0, w1, 1, &o->src[1]);
+		dec_src(w0, w1, 2, &o->src[2]);
+		o->src[1].neg = o->src[1].abs = 0;
+		o->src[2].neg = o->src[2].abs = 0;
+		o->dst.bank = dst_bank_from[getf(w1, 1, 0) |
+					    (getf(w1, 19, 19) << 2)];
+		o->dst.num = (uint8_t)getf(w0, 27, 21);
+		return 0;
+	}
 	case 0x08: {
 		unsigned df = getf(w1, 8, 6), sf = getf(w1, 11, 9);
 
@@ -1191,6 +1259,37 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 			p = put(p, end, ", ");
 			p = put_src(p, end, &in->src[i], 0);
 		}
+		return;
+	}
+
+	/* In the vendor's argument order: destination with its byte mask,
+	 * the two sources, the two selectors, then the colour and alpha
+	 * operators. */
+	if (in->op == USSE_SOPWM) {
+		static const char *const sel[8] = {
+			"zero", "asat", "s1", "s1a", "undef", "undef", "s2", "s2a"
+		};
+		static const char *const op[4] = { "add", "sub", "min", "max" };
+		unsigned bm = ((in->sop_wmask & USSE_SOP_WM_A) ? 8u : 0u) |
+			      ((in->sop_wmask & USSE_SOP_WM_R) ? 4u : 0u) |
+			      ((in->sop_wmask & USSE_SOP_WM_G) ? 2u : 0u) |
+			      ((in->sop_wmask & USSE_SOP_WM_B) ? 1u : 0u);
+
+		p = put(p, end, "%ssop2wm", pred_pfx[in->pred & 7]);
+		if (in->skipinv) p = put(p, end, ".skipinv");
+		if (in->nosched) p = put(p, end, ".nosched");
+		if (in->end) p = put(p, end, ".end");
+		p = put(p, end, " ");
+		p = put_reg(p, end, in->dst.bank, in->dst.num);
+		p = put(p, end, ".bytemask%u%u%u%u, ", (bm >> 3) & 1,
+			(bm >> 2) & 1, (bm >> 1) & 1, bm & 1);
+		p = put_src(p, end, &in->src[1], 0);
+		p = put(p, end, ", ");
+		p = put_src(p, end, &in->src[2], 0);
+		put(p, end, ", %s%s, %s%s, %s, %s",
+		    in->sop_mod1 ? "1-" : "", sel[in->sop_sel1 & 7],
+		    in->sop_mod2 ? "1-" : "", sel[in->sop_sel2 & 7],
+		    op[in->sop_cop & 3], op[in->sop_aop & 3]);
 		return;
 	}
 
