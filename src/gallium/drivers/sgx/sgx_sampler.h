@@ -133,6 +133,9 @@ struct sgx_sampler_state {
 	 * the view's border map is filled with when a border mode is bound -
 	 * sgx_resource_fill_border() - so it is carried here for that. */
 	float border_color[4];
+	/* Axes (bit 0 s, 1 t, 2 r) that wrap to the border colour in the
+	 * program, and of those the GL_CLAMP ones. */
+	unsigned char border_axes, clamp_axes;
 	/* GL_TEXTURE_COMPARE_MODE: zero for none, else the pipe comparison
 	 * plus one. The unit has no comparison on this core, so the pipe
 	 * bakes it into the fragment program from this. */

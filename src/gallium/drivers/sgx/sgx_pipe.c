@@ -1994,6 +1994,7 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 	free(((struct sgx_shader *)state)->src_io);
 	free(((struct sgx_shader *)state)->swz_key);
 	free(((struct sgx_shader *)state)->cls_key);
+	free(((struct sgx_shader *)state)->border_key);
 	free(((struct sgx_shader *)state)->cmp_key);
 	ralloc_free(((struct sgx_shader *)state)->src_nir);
 	free(state);
@@ -3622,15 +3623,27 @@ static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 	s->wrap_t = sgx_wrap_of(st->wrap_t, fixed);
 	s->wrap_r = sgx_wrap_of(st->wrap_r, fixed);
 	memcpy(s->border_color, st->border_color.f, sizeof s->border_color);
-	if ((sgx_border() == SGX_BORDER_EDGE ||
-	     (sgx_border() == SGX_BORDER_FIXED && !fixed)) &&
+	/* The unit samples these as clamp to edge and the program mixes in
+	 * the colour - see sgx_border_wrap(). GL_CLAMP too: it is the same
+	 * border with the coordinate clamped to [0, 1] first. */
+	if (sgx_border() == SGX_BORDER_EDGE) {
+		const unsigned w[3] = { st->wrap_s, st->wrap_t, st->wrap_r };
+		unsigned a;
+
+		for (a = 0; a < 3; a++) {
+			if (w[a] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+				s->border_axes |= (unsigned char)(1u << a);
+			if (w[a] == PIPE_TEX_WRAP_CLAMP) {
+				s->border_axes |= (unsigned char)(1u << a);
+				s->clamp_axes |= (unsigned char)(1u << a);
+			}
+		}
+	}
+	if (sgx_border() == SGX_BORDER_FIXED && !fixed &&
 	    (st->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
 	     st->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
 	     st->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER))
-		sgx_unsupported(sgx_border() == SGX_BORDER_EDGE ?
-				"a border-colour wrap mode is sampled as clamp "
-				"to edge (SGX_BORDER=1 lays out the map)" :
-				"a border colour the map-free mode cannot "
+		sgx_unsupported("a border colour the map-free mode cannot "
 				"supply is sampled as clamp to edge");
 	/* The one mode measured to produce no frame at all. It stays
 	 * reachable because it is the probe, but never silently. */
@@ -5935,6 +5948,7 @@ static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
 	free(sh->src_io);
 	free(sh->swz_key);
 	free(sh->cls_key);
+	free(sh->border_key);
 	free(sh->cmp_key);
 	*sh = *fresh;
 	free(fresh);
@@ -6408,6 +6422,62 @@ static const uint16_t *swz_less_cmp(const struct sgx_shader *sh,
 	return buf;
 }
 
+/* Every key a fragment program has baked in, set from the program for a
+ * rebuild - which then overrides the one it is rebuilding for - and cleared
+ * after it. One place, so a rebuild for one key never drops another. */
+static void sgx_fs_keys_set(const struct sgx_shader *sh)
+{
+	sgx_shader_face_swap((int)sh->face_key);
+	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_depth_units(sh->depth_key);
+	sgx_shader_npot_units(sh->npot_key);
+	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
+	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
+	sgx_shader_border_units(sh->border_key, sh->nborder_key);
+}
+
+static void sgx_fs_keys_clear(void)
+{
+	sgx_shader_face_swap(0);
+	sgx_shader_srgb_units(0);
+	sgx_shader_depth_units(0);
+	sgx_shader_npot_units(0);
+	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_cls_units(NULL, 0);
+	sgx_shader_border_units(NULL, 0);
+}
+
+/* Rebuild a fragment program for the units that wrap to a border colour. */
+int sgx_shader_retarget_border(struct sgx_shader *sh,
+			       const struct sgx_border_unit *b, unsigned n)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT ||
+	    !sgx_shader_border_differs(sh, b, n))
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
+	sgx_shader_border_units(b, n);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_fs_keys_clear();
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: rebuilding for the border wrap "
+			"failed: %s%s%s\n", sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	return sgx_fs_fits(sh, cerr, sizeof cerr) ? 0 : -1;
+}
+
 int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 			    unsigned n)
 {
@@ -6425,23 +6495,14 @@ int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
 	if (n && !buf)
 		return -1;
 	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
 	sgx_shader_swz_units(swz_less_cmp(sh, swz, n, buf), n);
-	sgx_shader_srgb_units(sh->srgb_key);
-	sgx_shader_depth_units(sh->depth_key);
-	sgx_shader_npot_units(sh->npot_key);
-	sgx_shader_face_swap((int)sh->face_key);
-	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
-	sgx_shader_face_swap(0);
-	sgx_shader_srgb_units(0);
-	sgx_shader_depth_units(0);
-	sgx_shader_npot_units(0);
-	sgx_shader_swz_units(NULL, 0);
-	sgx_shader_cls_units(NULL, 0);
+	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	free(buf);
 	if (st != SGX_SHADER_OK) {
@@ -6466,6 +6527,60 @@ static int npot_axis(uint32_t size, enum sgx_wrap w, int mirror)
 	if (!size || !(size & (size - 1u)))
 		return 0;
 	return mirror ? w == SGX_WRAP_MIRROR_REPEAT : w == SGX_WRAP_REPEAT;
+}
+
+/* A fragment program is rebuilt in place, and the draws already in the frame
+ * name that object - so they go out first, as for every other key. */
+static void sgx_fs_before_rebuild(struct sgx_pipe_context *c, const char *why)
+{
+	if (!c->ctx.draws)
+		return;
+	sgx_perf_note(why);
+	sgx_flush(&c->ctx);
+	sgx_set_clear_enable(&c->ctx, 0);
+}
+
+/* What each unit that wraps to a border colour needs baked in: its axes,
+ * its filter, the base level's size and the colour. Returns the count of
+ * entries up to the last such unit. */
+static unsigned sgx_border_key(const struct sgx_pipe_context *c,
+			       struct sgx_border_unit *out)
+{
+	unsigned u, n = 0;
+
+	memset(out, 0, SGX_MAX_TEX_UNITS * sizeof *out);
+	for (u = 0; u < SGX_MAX_TEX_UNITS; u++) {
+		const struct sgx_sampler_state *st = c->cur_samplers[u];
+		const struct pipe_sampler_view *pv = c->cur_views[u];
+		const struct pipe_resource *t;
+		unsigned lvl;
+
+		if (!st || !pv || !pv->texture || !st->border_axes ||
+		    pv->target == PIPE_TEXTURE_CUBE)
+			continue;
+		t = pv->texture;
+		lvl = pv->u.tex.first_level;
+		{
+			/* Only the axes the view has: a 2D sampler's r wrap
+			 * is state the sample never reads. */
+			unsigned char dim = pv->target == PIPE_TEXTURE_3D ? 7u :
+					    pv->target == PIPE_TEXTURE_1D ? 1u :
+					    3u;
+
+			out[u].axes = st->border_axes & dim;
+			out[u].clamp = st->clamp_axes & dim;
+		}
+		if (!out[u].axes)
+			continue;
+		out[u].rect = pv->target == PIPE_TEXTURE_RECT;
+		out[u].linear = st->mag_filter == SGX_FILTER_LINEAR;
+		out[u].size[0] = (float)u_minify(t->width0, lvl);
+		out[u].size[1] = (float)u_minify(t->height0, lvl);
+		out[u].size[2] = (float)u_minify(t->depth0, lvl);
+		memcpy(out[u].rgba, st->border_color, sizeof out[u].rgba);
+		n = u + 1;
+	}
+	return n;
 }
 
 static unsigned sgx_npot_wrap_mask(const struct sgx_pipe_context *c)
@@ -6504,26 +6619,14 @@ int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask)
 	if (!sh->src_insns || !sh->src_io)
 		return -1;
 	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
 	sgx_shader_srgb_units(mask);
-	sgx_shader_depth_units(sh->depth_key);
-	sgx_shader_npot_units(sh->npot_key);
-	/* Rebuilding for one piece of baked-in state must not drop the other:
-	 * without this the swizzle came back out of the program and the two
-	 * rebuilds took turns undoing each other. */
-	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
-	sgx_shader_face_swap((int)sh->face_key);
-	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
-	sgx_shader_face_swap(0);
-	sgx_shader_srgb_units(0);
-	sgx_shader_depth_units(0);
-	sgx_shader_npot_units(0);
-	sgx_shader_swz_units(NULL, 0);
-	sgx_shader_cls_units(NULL, 0);
+	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for sRGB units %x failed: "
@@ -6552,23 +6655,14 @@ int sgx_shader_retarget_depth(struct sgx_shader *sh, unsigned mask)
 	if (!sh->src_insns || !sh->src_io)
 		return -1;
 	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
 	sgx_shader_depth_units(mask);
-	sgx_shader_srgb_units(sh->srgb_key);
-	sgx_shader_npot_units(sh->npot_key);
-	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
-	sgx_shader_face_swap((int)sh->face_key);
-	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
-	sgx_shader_face_swap(0);
-	sgx_shader_srgb_units(0);
-	sgx_shader_depth_units(0);
-	sgx_shader_npot_units(0);
-	sgx_shader_swz_units(NULL, 0);
-	sgx_shader_cls_units(NULL, 0);
+	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for depth units %x failed: "
@@ -6597,23 +6691,14 @@ int sgx_shader_retarget_npot(struct sgx_shader *sh, unsigned mask)
 	if (!sh->src_insns || !sh->src_io)
 		return -1;
 	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
 	sgx_shader_npot_units(mask);
-	sgx_shader_srgb_units(sh->srgb_key);
-	sgx_shader_depth_units(sh->depth_key);
-	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
-	sgx_shader_face_swap((int)sh->face_key);
-	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
-	sgx_shader_face_swap(0);
-	sgx_shader_srgb_units(0);
-	sgx_shader_depth_units(0);
-	sgx_shader_npot_units(0);
-	sgx_shader_swz_units(NULL, 0);
-	sgx_shader_cls_units(NULL, 0);
+	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for the wrap of units %x "
@@ -6645,23 +6730,14 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	if (!sh->src_insns || !sh->src_io)
 		return -1;
 	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
 	sgx_shader_face_swap((int)swap);
-	sgx_shader_srgb_units(sh->srgb_key);
-	sgx_shader_depth_units(sh->depth_key);
-	sgx_shader_npot_units(sh->npot_key);
-	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
-	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
-	sgx_shader_face_swap(0);
-	sgx_shader_srgb_units(0);
-	sgx_shader_depth_units(0);
-	sgx_shader_npot_units(0);
-	sgx_shader_swz_units(NULL, 0);
-	sgx_shader_cls_units(NULL, 0);
+	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for the front face failed: "
@@ -6700,24 +6776,14 @@ int sgx_shader_retarget_clamp(struct sgx_shader *sh, unsigned clamp)
 	if (!sh->src_insns || !sh->src_io)
 		return -1;
 	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
 	sh->clamp_key = clamp;
-	sgx_shader_face_swap((int)sh->face_key);
-	sgx_shader_srgb_units(sh->srgb_key);
-	sgx_shader_depth_units(sh->depth_key);
-	sgx_shader_npot_units(sh->npot_key);
-	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
-	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
 				     cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
-	sgx_shader_face_swap(0);
-	sgx_shader_srgb_units(0);
-	sgx_shader_depth_units(0);
-	sgx_shader_npot_units(0);
-	sgx_shader_swz_units(NULL, 0);
-	sgx_shader_cls_units(NULL, 0);
+	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for colour clamping failed: "
@@ -6759,12 +6825,8 @@ int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 	 * float texture cases rebuilt once, failed, and drew nothing. */
 	preiter = sh->tex_preiterated ? 1 : 0;
 	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
 	sgx_shader_cls_units(cls, n);
-	sgx_shader_face_swap((int)sh->face_key);
-	sgx_shader_srgb_units(sh->srgb_key);
-	sgx_shader_depth_units(sh->depth_key);
-	sgx_shader_npot_units(sh->npot_key);
-	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_prefer_preiterated(preiter);
 	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io,
@@ -6779,12 +6841,7 @@ int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 					     0, sh->src_io, cerr, sizeof cerr);
 	}
 	sgx_shader_prefer_preiterated(-1);
-	sgx_shader_face_swap(0);
-	sgx_shader_srgb_units(0);
-	sgx_shader_depth_units(0);
-	sgx_shader_npot_units(0);
-	sgx_shader_swz_units(NULL, 0);
-	sgx_shader_cls_units(NULL, 0);
+	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for the texel formats "
@@ -9057,12 +9114,43 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	if (c->cur_fs) {
 		unsigned npot = sgx_npot_wrap_mask(c);
 
-		if (((struct sgx_shader *)c->cur_fs)->npot_key != npot &&
-		    sgx_shader_retarget_npot((struct sgx_shader *)c->cur_fs,
-					     npot)) {
-			sgx_dbg("draw_vbo: no program for the wrap of units "
-				"%x\n", npot);
-			return;
+		if (((struct sgx_shader *)c->cur_fs)->npot_key != npot) {
+			sgx_fs_before_rebuild(c, "npot wrap rebuild");
+			if (sgx_shader_retarget_npot(
+				    (struct sgx_shader *)c->cur_fs, npot)) {
+				sgx_dbg("draw_vbo: no program for the wrap of "
+					"units %x\n", npot);
+				return;
+			}
+			sgx_bind_fs(&c->ctx, (const struct sgx_shader *)
+				    c->cur_fs);
+		}
+	}
+	/* And the units that wrap to a border colour. Usually none. */
+	if (c->cur_fs) {
+		struct sgx_border_unit bu[SGX_MAX_TEX_UNITS];
+		unsigned nb = sgx_border_key(c, bu);
+
+		if (nb)
+			sgx_dbg("draw_vbo: border units %u, unit 0 axes %x "
+				"clamp %x linear %u size %gx%g, program has "
+				"%u, sampler mask %x\n", nb, bu[0].axes,
+				bu[0].clamp, bu[0].linear, bu[0].size[0],
+				bu[0].size[1],
+				((struct sgx_shader *)c->cur_fs)->nborder_key,
+				((struct sgx_shader *)c->cur_fs)->sampler_mask);
+
+		if (sgx_shader_border_differs((struct sgx_shader *)c->cur_fs,
+					      bu, nb)) {
+			sgx_fs_before_rebuild(c, "border wrap rebuild");
+			if (sgx_shader_retarget_border(
+				    (struct sgx_shader *)c->cur_fs, bu, nb)) {
+				sgx_dbg("draw_vbo: no program for the border "
+					"wrap\n");
+				return;
+			}
+			sgx_bind_fs(&c->ctx, (const struct sgx_shader *)
+				    c->cur_fs);
 		}
 	}
 	/* An sRGB view has to be converted to linear as it is sampled. The
@@ -9070,23 +9158,29 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	 * decoding instead (SGX_SRGB_SHADER) the program depends on which
 	 * units carry one. Usually none, and then this costs a comparison. */
 	if (c->cur_fs &&
-	    ((struct sgx_shader *)c->cur_fs)->srgb_key != c->srgb_mask &&
-	    sgx_shader_retarget_srgb((struct sgx_shader *)c->cur_fs,
-				     c->srgb_mask)) {
-		sgx_dbg("draw_vbo: no program for sRGB units %x\n",
-			c->srgb_mask);
-		return;
+	    ((struct sgx_shader *)c->cur_fs)->srgb_key != c->srgb_mask) {
+		sgx_fs_before_rebuild(c, "sRGB rebuild");
+		if (sgx_shader_retarget_srgb((struct sgx_shader *)c->cur_fs,
+					     c->srgb_mask)) {
+			sgx_dbg("draw_vbo: no program for sRGB units %x\n",
+				c->srgb_mask);
+			return;
+		}
+		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
 	}
 	/* A depth view is sampled as the four bytes the ISP stored and the
 	 * depth put back together in the program, so which units carry one is
 	 * baked in the same way. */
 	if (c->cur_fs &&
-	    ((struct sgx_shader *)c->cur_fs)->depth_key != c->depth_mask &&
-	    sgx_shader_retarget_depth((struct sgx_shader *)c->cur_fs,
-				      c->depth_mask)) {
-		sgx_dbg("draw_vbo: no program for depth units %x\n",
-			c->depth_mask);
-		return;
+	    ((struct sgx_shader *)c->cur_fs)->depth_key != c->depth_mask) {
+		sgx_fs_before_rebuild(c, "depth view rebuild");
+		if (sgx_shader_retarget_depth((struct sgx_shader *)c->cur_fs,
+					      c->depth_mask)) {
+			sgx_dbg("draw_vbo: no program for depth units %x\n",
+				c->depth_mask);
+			return;
+		}
+		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
 	}
 	/* And the same for what the views make of the channels they fetched.
 	 * An alpha-only view reads (0,0,0,a), which this part cannot do in the

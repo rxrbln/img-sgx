@@ -84,6 +84,10 @@ struct sgx_shader {
 	 * unpacked and how many state blocks the unit takes. */
 	unsigned char *cls_key;
 	unsigned ncls_key;
+	/* And which units wrap to a border colour, done in the program: the
+	 * unit has no working border mode for an arbitrary texture. */
+	struct sgx_border_unit *border_key;
+	unsigned nborder_key;
 	/* Per shadow sampler, the comparison the program was lowered with:
 	 * 0 for none, else the pipe function plus one, the view swizzle
 	 * above it (SGX_CMPKEY). The lowering is in NIR, ahead of the TGSI
@@ -351,6 +355,25 @@ int sgx_shader_cls_differs(const struct sgx_shader *sh,
 			   const unsigned char *cls, unsigned n);
 int sgx_shader_retarget_cls(struct sgx_shader *sh, const unsigned char *cls,
 			    unsigned n);
+
+/* A unit whose sampler wraps to the border colour on some axes. The sample
+ * is taken with clamp-to-edge and mixed with the colour by the share of its
+ * footprint that lies outside the texture; GL_CLAMP clamps the coordinate
+ * to [0, 1] first. Zeroed whole, pad included, since keys are compared as
+ * memory. */
+struct sgx_border_unit {
+	unsigned char axes;	/* bit 0 s, 1 t, 2 r                  */
+	unsigned char clamp;	/* of those, GL_CLAMP's               */
+	unsigned char linear;	/* filtered, else nearest             */
+	unsigned char rect;	/* coordinates in texels, not [0, 1]  */
+	float size[3];		/* texels of the base level per axis  */
+	float rgba[4];
+};
+void sgx_shader_border_units(const struct sgx_border_unit *b, unsigned n);
+int sgx_shader_border_differs(const struct sgx_shader *sh,
+			      const struct sgx_border_unit *b, unsigned n);
+int sgx_shader_retarget_border(struct sgx_shader *sh,
+			       const struct sgx_border_unit *b, unsigned n);
 
 /* A shadow sampler's key: the comparison plus one in the low byte, the
  * view swizzle above it; zero for a unit with no comparison. */

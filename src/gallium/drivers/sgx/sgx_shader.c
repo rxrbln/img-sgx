@@ -1327,6 +1327,224 @@ int sgx_shader_cls_differs(const struct sgx_shader *sh,
 	return 0;
 }
 
+/* The units that wrap to a border colour, held for the compile the same way. */
+static struct sgx_border_unit *sgx_border_arr;
+static unsigned sgx_border_n;
+
+void sgx_shader_border_units(const struct sgx_border_unit *b, unsigned n)
+{
+	if (n > sgx_border_n || !sgx_border_arr) {
+		struct sgx_border_unit *p = n ?
+			realloc(sgx_border_arr, n * sizeof *p) : NULL;
+
+		if (n && !p)
+			return;
+		if (p)
+			sgx_border_arr = p;
+	}
+	sgx_border_n = b ? n : 0;
+	if (sgx_border_n)
+		memcpy(sgx_border_arr, b, n * sizeof *b);
+}
+
+static const struct sgx_border_unit *border_of_unit(
+	const struct sgx_border_unit *k, unsigned n, unsigned u)
+{
+	static const struct sgx_border_unit none;
+
+	return u < n ? &k[u] : &none;
+}
+
+int sgx_shader_border_differs(const struct sgx_shader *sh,
+			      const struct sgx_border_unit *b, unsigned n)
+{
+	unsigned i;
+
+	if (!sh || !sh->sampler_mask)
+		return 0;
+	for (i = 0; i < n || i < sh->nborder_key; i++) {
+		if (i >= 32 || !((sh->sampler_mask >> i) & 1u))
+			continue;
+		if (memcmp(border_of_unit(b, n, i),
+			   border_of_unit(sh->border_key, sh->nborder_key, i),
+			   sizeof *b))
+			return 1;
+	}
+	return 0;
+}
+
+static void border_insn(struct uir_insn *o, enum uir_op op, uint32_t dst,
+			unsigned mask, unsigned nsrc)
+{
+	memset(o, 0, sizeof *o);
+	o->op = op;
+	o->type = UIR_F32;
+	o->dst = uir_reg(UIR_REG_VIRT, dst);
+	o->writemask = (uint8_t)mask;
+	o->nsrc = nsrc;
+}
+
+static const struct sgx_border_unit *border_site(const struct uir_insn *n,
+						 const struct sgx_border_unit *b,
+						 unsigned nb)
+{
+	unsigned j;
+
+	/* Not a projected one: taken off the iterator it samples for itself,
+	 * and a sampled set hands the program its coordinate pair only - the
+	 * projector reads as zero. The iterator divides it on the way in. */
+	if (n->op != UIR_TEX && n->op != UIR_TEXLOD && n->op != UIR_TEXBIAS)
+		return NULL;
+	for (j = 0; j < n->nsrc; j++)
+		if (n->src[j].cls == UIR_REG_SAMPLER)
+			return n->src[j].index < nb &&
+			       b[n->src[j].index].axes ?
+			       &b[n->src[j].index] : NULL;
+	return NULL;
+}
+
+/* Instructions a border site adds: the coordinate, the clamp, the per-axis
+ * weight and its product, and the mix after the sample. */
+static unsigned border_cost(const struct uir_insn *n,
+			    const struct sgx_border_unit *u)
+{
+	(void)n;
+	return 2u +
+	       (u->linear && u->clamp ? (u->rect ? 2u : 1u) : 0u) +
+	       3u + 2u + 2u;
+}
+
+/* Each sample of a border unit is followed by texel * w + border * (1 - w),
+ * w the share of the footprint inside the texture: per axis 0.5 + size *
+ * min(u, 1 - u) clamped to [0, 1] when filtered - exact for bilinear at one
+ * level, the corners included - and u in [0, 1) when not. Returns the sites
+ * rewritten, or -1. */
+static int sgx_border_wrap(struct uir_shader *s,
+			   const struct sgx_border_unit *b, unsigned nb)
+{
+	size_t r, w, add = 0;
+	int sites = 0;
+
+	if (!nb || !s)
+		return 0;
+	for (r = 0; r < s->ninsns; r++) {
+		const struct sgx_border_unit *u = border_site(&s->insns[r], b, nb);
+
+		if (u) {
+			add += border_cost(&s->insns[r], u);
+			sites++;
+		}
+	}
+	if (!add)
+		return 0;
+	w = s->ninsns;
+	for (r = 0; r < add; r++)
+		if (!uir_emit(s, UIR_MOV))
+			return -1;
+	r = w;
+	w = s->ninsns;
+	while (r > 0) {
+		struct uir_insn n = s->insns[--r];
+		const struct sgx_border_unit *u = border_site(&n, b, nb);
+		unsigned cost, k = 0, axes, sm = 0;
+		uint32_t t, v, ww, tt;
+		struct uir_ref dst = n.dst, lim, scl;
+		uint8_t mask = n.writemask, sat = n.saturate;
+		struct uir_insn *o;
+
+		if (!u) {
+			s->insns[--w] = n;
+			continue;
+		}
+		cost = border_cost(&n, u);
+		t = uir_alloc_virt(s);
+		v = uir_alloc_virt(s);
+		ww = uir_alloc_virt(s);
+		tt = uir_alloc_virt(s);
+		axes = u->linear ? u->axes : (u->axes & ~u->clamp);
+		/* The mix after the sample, which now writes a temporary. */
+		w -= 2;
+		o = &s->insns[w];
+		border_insn(&o[0], UIR_ADD, v, 0xf, 2);
+		o[0].src[0] = uir_reg(UIR_REG_VIRT, tt);
+		o[0].src[1] = uir_imm4(-u->rgba[0], -u->rgba[1], -u->rgba[2],
+				       -u->rgba[3]);
+		border_insn(&o[1], UIR_MAD, 0, mask, 3);
+		o[1].dst = dst;
+		o[1].saturate = sat;
+		o[1].src[0] = uir_reg(UIR_REG_VIRT, v);
+		o[1].src[1] = uir_swz(uir_reg(UIR_REG_VIRT, ww), 0x00);
+
+		o[1].src[2] = uir_imm4(u->rgba[0], u->rgba[1], u->rgba[2],
+				       u->rgba[3]);
+		n.dst = uir_reg(UIR_REG_VIRT, tt);
+		n.writemask = 0xf;
+		n.saturate = 0;
+		s->insns[--w] = n;
+		w -= cost - 2u;
+		o = &s->insns[w];
+		/* The coordinate as the sample reads it. */
+		border_insn(&o[k], UIR_MOV, t, 0xf, 1);
+		o[k++].src[0] = n.src[0];
+		if (u->linear && u->clamp && u->rect) {
+			border_insn(&o[k], UIR_MAX, t, u->clamp, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k++].src[1] = uir_imm1(0.0f);
+			border_insn(&o[k], UIR_MIN, t, u->clamp, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k++].src[1] = uir_imm4(u->size[0], u->size[1],
+						 u->size[2], 1.0f);
+		} else if (u->linear && u->clamp) {
+			border_insn(&o[k], UIR_MOV, t, u->clamp, 1);
+			o[k].saturate = 1;
+			o[k++].src[0] = uir_reg(UIR_REG_VIRT, t);
+		}
+		border_insn(&o[k], UIR_MOV, ww, 0xf, 1);
+		o[k++].src[0] = uir_imm1(1.0f);
+		sm = axes ? axes : 0x1;
+		/* The coordinate's extent: one, or the size in texels for a
+		 * rectangle, whose coordinates are unnormalised. */
+		lim = u->rect ? uir_imm4(u->size[0], u->size[1], u->size[2],
+					 1.0f) : uir_imm1(1.0f);
+		scl = u->rect ? uir_imm1(1.0f) :
+		      uir_imm4(u->size[0], u->size[1], u->size[2], 1.0f);
+		if (u->linear) {
+			border_insn(&o[k], UIR_MAD, v, sm, 3);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k].src[1] = uir_imm1(-1.0f);
+			o[k++].src[2] = lim;
+			border_insn(&o[k], UIR_MIN, v, sm, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k++].src[1] = uir_reg(UIR_REG_VIRT, v);
+			border_insn(&o[k], UIR_MAD, axes ? ww : v, sm, 3);
+			o[k].saturate = 1;
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, v);
+			o[k].src[1] = scl;
+			o[k++].src[2] = uir_imm1(0.5f);
+		} else {
+			border_insn(&o[k], UIR_SGE, v, sm, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k++].src[1] = uir_imm1(0.0f);
+			border_insn(&o[k], UIR_SLT, t, sm, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, t);
+			o[k++].src[1] = lim;
+			border_insn(&o[k], UIR_MUL, axes ? ww : v, sm, 2);
+			o[k].src[0] = uir_reg(UIR_REG_VIRT, v);
+			o[k++].src[1] = uir_reg(UIR_REG_VIRT, t);
+		}
+		/* The product over the axes, into x. */
+		border_insn(&o[k], UIR_MUL, ww, 0x1, 2);
+		o[k].src[0] = uir_swz(uir_reg(UIR_REG_VIRT, ww), 0x00);
+		o[k++].src[1] = uir_swz(uir_reg(UIR_REG_VIRT, ww), 0x55);
+		border_insn(&o[k], UIR_MUL, ww, 0x1, 2);
+		o[k].src[0] = uir_swz(uir_reg(UIR_REG_VIRT, ww), 0x00);
+		o[k++].src[1] = uir_swz(uir_reg(UIR_REG_VIRT, ww), 0xaa);
+		if (k != cost - 2u)
+			return -1;
+	}
+	return sites;
+}
+
 /* Which state block a unit's sample reads first, and how many planes the
  * program was built to sample there. A unit past the ones the program names
  * - a bound view the program never reads - gets a block of its own behind
@@ -1633,6 +1851,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	unsigned char *tex_class = NULL, *tex_chunks = NULL;
 	int wide_texel = 0;
 	int npot_sites = 0;
+	int border_sites = 0;
 	enum tgsi_xlat_status xs;
 	int rc = -1, regrow = 1;
 
@@ -1648,6 +1867,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned keep_nswz = sh->nswz_key;
 		unsigned char *keep_cls = sh->cls_key;
 		unsigned keep_ncls = sh->ncls_key;
+		struct sgx_border_unit *keep_border = sh->border_key;
+		unsigned keep_nborder = sh->nborder_key;
 		uint32_t *keep_cmp = sh->cmp_key;
 		unsigned keep_ncmp = sh->ncmp_key;
 		void *keep_nir = sh->src_nir;
@@ -1663,6 +1884,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		sh->nswz_key = keep_nswz;
 		sh->cls_key = keep_cls;
 		sh->ncls_key = keep_ncls;
+		sh->border_key = keep_border;
+		sh->nborder_key = keep_nborder;
 		sh->cmp_key = keep_cmp;
 		sh->ncmp_key = keep_ncmp;
 		sh->src_nir = keep_nir;
@@ -1672,6 +1895,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->srgb_key = sgx_srgb_mask;
 	sh->depth_key = sgx_depth_mask;
 	sh->npot_key = sgx_npot_mask;
+	if (sgx_border_n > sh->nborder_key) {
+		struct sgx_border_unit *p = realloc(sh->border_key,
+						    sgx_border_n * sizeof *p);
+
+		if (!p)
+			return SGX_SHADER_TRANSLATE_FAILED;
+		sh->border_key = p;
+	}
+	sh->nborder_key = sgx_border_n;
+	if (sgx_border_n)
+		memcpy(sh->border_key, sgx_border_arr,
+		       sgx_border_n * sizeof *sgx_border_arr);
 	/* And the texel classes, split into what the backend takes. */
 	if (sgx_cls_units_n > sh->ncls_key) {
 		unsigned char *p = realloc(sh->cls_key, sgx_cls_units_n);
@@ -1775,6 +2010,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 				snprintf(err, errn, "a sample of a "
 					 "non-power-of-two texture could not "
 					 "be given its own wrap");
+			uir_shader_free(s);
+			return SGX_SHADER_TRANSLATE_FAILED;
+		}
+	}
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
+	    sgx_border_n) {
+		border_sites = sgx_border_wrap(s, sgx_border_arr, sgx_border_n);
+		if (border_sites < 0) {
+			if (err)
+				snprintf(err, errn, "a sample of a border "
+					 "wrap could not be given its mix");
 			uir_shader_free(s);
 			return SGX_SHADER_TRANSLATE_FAILED;
 		}
@@ -2036,7 +2282,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * Nor can a float or 16-bit texel, which is unpacked and packed again.
 	 * The sRGB decode is the same case for the same reason - it is inserted
 	 * after this, and it computes. */
+	/* A border mix computes with the texel, after the TGSI was read. */
 	opts.frag_out_packed = frag_is_passthrough(insns, n) &&
+			       !border_sites &&
 			       !frag_computes_with_tex(insns, n) &&
 			       !swz_any_nonidentity() &&
 			       !(sgx_srgb_mask & sh->sampler_mask) &&
@@ -2048,7 +2296,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	sh->modulate = stage == UIR_STAGE_FRAGMENT &&
 		       frag_is_modulate(insns, n, io, &sh->modulate_const);
 	opts.frag_modulate = sh->modulate && sh->clamp_key &&
-			     !opts.frag_out_packed &&
+			     !opts.frag_out_packed && !border_sites &&
 			     !swz_any_nonidentity() &&
 			     !(sgx_srgb_mask & sh->sampler_mask) &&
 			     !(sgx_depth_mask & sh->sampler_mask) &&
@@ -2087,7 +2335,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	opts.vtx_pack_colour = stage == UIR_STAGE_VERTEX && sgx_vtx_pack_colour;
 	/* A wrapped coordinate is computed, so the iterated form cannot serve
 	 * it whatever anything else asks for - this comes first. */
-	opts.frag_tex_preiterated = npot_sites ? 0 :
+	opts.frag_tex_preiterated = npot_sites || border_sites ? 0 :
 				    getenv("SGX_NO_SMP") ? 1 :
 				    getenv("SGX_FORCE_SMP") ? 0 :
 				    smp_and_read ? 0 :
