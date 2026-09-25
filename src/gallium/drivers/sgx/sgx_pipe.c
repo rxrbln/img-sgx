@@ -475,6 +475,7 @@ struct sgx_pipe_vs {
 
 struct sgx_pipe_fence {
 	struct pipe_reference reference;
+	unsigned seq;		/* the submit it waits for */
 };
 
 /* Mesa's format enumeration onto the hardware's. Only the formats the
@@ -1679,13 +1680,16 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 
 /* --- fences ------------------------------------------------------------- */
 
-static struct sgx_pipe_fence sgx_the_fence;
-
 static void sgx_pipe_fence_reference(struct pipe_screen *ps,
 				     struct pipe_fence_handle **dst,
 				     struct pipe_fence_handle *src)
 {
+	struct sgx_pipe_fence *d = (struct sgx_pipe_fence *)*dst;
+	struct sgx_pipe_fence *n = (struct sgx_pipe_fence *)src;
+
 	(void)ps;
+	if (pipe_reference(d ? &d->reference : NULL, n ? &n->reference : NULL))
+		FREE(d);
 	*dst = src;
 }
 
@@ -1695,17 +1699,20 @@ static bool sgx_pipe_fence_finish(struct pipe_screen *ps,
 				  uint64_t timeout)
 {
 	struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)ps;
+	struct sgx_pipe_fence *f = (struct sgx_pipe_fence *)fence;
 
-	(void)pc; (void)fence; (void)timeout;
-	/* There is one fence and it stands for "everything submitted so far",
-	 * because the driver submits a whole frame at a time. What it costs is
-	 * the render the last submit left running: this is where glFinish and
-	 * the frontend's end-of-frame synchronisation land, so it is the last
-	 * point before a presenting compositor reads the pixels. */
+	(void)pc; (void)timeout;
+	/* A fence stands for the work submitted up to the moment it was made,
+	 * not for everything since. The frontend throttles on the previous
+	 * frame's fence to keep one frame in flight; waiting for idle instead
+	 * collapsed that to none, so the CPU built each frame only after the
+	 * GPU had finished the last. */
 	/* The result matters: returning true after a failed wait tells the
 	 * frontend the frame arrived, and a locked core then looks like a
 	 * healthy one that is merely slow. */
-	if (s && sgx_wait_idle(s->ws))
+	if (!s)
+		return true;
+	if (f ? sgx_wait_seq(s->ws, f->seq) : sgx_wait_idle(s->ws))
 		return false;
 	return true;
 }
@@ -5301,8 +5308,19 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 	 * below is handed out signalled, so it must not be handed out with a
 	 * blit still promised. */
 	sgx_twod_flush(c->ctx.ws);
-	if (fence)
-		*fence = (struct pipe_fence_handle *)&sgx_the_fence;
+	if (fence) {
+		struct sgx_pipe_fence *f = CALLOC_STRUCT(sgx_pipe_fence);
+
+		/* On allocation failure the caller gets no fence, which it must
+		 * treat as already signalled - so drain rather than lie. */
+		if (f) {
+			pipe_reference_init(&f->reference, 1);
+			f->seq = sgx_winsys_submitted(c->ctx.ws);
+		} else {
+			sgx_wait_idle(c->ctx.ws);
+		}
+		*fence = (struct pipe_fence_handle *)f;
+	}
 	if (SGX_ENVS("SGX_XFER_STATS")) {
 		static unsigned n;
 

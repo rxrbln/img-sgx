@@ -182,7 +182,8 @@ struct sgx_winsys {
 		unsigned safe_after;
 		uint8_t valid;
 	} cache[SGX_BO_CACHE_NUM];
-	unsigned completed;		/* waits that have finished */
+	unsigned completed;		/* renders known to have ended */
+	unsigned submitted;		/* renders handed to the kernel */
 	uint64_t cached_bytes;
 	unsigned bo_hit, bo_miss;
 	/* The 2D block: whether the kernel has it, and where its request
@@ -564,12 +565,29 @@ unsigned sgx_winsys_completed(const struct sgx_winsys *ws)
 	return ws ? ws->completed : 0u;
 }
 
-/* Named by the frame being submitted: it is idle again once one more wait has
- * completed. */
+unsigned sgx_winsys_submitted(const struct sgx_winsys *ws)
+{
+	return ws ? ws->submitted : 0u;
+}
+
+/* Wait only if the render numbered seq has not ended. At most one render is
+ * ever outstanding, so anything older has already ended and returns at once;
+ * waiting for everything instead is what serialised the CPU behind the GPU. */
+int sgx_wait_seq(struct sgx_winsys *ws, unsigned seq)
+{
+	if (!ws)
+		return 0;
+	if ((int)(ws->completed - seq) >= 0 && !ws->twod_busy)
+		return 0;
+	return sgx_wait_idle(ws);
+}
+
+/* Named by the frame about to be submitted, so it is idle again once that
+ * submit's render has ended. */
 void sgx_bo_mark_busy(struct sgx_winsys *ws, struct sgx_bo *bo)
 {
 	if (ws && bo)
-		bo->busy_gen = ws->completed + 1u;
+		bo->busy_gen = ws->submitted + 1u;
 }
 
 int sgx_bo_is_busy(const struct sgx_winsys *ws, const struct sgx_bo *bo)
@@ -994,11 +1012,22 @@ int sgx_submit_oom(struct sgx_winsys *ws, const uint32_t *ta, uint32_t ta_dwords
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_SUBMIT, &a);
 	if (!ret && out_fence)
 		*out_fence = a.out_sync_fd;
-	/* Only on success: a submit that failed fired nothing, and the kernel
-	 * has already drained whatever was outstanding before it refused. */
-	if (!ret && ws->async) {
-		ws->busy = 1;
-		ws->deferred++;
+	/* SGX_SUBMIT_DEFER_WAIT's contract: the next submit drains the render
+	 * before it reprograms anything, refused or not. So whatever was
+	 * outstanding has ended now - and not counting it is what left every
+	 * fence meaning "wait for everything". */
+	if (ws->busy) {
+		ws->busy = 0;
+		ws->completed++;
+	}
+	if (!ret) {
+		ws->submitted++;
+		if (ws->async) {
+			ws->busy = 1;
+			ws->deferred++;
+		} else {
+			ws->completed++;	/* ended before the ioctl came back */
+		}
 	}
 	free(handles);
 	return ret;

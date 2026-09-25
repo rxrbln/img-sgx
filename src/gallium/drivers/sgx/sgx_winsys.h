@@ -54,6 +54,11 @@ unsigned sgx_winsys_lost_gen(const struct sgx_winsys *ws);
 /* Waits that have completed, and a note that this buffer is in the frame
  * about to be submitted. Together they say whether moving it has to wait. */
 unsigned sgx_winsys_completed(const struct sgx_winsys *ws);
+/* Renders handed to the kernel. A fence records it, and the render it names
+ * has ended once sgx_winsys_completed() reaches it. */
+unsigned sgx_winsys_submitted(const struct sgx_winsys *ws);
+/* Wait for the render numbered seq, and only that one. */
+int sgx_wait_seq(struct sgx_winsys *ws, unsigned seq);
 void sgx_bo_mark_busy(struct sgx_winsys *ws, struct sgx_bo *bo);
 int sgx_bo_is_busy(const struct sgx_winsys *ws, const struct sgx_bo *bo);
 
