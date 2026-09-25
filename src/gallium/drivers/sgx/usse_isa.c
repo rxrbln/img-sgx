@@ -54,6 +54,10 @@ static const uint8_t op_srcs[] = {
 	0x6, 0x6, 0x6,			/* UNPCKF32F16 U16 S16  */
 	0x7,				/* EFO                  */
 	0x6,				/* SOPWM                */
+	0x6, 0x6, 0x6, 0x6, 0x6, 0x6, 0x6,	/* AND OR XOR SHL SHR ASR ROL */
+	0x7,				/* IMAE                 */
+	0x6,				/* PCK                  */
+	0x6,				/* TESTMASK             */
 	0x0				/* RAW                  */
 };
 
@@ -68,7 +72,9 @@ static const char *const op_names[] = {
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
 	"ba", "br", "fadd", "wdf", "pckf16f32",
 	"unpckf32f16", "unpckf32u16", "unpckf32s16",
-	"efo", "sop2wm", "raw"
+	"efo", "sop2wm",
+	"and", "or", "xor", "shl", "shr", "asr", "rol",
+	"imae", "pck", "testmask", "raw"
 };
 _Static_assert(sizeof op_names / sizeof op_names[0] == USSE_OP_COUNT,
 	       "op_names[] must have one entry per opcode");
@@ -77,8 +83,37 @@ static int is_pck(unsigned op)
 {
 	return op == USSE_PCKU8F32 || op == USSE_UNPCKF32U8 ||
 	       op == USSE_PCKF16F32 || op == USSE_UNPCKF32F16 ||
-	       op == USSE_UNPCKF32U16 || op == USSE_UNPCKF32S16;
+	       op == USSE_UNPCKF32U16 || op == USSE_UNPCKF32S16 ||
+	       op == USSE_PCK;
 }
+
+static int is_bitwise(unsigned op)
+{
+	return op >= USSE_AND && op <= USSE_ROL;
+}
+
+/* Hardware group and OP2 of each bitwise op (sgxdefs.h:5144-5147, 5614). */
+static const uint8_t bw_grp[] = { 0x0A, 0x0A, 0x0B, 0x0C, 0x0D, 0x0D, 0x0C };
+static const uint8_t bw_op2[] = { 0, 1, 0, 0, 0, 1, 1 };
+
+/* Format pairs the part has, [dst][src]; 0 is "unpck", 1 "pck", -1 none
+ * (usedisasm.c DecodePCKInstruction aeOp[][]). */
+static const int8_t pck_kind[8][8] = {
+	{ 0, 0, -1, 1, 1, 1, 1, -1 },
+	{ 0, -1, -1, 1, 1, 1, 1, -1 },
+	{ -1, -1, -1, 1, 1, 1, 1, -1 },
+	{ 0, 0, 0, 1, 1, 1, 1, 0 },
+	{ 0, 0, 0, 1, 1, 1, 1, 0 },
+	{ 0, 0, 0, 1, 1, 1, 1, 0 },
+	{ 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ -1, -1, -1, 1, 1, 1, 1, 0 },
+};
+static const char *const pck_fmt_name[8] = {
+	"u8", "s8", "o8", "u16", "s16", "f16", "f32", "c10"
+};
+
+/* MOVC TSTDTYPE per enum usse_movc_type (sgxdefs.h:5380-5385). */
+static const uint8_t movc_dtype[] = { 4, 1, 2, 3, 5 };
 
 /* The PCK source-format field for the unpacks whose destination is f32. */
 static unsigned unpck_src_fmt(unsigned op)
@@ -148,6 +183,9 @@ int usse_op_has_dst(unsigned op)
 	case USSE_UNPCKF32F16: case USSE_UNPCKF32U16: case USSE_UNPCKF32S16:
 	case USSE_SMP: case USSE_LIMM: case USSE_TEST: case USSE_EFO:
 	case USSE_SOPWM:
+	case USSE_AND: case USSE_OR: case USSE_XOR: case USSE_SHL:
+	case USSE_SHR: case USSE_ASR: case USSE_ROL:
+	case USSE_IMAE: case USSE_PCK: case USSE_TESTMASK:
 		return 1;
 	default:
 		return 0;
@@ -163,7 +201,15 @@ static unsigned op_feat(unsigned op)
 	case USSE_DSX: case USSE_DSY: case USSE_DP: case USSE_MIN: case USSE_MAX: case USSE_PCKU8F32:
 	case USSE_UNPCKF32U8: case USSE_PCKF16F32:
 	case USSE_UNPCKF32F16: case USSE_UNPCKF32U16: case USSE_UNPCKF32S16:
+	case USSE_PCK:
 		return F_MASK | F_SYNCS | F_NOSCH | F_END | F_PRED;
+	/* BITWISE_NOSCHED exists only on cores without pairing (useasm.c:5974). */
+	case USSE_AND: case USSE_OR: case USSE_XOR: case USSE_SHL:
+	case USSE_SHR: case USSE_ASR: case USSE_ROL:
+		return F_MASK | F_SYNCS | F_END | F_PRED;
+	/* A repeat count and no mask, no .syncs (useasm.c:10019-10036). */
+	case USSE_IMAE:
+		return F_NOSCH | F_END | F_PRED;
 	case USSE_SMP:
 		return F_MASK | F_SYNCS | F_PRED;
 	case USSE_LIMM:
@@ -172,7 +218,7 @@ static unsigned op_feat(unsigned op)
 		return F_END;
 	case USSE_NOP:
 		return F_SYNCS | F_END;
-	case USSE_TEST:
+	case USSE_TEST: case USSE_TESTMASK:
 		return F_PRED;
 	/* useasm.c:7903 CheckFlags for an EFO admits only .skipinv, .nosched,
 	 * a predicate and a repeat: w1[18] and w1[20] carry ISRC and DSRC, so
@@ -195,7 +241,7 @@ static unsigned op_feat(unsigned op)
 
 static int op_has_repeat(unsigned op)
 {
-	return op == USSE_EFO || (op_feat(op) & F_MASK) != 0;
+	return op == USSE_EFO || op == USSE_IMAE || (op_feat(op) & F_MASK) != 0;
 }
 
 static void putf(uint32_t *w, unsigned hi, unsigned lo, uint32_t v)
@@ -482,6 +528,235 @@ static void enc_common(uint32_t *w1, const struct usse_insn *in)
 	putf(w1, 26, 24, in->pred);
 }
 
+/* Fit a bitwise src2 immediate as a 16-bit value rotated left by rot, then
+ * complemented if inv: useasm.c:5927-5964 searches rotations 0..31, then
+ * the same on the complement, and takes the first fit. */
+static int bw_fit_imm(uint32_t v, unsigned *imm16, unsigned *rot, unsigned *inv)
+{
+	unsigned pass, r;
+
+	for (pass = 0; pass < 2; pass++) {
+		uint32_t x = pass ? ~v : v;
+
+		for (r = 0; r < 32; r++) {
+			if (x <= 0xFFFFu) {
+				*imm16 = x;
+				*rot = r;
+				*inv = pass;
+				return 0;
+			}
+			x = (x >> 1) | (x << 31);
+		}
+	}
+	return -1;
+}
+
+static uint32_t rotl32(uint32_t v, unsigned r)
+{
+	r &= 31;
+	return r ? (v << r) | (v >> (32 - r)) : v;
+}
+
+static int enc_bitwise(uint32_t *w0, uint32_t *w1, const struct usse_insn *in,
+		       const char **err)
+{
+	unsigned k = in->op - USSE_AND;
+
+	if (in->nosched) {
+		*err = "a bitwise op has no .nosched on this core (pairing)";
+		return -1;
+	}
+	if (in->src[1].inv) {
+		*err = "only src2 of a bitwise op can be inverted";
+		return -1;
+	}
+	if (enc_dst(w0, w1, &in->dst, err) || enc_rep(w1, in, err) ||
+	    enc_src(w0, w1, 1, &in->src[1], err))
+		return -1;
+	if (in->src[2].bank == USSE_IMMB) {
+		unsigned imm16, rot, inv;
+
+		if (bw_fit_imm(in->src[2].inv ? ~in->imm : in->imm,
+			       &imm16, &rot, &inv)) {
+			*err = "bitwise immediate is not a 16-bit value rotated "
+			       "within 32 bits, nor its complement";
+			return -1;
+		}
+		putf(w0, 29, 28, src_bank_code[USSE_IMMB] & 3);
+		putf(w1, 16, 16, src_bank_code[USSE_IMMB] >> 2);
+		putf(w0, 6, 0, imm16 & 0x7F);
+		putf(w0, 20, 14, (imm16 >> 7) & 0x7F);
+		putf(w1, 5, 4, imm16 >> 14);
+		putf(w1, 10, 6, rot);
+		putf(w1, 11, 11, inv);
+	} else {
+		if (enc_src(w0, w1, 2, &in->src[2], err))
+			return -1;
+		putf(w1, 11, 11, in->src[2].inv);
+	}
+	putf(w1, 31, 27, bw_grp[k]);
+	putf(w1, 3, 3, bw_op2[k]);
+	putf(w1, 18, 18, in->end);
+	putf(w1, 20, 20, in->syncstart);
+	putf(w1, 23, 23, in->skipinv);
+	putf(w1, 26, 24, in->pred);
+	return 0;
+}
+
+/* The short predicate of IMAE/IMA16/IMA8/SOPWM: always, p0, p1, !p0. */
+static int spred_code(unsigned pred, const char **err)
+{
+	static const int8_t spred[8] = { 0, 1, 2, -1, -1, 3, -1, -1 };
+
+	if (pred > 7 || spred[pred] < 0) {
+		*err = "the short predicate form takes p0, p1 or !p0 only";
+		return -1;
+	}
+	return spred[pred];
+}
+
+/* IMAE, encoded as useasm.c:10008-10197 EncodeIMAEInstruction does. */
+static int enc_imae(uint32_t *w0, uint32_t *w1, const struct usse_insn *in,
+		    const char **err)
+{
+	unsigned num, i;
+	int sp;
+
+	if (in->syncstart) {
+		*err = "an imae has no .syncs";
+		return -1;
+	}
+	if (in->repeat > 8 || (!in->repeat && in->mask > 1)) {
+		*err = "an imae repeats at most 8 times and takes no write mask";
+		return -1;
+	}
+	if (in->imae_src2type > USSE_IMAE_U32 || in->imae_cisrc > 1 ||
+	    (in->imae_cisrc && !in->imae_cin && !in->imae_cout)) {
+		*err = "imae src2 type or carry register out of range";
+		return -1;
+	}
+	for (i = 0; i < 3; i++)
+		if (in->src[i].comp != 0 && in->src[i].comp != 2) {
+			*err = "an imae source takes its low (0) or high (2) half";
+			return -1;
+		}
+	if (in->src[1].bank == USSE_IMMB && in->src[1].comp) {
+		*err = "an imae src1 immediate is its low half";
+		return -1;
+	}
+	if (in->imae_src2type == USSE_IMAE_U32 && in->src[2].comp) {
+		*err = "a 32-bit imae src2 has no half select";
+		return -1;
+	}
+	if ((sp = spred_code(in->pred, err)) < 0)
+		return -1;
+	if (enc_dst(w0, w1, &in->dst, err) ||
+	    enc_src(w0, w1, 1, &in->src[1], err) ||
+	    enc_src(w0, w1, 2, &in->src[2], err))
+		return -1;
+	if (chk_num(in->src[0].bank, in->src[0].num, "imae src0", err) ||
+	    s0_num(&in->src[0], &num, err))
+		return -1;
+	/* The source fields go in first: their modifier bits are IMAE fields. */
+	putf(w0, 20, 14, num);
+	putf(w1, 2, 2, in->src[0].bank == USSE_PA);
+	putf(w1, 31, 27, 0x15);
+	putf(w1, 26, 25, (uint32_t)sp);
+	putf(w1, 24, 24, in->src[0].comp == 2);
+	putf(w1, 23, 23, in->skipinv);
+	putf(w1, 22, 22, in->nosched);
+	putf(w1, 21, 21, in->src[1].comp == 2);
+	putf(w1, 20, 20, in->src[2].comp == 2);
+	putf(w1, 18, 18, in->end);
+	putf(w1, 15, 15, in->imae_cisrc);
+	putf(w1, 14, 12, in->repeat ? in->repeat - 1u : 0);
+	putf(w1, 11, 11, in->imae_signed);
+	putf(w1, 10, 10, 0);
+	putf(w1, 9, 9, in->imae_cin);
+	putf(w1, 8, 8, in->imae_cout);
+	putf(w1, 7, 6, in->imae_src2type);
+	putf(w1, 5, 3, 0);
+	return 0;
+}
+
+static int pck_is_int(unsigned f) { return f <= USSE_PCK_S16; }
+static int pck_is_flt(unsigned f) { return f == USSE_PCK_F16 || f == USSE_PCK_F32; }
+
+/* Byte offset each source format allows (usp/hwinst.c
+ * HWInstEncodePCKUNPCKInstNonVec). */
+static int pck_comp_ok(unsigned sf, const struct usse_operand *o)
+{
+	switch (sf) {
+	case USSE_PCK_U16: case USSE_PCK_S16: case USSE_PCK_F16:
+		return o->comp == 0 || o->comp == 2;
+	case USSE_PCK_F32:
+		return o->comp == 0;
+	case USSE_PCK_C10:
+		return o->comp <= (o->bank == USSE_INTERNAL ? 3 : 2);
+	default:
+		return o->comp <= 3;
+	}
+}
+
+/* Generic PCKUNPCK with the checks of useasm.c:5675-5898. */
+static int enc_pck(uint32_t *w0, uint32_t *w1, const struct usse_insn *in,
+		   const char **err)
+{
+	unsigned df = in->pck_dfmt, sf = in->pck_sfmt, bm = in->bytemask;
+	int noscale;
+
+	if (df > 7 || sf > 7 || pck_kind[df][sf] < 0) {
+		*err = "the part has no pack between these formats";
+		return -1;
+	}
+	if (bm > 0xF ||
+	    ((df == USSE_PCK_U16 || df == USSE_PCK_S16 || df == USSE_PCK_F16) &&
+	     bm != 0xF && bm != 0xC && bm != 0x3) ||
+	    (df == USSE_PCK_F32 && bm != 0xF)) {
+		*err = "bytemask does not fit the destination format";
+		return -1;
+	}
+	if (bm != 0xF && (in->dst.bank == USSE_INDEX ||
+			  (in->dst.bank == USSE_INTERNAL && df != USSE_PCK_C10))) {
+		*err = "an indexed or internal destination takes bytemask1111 only";
+		return -1;
+	}
+	noscale = (pck_is_int(df) && pck_is_int(sf)) ||
+		  (pck_is_flt(df) && pck_is_flt(sf)) ||
+		  (df == USSE_PCK_C10 && pck_is_int(sf));
+	if (in->scale && noscale) {
+		*err = ".scale is only valid between integer and float formats";
+		return -1;
+	}
+	if (in->scale && df == USSE_PCK_C10 && sf == USSE_PCK_C10 &&
+	    (bm != 0xF || in->dst.bank != USSE_INTERNAL)) {
+		*err = "unpckc10c10.scale writes a whole internal register";
+		return -1;
+	}
+	if (!pck_comp_ok(sf, &in->src[1]) || !pck_comp_ok(sf, &in->src[2])) {
+		*err = "source byte offset does not fit the source format";
+		return -1;
+	}
+	if (enc_dst(w0, w1, &in->dst, err) || enc_rep(w1, in, err) ||
+	    enc_src(w0, w1, 1, &in->src[1], err) ||
+	    enc_src(w0, w1, 2, &in->src[2], err))
+		return -1;
+	/* After the sources: their modifier bits carry SRCF/DSTF/DMASK. */
+	putf(w1, 31, 27, 0x08);
+	putf(w1, 26, 24, in->pred);
+	putf(w1, 23, 23, in->skipinv);
+	putf(w1, 22, 22, in->nosched);
+	putf(w1, 20, 20, in->syncstart);
+	putf(w1, 18, 18, in->end);
+	putf(w1, 11, 9, sf);
+	putf(w1, 8, 6, df);
+	putf(w1, 5, 2, bm);
+	putf(w0, 18, 18, in->scale);
+	putf(w0, 17, 16, in->src[1].comp);
+	putf(w0, 15, 14, in->src[2].comp);
+	return 0;
+}
+
 int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 {
 	uint32_t w0 = 0, w1 = 0;
@@ -503,6 +778,22 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 				*err = "this form has no source negate/absolute";
 				return -1;
 			}
+	for (i = 0; i < 3; i++)
+		if (in->src[i].inv && !(is_bitwise(in->op) && i == 2)) {
+			*err = "only a bitwise src2 can be inverted";
+			return -1;
+		}
+
+	if (is_bitwise(in->op) || in->op == USSE_IMAE || in->op == USSE_PCK) {
+		int r = is_bitwise(in->op) ? enc_bitwise(&w0, &w1, in, err) :
+			in->op == USSE_IMAE ? enc_imae(&w0, &w1, in, err) :
+			enc_pck(&w0, &w1, in, err);
+
+		if (r)
+			return -1;
+		*out = ((uint64_t)w1 << 32) | w0;
+		return 0;
+	}
 
 	if (alu_group(in->op, &grp, &sub) == 0) {
 		putf(&w1, 31, 27, grp);
@@ -572,8 +863,12 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		break;
 
 	case USSE_MOVC:
+		if (in->movc_type > USSE_MOVC_I10 || in->movc_test > USSE_MOVC_TPZ) {
+			*err = "movc test or test data type out of range";
+			return -1;
+		}
 		putf(&w1, 31, 27, 0x05);
-		putf(&w1, 10, 8, 4);		/* float32 test data type */
+		putf(&w1, 10, 8, movc_dtype[in->movc_type]);
 		if (enc_dst(&w0, &w1, &in->dst, err) || enc_rep(&w1, in, err) ||
 		    enc_src(&w0, &w1, 1, &in->src[1], err) ||
 		    enc_src(&w0, &w1, 2, &in->src[2], err))
@@ -583,8 +878,10 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 			return -1;
 		putf(&w0, 20, 14, i);
 		putf(&w1, 2, 2, in->src[0].bank == USSE_PA);
-		putf(&w1, 7, 7, in->movc_test == USSE_MOVC_TNZ);
-		putf(&w1, 22, 22, in->movc_test == USSE_MOVC_TN);
+		putf(&w1, 7, 7, in->movc_test == USSE_MOVC_TNZ ||
+				in->movc_test == USSE_MOVC_TPZ);
+		putf(&w1, 22, 22, in->movc_test == USSE_MOVC_TN ||
+				  in->movc_test == USSE_MOVC_TPZ);
 		enc_common(&w1, in);
 		break;
 
@@ -757,6 +1054,7 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 	 * the TEST fields have to be written over them. A modifier on a source
 	 * therefore has nowhere to go and is refused. */
 	case USSE_TEST:
+	case USSE_TESTMASK:
 		if (enc_dst(&w0, &w1, &in->dst, err))
 			return -1;
 		if (enc_src(&w0, &w1, 1, &in->src[1], err))
@@ -771,6 +1069,27 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 		if (in->test_pdst > 3) {
 			*err = "the part has four predicates";
 			return -1;
+		}
+		/* TESTMASK: no predicate written, the mask is (1 << repeat) - 1
+		 * (useasm.c:4169-4728); the mask result needs test_wr. */
+		if (in->op == USSE_TESTMASK) {
+			if (in->test_mtype > USSE_TESTMASK_DWORD || in->test_pdst ||
+			    in->repeat ||
+			    (in->mask != 1 && in->mask != 3 && in->mask != 7 &&
+			     in->mask != 0xF)) {
+				*err = "testmask: bad mask type, predicate or repeat";
+				return -1;
+			}
+			putf(&w1, 31, 27, 0x0F);
+			putf(&w1, 26, 24, in->pred);
+			putf(&w1, 23, 23, in->skipinv);
+			putf(&w1, 15, 12, in->mask);
+			putf(&w1, 11, 7, in->test_type);
+			putf(&w1, 6, 4, in->test_mtype);
+			putf(&w1, 3, 2, 0);
+			putf(&w0, 19, 14, in->test_alu);
+			putf(&w0, 20, 20, in->test_wr);
+			break;
 		}
 		/* useasm.c EncodeTestInstruction_Repeat: with a repeat mask
 		 * other than .x the predicate written has to be p0. */
@@ -899,11 +1218,83 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 	case 0x05:
 		if (getf(w1, 10, 8) == 0)
 			o->op = USSE_MOV;
-		else if (getf(w1, 10, 8) == 4)
+		else if (getf(w1, 10, 8) <= 5)
 			o->op = USSE_MOVC;
 		else
 			return -1;
 		break;
+	case 0x0A: case 0x0B: case 0x0C: case 0x0D: {
+		unsigned k;
+
+		/* PARTIAL and the pairless NOSCHED are not modelled. */
+		if (getf(w1, 2, 2) || getf(w1, 22, 22))
+			return -1;
+		for (k = 0; k <= USSE_ROL - USSE_AND; k++)
+			if (bw_grp[k] == grp && bw_op2[k] == getf(w1, 3, 3))
+				break;
+		if (k > USSE_ROL - USSE_AND)
+			return -1;
+		o->op = (uint8_t)(USSE_AND + k);
+		o->dst.num = (uint8_t)getf(w0, 27, 21);
+		o->dst.bank = dst_bank_from[getf(w1, 1, 0) | (getf(w1, 19, 19) << 2)];
+		dec_src(w0, w1, 1, &o->src[1]);
+		dec_src(w0, w1, 2, &o->src[2]);
+		o->src[1].neg = o->src[1].abs = 0;
+		o->src[2].neg = o->src[2].abs = 0;
+		if (o->src[2].bank == USSE_IMMB) {
+			uint32_t v = getf(w0, 6, 0) | (getf(w0, 20, 14) << 7) |
+				     (getf(w1, 5, 4) << 14);
+
+			v = rotl32(v, getf(w1, 10, 6));
+			o->imm = getf(w1, 11, 11) ? ~v : v;
+			o->src[2].num = 0;
+		} else {
+			if (getf(w1, 10, 4) || getf(w0, 20, 14))
+				return -1;
+			o->src[2].inv = (uint8_t)getf(w1, 11, 11);
+		}
+		o->end = (uint8_t)getf(w1, 18, 18);
+		o->syncstart = (uint8_t)getf(w1, 20, 20);
+		o->skipinv = (uint8_t)getf(w1, 23, 23);
+		o->pred = (uint8_t)getf(w1, 26, 24);
+		if (getf(w1, 21, 21))
+			o->repeat = (uint8_t)(getf(w1, 15, 12) + 1);
+		else
+			o->mask = (uint8_t)getf(w1, 15, 12);
+		return 0;
+	}
+	case 0x15: {
+		static const uint8_t pred_of[4] = { 0, 1, 2, 5 };
+		unsigned rc = getf(w1, 14, 12);
+
+		/* SATURATE, ORSHIFT and the reserved src2 type are not modelled. */
+		if (getf(w1, 10, 10) || getf(w1, 5, 3) || getf(w1, 7, 6) == 3)
+			return -1;
+		o->op = USSE_IMAE;
+		o->dst.num = (uint8_t)getf(w0, 27, 21);
+		o->dst.bank = dst_bank_from[getf(w1, 1, 0) | (getf(w1, 19, 19) << 2)];
+		for (i = 0; i < 3; i++) {
+			dec_src(w0, w1, i, &o->src[i]);
+			o->src[i].neg = o->src[i].abs = 0;
+		}
+		o->src[0].comp = (uint8_t)(getf(w1, 24, 24) * 2);
+		o->src[1].comp = (uint8_t)(getf(w1, 21, 21) * 2);
+		o->src[2].comp = (uint8_t)(getf(w1, 20, 20) * 2);
+		o->pred = pred_of[getf(w1, 26, 25)];
+		o->skipinv = (uint8_t)getf(w1, 23, 23);
+		o->nosched = (uint8_t)getf(w1, 22, 22);
+		o->end = (uint8_t)getf(w1, 18, 18);
+		o->imae_cisrc = (uint8_t)getf(w1, 15, 15);
+		o->imae_signed = (uint8_t)getf(w1, 11, 11);
+		o->imae_cin = (uint8_t)getf(w1, 9, 9);
+		o->imae_cout = (uint8_t)getf(w1, 8, 8);
+		o->imae_src2type = (uint8_t)getf(w1, 7, 6);
+		if (rc)
+			o->repeat = (uint8_t)(rc + 1);
+		else
+			o->mask = 1;
+		return 0;
+	}
 	case 0x07: {
 		static const uint8_t s12_from[4] = { USSE_TEMP, USSE_OUT,
 						     USSE_PA, USSE_SA };
@@ -989,15 +1380,29 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 			o->op = USSE_UNPCKF32U16;
 		else if (df == 6 && sf == 4)
 			o->op = USSE_UNPCKF32S16;
-		else
+		else if (pck_kind[df][sf] >= 0) {
+			o->op = USSE_PCK;
+			o->pck_dfmt = (uint8_t)df;
+			o->pck_sfmt = (uint8_t)sf;
+		} else
 			return -1;
 		break;
 	}
+	case 0x0F:
+		o->op = USSE_TESTMASK;
+		o->test_mtype = (uint8_t)getf(w1, 5, 4);
+		/* SAT, ONCEONLY, SYNCSTART and PARTIAL are not modelled. */
+		if (o->test_mtype > USSE_TESTMASK_DWORD || getf(w1, 6, 6) ||
+		    getf(w1, 3, 2) || getf(w1, 22, 20) || getf(w1, 18, 18))
+			return -1;
+		/* fall through */
 	case 0x09:
-		o->op = USSE_TEST;
+		if (grp == 0x09) {
+			o->op = USSE_TEST;
+			o->test_chan = (uint8_t)getf(w1, 6, 4);
+			o->test_pdst = (uint8_t)getf(w1, 3, 2);
+		}
 		o->test_type = (uint8_t)getf(w1, 11, 7);
-		o->test_chan = (uint8_t)getf(w1, 6, 4);
-		o->test_pdst = (uint8_t)getf(w1, 3, 2);
 		o->test_alu = (uint8_t)getf(w0, 19, 14);
 		o->test_wr = (uint8_t)getf(w0, 20, 20);
 		o->mask = (uint8_t)getf(w1, 15, 12);
@@ -1092,6 +1497,7 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 	case USSE_UNPCKF32F16:
 	case USSE_UNPCKF32U16:
 	case USSE_UNPCKF32S16:
+	case USSE_PCK:
 		o->dst.num = getf(w0, 27, 21);
 		o->dst.bank = dst_bank_from[getf(w1, 1, 0) | (getf(w1, 19, 19) << 2)];
 		o->bytemask = getf(w1, 5, 2);
@@ -1123,8 +1529,12 @@ int usse_decode(uint64_t word, struct usse_insn *o)
 	if (o->op == USSE_MOVC) {
 		dec_src(w0, w1, 0, &o->src[0]);
 		o->src[0].neg = o->src[0].abs = 0;
-		o->movc_test = getf(w1, 22, 22) ? USSE_MOVC_TN
+		o->movc_test = getf(w1, 22, 22)
+			     ? (getf(w1, 7, 7) ? USSE_MOVC_TPZ : USSE_MOVC_TN)
 			     : (getf(w1, 7, 7) ? USSE_MOVC_TNZ : USSE_MOVC_TZ);
+		for (i = 0; i < sizeof movc_dtype; i++)
+			if (movc_dtype[i] == getf(w1, 10, 8))
+				o->movc_type = (uint8_t)i;
 	}
 	return 0;
 }
@@ -1191,7 +1601,9 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	static const char *const pred_pfx[8] = {
 		"", "p0 ", "p1 ", "p2 ", "p3 ", "!p0 ", "!p1 ", "Pn "
 	};
-	static const char *const movc_sfx[3] = { ".tz", ".tnz", ".tn" };
+	static const char *const movc_sfx[4] = { ".tz", ".tnz", ".tn", ".tp|z" };
+	static const char *const movc_tsfx[5] = { ".flt", ".i8", ".i16", ".i32",
+						  ".i10" };
 	char *p = buf, *end = buf + n;
 	unsigned i, feat;
 
@@ -1321,12 +1733,21 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 		p = put(p, end, "smp%ud%s", in->smp_dim,
 			in->smp_lodm == USSE_SMP_LODM_BIAS ? "bias" :
 			in->smp_lodm == USSE_SMP_LODM_REPLACE ? "replace" : "");
-	else if (in->op == USSE_TEST && (in->test_alu >> 4) == 3)
+	else if (in->op == USSE_PCK)
+		p = put(p, end, "%s%s%s",
+			pck_kind[in->pck_dfmt & 7][in->pck_sfmt & 7] > 0 ? "pck"
+									 : "unpck",
+			pck_fmt_name[in->pck_dfmt & 7],
+			pck_fmt_name[in->pck_sfmt & 7]);
+	else if ((in->op == USSE_TEST || in->op == USSE_TESTMASK) &&
+		 (in->test_alu >> 4) == 3)
 		/* The bitwise unit's ops, as the vendor names the test by. */
 		p = put(p, end, "%s", (in->test_alu & 0xF) < 8 ?
 			(const char *const[]){ "and", "or", "xor", "shl", "shr",
 					       "rol", "?", "asr" }[in->test_alu & 0xF] :
 			"?");
+	else if (in->op == USSE_TESTMASK)
+		p = put(p, end, "%s", op_names[USSE_TEST]);
 	else
 		p = put(p, end, "%s", op_names[in->op]);
 
@@ -1334,21 +1755,29 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	if (in->syncstart && (feat & F_SYNCS)) p = put(p, end, ".syncs");
 	if (in->nosched && (feat & F_NOSCH)) p = put(p, end, ".nosched");
 	if (in->end && (feat & F_END)) p = put(p, end, ".end");
-	if (in->op == USSE_MOVC) p = put(p, end, ".flt");
+	if (in->op == USSE_MOVC)
+		p = put(p, end, "%s", movc_tsfx[in->movc_type % 5]);
 	if (is_pck(in->op) && in->scale) p = put(p, end, ".scale");
 	if (in->repeat > 1 && op_has_repeat(in->op))
 		p = put(p, end, ".repeat%u", in->repeat);
-	if (in->op == USSE_MOVC) p = put(p, end, "%s", movc_sfx[in->movc_test % 3]);
+	if (in->op == USSE_MOVC) p = put(p, end, "%s", movc_sfx[in->movc_test & 3]);
+	if (in->op == USSE_IMAE)
+		p = put(p, end, ".%s", in->imae_signed ? "s" : "u");
 	/* test<sign><combine><zero>, the vendor's own spelling: sign t/n/p
 	 * from w1[11:10], combine o/a from w1[7], zero t/z/nz from w1[9:8]. */
-	if (in->op == USSE_TEST) {
+	if (in->op == USSE_TEST || in->op == USSE_TESTMASK) {
 		static const char sign[4] = { 't', 'n', 'p', '?' };
 		static const char *const zero[4] = { "t", "z", "nz", "?" };
+		static const char *const msk[4] = { "bmsk", "wmsk", "dmsk", "?" };
 
-		p = put(p, end, ".test%c%c%s.chan%u",
+		p = put(p, end, ".test%c%c%s",
 			sign[(in->test_type >> 3) & 3],
 			(in->test_type & 1) ? 'a' : 'o',
-			zero[(in->test_type >> 1) & 3], in->test_chan);
+			zero[(in->test_type >> 1) & 3]);
+		if (in->op == USSE_TEST)
+			p = put(p, end, ".chan%u", in->test_chan);
+		else
+			p = put(p, end, ".%s", msk[in->test_mtype & 3]);
 	}
 
 	if (in->op == USSE_WDF) {
@@ -1370,9 +1799,18 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 	/* The vector write is suppressed on a test, which the disassembly
 	 * marks by negating the destination; the predicate it does write
 	 * follows it. */
-	if (in->op == USSE_TEST && !in->test_wr)
+	if ((in->op == USSE_TEST || in->op == USSE_TESTMASK) && !in->test_wr)
 		p = put(p, end, "!");
 	p = put_dst(p, end, in);
+	/* The vendor shows a testmask's repeat as a destination mask. */
+	if (in->op == USSE_TESTMASK && in->mask != 1) {
+		static const char ch[4] = { 'x', 'y', 'z', 'w' };
+
+		p = put(p, end, ".");
+		for (i = 0; i < 4; i++)
+			if (in->mask & (1u << i))
+				p = put(p, end, "%c", ch[i]);
+	}
 	if (in->op == USSE_TEST)
 		p = put(p, end, ", p%u", in->test_pdst);
 
@@ -1395,10 +1833,54 @@ void usse_text(const struct usse_insn *in, char *buf, size_t n)
 		return;
 	}
 
+	/* The vendor prints a bitwise immediate rotated, not complemented. */
+	if (is_bitwise(in->op)) {
+		unsigned imm16 = 0, rot = 0, inv = 0;
+
+		p = put(p, end, ", ");
+		p = put_src(p, end, &in->src[1], 0);
+		p = put(p, end, ", ");
+		if (in->src[2].bank != USSE_IMMB) {
+			p = put(p, end, "%s", in->src[2].inv ? "~" : "");
+			put_src(p, end, &in->src[2], 0);
+		} else if (bw_fit_imm(in->src[2].inv ? ~in->imm : in->imm,
+				      &imm16, &rot, &inv) == 0)
+			put(p, end, "%s#0x%08X", inv ? "~" : "",
+			    (unsigned)rotl32(imm16, rot));
+		else
+			put(p, end, "#?");
+		return;
+	}
+	if (in->op == USSE_IMAE) {
+		static const char *const s2t[4] = { "z16", "s16", "u32", "?" };
+
+		for (i = 0; i < 3; i++) {
+			p = put(p, end, ", ");
+			p = put_src(p, end, &in->src[i], 0);
+			if (i < 2 || in->imae_src2type != USSE_IMAE_U32)
+				p = put(p, end, ".%s", in->src[i].comp ? "high"
+								      : "low");
+		}
+		p = put(p, end, ", %s", s2t[in->imae_src2type & 3]);
+		if (in->imae_cout) p = put(p, end, ", coe");
+		if (in->imae_cin) p = put(p, end, ", cie");
+		if (in->imae_cout || in->imae_cin)
+			put(p, end, ", i%u", in->imae_cisrc);
+		return;
+	}
+
 	for (i = 0; i < 3; i++) {
 		if (!((op_srcs[in->op] >> i) & 1))
 			continue;
 		p = put(p, end, ", ");
+		/* A bitwise test's third operand renders in hex: src1 after the
+		 * predicate of a test, src2 of a testmask (usedisasm.c). */
+		if (in->src[i].bank == USSE_IMMB && (in->test_alu >> 4) == 3 &&
+		    ((in->op == USSE_TEST && i == 1) ||
+		     (in->op == USSE_TESTMASK && i == 2))) {
+			p = put(p, end, "#0x%08X", in->src[i].num);
+			continue;
+		}
 		p = put_src(p, end, &in->src[i], is_pck(in->op));
 	}
 	if (is_pck(in->op))
