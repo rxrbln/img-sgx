@@ -146,6 +146,11 @@ struct sgx_shader {
 	 * change of glFrontFace rebuilds it the way an sRGB view does. */
 	int face_in;
 	unsigned face_key;
+	/* The program is a sampled texel times a colour, which can multiply
+	 * as two 8-bit dwords while vertex colours are clamped to [0,1]:
+	 * clamp_key is the clamping this form was built for. */
+	int modulate;
+	unsigned clamp_key;
 	/* How many texture units sample each input, indexed by TGSI input. */
 	unsigned char tex_units[16];
 	/* Each input's own semantic and semantic index, as TGSI names them.
@@ -261,6 +266,8 @@ void sgx_shader_srgb_units(unsigned mask);
 int sgx_shader_retarget_srgb(struct sgx_shader *sh, unsigned mask);
 /* Rebuild a program that reads gl_FrontFacing for the other winding. */
 int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap);
+/* Rebuild a modulate program for vertex colours clamped or not. */
+int sgx_shader_retarget_clamp(struct sgx_shader *sh, unsigned clamp);
 unsigned sgx_shader_srgb_units_get(void);
 
 /* Which sampler units carry a depth view. The texture unit has no depth

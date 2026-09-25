@@ -256,6 +256,60 @@ static int frag_is_passthrough(const struct tgsi_insn *insns, unsigned n)
 	return moved_in;
 }
 
+/* A sample times a colour and nothing else: TEX or TXP into a temporary,
+ * one MUL of it by a COLOR input into the output, and at most the coordinate
+ * moves in front. The fixed-function MODULATE shape. */
+static int frag_is_modulate(const struct tgsi_insn *insns, unsigned n,
+			    const struct tgsi_io *io)
+{
+	int tex = -1, mul = 0;
+	unsigned i, k;
+
+	if (!io)
+		return 0;
+	for (i = 0; i < n; i++) {
+		const struct tgsi_insn *in = &insns[i];
+
+		/* END */
+		if (in->opcode == 117)
+			continue;
+		if (in->opcode == 1 && in->dst.file == TGSI_F_TEMPORARY &&
+		    in->nsrc == 1 && in->src[0].file == TGSI_F_INPUT &&
+		    tex < 0)
+			continue;
+		if ((in->opcode == 52 || in->opcode == 54) && tex < 0 &&
+		    in->dst.file == TGSI_F_TEMPORARY &&
+		    in->dst.writemask == 0xF && !in->saturate) {
+			tex = (int)in->dst.index;
+			continue;
+		}
+		/* MUL */
+		if (in->opcode == 7 && tex >= 0 && !mul && !in->saturate &&
+		    in->dst.file == TGSI_F_OUTPUT && in->dst.index == 0 &&
+		    in->dst.writemask == 0xF && in->nsrc == 2) {
+			for (k = 0; k < 2; k++) {
+				const struct tgsi_src *t = &in->src[k];
+				const struct tgsi_src *o = &in->src[k ^ 1];
+
+				if (t->file != TGSI_F_TEMPORARY ||
+				    (int)t->index != tex || t->swizzle != 0xe4 ||
+				    t->negate || t->absolute || o->negate ||
+				    o->absolute)
+					continue;
+				if (o->file == TGSI_F_INPUT && o->index < 16 &&
+				    io->in_semantic[o->index] == SGX_SEM_COLOR)
+					break;
+			}
+			if (k == 2)
+				return 0;
+			mul = 1;
+			continue;
+		}
+		return 0;
+	}
+	return mul;
+}
+
 /* Whether the program's inputs can arrive as the iterated colour, one packed
  * dword. Only a program that does nothing but move an input to the output can:
  * anything that computes with an input - including deriving a texture
@@ -1560,7 +1614,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	int wide_texel = 0;
 	int npot_sites = 0;
 	enum tgsi_xlat_status xs;
-	int rc = -1;
+	int rc = -1, regrow = 1;
 
 	if (!sh || !insns || !n)
 		return SGX_SHADER_TRANSLATE_FAILED;
@@ -1578,6 +1632,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned keep_ncmp = sh->ncmp_key;
 		void *keep_nir = sh->src_nir;
 		unsigned keep_shadow = sh->shadow_mask;
+		unsigned keep_clamp = sh->clamp_key;
 
 		sgx_shader_fini(sh);
 		memset(sh, 0, sizeof(*sh));
@@ -1592,6 +1647,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		sh->ncmp_key = keep_ncmp;
 		sh->src_nir = keep_nir;
 		sh->shadow_mask = keep_shadow;
+		sh->clamp_key = keep_clamp;
 	}
 	sh->srgb_key = sgx_srgb_mask;
 	sh->depth_key = sgx_depth_mask;
@@ -1966,6 +2022,20 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			       !(sgx_srgb_mask & sh->sampler_mask) &&
 			       !(sgx_depth_mask & sh->sampler_mask) &&
 			       !(wide_texel && sh->sampler_mask);
+	/* The same exclusions, for the same reason: anything inserted after
+	 * the sample computes with its channels as floats. */
+	sh->modulate = stage == UIR_STAGE_FRAGMENT &&
+		       frag_is_modulate(insns, n, io);
+	opts.frag_modulate = sh->modulate && sh->clamp_key &&
+			     !opts.frag_out_packed &&
+			     !swz_any_nonidentity() &&
+			     !(sgx_srgb_mask & sh->sampler_mask) &&
+			     !(sgx_depth_mask & sh->sampler_mask) &&
+			     !(wide_texel && sh->sampler_mask) &&
+			     !getenv("SGX_NO_MODULATE");
+	if (sh->modulate && getenv("SGX_DEBUG"))
+		fprintf(sgx_log(), "sgx: modulate shape, clamp key %u -> %s\n",
+			sh->clamp_key, opts.frag_modulate ? "on" : "off");
 
 	/* Where the fragment stage's inputs land. A program that samples, or
 	 * that does nothing but move an input to the output, reads the packed
@@ -2865,8 +2935,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * backend writes as it goes and cannot be resumed. */
 	memset(&res, 0, sizeof res);
 	for (;;) {
-		unsigned cap = sh->code_cap ? sh->code_cap * 2u :
-					      SGX_SHADER_CODE_INITIAL;
+		unsigned cap = !sh->code_cap ? SGX_SHADER_CODE_INITIAL :
+			       regrow ? sh->code_cap * 2u : sh->code_cap;
 		uint64_t *code;
 
 		if (cap > SGX_SHADER_MAX_CODE)
@@ -2887,6 +2957,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		 * failure. */
 		rc = uir_codegen(s, &opts, sh->code, cap, &res, cgerr,
 				 sizeof cgerr);
+		regrow = 1;
+		/* The backend takes the modulate form only where the operands
+		 * came out as texel and colour; otherwise build it as before. */
+		if (rc < 0 && opts.frag_modulate) {
+			if (getenv("SGX_DEBUG"))
+				fprintf(sgx_log(), "sgx: modulate refused: "
+					"%s\n", cgerr);
+			opts.frag_modulate = 0;
+			regrow = 0;
+			continue;
+		}
 		/* Filling the buffer exactly is indistinguishable from running
 		 * out of it, so that is grown into as well. */
 		if (rc >= 0 && res.ninsns < cap)

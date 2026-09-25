@@ -468,6 +468,9 @@ struct sgx_pipe_vs {
 	struct sgx_shader **hw_var;
 	unsigned *var_key;
 	unsigned nvar, avar;
+	/* Every colour the program writes is clamped to [0,1], as the state
+	 * tracker's clamp lowering leaves them. */
+	int colour_sat;
 };
 
 struct sgx_pipe_fence {
@@ -6622,6 +6625,54 @@ int sgx_shader_retarget_face(struct sgx_shader *sh, unsigned swap)
 	return 0;
 }
 
+int sgx_shader_retarget_clamp(struct sgx_shader *sh, unsigned clamp)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT || !sh->modulate ||
+	    sh->clamp_key == clamp)
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_compile_lock();
+	sh->clamp_key = clamp;
+	sgx_shader_face_swap((int)sh->face_key);
+	sgx_shader_srgb_units(sh->srgb_key);
+	sgx_shader_depth_units(sh->depth_key);
+	sgx_shader_npot_units(sh->npot_key);
+	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
+	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_face_swap(0);
+	sgx_shader_srgb_units(0);
+	sgx_shader_depth_units(0);
+	sgx_shader_npot_units(0);
+	sgx_shader_swz_units(NULL, 0);
+	sgx_shader_cls_units(NULL, 0);
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: rebuilding for colour clamping failed: "
+			"%s%s%s\n", sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	/* Kept and drawn with over a budget, for the reason the front face
+	 * rebuild gives: every later draw uses it too. */
+	if (!sgx_fs_fits(sh, cerr, sizeof cerr)) {
+		static int said;
+
+		if (!said++)
+			fprintf(sgx_log(), "sgx: the program rebuilt for colour "
+				"clamping is past a budget: %s\n", cerr);
+	}
+	return 0;
+}
+
 /* Rebuild a fragment program for what the bound views' fetches return. The
  * same shape again: a float or 16-bit texel is unpacked differently from
  * a packed one and takes as many state blocks as it has planes, and both
@@ -6912,6 +6963,84 @@ refuse:
 	return NULL;
 }
 
+/* A colour store's value is a saturate, a vector of them, or constants in
+ * range - the forms nir_lower_clamp_color_outputs leaves once optimised. */
+static int sgx_nir_in_unit_range(const nir_def *d, int depth)
+{
+	const nir_instr *in = nir_def_instr_const(d);
+	unsigned i;
+
+	if (in->type == nir_instr_type_load_const) {
+		const nir_load_const_instr *lc = nir_instr_as_load_const(in);
+
+		if (d->bit_size != 32)
+			return 0;
+		for (i = 0; i < d->num_components; i++)
+			if (!(lc->value[i].f32 >= 0.0f && lc->value[i].f32 <= 1.0f))
+				return 0;
+		return 1;
+	}
+	if (in->type != nir_instr_type_alu)
+		return 0;
+	{
+		const nir_alu_instr *alu = nir_instr_as_alu(in);
+
+		if (alu->op == nir_op_fsat)
+			return 1;
+		if (!nir_op_is_vec(alu->op) || depth)
+			return 0;
+		for (i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+			if (!sgx_nir_in_unit_range(alu->src[i].src.ssa, 1))
+				return 0;
+		return 1;
+	}
+}
+
+static int sgx_vs_colours_saturated(const nir_shader *nir)
+{
+	int any = 0;
+
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				nir_intrinsic_instr *io;
+				unsigned loc;
+
+				if (instr->type != nir_instr_type_intrinsic)
+					continue;
+				io = nir_instr_as_intrinsic(instr);
+				/* Before or after the state tracker lowers the
+				 * outputs to slots. */
+				if (io->intrinsic == nir_intrinsic_store_output) {
+					loc = nir_intrinsic_io_semantics(io).location;
+				} else if (io->intrinsic ==
+					   nir_intrinsic_store_deref) {
+					nir_variable *var =
+						nir_intrinsic_get_var(io, 0);
+
+					if (!var ||
+					    var->data.mode != nir_var_shader_out)
+						continue;
+					loc = (unsigned)var->data.location;
+				} else {
+					continue;
+				}
+				if (loc != VARYING_SLOT_COL0 &&
+				    loc != VARYING_SLOT_COL1 &&
+				    loc != VARYING_SLOT_BFC0 &&
+				    loc != VARYING_SLOT_BFC1)
+					continue;
+				if (!sgx_nir_in_unit_range(io->src[io->intrinsic ==
+					    nir_intrinsic_store_deref ? 1 : 0].ssa,
+					    0))
+					return 0;
+				any = 1;
+			}
+		}
+	}
+	return any;
+}
+
 static void *sgx_pipe_create_vs(struct pipe_context *pc,
 				const struct pipe_shader_state *st)
 {
@@ -6931,6 +7060,7 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 	copy = *st;
 	pcopy = *st;
 	if (st->type == PIPE_SHADER_IR_NIR && st->ir.nir) {
+		v->colour_sat = sgx_vs_colours_saturated(st->ir.nir);
 		copy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
 		cloned = copy.ir.nir != NULL;
 		/* Both clones before the draw module takes the original, for
@@ -6959,8 +7089,9 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 		v->hw_packed = sgx_pipe_compile_vs(pc, &pcopy);
 		sgx_shader_vtx_pack_colour(0);
 	}
-	sgx_dbg("create vs: draw module yes, hardware %s, packed %s\n",
-		v->hw ? "yes" : "no", v->hw_packed ? "yes" : "no");
+	sgx_dbg("create vs: draw module yes, hardware %s, packed %s, "
+		"colours saturated %d\n", v->hw ? "yes" : "no",
+		v->hw_packed ? "yes" : "no", v->colour_sat);
 	return v;
 }
 
@@ -8944,6 +9075,31 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 			 * a quad rather than enforcing anything. */
 			if (sgx_shader_retarget_face(fs, want)) {
 				fprintf(sgx_log(), "sgx: the front face "
+					"rebuild left no program; this draw "
+					"cannot be made\n");
+				return;
+			}
+			sgx_bind_fs(&c->ctx, fs);
+		}
+	}
+	/* And for whether vertex colours are clamped, which a program
+	 * multiplying its texel by one in 8 bits depends on: by the draw
+	 * module under the rasterizer's flag, or by the program itself. */
+	if (c->cur_fs && ((struct sgx_shader *)c->cur_fs)->modulate) {
+		struct sgx_shader *fs = c->cur_fs;
+		const struct sgx_pipe_vs *v = c->vs;
+		const struct sgx_pipe_rast *r = c->cur_rast;
+		unsigned want = (r && r->pipe.clamp_vertex_color) ||
+				(v && v->colour_sat) ? 1u : 0u;
+
+		if (fs->clamp_key != want) {
+			if (c->ctx.draws) {
+				sgx_perf_note("colour clamp rebuild");
+				sgx_flush(&c->ctx);
+				sgx_set_clear_enable(&c->ctx, 0);
+			}
+			if (sgx_shader_retarget_clamp(fs, want)) {
+				fprintf(sgx_log(), "sgx: the colour clamp "
 					"rebuild left no program; this draw "
 					"cannot be made\n");
 				return;
