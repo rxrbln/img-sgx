@@ -2515,13 +2515,10 @@ static enum sgx_blend_op sgx_blend_op_of(const struct pipe_blend_state *b)
  * src * A + dst * B with A and B selected from {0, src, dst, src.a, dst.a}
  * and optionally inverted, so the three operations whose result is a
  * constant, the source or the destination fall out of it exactly. The other
- * thirteen are bitwise functions of the two operands, which no instruction
- * this driver can emit computes - see gl-re/state-model.md section 8, where
- * the vendor compiles the logic op into the fragment program.
- *
- * Returns SGX_BLEND_NONE and clears *ok for those, which leaves the draw
- * writing the source: the same thing the driver did for every logic op
- * before, and said so nowhere. */
+ * thirteen are bitwise functions of the two operands, compiled into the
+ * program's tail by the frame as the vendor does (sgx_logicop_insn(),
+ * gl-re/state-model.md section 8); for those this returns SGX_BLEND_NONE
+ * and clears *ok. */
 static enum sgx_blend_op sgx_logicop_op(unsigned func, int *ok)
 {
 	*ok = 1;
@@ -2604,12 +2601,11 @@ static void *sgx_pipe_create_blend(struct pipe_context *pc,
 			s->have_insn = 1;
 			s->op = sgx_logicop_op(b->logicop_func, &ok);
 		} else {
+			/* The bitwise ones: the frame compiles them into the
+			 * program's tail (sgx_logicop_insn()), off logicop
+			 * and logicop_func above. */
 			s->op = SGX_BLEND_NONE;
 			s->have_insn = 0;
-			fprintf(sgx_log(), "sgx: logic op %u is a bitwise "
-				"function of source and destination, which "
-				"this part has no instruction for; the draw "
-				"writes the source\n", b->logicop_func);
 		}
 		return s;
 	}
@@ -6112,10 +6108,15 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				 * picture is silently missing whatever it drew.
 				 * Behind SGX_DEBUG this looked like a driver
 				 * that renders nothing for no reason. */
+				/* A vertex program still runs in the draw
+				 * module; only its hardware form is lost. */
 				fprintf(sgx_log(), "sgx: stage %d: %u tokens did "
-					"not parse: %s - the shader is refused "
-					"and its draws will not appear\n",
-					stage, ntok, tgsi_parse_status_name(pr));
+					"not parse: %s - %s\n",
+					stage, ntok, tgsi_parse_status_name(pr),
+					stage == UIR_STAGE_VERTEX ?
+					"the draw module transforms its draws" :
+					"the shader is refused and its draws "
+					"will not appear");
 				free(insns);
 				return NULL;
 			}
