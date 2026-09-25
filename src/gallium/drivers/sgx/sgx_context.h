@@ -227,6 +227,12 @@ struct sgx_context {
 	struct sgx_winsys *ws;
 	struct sgx_bo bo[SGX_CTX_BO_COUNT];
 	int bound[SGX_CTX_BO_COUNT];
+	/* The other set of the four buffers a frame is built into, swapped in
+	 * after each submit: the render just fired reads one set while the
+	 * next frame is built into the other. */
+	struct sgx_bo bo_alt[SGX_CTX_BO_COUNT];
+	int bound_alt[SGX_CTX_BO_COUNT];
+	int pipelined;
 
 	struct sgx_framebuffer fb;
 	struct sgx_dsa_state dsa;

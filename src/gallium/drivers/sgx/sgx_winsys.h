@@ -61,6 +61,9 @@ unsigned sgx_winsys_submitted(const struct sgx_winsys *ws);
 int sgx_wait_seq(struct sgx_winsys *ws, unsigned seq);
 void sgx_bo_mark_busy(struct sgx_winsys *ws, struct sgx_bo *bo);
 int sgx_bo_is_busy(const struct sgx_winsys *ws, const struct sgx_bo *bo);
+/* Whether touching the buffer from the CPU has to wait: a render still
+ * reading it, or a 2D job, whose targets are not tracked by buffer. */
+int sgx_bo_needs_wait(const struct sgx_winsys *ws, const struct sgx_bo *bo);
 
 /* The device the winsys was made from, for the callers that have to hand it
  * back - a pipe_screen is asked for its file descriptor. Negative if the

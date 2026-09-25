@@ -252,9 +252,12 @@ void sgx_context_fini(struct sgx_context *ctx)
 	/* The context owns its four objects, so it releases them. Zeroing the
 	 * struct without this leaves them bound in the kernel for the lifetime
 	 * of the file descriptor. */
-	for (i = 0; i < SGX_CTX_BO_COUNT; i++)
+	for (i = 0; i < SGX_CTX_BO_COUNT; i++) {
 		if (ctx->bound[i])
 			sgx_bo_free(ctx->ws, &ctx->bo[i]);
+		if (ctx->bound_alt[i])
+			sgx_bo_free(ctx->ws, &ctx->bo_alt[i]);
+	}
 	free(ctx->range);
 	free(ctx->vtx_row);
 	ctx->vtx_row = NULL;
@@ -277,13 +280,14 @@ static int sgx_tex_keep_va(void)
 	return v;
 }
 
-static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
-		     uint64_t size)
+static int ctx_alloc_into(struct sgx_context *ctx, enum sgx_ctx_bo which,
+			  uint64_t size, struct sgx_bo *bo, int *bound,
+			  int canonical)
 {
 	int ret;
 
-	if (ctx->bound[which]) {
-		if (ctx->bo[which].size >= size)
+	if ((*bound)) {
+		if ((*bo).size >= size)
 			return 0;
 		/* The caller's window grew. These live at fixed addresses and
 		 * the raster pass writes the whole target, so keeping the
@@ -293,12 +297,12 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: ctx_alloc: slot %d grows from "
 				"%llu to %llu byte(s)\n", (int)which,
-				(unsigned long long)ctx->bo[which].size,
+				(unsigned long long)(*bo).size,
 				(unsigned long long)size);
-		sgx_bo_free(ctx->ws, &ctx->bo[which]);
-		ctx->bound[which] = 0;
+		sgx_bo_free(ctx->ws, bo);
+		(*bound) = 0;
 	}
-	ret = sgx_bo_new(ctx->ws, &ctx->bo[which], size, 0);
+	ret = sgx_bo_new(ctx->ws, bo, size, 0);
 	if (ret) {
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: ctx_alloc: slot %d, %llu bytes: "
@@ -306,8 +310,9 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 				(unsigned long long)size, ret);
 		return ret;
 	}
-	ret = sgx_bo_bind_at(ctx->ws, &ctx->bo[which], sgx_ctx_window[which],
-			     sgx_ctx_va[which]);
+	/* The second set takes whatever its window has free. */
+	ret = canonical ? sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[which],
+					 sgx_ctx_va[which]) : -EEXIST;
 	/* The canonical address first, because a relocation that can be read
 	 * against a known number is worth keeping. But a second context in the
 	 * same file has the same canonical address, so a slot large enough to
@@ -316,7 +321,7 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 	 * rather than as an error. Every address here is relocated through the
 	 * frame's buffer table, so anywhere in the same window will do. */
 	if (ret) {
-		int any = sgx_bo_bind(ctx->ws, &ctx->bo[which],
+		int any = sgx_bo_bind(ctx->ws, bo,
 				      sgx_ctx_window[which]);
 
 		if (SGX_ENV("SGX_DEBUG"))
@@ -325,7 +330,7 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 				"0x%llx\n", (int)which,
 				(unsigned long long)size,
 				(unsigned long long)sgx_ctx_va[which], ret, any,
-				(unsigned long long)ctx->bo[which].gpu_va);
+				(unsigned long long)(*bo).gpu_va);
 		if (any) {
 			/* Loudly, always. A slot that fails to bind is a frame
 			 * that is never built, and this driver then reports a
@@ -342,8 +347,15 @@ static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
 			return ret;
 		}
 	}
-	ctx->bound[which] = 1;
+	(*bound) = 1;
 	return 0;
+}
+
+static int ctx_alloc(struct sgx_context *ctx, enum sgx_ctx_bo which,
+		     uint64_t size)
+{
+	return ctx_alloc_into(ctx, which, size, &ctx->bo[which],
+			      &ctx->bound[which], 1);
 }
 
 /* The heap the DPM bins a scene into, sized as sgxtri sizes it.
@@ -462,6 +474,82 @@ static uint64_t ctx_tex_fallback_size(const struct sgx_context *ctx,
 	return want;
 }
 
+/* The buffers a frame is built into, and so the ones a fired render is still
+ * reading after the submit returns: everything else a frame names does not
+ * change between frames, or belongs to the caller and is waited for as such. */
+static const enum sgx_ctx_bo sgx_ctx_framebufs[] = {
+	SGX_CTX_BO_HEAP, SGX_CTX_BO_USSE, SGX_CTX_BO_RASTGEOM, SGX_CTX_BO_VTX,
+};
+#define SGX_CTX_NFRAMEBUF (sizeof sgx_ctx_framebufs / sizeof sgx_ctx_framebufs[0])
+
+/* Two sets unless SGX_PIPELINE=0 asks for one. */
+static int sgx_pipeline_wanted(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = SGX_ENVS("SGX_PIPELINE");
+
+		on = !(e && *e == '0');
+	}
+	return on;
+}
+
+/* The second set, the size of the first. Failing is not fatal: the frame is
+ * built into the one set and the wait comes back. */
+static void ctx_alloc_alt(struct sgx_context *ctx)
+{
+	unsigned i;
+
+	for (i = 0; i < SGX_CTX_NFRAMEBUF; i++) {
+		enum sgx_ctx_bo w = sgx_ctx_framebufs[i];
+
+		if (!ctx->bound[w])
+			return;
+		if (ctx->bound_alt[w] && ctx->bo_alt[w].size >= ctx->bo[w].size)
+			continue;
+		if (ctx_alloc_into(ctx, w, ctx->bo[w].size, &ctx->bo_alt[w],
+				   &ctx->bound_alt[w], 0)) {
+			if (SGX_ENV("SGX_DEBUG"))
+				fprintf(sgx_log(), "sgx: pipeline: slot %d has "
+					"no second buffer; keeping the wait\n",
+					(int)w);
+			return;
+		}
+	}
+	ctx->pipelined = 1;
+}
+
+/* Every address in the frame is relocated out of ctx->bo[].gpu_va, so a set
+ * at other addresses needs nothing more than being put in place. */
+static void ctx_swap_framebufs(struct sgx_context *ctx)
+{
+	unsigned i;
+
+	for (i = 0; i < SGX_CTX_NFRAMEBUF; i++) {
+		enum sgx_ctx_bo w = sgx_ctx_framebufs[i];
+		struct sgx_bo tb = ctx->bo[w];
+		int tn = ctx->bound[w];
+
+		ctx->bo[w] = ctx->bo_alt[w];
+		ctx->bound[w] = ctx->bound_alt[w];
+		ctx->bo_alt[w] = tb;
+		ctx->bound_alt[w] = tn;
+	}
+}
+
+/* Wait for the render still reading the set in place, and only then. */
+static void ctx_wait_framebufs(struct sgx_context *ctx)
+{
+	unsigned i;
+
+	for (i = 0; ctx->pipelined && i < SGX_CTX_NFRAMEBUF; i++)
+		if (sgx_bo_is_busy(ctx->ws, &ctx->bo[sgx_ctx_framebufs[i]]))
+			break;
+	if (!ctx->pipelined || i < SGX_CTX_NFRAMEBUF)
+		sgx_wait_idle(ctx->ws);
+}
+
 static int ctx_build_frame_inner(struct sgx_context *ctx);
 
 /* Timed as one section: it runs once per submit, so at ioquake3's six submits
@@ -515,7 +603,7 @@ static int ctx_build_frame_inner(struct sgx_context *ctx)
 		uint64_t t = sgx_perf_mark();
 
 		if (!SGX_ENV("SGX_UNSAFE_NOWAIT"))
-			sgx_wait_idle(ctx->ws);
+			ctx_wait_framebufs(ctx);
 		sgx_perf_add(1, t);
 	}
 
@@ -550,7 +638,7 @@ static int ctx_build_frame_inner(struct sgx_context *ctx)
 	if (ctx->hwtcl) {
 		xpsb_heap_set_ntex(heap, (unsigned)sgx_hwtcl_ntex());
 		ret = sgx_hwtcl_install(heap, use,
-					sgx_ctx_va[SGX_CTX_BO_HEAP],
+					ctx->bo[SGX_CTX_BO_HEAP].gpu_va,
 					SGX_HWTCL_MAT_N);
 		if (ret)
 			return ret;
@@ -3214,7 +3302,7 @@ static void ctx_refresh_sampler_state(struct sgx_context *ctx)
 	 * program DMAs, so this cannot be written under a render that is still
 	 * sampling. After the early returns above, so a bind that writes
 	 * nothing costs nothing. */
-	sgx_wait_idle(ctx->ws);
+	ctx_wait_framebufs(ctx);
 	ctx_write_sampler_slots(ctx, ctx->fs, NULL, heap + SGX_FS_CONST_OFF / 4,
 				SGX_FS_CONST_OFF);
 }
@@ -3261,7 +3349,7 @@ static void ctx_refresh_fs_constants(struct sgx_context *ctx)
 	    ctx->bo[SGX_CTX_BO_HEAP].size)
 		return;
 	/* Same block, same reason as ctx_refresh_sampler_state(). */
-	sgx_wait_idle(ctx->ws);
+	ctx_wait_framebufs(ctx);
 	/* What the caller bound, not what the program declared: the secondary
 	 * program DMAs pool_base + pool_dwords whatever this copies, so a
 	 * program reporting no uniforms read the block's previous contents.
@@ -5996,8 +6084,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			if (!heap || end > ctx->bo[SGX_CTX_BO_HEAP].size)
 				return -EINVAL;
 			r[5] = sgx_vpds_rec_copy(heap,
-						 sgx_ctx_va[SGX_CTX_BO_HEAP],
-						 sgx_ctx_va[SGX_CTX_BO_USSE],
+						 ctx->bo[SGX_CTX_BO_HEAP].gpu_va,
+						 ctx->bo[SGX_CTX_BO_USSE].gpu_va,
 						 k, slot,
 						 ctx->range[k].vtx_floats);
 		}
@@ -6874,7 +6962,7 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 		return 0;		/* the values are in the code */
 	if (sgx_hwtcl_inrec_uniforms())
 		return 0;		/* the values are in the record */
-	return sgx_hwtcl_set_uniforms(heap, sgx_ctx_va[SGX_CTX_BO_HEAP],
+	return sgx_hwtcl_set_uniforms(heap, ctx->bo[SGX_CTX_BO_HEAP].gpu_va,
 				      ctx->vs_const, ctx->vs_const_dwords);
 }
 
@@ -7066,6 +7154,32 @@ static int sgx_flush_inner(struct sgx_context *ctx);
 /* The whole of ending a frame: the records, the submit and whatever wait goes
  * with it. Timed against the frame build so the report can say which of the
  * two a split actually costs. */
+/* After a submit the next frame goes into the other set, which the render
+ * just fired is not reading - the kernel drained the one that did before
+ * firing it. The template is built into it afresh, and the two blocks that
+ * are written only when a uniform or a sampler changes are written again. */
+static void ctx_pipeline_next(struct sgx_context *ctx)
+{
+	if (!ctx->pipelined) {
+		if (ctx->flushes < 2 || !sgx_pipeline_wanted())
+			return;
+		ctx_alloc_alt(ctx);
+		if (!ctx->pipelined)
+			return;
+	}
+	ctx_swap_framebufs(ctx);
+	if (ctx_build_frame(ctx)) {
+		/* The set that was built is still whole; stay on it. */
+		ctx_swap_framebufs(ctx);
+		ctx->pipelined = 0;
+		fprintf(sgx_log(), "sgx: pipeline: the second set could not be "
+			"built; back to one\n");
+		return;
+	}
+	ctx_refresh_fs_constants(ctx);
+	ctx_refresh_sampler_state(ctx);
+}
+
 int sgx_flush(struct sgx_context *ctx)
 {
 	uint64_t t = sgx_perf_mark();
@@ -7143,9 +7257,7 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	 * shader constants. This is the wait the submit no longer does, put
 	 * where it costs the least - the application's draw calls for this
 	 * frame have already run against the GPU rather than after it. */
-	if (sgx_wait_idle(ctx->ws) && SGX_ENVS("SGX_DEBUG"))
-		fprintf(sgx_log(), "sgx: flush: the frame before this one did not "
-			"finish; building this one anyway\n");
+	ctx_wait_framebufs(ctx);
 
 	ctx_update_state(ctx);
 
@@ -7614,9 +7726,9 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 					(end - at) * 4u);
 				ret = sgx_hwtcl_input_const_state(
 					ctx->bo[SGX_CTX_BO_HEAP].map,
-					sgx_ctx_va[SGX_CTX_BO_HEAP],
+					ctx->bo[SGX_CTX_BO_HEAP].gpu_va,
 					ctx->bo[SGX_CTX_BO_USSE].map,
-					sgx_ctx_va[SGX_CTX_BO_USSE],
+					ctx->bo[SGX_CTX_BO_USSE].gpu_va,
 					dv + at, ctx->vs_const,
 					ctx->vs_const_dwords);
 				if (ret)
@@ -7637,9 +7749,9 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		if (ctx_ta_prefix(ctx)) {
 			ret = sgx_hwtcl_input_const_state(
 				ctx->bo[SGX_CTX_BO_HEAP].map,
-				sgx_ctx_va[SGX_CTX_BO_HEAP],
+				ctx->bo[SGX_CTX_BO_HEAP].gpu_va,
 				ctx->bo[SGX_CTX_BO_USSE].map,
-				sgx_ctx_va[SGX_CTX_BO_USSE],
+				ctx->bo[SGX_CTX_BO_USSE].gpu_va,
 				ctx->bo[SGX_CTX_BO_VTX].map,
 				ctx->vs_const, ctx->vs_const_dwords);
 			if (ret)
@@ -7675,7 +7787,7 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 			 * constants. Stamping a HALT over its first word cost
 			 * three quarters of every primitive's pixels. */
 			heap[xpsb_heap_pds_dw(heap, XPSB_PDS_W_SEC)] =
-				(uint32_t)(((sgx_ctx_va[SGX_CTX_BO_HEAP] +
+				(uint32_t)(((ctx->bo[SGX_CTX_BO_HEAP].gpu_va +
 					     XPSB_SEC_PDS_OFF) >> 4) &
 					   0x00ffffffu);
 		}
@@ -7868,6 +7980,13 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		sgx_bo_mark_busy(ctx->ws, &ctx->bo[SGX_CTX_BO_TARGET]);
 		for (u = 0; u < SGX_MAX_TEX_UNITS; u++)
 			sgx_bo_mark_busy(ctx->ws, ctx->tex_bo[u]);
+		for (u = 0; u < SGX_CTX_NFRAMEBUF; u++)
+			sgx_bo_mark_busy(ctx->ws,
+					 &ctx->bo[sgx_ctx_framebufs[u]]);
+		/* Every buffer the kernel is handed, each texture the records
+		 * sample among them. */
+		for (u = 0; u < nh; u++)
+			sgx_bo_mark_busy(ctx->ws, bos[u]);
 	}
 	/* Only a frame that actually carries an armed object asks the kernel
 	 * to read the counters back, so a frame with no query outstanding
@@ -8109,5 +8228,6 @@ drop:
 		ctx->depth_stored = 0;
 	sgx_context_drop_frame(ctx);
 	ctx->flushes++;
+	ctx_pipeline_next(ctx);
 	return 0;
 }

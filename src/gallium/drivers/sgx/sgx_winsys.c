@@ -29,7 +29,7 @@
  * are the other half of this and have to agree with it. */
 static struct { uint64_t start, size, next, dyn; } win[SGX_VM_COUNT] = {
 	{ 0x31000000ull, 0x0ee00000ull, 0, 0x31000000ull },
-	{ 0x20010000ull, 0x00ff0000ull, 0, 0x20010000ull },
+	{ 0x20010000ull, 0x01ff0000ull, 0, 0x20010000ull },
 	{ 0x80000000ull, 0x20000000ull, 0, 0x85000000ull },
 	{ 0x30000000ull, 0x01000000ull, 0, 0x30020000ull },
 	{ 0x40000000ull, 0x02000000ull, 0, 0x40000000ull },
@@ -593,6 +593,11 @@ void sgx_bo_mark_busy(struct sgx_winsys *ws, struct sgx_bo *bo)
 int sgx_bo_is_busy(const struct sgx_winsys *ws, const struct sgx_bo *bo)
 {
 	return ws && bo && ws->busy && bo->busy_gen > ws->completed;
+}
+
+int sgx_bo_needs_wait(const struct sgx_winsys *ws, const struct sgx_bo *bo)
+{
+	return ws && (ws->twod_busy || sgx_bo_is_busy(ws, bo));
 }
 
 int sgx_use_base(struct sgx_winsys *ws, uint64_t gpu_va, uint32_t size,

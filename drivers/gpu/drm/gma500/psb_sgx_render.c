@@ -335,7 +335,10 @@ static const struct {
 	 * out-of-memory event, because from the DPM's side there was room.
 	 * 0x40000000 is where the scene window starts, so nothing is lost. */
 	[SGX_VM_PARAM]    = { 0x31000000ull, 0x0ee00000ull, "parameter heap" },
-	[SGX_VM_PDS]      = { 0x20010000ull, 0x00ff0000ull, "heap, USSE, PDS" },
+	/* Two of each: a context builds a frame into whichever set of heap and
+	 * USSE buffer the part is not still reading. The region PDS_EXEC_BASE
+	 * covers runs 256 MiB, so the window can grow to 32 MiB freely. */
+	[SGX_VM_PDS]      = { 0x20010000ull, 0x01ff0000ull, "heap, USSE, PDS" },
 	/* The fixed context objects - target, depth and the two texture units
 	 * - sit at the bottom of this window and reserve eighty megabytes of
 	 * it between them, so only the top forty-eight were left for

@@ -1138,7 +1138,9 @@ sgx_resource_map_nowait(struct sgx_resource *r, struct sgx_winsys *ws,
 	 * just taken, and every upload of a client array is one of those. The
 	 * wait is not merely wasted there: it drains the part on every upload,
 	 * which is a frame's worth of serialisation for nothing. */
-	if (!nowait)
+	/* And only for a render that names this buffer: the submit marks every
+	 * buffer it hands the kernel, so anything else is not being read. */
+	if (!nowait && sgx_bo_needs_wait(ws, &r->bo))
 		sgx_wait_idle(ws);
 	if (!r->map) {
 		if (sgx_bo_map(ws, &r->bo))
