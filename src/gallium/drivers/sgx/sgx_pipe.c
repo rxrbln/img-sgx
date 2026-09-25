@@ -238,6 +238,11 @@ struct sgx_pipe_context {
 	 * the caller had: these are the Gallium objects as bound, kept for no
 	 * other purpose. */
 	struct blitter_context *blitter;
+	/* The fragment program as the caller bound it, above the stipple
+	 * stage's wrapper, which is what the blitter binds back. */
+	void *pipe_fs;
+	void (*stage_bind_fs)(struct pipe_context *, void *);
+	void (*stage_delete_fs)(struct pipe_context *, void *);
 	void *cur_dsa, *cur_rast;
 	void *cur_samplers[SGX_MAX_TEX_UNITS];
 	unsigned ncur_samplers;
@@ -4770,7 +4775,7 @@ static void sgx_blitter_save(struct sgx_pipe_context *c)
 	util_blitter_save_depth_stencil_alpha(c->blitter, c->cur_dsa);
 	util_blitter_save_stencil_ref(c->blitter, &c->stencil_ref);
 	util_blitter_save_rasterizer(c->blitter, c->cur_rast);
-	util_blitter_save_fragment_shader(c->blitter, c->cur_fs);
+	util_blitter_save_fragment_shader(c->blitter, c->pipe_fs);
 	util_blitter_save_vertex_shader(c->blitter, c->vs);
 	util_blitter_save_vertex_elements(c->blitter, c->velems);
 	util_blitter_save_viewport(c->blitter, &c->viewport);
@@ -4784,6 +4789,23 @@ static void sgx_blitter_save(struct sgx_pipe_context *c)
 	util_blitter_save_vertex_buffers(c->blitter, c->vb, c->nvb);
 	util_blitter_save_fragment_constant_buffer_slot(c->blitter,
 							&c->cur_fs_cb);
+}
+
+static void sgx_pipe_bind_fs_outer(struct pipe_context *pc, void *fs)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	c->pipe_fs = fs;
+	c->stage_bind_fs(pc, fs);
+}
+
+static void sgx_pipe_delete_fs_outer(struct pipe_context *pc, void *fs)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (c->pipe_fs == fs)
+		c->pipe_fs = NULL;
+	c->stage_delete_fs(pc, fs);
 }
 
 static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
@@ -9665,13 +9687,6 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.set_debug_callback = sgx_pipe_set_debug_callback;
 	c->base.resource_copy_region = sgx_pipe_resource_copy_region;
 	c->base.blit = sgx_pipe_blit;
-	/* Last, because it calls back into the table above to build the
-	 * shaders and states it draws with. A context without one still works:
-	 * every copy simply takes the slow path. */
-	c->blitter = util_blitter_create(&c->base);
-	if (!c->blitter)
-		fprintf(sgx_log(), "sgx: no blitter; copies will go through "
-			"the CPU, which reads this memory slowly\n");
 	/* glPolygonStipple: the part has no stipple, so the draw module's
 	 * stage does it in the fragment program - a 32x32 A8 texture on one
 	 * more sampler unit, sampled at gl_FragCoord / 32, and a discard
@@ -9679,11 +9694,26 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * sampler entries of the table above, so it goes in after them, and
 	 * its variant of a program is built through sgx_pipe_create_fs()
 	 * like any other - which is where one that would need a fourth unit
-	 * is refused. Installed after the blitter so the blitter's own
-	 * programs are not wrapped. */
+	 * is refused. */
 	if (!draw_install_pstipple_stage(c->draw, &c->base))
 		fprintf(sgx_log(), "sgx: no polygon stipple stage; "
 			"glPolygonStipple will draw unstippled\n");
+	/* Outermost, so the program the caller bound is known as the caller
+	 * sees it. */
+	c->stage_bind_fs = c->base.bind_fs_state;
+	c->stage_delete_fs = c->base.delete_fs_state;
+	c->base.bind_fs_state = sgx_pipe_bind_fs_outer;
+	c->base.delete_fs_state = sgx_pipe_delete_fs_outer;
+	/* After the stipple stage: the blitter keeps the bind and delete
+	 * entries it finds here but builds its programs later through the
+	 * table, so created before the stage it bound and freed the stage's
+	 * wrappers as the driver's own programs - heap corruption at context
+	 * destroy, and blits drawing with no program. It restores what
+	 * pipe_fs names, at the same level. */
+	c->blitter = util_blitter_create(&c->base);
+	if (!c->blitter)
+		fprintf(sgx_log(), "sgx: no blitter; copies will go through "
+			"the CPU, which reads this memory slowly\n");
 	/* And last, wrapped. The client is one thread saturating one core with
 	 * the other idle, and this is what puts the driver's half of the frame
 	 * on the second: the caller queues into a batch and a driver thread
