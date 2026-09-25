@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright © 2006-2011 Intel Corporation
+ * Copyright © 2026 René Rebe <rene@exactco.de>
  *
  * Authors:
  *	Eric Anholt <eric@anholt.net>
@@ -400,6 +401,11 @@ static int gma_crtc_cursor_set(struct drm_crtc *crtc,
 		goto unlock;
 	}
 
+	if (!psb_gem_is_psb_object(obj)) {
+		ret = -EINVAL;
+		goto unref_cursor;
+	}
+
 	if (obj->size < width * height * 4) {
 		dev_dbg(dev->dev, "Buffer is too small\n");
 		ret = -ENOMEM;
@@ -549,6 +555,9 @@ int gma_crtc_page_flip(struct drm_crtc *crtc,
 
 	if (!crtc_funcs->mode_set_base)
 		return -EINVAL;
+
+	/* The new buffer may still be being rendered into. */
+	psb_sgx_wait_rendered(&to_drm_psb_private(dev)->sgx);
 
 	/* Using mode_set_base requires the new fb to be set already. */
 	crtc->primary->fb = fb;

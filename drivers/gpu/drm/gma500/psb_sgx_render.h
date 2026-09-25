@@ -205,6 +205,9 @@ void psb_sgx_fini(struct drm_device *dev);
 void psb_sgx_resume(struct sgx_device *sgx);
 /* A system suspend: wait out a render the last submit left on the core. */
 void psb_sgx_suspend(struct sgx_device *sgx);
+/* Wait out the render and 2D work still in flight; renders publish no
+ * pending fence, so this is what a scanout of their output must wait on. */
+void psb_sgx_wait_rendered(struct sgx_device *sgx);
 /* The render node's interface; nothing in it touches the display, so every
  * entry is DRM_RENDER_ALLOW. */
 extern const struct drm_ioctl_desc psb_sgx_ioctls[];

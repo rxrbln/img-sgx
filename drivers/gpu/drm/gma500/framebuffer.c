@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /**************************************************************************
  * Copyright (c) 2007-2011, Intel Corporation.
+ * Copyright (c) 2026 René Rebe <rene@exactco.de>
  * All Rights Reserved.
  *
  **************************************************************************/
@@ -10,6 +11,7 @@
 #include <drm/drm_modeset_helper.h>
 
 #include "framebuffer.h"
+#include "gem.h"
 #include "psb_drv.h"
 
 static struct drm_framebuffer *
@@ -17,6 +19,9 @@ psb_user_framebuffer_create(struct drm_device *dev, struct drm_file *filp,
 			    const struct drm_format_info *info,
 			    const struct drm_mode_fb_cmd2 *cmd)
 {
+	struct drm_gem_object *obj;
+	bool scanout;
+
 	/*
 	 * Reject unknown formats, YUV formats, and formats with more than
 	 * 4 bytes per pixel.
@@ -28,6 +33,16 @@ psb_user_framebuffer_create(struct drm_device *dev, struct drm_file *filp,
 	 * Pitch must be aligned to 64 bytes.
 	 */
 	if (cmd->pitches[0] & 63)
+		return ERR_PTR(-EINVAL);
+
+	/* Scanout reads the GTT offset only gma500's own objects carry; an
+	 * SGX shmem object has none, so the caller falls back to a copy. */
+	obj = drm_gem_object_lookup(filp, cmd->handles[0]);
+	if (!obj)
+		return ERR_PTR(-ENOENT);
+	scanout = psb_gem_is_psb_object(obj);
+	drm_gem_object_put(obj);
+	if (!scanout)
 		return ERR_PTR(-EINVAL);
 
 	return drm_gem_fb_create(dev, filp, info, cmd);

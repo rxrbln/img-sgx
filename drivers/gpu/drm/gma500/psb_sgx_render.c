@@ -4553,13 +4553,18 @@ void psb_sgx_resume(struct sgx_device *sgx)
  * thing to take fire_lock then waits a full timeout on a core that was reset
  * underneath it and recovers a stall that never happened. Before the interrupt
  * is uninstalled, because the wait sleeps on it. */
-void psb_sgx_suspend(struct sgx_device *sgx)
+void psb_sgx_wait_rendered(struct sgx_device *sgx)
 {
 	if (!sgx->regs)
 		return;
 	mutex_lock(&sgx->fire_lock);
 	(void)sgx_render_wait(sgx->ddev, sgx);
 	mutex_unlock(&sgx->fire_lock);
+}
+
+void psb_sgx_suspend(struct sgx_device *sgx)
+{
+	psb_sgx_wait_rendered(sgx);
 }
 
 static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
