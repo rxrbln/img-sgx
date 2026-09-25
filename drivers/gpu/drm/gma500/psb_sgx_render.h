@@ -139,7 +139,13 @@ struct sgx_device {
 		/* SGX_SUBMIT_VISTEST: the frame armed objects for the ISP's
 		 * visibility counters, so the wait harvests them. */
 		bool vistest;
+		u32 seq;		/* its number among all renders fired */
 	} pend;
+	/* Renders fired, and the last one known to have ended - advanced by
+	 * the interrupt as well as by a wait, so a display flip can ask from
+	 * interrupt context whether the buffer it shows is finished. */
+	u32 kick_seq;
+	atomic_t done_seq;
 
 	u32 dpm_pages;
 	u32 dpm_cookie[16];
@@ -208,6 +214,12 @@ void psb_sgx_suspend(struct sgx_device *sgx);
 /* Wait out the render and 2D work still in flight; renders publish no
  * pending fence, so this is what a scanout of their output must wait on. */
 void psb_sgx_wait_rendered(struct sgx_device *sgx);
+/* The number of the last render fired, and whether the render of that number
+ * has ended; the second is safe in interrupt context. */
+u32 psb_sgx_kick_seq(struct sgx_device *sgx);
+bool psb_sgx_render_done(struct sgx_device *sgx, u32 seq);
+/* From the SGX interrupt: the events it acknowledged. */
+void psb_sgx_irq_events(struct sgx_device *sgx, u32 ack);
 /* The render node's interface; nothing in it touches the display, so every
  * entry is DRM_RENDER_ALLOW. */
 extern const struct drm_ioctl_desc psb_sgx_ioctls[];

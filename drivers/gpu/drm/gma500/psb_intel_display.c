@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright Â© 2006-2011 Intel Corporation
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Authors:
  *	Eric Anholt <eric@anholt.net>
@@ -513,6 +514,7 @@ void psb_intel_crtc_init(struct drm_device *dev, int pipe,
 			GFP_KERNEL);
 	if (gma_crtc == NULL)
 		return;
+	INIT_WORK(&gma_crtc->flip_work, gma_crtc_flip_work);
 
 	gma_crtc->crtc_state =
 		kzalloc_obj(struct psb_intel_crtc_state);

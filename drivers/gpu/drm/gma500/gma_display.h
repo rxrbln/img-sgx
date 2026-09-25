@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright © 2006-2011 Intel Corporation
+ * Copyright (C) 2026 René Rebe <rene@exactco.de>
  *
  * Authors:
  *	Eric Anholt <eric@anholt.net>
@@ -64,7 +65,9 @@ extern void gma_crtc_prepare(struct drm_crtc *crtc);
 extern void gma_crtc_commit(struct drm_crtc *crtc);
 extern void gma_crtc_disable(struct drm_crtc *crtc);
 extern void gma_crtc_destroy(struct drm_crtc *crtc);
-extern int gma_crtc_page_flip(struct drm_crtc *crtc,
+extern void gma_crtc_flip_work(struct work_struct *work);
+bool gma_crtc_flip_vblank(struct drm_crtc *crtc);
+int gma_crtc_page_flip(struct drm_crtc *crtc,
 			      struct drm_framebuffer *fb,
 			      struct drm_pending_vblank_event *event,
 			      uint32_t page_flip_flags,

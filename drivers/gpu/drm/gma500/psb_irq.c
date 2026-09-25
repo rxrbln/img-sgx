@@ -14,6 +14,7 @@
 #include <drm/drm_print.h>
 #include <drm/drm_vblank.h>
 
+#include "gma_display.h"
 #include "power.h"
 #include "psb_drv.h"
 #include "psb_intel_reg.h"
@@ -122,7 +123,9 @@ static void gma_pipe_event_handler(struct drm_device *dev, int pipe)
 		drm_handle_vblank(dev, pipe);
 
 		spin_lock_irqsave(&dev->event_lock, flags);
-		if (gma_crtc->page_flip_event) {
+		if (gma_crtc_flip_vblank(crtc)) {
+			/* queued flips complete their own event */
+		} else if (gma_crtc->page_flip_event) {
 			drm_crtc_send_vblank_event(crtc,
 						   gma_crtc->page_flip_event);
 			gma_crtc->page_flip_event = NULL;
@@ -216,8 +219,10 @@ static void gma_sgx_interrupt(struct drm_device *dev, u32 stat_1, u32 stat_2)
 
 	/* After the acknowledge, so a waiter that runs immediately reads a
 	 * status word the hardware has already been told about. */
-	if (ack_1)
+	if (ack_1) {
+		psb_sgx_irq_events(&dev_priv->sgx, ack_1);
 		wake_up_all(&dev_priv->sgx.event_wq);
+	}
 }
 
 /* Which SGX events raise the host interrupt line. EVENT_HOST_ENABLE masks the

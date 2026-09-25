@@ -2500,7 +2500,8 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 	if (!sgx->regs) {
 		sgx_ctx_put(&sgx->ctx, sgx->pend.ctx);
 		sgx->pend.ctx = -1;
-		sgx->pend.active = false;
+		atomic_set(&sgx->done_seq, sgx->pend.seq);
+		WRITE_ONCE(sgx->pend.active, false);
 		return -ENODEV;
 	}
 	sgx_kick_env_init(&sgx->scene.k, sgx, sgx->use_ctrl);
@@ -2740,7 +2741,8 @@ done:
 	 * given the one nothing is using. */
 	sgx_ctx_put(&sgx->ctx, sgx->pend.ctx);
 	sgx->pend.ctx = -1;
-	sgx->pend.active = false;
+	atomic_set(&sgx->done_seq, sgx->pend.seq);
+	WRITE_ONCE(sgx->pend.active, false);
 	return ret;
 }
 
@@ -3471,7 +3473,12 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		/* The render is on the core. What the wait needs goes with it,
 		 * because the thread that comes back for it is whichever one
 		 * takes fire_lock next and that may be another client's. */
-		sgx->pend.active = true;
+		WRITE_ONCE(sgx->pend.seq, sgx->kick_seq + 1u);
+		WRITE_ONCE(sgx->kick_seq, sgx->kick_seq + 1u);
+		/* The number before the flag: the interrupt reads them in the
+		 * other order. */
+		smp_wmb();
+		WRITE_ONCE(sgx->pend.active, true);
 		sgx->pend.sf = sf;
 		sgx->pend.sc = sc;
 		sgx->pend.ctx = sc->ctx;
@@ -4560,6 +4567,36 @@ void psb_sgx_wait_rendered(struct sgx_device *sgx)
 	mutex_lock(&sgx->fire_lock);
 	(void)sgx_render_wait(sgx->ddev, sgx);
 	mutex_unlock(&sgx->fire_lock);
+}
+
+u32 psb_sgx_kick_seq(struct sgx_device *sgx)
+{
+	return READ_ONCE(sgx->kick_seq);
+}
+
+/* A render has ended once a wait retired it or the interrupt saw its end.
+ * With the end-of-render interrupt masked (sgx_irq_wait=0) nothing takes the
+ * bit out of EVENT_STATUS until a wait does, so the status word says it. */
+bool psb_sgx_render_done(struct sgx_device *sgx, u32 seq)
+{
+	if ((s32)(atomic_read(&sgx->done_seq) - seq) >= 0)
+		return true;
+	if (!READ_ONCE(sgx->pend.active))
+		return false;
+	smp_rmb();
+	return READ_ONCE(sgx->pend.seq) == seq && sgx->regs &&
+	       (readl(sgx->regs + SGX_CR_EVENT_STATUS) & SGX_F_EV_END_RENDER);
+}
+
+void psb_sgx_irq_events(struct sgx_device *sgx, u32 ack)
+{
+	/* One render on the core at a time, and a 2D job is only started once
+	 * it has been drained - so an end of render here is the pending one's. */
+	if ((ack & SGX_F_EV_END_RENDER) && READ_ONCE(sgx->pend.active) &&
+	    !READ_ONCE(sgx->twod_pend.active)) {
+		smp_rmb();
+		atomic_set(&sgx->done_seq, READ_ONCE(sgx->pend.seq));
+	}
 }
 
 void psb_sgx_suspend(struct sgx_device *sgx)

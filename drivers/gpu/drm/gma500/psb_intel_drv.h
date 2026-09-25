@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2009-2011, Intel Corporation.
+ * Copyright (c) 2026 René Rebe <rene@exactco.de>
  */
 
 #ifndef __INTEL_DRV_H__
@@ -164,6 +165,15 @@ struct gma_crtc {
 	const struct gma_clock_funcs *clock_funcs;
 
 	struct drm_pending_vblank_event *page_flip_event;
+
+	/* A flip left to the vblank interrupt: the base it writes once render
+	 * flip_seq has ended, and the framebuffer it replaces, which flip_work
+	 * unpins and releases after the switch. Under dev->event_lock. */
+	bool flip_queued;
+	u32 flip_base, flip_seq;
+	unsigned int flip_vblanks;
+	struct drm_framebuffer *flip_old_fb, *flip_done_fb;
+	struct work_struct flip_work;
 };
 
 #define to_gma_crtc(x)	\

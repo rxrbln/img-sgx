@@ -77,6 +77,87 @@ static void gma_scanout_track(struct drm_psb_private *dev_priv,
 		fb->format->cpp[0] == 4;
 }
 
+/* Whether a vsync'd flip is left to the vblank interrupt instead of writing
+ * the base from the ioctl. The base register takes effect at once on this
+ * plane, so a write from the ioctl lands wherever the scan is and tears, and
+ * the ioctl had to wait out the render first, blocking the display server. */
+static bool gma_flip_in_vblank = true;
+module_param_named(flip_in_vblank, gma_flip_in_vblank, bool, 0644);
+MODULE_PARM_DESC(flip_in_vblank,
+		 "switch a flipped buffer in the vblank interrupt once its render "
+		 "has ended (default on)");
+
+/* A queued flip whose render never ends still goes out after this many
+ * vblanks, rather than leave the display server waiting on it for good. */
+#define GMA_FLIP_MAX_VBLANKS	60u
+
+void gma_crtc_flip_work(struct work_struct *work)
+{
+	struct gma_crtc *gma_crtc = container_of(work, struct gma_crtc,
+						 flip_work);
+	struct drm_device *dev = gma_crtc->base.dev;
+	struct drm_framebuffer *old;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev->event_lock, flags);
+	old = gma_crtc->flip_done_fb;
+	gma_crtc->flip_done_fb = NULL;
+	spin_unlock_irqrestore(&dev->event_lock, flags);
+	if (old) {
+		psb_gem_unpin(to_psb_gem_object(old->obj[0]));
+		drm_framebuffer_put(old);
+	}
+}
+
+/* Switch to the queued buffer and complete its event. Under event_lock. */
+static void gma_crtc_flip_now(struct drm_crtc *crtc)
+{
+	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
+	struct drm_psb_private *dev_priv = to_drm_psb_private(crtc->dev);
+	const struct psb_offset *map = &dev_priv->regmap[gma_crtc->pipe];
+
+	PSB_WVDC32(gma_crtc->flip_base, map->base);
+	PSB_RVDC32(map->base);
+	gma_crtc->flip_queued = false;
+	gma_crtc->flip_done_fb = gma_crtc->flip_old_fb;
+	gma_crtc->flip_old_fb = NULL;
+	if (gma_crtc->page_flip_event) {
+		drm_crtc_send_vblank_event(crtc, gma_crtc->page_flip_event);
+		gma_crtc->page_flip_event = NULL;
+		drm_crtc_vblank_put(crtc);
+	}
+	schedule_work(&gma_crtc->flip_work);
+}
+
+/* From the vblank interrupt: true when a queued flip went out. */
+bool gma_crtc_flip_vblank(struct drm_crtc *crtc)
+{
+	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
+	struct drm_psb_private *dev_priv = to_drm_psb_private(crtc->dev);
+
+	if (!gma_crtc->flip_queued)
+		return false;
+	if (!psb_sgx_render_done(&dev_priv->sgx, gma_crtc->flip_seq) &&
+	    ++gma_crtc->flip_vblanks < GMA_FLIP_MAX_VBLANKS)
+		return true;
+	gma_crtc_flip_now(crtc);
+	return true;
+}
+
+/* A mode set or a synchronous flip takes over the plane: a flip still queued
+ * goes out first, or its late base write would undo what they program. */
+static void gma_crtc_flip_complete(struct drm_crtc *crtc)
+{
+	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (gma_crtc->flip_queued)
+		gma_crtc_flip_now(crtc);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	flush_work(&gma_crtc->flip_work);
+}
+
 int gma_pipe_set_base(struct drm_crtc *crtc, int x, int y,
 		      struct drm_framebuffer *old_fb)
 {
@@ -90,6 +171,8 @@ int gma_pipe_set_base(struct drm_crtc *crtc, int x, int y,
 	unsigned long start, offset;
 	u32 dspcntr;
 	int ret = 0;
+
+	gma_crtc_flip_complete(crtc);
 
 	if (!gma_power_begin(dev, true))
 		return 0;
@@ -534,6 +617,7 @@ void gma_crtc_destroy(struct drm_crtc *crtc)
 	if (gma_crtc->cursor_pobj)
 		drm_gem_object_put(&gma_crtc->cursor_pobj->base);
 
+	gma_crtc_flip_complete(crtc);
 	kfree(gma_crtc->crtc_state);
 	drm_crtc_cleanup(crtc);
 	kfree(gma_crtc);
@@ -555,6 +639,36 @@ int gma_crtc_page_flip(struct drm_crtc *crtc,
 
 	if (!crtc_funcs->mode_set_base)
 		return -EINVAL;
+	if (READ_ONCE(gma_crtc->page_flip_event))
+		return -EBUSY;
+
+	/* Same layout, so only the base changes: pin the new buffer, and the
+	 * vblank interrupt writes its base once its render has ended. */
+	if (event && gma_flip_in_vblank && IS_PSB(dev) && current_fb &&
+	    current_fb->pitches[0] == fb->pitches[0] &&
+	    current_fb->format == fb->format) {
+		struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+		struct psb_gem_object *pobj = to_psb_gem_object(fb->obj[0]);
+
+		flush_work(&gma_crtc->flip_work);
+		ret = psb_gem_pin(pobj);
+		if (ret)
+			return ret;
+		gma_scanout_track(dev_priv, pobj, fb);
+		drm_framebuffer_get(current_fb);
+		crtc->primary->fb = fb;
+		spin_lock_irqsave(&dev->event_lock, flags);
+		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
+		gma_crtc->flip_base = pobj->offset + crtc->y * fb->pitches[0] +
+				      crtc->x * fb->format->cpp[0];
+		gma_crtc->flip_seq = psb_sgx_kick_seq(&dev_priv->sgx);
+		gma_crtc->flip_vblanks = 0;
+		gma_crtc->flip_old_fb = current_fb;
+		gma_crtc->page_flip_event = event;
+		gma_crtc->flip_queued = true;
+		spin_unlock_irqrestore(&dev->event_lock, flags);
+		return 0;
+	}
 
 	/* The new buffer may still be being rendered into. */
 	psb_sgx_wait_rendered(&to_drm_psb_private(dev)->sgx);
