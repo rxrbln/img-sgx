@@ -6078,16 +6078,25 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 			uint64_t end = (uint64_t)SGX_VPDS_REC_COPY_OFF +
 				(uint64_t)(k + 1) * SGX_HWTCL_VPDS_COPY_STRIDE;
-			unsigned slot = ctx->range[k].vpds_prog ?
-					ctx->range[k].uni : SGX_VPDS_NO_PROG;
+			uint32_t exe = 0;
 
 			if (!heap || end > ctx->bo[SGX_CTX_BO_HEAP].size)
 				return -EINVAL;
+			/* Named the way the frame's own vertex DOUTU is
+			 * relocated: the vertex data master's code base. */
+			if (ctx->range[k].vpds_prog) {
+				int ret = ctx_use_word_for(ctx,
+					sgx_hwtcl_prog_off(ctx->range[k].uni),
+					SGX_HWTCL_PROG_STRIDE, 0u, 0u, &exe);
+
+				if (ret)
+					return ret;
+			}
 			r[5] = sgx_vpds_rec_copy(heap,
 						 ctx->bo[SGX_CTX_BO_HEAP].gpu_va,
-						 ctx->bo[SGX_CTX_BO_USSE].gpu_va,
-						 k, slot,
-						 ctx->range[k].vtx_floats);
+						 k, ctx->range[k].vtx_floats,
+						 ctx->range[k].vpds_prog ? &exe :
+									   NULL);
 		}
 
 		/* Every record gets a copy of the state block, so that what it
@@ -7605,8 +7614,8 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		 * stops a frame holding records of both kinds: every record's
 		 * vertex task is aimed at the transforming program, so a
 		 * record the draw module already transformed is transformed
-		 * twice. The record's own vertex PDS copy can say
-		 * SGX_VPDS_NO_PROG, but the entry point it runs comes from
+		 * twice. The record's own vertex PDS copy can name no program
+		 * of its own, but the entry point it runs comes from
 		 * here. Letting a mixed frame stand renders the scene as a
 		 * texture atlas; the settle path above is safe only because
 		 * the whole frame agrees. */

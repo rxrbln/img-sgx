@@ -187,16 +187,11 @@ int sgx_hwtcl_set_out_dwords(uint32_t *heap, unsigned dwords);
 #define SGX_VPDS_REC_STRIDE_DW	8u
 
 /* Copy the vertex PDS program for record `rec`, giving it `nfloat` floats of
- * record and, when `prog_slot` is not SGX_VPDS_NO_PROG, aiming its DOUTU at
- * that uniform set's program copy. Returns the record's word 5. */
-#define SGX_VPDS_NO_PROG	((unsigned)-1)
-uint32_t sgx_vpds_rec_copy(uint32_t *heap, uint64_t heap_va, uint64_t use_va,
-			   unsigned rec, unsigned prog_slot, unsigned nfloat);
-
-/* Copy the vertex PDS program for record `slot`, aiming its DOUTU at that
- * record's program copy, and return the draw-record word 5 that binds it. */
-uint32_t sgx_hwtcl_vpds_copy(uint32_t *heap, uint64_t heap_va,
-			     uint64_t use_va, unsigned slot);
+ * record and, when `exe` is given, aiming its DOUTU at the program that word
+ * names - code base register, page and offset, bits [18:0]. Returns the
+ * record's word 5. */
+uint32_t sgx_vpds_rec_copy(uint32_t *heap, uint64_t heap_va, unsigned rec,
+			   unsigned nfloat, const uint32_t *exe);
 
 /* Where record `slot`'s vertex program copy sits in the USSE object. */
 unsigned sgx_hwtcl_prog_off(unsigned slot);
