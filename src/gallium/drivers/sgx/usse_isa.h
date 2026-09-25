@@ -81,6 +81,9 @@ enum usse_op {
 	 * dst = src1 * sel1 cop src2 * sel2, alpha through aop. sgxdefs.h
 	 * EURASIA_USE1_OP_SOPWM and the EURASIA_USE1_SOP2WM_* fields. */
 	USSE_SOPWM,
+	/* A word taken as it stands, imm and raw_w1 - for the visibility-test
+	 * group (PCOEFF, ATST8), which nothing else here builds. */
+	USSE_RAW,
 	USSE_OP_COUNT
 };
 
@@ -196,7 +199,8 @@ struct usse_insn {
 	uint8_t sop_sel1, sop_sel2, sop_mod1, sop_mod2;
 	uint8_t sop_cop, sop_aop, sop_wmask;
 
-	uint32_t imm;		/* LIMM */
+	uint32_t imm;		/* LIMM; RAW's w0 */
+	uint32_t raw_w1;	/* RAW's w1 */
 	int32_t offset;		/* BA/BR, in instructions */
 
 	int8_t moe_inc[4];	/* SMLSI: dst, s0, s1, s2                */

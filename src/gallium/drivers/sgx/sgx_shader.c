@@ -3202,6 +3202,24 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	 * refused, and how long a shader may be is not something the caller
 	 * can be expected to know. Each attempt is a fresh codegen because the
 	 * backend writes as it goes and cannot be resumed. */
+	/* Punch-through with the vendor's visibility feedback: the list gains
+	 * the plane-coefficient iteration, which has to land past at least
+	 * one other primary attribute - PCOEFF reads the register before it.
+	 * SGX_NO_PT keeps the single-phase form, whose discard reaches no
+	 * depth: a punch-through object then never holds its depth. */
+	opts.frag_pt = 0;
+	if (stage == UIR_STAGE_FRAGMENT && !getenv("SGX_NO_PT")) {
+		unsigned p;
+
+		sh->attribs.pt_coeff = 1;
+		p = xpsb_attrib_pt_base(&sh->attribs);
+		if (p >= 1u) {
+			opts.frag_pt = 1;
+			opts.frag_pt_pa = p;
+		} else {
+			sh->attribs.pt_coeff = 0;
+		}
+	}
 	memset(&res, 0, sizeof res);
 	for (;;) {
 		unsigned cap = !sh->code_cap ? SGX_SHADER_CODE_INITIAL :
@@ -3346,6 +3364,14 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		memcpy(sh->uni_width, res.uni_width, res.nuniform);
 	}
 	sh->uses_kill = res.uses_kill;
+	sh->pt_phase1 = res.pt_phase1;
+	sh->pt_pool_dw = res.pt_pool_dw;
+	/* Only a program that discards took the form; and PCOEFF's reads are
+	 * raw words the backend's count does not see. */
+	if (!sh->pt_phase1)
+		sh->attribs.pt_coeff = 0;
+	else if (sh->nprimattr < opts.frag_pt_pa + 3u)
+		sh->nprimattr = opts.frag_pt_pa + 3u;
 	sh->coord_f16 = res.coord_f16;
 	if (res.coord_f16)
 		fprintf(sgx_log(), "sgx: a sample packs its coordinate to f16 "

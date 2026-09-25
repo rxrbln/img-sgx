@@ -1143,6 +1143,8 @@ int sgx_temp_ok(unsigned ntemps)
 #define SGX_USSE_FRAG_LONG	0x4000u
 #define SGX_USSE_FRAG_LONG_END	0x8000u
 
+static void ctx_pt_feedback(const struct sgx_isp_set *ff,
+			    const struct sgx_isp_set *bf, uint32_t out[2]);
 static int ctx_use_word(struct sgx_context *ctx, uint32_t usse_off,
 			uint32_t *out);
 static void ctx_set_mte_viewport(struct sgx_context *ctx);
@@ -5119,6 +5121,10 @@ static int ctx_upload_pools(struct sgx_context *ctx)
 			return -ENOSPC;
 		memcpy(dst + base, sh[i]->pool,
 		       sh[i]->pool_dwords * sizeof(uint32_t));
+		if (i == 1 && sh[i]->pt_phase1 && ctx->nrange)
+			ctx_pt_feedback(&ctx->range[0].isp,
+					&ctx->range[0].isp_bf,
+					dst + base + sh[i]->pt_pool_dw);
 		if (SGX_ENV("SGX_DEBUG") && i == 1) {
 			unsigned q;
 
@@ -5857,6 +5863,25 @@ static void ctx_check_record_fits(const struct sgx_context *ctx, unsigned k,
 		(*nsplit)++;
 }
 
+/* The two words ATST8 hands the ISP with a punch-through pixel's visibility,
+ * the depth and stencil test to apply to it - validate.c:3836-3868, the
+ * non-AUTO_COEFF branch - packed from the record's own ISP words A and C.
+ * The alpha compare is ALWAYS: the test is the program's discard. */
+static void ctx_pt_feedback(const struct sgx_isp_set *ff,
+			    const struct sgx_isp_set *bf, uint32_t out[2])
+{
+	uint32_t a = ff->a, c = ff->c;
+	uint32_t cc = (a & SGX_ISP_2SIDED) ? bf->c : c;
+
+	out[0] = ((c >> 8) & 0xffu) << 24 | (a & 0xffu) << 16 |
+		 ((c >> 25) & 7u) << 13 | ((c >> 22) & 7u) << 10 |
+		 ((c >> 19) & 7u) << 7 | ((c >> 16) & 7u) << 4 |
+		 ((a >> 20) & 1u) << 3 | ((a >> 22) & 7u);
+	out[1] = (c & 0xffu) << 16 | 7u << 13 |
+		 ((cc >> 25) & 7u) << 9 | ((cc >> 22) & 7u) << 6 |
+		 ((cc >> 19) & 7u) << 3 | ((cc >> 16) & 7u);
+}
+
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
 	uint32_t pri_mir[XPSB_PRI_PDS_ALT_END / 4 - XPSB_PRI_PDS_ALT / 4];
@@ -6484,9 +6509,31 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					uint32_t uo = usse_next;
 					uint32_t uw = 0, ub = 0;
 					unsigned nt = 0, tf;
-					int r2 = ctx_put_program(ctx, k, uo,
-								 &nt, &ub);
+					const struct sgx_shader *pfs =
+						ctx->range[k].fs;
+					int r2;
 
+					/* Both phases of a punch-through program
+					 * share the DOUTU's code base and 32 KiB
+					 * page, so it does not straddle one. */
+					if (pfs && pfs->pt_phase1) {
+						uint32_t need = (pfs->ninsns +
+							SGX_BLEND_MAX_INSNS + 4u) * 8u;
+						uint32_t u0 = 0, u1 = 0;
+
+						r2 = ctx_use_word(ctx, uo, &u0);
+						if (!r2)
+							r2 = ctx_use_word(ctx,
+								uo + need, &u1);
+						if (r2)
+							return r2;
+						if ((u0 & 0xffu) != (u1 & 0xffu))
+							uo += 0x8000u -
+							      (((u0 >> 8) &
+								0x7ffu) << 4);
+					}
+					r2 = ctx_put_program(ctx, k, uo, &nt,
+							     &ub);
 					if (r2)
 						return r2;
 					usse_next = uo + ub;
@@ -6494,6 +6541,28 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					if (r2)
 						return r2;
 					d[0] = uw;
+					/* Phase 1, which runs for the pixels
+					 * the ISP kept after the feedback: the
+					 * program's own pair-aligned tail. */
+					if (pfs && pfs->pt_phase1) {
+						uint32_t p1 = uo +
+							pfs->pt_phase1 * 8u;
+						uint32_t uw1 = 0;
+
+						r2 = ctx_use_word(ctx, p1, &uw1);
+						if (r2)
+							return r2;
+						if ((uw1 & 0xffu) != (uw & 0xffu))
+							return -ENOSPC;
+						d[1] = (d[1] & ~XPSB_DOUTU1_EXE1) |
+						       ((uw1 >> 8) & 0x7ffu) << 1 |
+						       1u;
+						sgx_ctx_dbg("record %u: punch-"
+							    "through phase 1 at "
+							    "usse +0x%x, doutu "
+							    "%08x %08x\n", k, p1,
+							    d[0], d[1]);
+					}
 					/* The count spans two dwords, the low
 					 * five bits here and the rest in
 					 * ds0[8]; masking it to this one
@@ -6698,13 +6767,22 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					unsigned pend = rfs->pool_base +
 							rfs->pool_dwords;
 
-					if (pend * 4u <= SGX_FS_CONST_COPY_STEP)
+					if (pend * 4u <= SGX_FS_CONST_COPY_STEP) {
 						memcpy((uint32_t *)((char *)
 						       heap + cb) +
 						       rfs->pool_base,
 						       rfs->pool,
 						       rfs->pool_dwords *
 						       sizeof(uint32_t));
+						if (rfs->pt_phase1)
+							ctx_pt_feedback(
+							  &ctx->range[k].isp,
+							  &ctx->range[k].isp_bf,
+							  (uint32_t *)((char *)
+							  heap + cb) +
+							  rfs->pool_base +
+							  rfs->pt_pool_dw);
+					}
 					else if (nfit_said++ < 16u)
 						fprintf(sgx_log(), "sgx: record "
 							"%u: its literal pool "
@@ -7719,6 +7797,38 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 			step = "applying the raster relocations";
 			goto drop;
 		}
+		/* The frame's own program's phase 1, for the records that run
+		 * it: its DOUTU0 was just relocated, and phase 1 shares that
+		 * word's code base and page. */
+		{
+			const struct sgx_shader *ffs = sgx_frame_fs(ctx);
+			uint32_t *hp = ctx->bo[SGX_CTX_BO_HEAP].map;
+
+			if (ffs && ffs->pt_phase1 && hp) {
+				uint32_t fo = ctx->fs_use_off ? ctx->fs_use_off :
+					      XPSB_USSE_FRAG_OFF;
+				uint32_t w0 = 0, w1 = 0;
+				uint32_t *u1 = &hp[XPSB_PRI_PDS_DW +
+						   xpsb_pds_ds_dword(0, 1)];
+
+				ret = ctx_use_word(ctx, fo, &w0);
+				if (!ret)
+					ret = ctx_use_word(ctx, fo +
+						ffs->pt_phase1 * 8u, &w1);
+				if (!ret && (w0 & 0xffu) != (w1 & 0xffu))
+					ret = -ENOSPC;
+				if (ret) {
+					step = "placing punch-through phase 1";
+					goto drop;
+				}
+				*u1 = (*u1 & ~XPSB_DOUTU1_EXE1) |
+				      ((w1 >> 8) & 0x7ffu) << 1 | 1u;
+			} else if (hp) {
+				/* The word outlives the frame: no stale phase 1 */
+				hp[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 1)] &=
+					~XPSB_DOUTU1_EXE1;
+			}
+		}
 		/* The background objects as they now stand in memory, after
 		 * every relocation that could have rewritten them. A region
 		 * the load-back does not reach is either the record's or it is
@@ -8026,6 +8136,20 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 			     cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 			     cmd + XPSB_TA_OOM_OFF / 4, noom, bos, nh,
 			     sub_w, sub_h, &fence);
+	/* Timed against dmesg, to tie a kernel stall report to its frame. */
+	if (SGX_ENV("SGX_DEBUG")) {
+		const struct sgx_shader *ffs = sgx_frame_fs(ctx);
+		struct timespec ts;
+		unsigned q, npt = 0;
+
+		for (q = 0; q < ctx->nrange; q++)
+			npt += ctx->range[q].fs && ctx->range[q].fs->pt_phase1;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		fprintf(sgx_log(), "sgx: submit at %ld.%06ld: %u range(s), "
+			"%u punch-through, frame program %s, ret %d\n",
+			(long)ts.tv_sec, ts.tv_nsec / 1000l, ctx->nrange, npt,
+			ffs && ffs->pt_phase1 ? "punch-through" : "plain", ret);
+	}
 	if (ret) {
 		/* The frame is gone either way, so it must not stay in the
 		 * context. Leaving it there meant the next frame appended to

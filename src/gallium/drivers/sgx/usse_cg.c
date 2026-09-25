@@ -122,6 +122,10 @@ struct cg {
 	uint8_t mod_pa;
 	uint32_t killreg;		/* discard condition, kept until EMIT */
 	int uses_kill, killed;
+	/* Punch-through with feedback: the pool entry holding the two
+	 * feedback words, their sa register, and where phase 1 starts. */
+	int pt;
+	uint32_t pt_poolidx, pt_sa, pt_phase1;
 
 	uint16_t moe[4];
 	int moe_known;
@@ -3190,9 +3194,94 @@ static void emit_modulate(struct cg *c, const struct opnd *d, unsigned mask,
 	c->mod_texel = -1;
 }
 
+/* The vendor's punch-through preamble (opengles2/use.c:3661-3683): a NOP and
+ * PCOEFF, which hands the ISP the depth plane the three coefficient
+ * attributes carry. Operands skewed by one register, as the MOE steps them
+ * over its two iterations; src2 is the second feedback word. */
+static void emit_pt_preamble(struct cg *c)
+{
+	static const float mark[4] = { -1.5e30f, 2.5e29f, -3.5e28f, 4.5e27f };
+	struct usse_insn in;
+	unsigned comp, p = c->opts.frag_pt_pa;
+
+	if (!c->pt)
+		return;
+	c->pt_poolidx = pool_add_c(c, mark, &comp);
+	if (c->failed)
+		return;
+	c->pt_sa = c->pool[c->pt_poolidx].sa_base;
+	if (c->pt_sa + 1u > 0x7fu) {
+		fail(c, "punch-through feedback words past sa127");
+		return;
+	}
+	memset(&in, 0, sizeof in);
+	in.op = USSE_NOP;
+	emit(c, &in);
+	memset(&in, 0, sizeof in);
+	in.op = USSE_RAW;
+	in.raw_w1 = 0xF8300004u;
+	in.imm = 0xB0000000u | ((p - 1u) & 0x7fu) << 14 |
+		 ((p + 1u) & 0x7fu) << 7 | ((c->pt_sa + 1u) & 0x7fu);
+	emit(c, &in);
+}
+
+/* Phase 1 of a punch-through program: it runs for the pixels the ISP kept
+ * and writes their colour out of the primary attribute phase 0 left it in.
+ * It starts on an instruction pair (usp/uspshader.c:795-800), and a blend
+ * the driver appends behind this move runs in it too. */
+static void emit_pt_phase1(struct cg *c)
+{
+	struct usse_insn in;
+
+	if (!c->pt)
+		return;
+	memset(&in, 0, sizeof in);
+	in.op = USSE_NOP;
+	if (c->n & 1)
+		emit(c, &in);
+	c->pt_phase1 = (uint32_t)c->n;
+	memset(&in, 0, sizeof in);
+	in.op = USSE_MOV;
+	in.mask = 1;
+	in.dst.bank = USSE_OUT;
+	in.dst.num = 0;
+	in.src[1].bank = USSE_PA;
+	in.src[1].num = (uint8_t)c->opts.frag_pt_pa;
+	in.end = 1;
+	emit(c, &in);
+}
+
 static void emit_frag_tail(struct cg *c)
 {
 	struct usse_insn proto;
+
+	/* Punch-through: ATST8 tells the ISP which pixels survive - p1 -
+	 * ending phase 0. The ISP commits their depth and drops the rest
+	 * (use.c:3686-3706), and phase 1 writes the colour of those left.
+	 * Written to o0 in phase 0 instead, every pixel kept it: measured,
+	 * the discard did nothing. */
+	if (c->pt) {
+		memset(&proto, 0, sizeof proto);
+		proto.op = USSE_MOV;
+		proto.mask = 1;
+		/* Temporaries do not survive into phase 1; a primary
+		 * attribute does, and ATST8 names it (use.c:3690). */
+		proto.dst.bank = USSE_PA;
+		proto.dst.num = (uint8_t)c->opts.frag_pt_pa;
+		proto.src[1].bank = USSE_TEMP;
+		proto.src[1].num = (uint8_t)c->fragout;
+		emit(c, &proto);
+		memset(&proto, 0, sizeof proto);
+		proto.op = USSE_RAW;
+		proto.raw_w1 = 0xF9340406u;
+		proto.imm = 0xF0000000u |
+			    (c->opts.frag_pt_pa & 0x7fu) << 21 |
+			    (c->opts.frag_pt_pa & 0x7fu) << 14 |
+			    (c->pt_sa & 0x7fu) << 7 |
+			    ((c->pt_sa + 1u) & 0x7fu);
+		emit(c, &proto);
+		return;
+	}
 
 	/* Without .end the USSE runs on into whatever follows it in memory. */
 	memset(&proto, 0, sizeof proto);
@@ -5375,6 +5464,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.mod_texel = -1;
 	c.frag_out_rgba = opts && opts->frag_out_rgba;
 	c.uses_kill = c.fragment && s->uses_kill;
+	c.pt = c.uses_kill && opts && opts->frag_pt && opts->frag_pt_pa >= 1u &&
+	       opts->frag_pt_pa + 2u < 128u;
 	c.frag_tex_preiterated = opts && opts->frag_tex_preiterated;
 	/* Zero is a real base, not "unset": the texel registers are handed out
 	 * in issue order, so a program whose every set is a sampled coordinate
@@ -5532,10 +5623,12 @@ int usse_codegen_ex(const struct uir_shader *s,
 			reset_emit(&c);
 		c.relax_budget = (pass == 0);
 		alloc_regs(&c);
+		emit_pt_preamble(&c);
 		emit_kill_init(&c);
 		emit_in_unpack(&c);
 		for (i = 0; i < s->ninsns && !c.failed; i++)
 			lower_insn(&c, &s->insns[i], i);
+		emit_pt_phase1(&c);
 		c.relax_budget = 0;
 		if (c.failed)
 			break;
@@ -5658,6 +5751,14 @@ int usse_codegen_ex(const struct uir_shader *s,
 			}
 		}
 		res->pool_dwords = QUAD * c.npool;
+		if (c.pt) {
+			if (c.pool_spill[c.pt_poolidx]) {
+				fail(&c, "the feedback words were spilled");
+			} else {
+				res->pt_phase1 = c.pt_phase1;
+				res->pt_pool_dw = c.pt_sa - c.pool_base;
+			}
+		}
 		memcpy(res->limm, c.limm, c.nlimm * sizeof c.limm[0]);
 		res->nlimm = c.nlimm;
 		res->uses_kill = (uint32_t)c.uses_kill;

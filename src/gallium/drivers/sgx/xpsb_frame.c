@@ -674,10 +674,28 @@ static unsigned attrib_issue_list(const struct xpsb_attribs *a,
  * is a TAG sampling the very set the program wants flat
  * (usc2/regpack.c:5722-5726), which cannot arise here: a->colour_set is only
  * ever a set nothing samples. */
+/* EURASIA_PDS_DOUTI_USEISSUE_ZABS: the plane the ISP's depth follows, as
+ * three coefficients, which PCOEFF hands back for punch-through
+ * (opengles2/use.c:2335-2378). The last USE issue of the list. */
+#define XPSB_DOUTI_ZABS	14u
+
 static unsigned attrib_issues(const struct xpsb_attribs *a,
 			      struct xpsb_pds_issue *out)
 {
 	unsigned n = attrib_issue_list(a, out), i;
+
+	if (a->pt_coeff && n < XPSB_PDS_MAX_ISSUE) {
+		memset(&out[n], 0, sizeof out[n]);
+		out[n].texissue = XPSB_DOUTI_NONE;
+		out[n].useissue = XPSB_DOUTI_ZABS;
+		out[n].usedim = 3;
+		out[n].unpacked = 1;
+		out[n].useset = 0xffu;
+		out[n].word = XPSB_DOUTI_NONE | XPSB_DOUTI_ZABS << 12 |
+			      XPSB_DOUTI_FMT_DEFAULT | 2u << 22 |
+			      XPSB_DOUTI_USEEN | XPSB_DOUTI_USELAST;
+		n++;
+	}
 
 	if (!a->flatshade)
 		return n;
@@ -1228,6 +1246,24 @@ void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 	(void)i;
 }
 
+unsigned xpsb_attrib_pt_base(const struct xpsb_attribs *a)
+{
+	struct xpsb_pds_issue issue[XPSB_PDS_MAX_ISSUE];
+	unsigned n = attrib_issues(a, issue), i, reg = 0;
+
+	for (i = 0; i < n; i++) {
+		if (issue[i].useissue == XPSB_DOUTI_ZABS)
+			return reg;
+		if (issue[i].useissue != XPSB_DOUTI_NONE)
+			reg += issue[i].unpacked ?
+			       xpsb_douti_regs(issue[i].usedim,
+					       issue[i].usef16) : 1u;
+		if (issue[i].texissue != XPSB_DOUTI_NONE)
+			reg++;
+	}
+	return reg;
+}
+
 /* Rebuilds the primary PDS program in place. The USE task words and the
  * texture state words are read back out of the heap rather than carried here,
  * so whatever xpsb_frame_set_texture() wrote survives and the ntex == 1 form
@@ -1607,7 +1643,7 @@ static void pds_use_for_issues(uint32_t use[3], unsigned n,
 		use[0] &= ~XPSB_DOUTU_TEXDEP;
 	else
 		use[0] |= XPSB_DOUTU_TEXDEP;
-	use[1] &= ~XPSB_DOUTU1_PUNCHTHROUGH;
+	use[1] &= ~(XPSB_DOUTU1_PUNCHTHROUGH | XPSB_DOUTU1_EXE1);
 	if (a->uses_kill && !XPSB_ENVS("SGX_NO_PUNCHTHROUGH"))
 		use[1] |= XPSB_DOUTU1_PUNCHTHROUGH_PHASE1;
 	for (i = 0; i < n; i++)

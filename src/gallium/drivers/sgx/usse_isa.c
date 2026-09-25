@@ -53,7 +53,8 @@ static const uint8_t op_srcs[] = {
 	0x6,				/* PCKF16F32            */
 	0x6, 0x6, 0x6,			/* UNPCKF32F16 U16 S16  */
 	0x7,				/* EFO                  */
-	0x6				/* SOPWM                */
+	0x6,				/* SOPWM                */
+	0x0				/* RAW                  */
 };
 
 _Static_assert(sizeof op_srcs / sizeof op_srcs[0] == USSE_OP_COUNT,
@@ -67,7 +68,7 @@ static const char *const op_names[] = {
 	"mov", "movc", "pcku8f32", "unpckf32u8", "smp", "mov", "smlsi", "emit", "nop",
 	"ba", "br", "fadd", "wdf", "pckf16f32",
 	"unpckf32f16", "unpckf32u16", "unpckf32s16",
-	"efo", "sop2wm"
+	"efo", "sop2wm", "raw"
 };
 _Static_assert(sizeof op_names / sizeof op_names[0] == USSE_OP_COUNT,
 	       "op_names[] must have one entry per opcode");
@@ -104,7 +105,7 @@ int usse_op_has_skipinv(unsigned op)
 {
 	switch (op) {
 	case USSE_SMLSI: case USSE_EMIT: case USSE_NOP:
-	case USSE_BA: case USSE_BR: case USSE_WDF:
+	case USSE_BA: case USSE_BR: case USSE_WDF: case USSE_RAW:
 		return 0;
 	default:
 		return op < USSE_OP_COUNT;
@@ -490,6 +491,10 @@ int usse_encode(const struct usse_insn *in, uint64_t *out, const char **err)
 	if (!err) err = &dummy;
 	*err = NULL;
 	if (in->op >= USSE_OP_COUNT) { *err = "unknown opcode"; return -1; }
+	if (in->op == USSE_RAW) {
+		*out = ((uint64_t)in->raw_w1 << 32) | in->imm;
+		return 0;
+	}
 
 	/* Refuse rather than silently drop a modifier the form cannot hold. */
 	if (!usse_op_has_srcmod(in->op))

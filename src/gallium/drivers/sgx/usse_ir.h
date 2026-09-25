@@ -198,6 +198,14 @@ struct uir_codegen_opts {
 	 * in [0,1]: the colour is packed and one sop2wm multiplies the two
 	 * dwords, instead of unpacking the texel to floats and packing back. */
 	int frag_modulate;
+	/* Punch-through with visibility feedback, the vendor's form: a PCOEFF
+	 * preamble, the program's discard reaching the ISP through ATST8 at
+	 * the end of phase 0, and a one-instruction phase 1. frag_pt_pa is
+	 * the first of the three primary attributes the plane-coefficient
+	 * iteration fills; it has to be at least one. The two feedback words
+	 * take a quad of the literal pool, which the driver writes per draw. */
+	int frag_pt;
+	unsigned frag_pt_pa;
 	/* The value came out of the record's packed colour, which the MTE
 	 * packs in the opposite byte order to the one the pack path writes
 	 * for the target - so this program's pack runs reversed. Only a
@@ -374,6 +382,10 @@ struct uir_codegen_result {
 	uint32_t src1_reg;
 	uint32_t has_src1;
 	uint32_t nprimattr;	/* pa registers read                      */
+	/* Under frag_pt: where phase 1 starts, in instructions, and the dword
+	 * of the pool the two feedback words go in. */
+	uint32_t pt_phase1;
+	uint32_t pt_pool_dw;
 	uint32_t nsecattr;	/* sa registers the driver must provide   */
 	uint32_t ninsns;
 

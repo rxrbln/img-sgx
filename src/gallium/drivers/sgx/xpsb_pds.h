@@ -164,6 +164,8 @@ static inline unsigned xpsb_douti_regs(unsigned ncomp, int f16)
  * the program can discard. */
 #define XPSB_DOUTU1_PUNCHTHROUGH	(3u << 24)
 #define XPSB_DOUTU1_PUNCHTHROUGH_PHASE1	(1u << 24)
+/* Phase 1's code address and its valid bit; set per program by the driver. */
+#define XPSB_DOUTU1_EXE1		0xfffu
 
 #define XPSB_DOUTU_ITERDEP	(1u << 19)
 #define XPSB_DOUTU_TEXDEP	(1u << 20)

@@ -1189,6 +1189,10 @@ struct xpsb_attribs {
 	 * vs-float-main-return, any move-only program reading a float
 	 * varying), where the same list with a single constant renders. */
 	unsigned no_dummy;
+	/* The program is punch-through with visibility feedback: the list
+	 * ends in the plane-coefficient iteration its PCOEFF reads, three
+	 * primary attributes at xpsb_attrib_pt_base(). */
+	unsigned pt_coeff;
 	/* Which triangle corner a flat-shaded colour comes from, as 1 + the
 	 * corner, or 0 to interpolate. It reaches the DOUTI FLATSHADE field of
 	 * whichever issue carries the colour - the packed one, or the
@@ -1225,6 +1229,10 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
  * units can sample one coordinate set. Bases past those are not reported. */
 void xpsb_attrib_bases(const struct xpsb_attribs *a, unsigned *colour,
 		       unsigned *set_base, unsigned *tex_base);
+
+/* The first primary attribute of the plane-coefficient iteration a
+ * pt_coeff configuration ends with. */
+unsigned xpsb_attrib_pt_base(const struct xpsb_attribs *a);
 
 /* Floats in the record an attribute configuration describes. */
 unsigned xpsb_attrib_stride(const struct xpsb_attribs *a);
