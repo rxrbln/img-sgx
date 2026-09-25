@@ -890,6 +890,20 @@ static const char *sgx_pipe_get_device_vendor(struct pipe_screen *ps)
  * The fragment caps are the hardware's, and every one of them carries where it
  * came from in sgx_screen.c.
  */
+/* Native integers, SGX_INTEGERS=1 until they are measured: the part builds
+ * them from 16-bit multiply-adds and bitwise ops, see work/int32. */
+static int sgx_integers(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = SGX_ENVS("SGX_INTEGERS");
+
+		on = e && *e && *e != '0';
+	}
+	return on;
+}
+
 static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 {
 	struct pipe_shader_caps *c =
@@ -897,9 +911,8 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 
 	draw_init_shader_caps(c);
 	c->supported_irs = (1 << PIPE_SHADER_IR_NIR) | (1 << PIPE_SHADER_IR_TGSI);
-	/* mesa/st insists the two stages agree, and the fragment pipeline has
-	 * no integer path at all. */
-	c->integers = false;
+	/* mesa/st insists the two stages agree */
+	c->integers = sgx_integers();
 	c->int16 = false;
 	c->fp16 = false;
 	c->fp16_derivatives = false;
@@ -919,6 +932,7 @@ static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 
 	c = (struct pipe_shader_caps *)&ps->shader_caps[MESA_SHADER_FRAGMENT];
 	c->supported_irs = (1 << PIPE_SHADER_IR_NIR) | (1 << PIPE_SHADER_IR_TGSI);
+	c->integers = sgx_integers();
 	c->max_instructions = 512;
 	c->max_alu_instructions = 512;
 	c->max_tex_instructions = 512;
@@ -1045,6 +1059,30 @@ static const struct nir_shader_compiler_options sgx_vs_nir_options = {
    .has_fused_comp_and_csel = true,
 };
 
+/* The same options with integers kept, and what has no instruction lowered */
+static void sgx_nir_options_int(nir_shader_compiler_options *o)
+{
+	o->no_integers = false;
+	o->lower_bitops = false;
+	o->lower_bitfield_insert = true;
+	o->lower_bitfield_extract = true;
+	o->lower_bitfield_reverse = true;
+	o->lower_bit_count = true;
+	o->lower_find_lsb = true;
+	o->lower_ifind_msb = true;
+	o->lower_ufind_msb = true;
+	o->lower_uadd_carry = true;
+	o->lower_usub_borrow = true;
+	o->lower_mul_high = true;
+	o->lower_hadd = true;
+	o->lower_uadd_sat = true;
+	o->lower_iadd_sat = true;
+	o->lower_usub_sat = true;
+	o->lower_insert_byte = true;
+	o->lower_insert_word = true;
+	o->lower_extract_byte = true;
+	o->lower_extract_word = true;
+}
 
 static void sgx_pipe_init_caps(struct pipe_screen *ps)
 {
@@ -1132,8 +1170,8 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 
 	/* GLSL 1.20 is what a driver without integers can honestly claim, and
 	 * it is what ES 2.0 needs. */
-	c->glsl_feature_level = 120;
-	c->glsl_feature_level_compatibility = 120;
+	c->glsl_feature_level = sgx_integers() ? 130 : 120;
+	c->glsl_feature_level_compatibility = c->glsl_feature_level;
 
 	/* All from the draw module, which is what runs the vertex stage. */
 	/* Not while the threaded context is in circuit: a user buffer is a
@@ -1884,6 +1922,16 @@ struct pipe_screen *sgx_screen_create_ws(struct sgx_winsys *ws)
 	s->base.get_screen_fd = sgx_pipe_get_screen_fd;
 	s->base.nir_options[MESA_SHADER_VERTEX] = &sgx_vs_nir_options;
 	s->base.nir_options[MESA_SHADER_FRAGMENT] = &sgx_fs_nir_options;
+	if (sgx_integers()) {
+		static nir_shader_compiler_options vs_int, fs_int;
+
+		vs_int = sgx_vs_nir_options;
+		fs_int = sgx_fs_nir_options;
+		sgx_nir_options_int(&vs_int);
+		sgx_nir_options_int(&fs_int);
+		s->base.nir_options[MESA_SHADER_VERTEX] = &vs_int;
+		s->base.nir_options[MESA_SHADER_FRAGMENT] = &fs_int;
+	}
 	sgx_pipe_init_caps(&s->base);
 	sgx_pipe_init_shader_caps(&s->base);
 	return &s->base;
@@ -5485,8 +5533,8 @@ static void sgx_shader_refuse(const struct pipe_shader_state *st,
 /* IF, ELSE, ENDIF, BRK, CONT, BGNLOOP, ENDLOOP in Mesa's numbering. */
 static int sgx_fs_is_cf(unsigned op)
 {
-	return op == 74u || op == 77u || op == 78u || op == 73u ||
-	       op == 96u || op == 99u || op == 101u;
+	return op == 74u || op == 75u || op == 77u || op == 78u ||
+	       op == 73u || op == 96u || op == 99u || op == 101u;
 }
 
 /* skip_unread says the sample has channels of the temporary it does not
@@ -6067,6 +6115,14 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			nir_lower_tex_options lo = { .lower_1d = true };
 
 			NIR_PASS(_, st->ir.nir, nir_lower_tex, &lo);
+		}
+		/* No divider: a reciprocal estimate corrected by 16-bit
+		 * multiplies, which is what the part has */
+		if (sgx_integers()) {
+			nir_lower_idiv_options io = { 0 };
+
+			NIR_PASS(_, st->ir.nir, nir_lower_idiv, &io);
+			NIR_PASS(_, st->ir.nir, nir_lower_alu);
 		}
 		sgx_nir_flatten_cf(st->ir.nir);
 		conv.tokens = nir_to_tgsi(st->ir.nir, pc->screen);
