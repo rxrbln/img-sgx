@@ -48,10 +48,12 @@
 #define T_TXP	54
 #define T_DIV	70
 #define T_TRUNC	86
+#define T_CEIL	83
 #define T_CMP	66
 #define T_TXB	68
 #define T_TXL	72
 #define T_KILL_IF 116
+#define T_KILL	39
 /* control flow */
 #define T_IF	74
 #define T_ELSE	77
@@ -882,9 +884,65 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		return TGSI_XLAT_OK;
 	}
 
+	/* ceil(x) is -floor(-x). */
+	if (in->opcode == T_CEIL) {
+		struct uir_insn *fl, *mv;
+		uint32_t t = uir_alloc_virt(s);
+
+		if (in->nsrc != 1)
+			return TGSI_XLAT_BAD_OPERANDS;
+		fl = uir_emit(s, UIR_FLOOR);
+		if (!fl)
+			return TGSI_XLAT_BAD_OPERANDS;
+		fl->type = UIR_F32;
+		fl->writemask = in->dst.writemask;
+		fl->dst.cls = UIR_REG_VIRT;
+		fl->dst.index = t;
+		fl->dst.swizzle = 0xe4;
+		if (map_src(s, &in->src[0], &fl->src[0]))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		fl->src[0].negate ^= 1;
+		fl->nsrc = 1;
+
+		mv = uir_emit(s, UIR_MOV);
+		if (!mv)
+			return TGSI_XLAT_BAD_OPERANDS;
+		mv->type = UIR_F32;
+		if (map_dst(s, &in->dst, &mv->dst))
+			return TGSI_XLAT_UNSUPPORTED_FILE;
+		mv->writemask = in->dst.writemask;
+		memset(&mv->src[0], 0, sizeof(mv->src[0]));
+		mv->src[0].cls = UIR_REG_VIRT;
+		mv->src[0].index = t;
+		mv->src[0].swizzle = 0xe4;
+		mv->src[0].negate = 1;
+		mv->nsrc = 1;
+		return TGSI_XLAT_OK;
+	}
+
 	/* KILL_IF discards where src0 < 0, which is UIR_KILL exactly. The
 	 * shader has to say so: the backend keeps the depth write until after
 	 * the kill, and cannot know to do that from the instruction alone. */
+	/* KILL discards unconditionally: KILL_IF on a negative literal. */
+	if (in->opcode == T_KILL) {
+		struct uir_insn *k;
+		unsigned c;
+
+		k = uir_emit(s, UIR_KILL);
+		if (!k)
+			return TGSI_XLAT_BAD_OPERANDS;
+		k->type = UIR_F32;
+		k->writemask = 0xf;
+		memset(&k->src[0], 0, sizeof(k->src[0]));
+		k->src[0].cls = UIR_REG_IMM;
+		k->src[0].swizzle = 0xe4;
+		for (c = 0; c < 4; c++)
+			k->src[0].imm[c] = -1.0f;
+		k->nsrc = 1;
+		s->uses_kill = 1;
+		return TGSI_XLAT_OK;
+	}
+
 	if (in->opcode == T_KILL_IF) {
 		struct uir_insn *k;
 
