@@ -2094,6 +2094,14 @@ psb_intel_sdvo_add_hdmi_properties(struct psb_intel_sdvo_connector *connector)
 	*/
 }
 
+/* No board here reports DVI-I, so the branch below would ship unexercised.
+ * This runs it against a real digital port on demand - the port is still
+ * physically whatever it is, only its type is forced. */
+static bool sdvo_force_dvi_i;
+module_param_named(sdvo_force_dvi_i, sdvo_force_dvi_i, bool, 0600);
+MODULE_PARM_DESC(sdvo_force_dvi_i,
+		 "type the SDVO digital port DVI-I whatever the VBT says");
+
 /* The VBT names the physical connector, which the SDVO device cannot: a port
  * wired as DVI-I carries the digital and the analog half on one plug, and only
  * the board knows. Without this every digital port is typed DVI-D. */
@@ -2108,6 +2116,8 @@ static bool psb_intel_sdvo_vbt_is_dvi_i(struct psb_intel_sdvo *psb_intel_sdvo)
 	else
 		mapping = &dev_priv->sdvo_mappings[1];
 
+	if (sdvo_force_dvi_i)
+		return true;
 	return mapping->initialized &&
 	       mapping->device_type == DEVICE_TYPE_EFP_DVI_I;
 }
