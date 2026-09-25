@@ -379,6 +379,7 @@ parse_sdvo_device_mapping(struct drm_psb_private *dev_priv,
 		p_mapping = &(dev_priv->sdvo_mappings[p_child->dvo_port - 1]);
 		if (!p_mapping->initialized) {
 			p_mapping->dvo_port = p_child->dvo_port;
+			p_mapping->device_type = p_child->device_type;
 			p_mapping->target_addr = p_child->target_addr;
 			p_mapping->dvo_wiring = p_child->dvo_wiring;
 			p_mapping->ddc_pin = p_child->ddc_pin;

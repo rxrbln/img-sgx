@@ -2094,6 +2094,24 @@ psb_intel_sdvo_add_hdmi_properties(struct psb_intel_sdvo_connector *connector)
 	*/
 }
 
+/* The VBT names the physical connector, which the SDVO device cannot: a port
+ * wired as DVI-I carries the digital and the analog half on one plug, and only
+ * the board knows. Without this every digital port is typed DVI-D. */
+static bool psb_intel_sdvo_vbt_is_dvi_i(struct psb_intel_sdvo *psb_intel_sdvo)
+{
+	struct drm_psb_private *dev_priv =
+		to_drm_psb_private(psb_intel_sdvo->base.base.dev);
+	struct sdvo_device_mapping *mapping;
+
+	if (IS_SDVOB(psb_intel_sdvo->sdvo_reg))
+		mapping = &dev_priv->sdvo_mappings[0];
+	else
+		mapping = &dev_priv->sdvo_mappings[1];
+
+	return mapping->initialized &&
+	       mapping->device_type == DEVICE_TYPE_EFP_DVI_I;
+}
+
 static bool
 psb_intel_sdvo_dvi_init(struct psb_intel_sdvo *psb_intel_sdvo, int device)
 {
@@ -2126,7 +2144,11 @@ psb_intel_sdvo_dvi_init(struct psb_intel_sdvo *psb_intel_sdvo, int device)
 	encoder->encoder_type = DRM_MODE_ENCODER_TMDS;
 	connector->connector_type = DRM_MODE_CONNECTOR_DVID;
 
-	if (psb_intel_sdvo_is_hdmi_connector(psb_intel_sdvo, device)) {
+	/* A DVI-I plug cannot be an HDMI one, so the board's word wins over
+	 * what the sink reports. */
+	if (psb_intel_sdvo_vbt_is_dvi_i(psb_intel_sdvo)) {
+		connector->connector_type = DRM_MODE_CONNECTOR_DVII;
+	} else if (psb_intel_sdvo_is_hdmi_connector(psb_intel_sdvo, device)) {
 		connector->connector_type = DRM_MODE_CONNECTOR_HDMIA;
 		psb_intel_sdvo->is_hdmi = true;
 	}

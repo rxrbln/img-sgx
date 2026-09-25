@@ -206,6 +206,7 @@ struct psb_intel_opregion {
 
 struct sdvo_device_mapping {
 	u8 initialized;
+	u16 device_type;	/* the VBT's, which names the connector */
 	u8 dvo_port;
 	u8 target_addr;
 	u8 dvo_wiring;
