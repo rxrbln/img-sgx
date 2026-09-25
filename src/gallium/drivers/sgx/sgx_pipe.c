@@ -8266,6 +8266,12 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 		if (nd)
 			sgx_set_clear_enable(&c->ctx, 0);
 	}
+	/* Where the record carries them, a change opens one: a draw extending
+	 * the open record runs that record's program copy, whose uniforms are
+	 * the first draw's, and every piglit vs-* compare read the same. */
+	if ((sgx_hwtcl_inrec_uniforms() || sgx_hwtcl_limm_uniforms()) &&
+	    c->ctx.draws && sgx_vs_constants_changed(&c->ctx))
+		sgx_next_draw_record(&c->ctx);
 	/* One vertex program per frame means one set of uniform values, and a
 	 * frame cannot mix records the part transformed with records the draw
 	 * module did - they are not the same width. So a caller that changes
