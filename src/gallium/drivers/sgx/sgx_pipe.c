@@ -9092,6 +9092,19 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		unsigned want = (r && r->pipe.clamp_vertex_color) ||
 				(v && v->colour_sat) ? 1u : 0u;
 
+		/* A constant is checked as it stands. */
+		if (fs->modulate_const >= 0) {
+			unsigned at = (unsigned)fs->modulate_const * 4u, k;
+
+			want = at + 4u <= c->ctx.fs_const_dwords;
+			for (k = 0; want && k < 4; k++) {
+				float f;
+
+				memcpy(&f, &c->ctx.fs_const[at + k], sizeof f);
+				want = f >= 0.0f && f <= 1.0f;
+			}
+		}
+
 		if (fs->clamp_key != want) {
 			if (c->ctx.draws) {
 				sgx_perf_note("colour clamp rebuild");

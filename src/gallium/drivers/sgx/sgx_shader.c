@@ -257,10 +257,11 @@ static int frag_is_passthrough(const struct tgsi_insn *insns, unsigned n)
 }
 
 /* A sample times a colour and nothing else: TEX or TXP into a temporary,
- * one MUL of it by a COLOR input into the output, and at most the coordinate
- * moves in front. The fixed-function MODULATE shape. */
+ * one MUL of it by a COLOR input or a constant into the output, and at most
+ * the coordinate moves in front. The fixed-function MODULATE shape. *cidx is
+ * the constant's index, or -1 for the input. */
 static int frag_is_modulate(const struct tgsi_insn *insns, unsigned n,
-			    const struct tgsi_io *io)
+			    const struct tgsi_io *io, int *cidx)
 {
 	int tex = -1, mul = 0;
 	unsigned i, k;
@@ -297,8 +298,14 @@ static int frag_is_modulate(const struct tgsi_insn *insns, unsigned n,
 				    o->absolute)
 					continue;
 				if (o->file == TGSI_F_INPUT && o->index < 16 &&
-				    io->in_semantic[o->index] == SGX_SEM_COLOR)
+				    io->in_semantic[o->index] == SGX_SEM_COLOR) {
+					*cidx = -1;
 					break;
+				}
+				if (o->file == TGSI_F_CONSTANT) {
+					*cidx = (int)o->index;
+					break;
+				}
 			}
 			if (k == 2)
 				return 0;
@@ -2024,8 +2031,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			       !(wide_texel && sh->sampler_mask);
 	/* The same exclusions, for the same reason: anything inserted after
 	 * the sample computes with its channels as floats. */
+	sh->modulate_const = -1;
 	sh->modulate = stage == UIR_STAGE_FRAGMENT &&
-		       frag_is_modulate(insns, n, io);
+		       frag_is_modulate(insns, n, io, &sh->modulate_const);
 	opts.frag_modulate = sh->modulate && sh->clamp_key &&
 			     !opts.frag_out_packed &&
 			     !swz_any_nonidentity() &&

@@ -151,6 +151,9 @@ struct sgx_shader {
 	 * clamp_key is the clamping this form was built for. */
 	int modulate;
 	unsigned clamp_key;
+	/* The constant the texel is multiplied by, or -1 for a COLOR input;
+	 * then clamp_key says its four values were in range when built. */
+	int modulate_const;
 	/* How many texture units sample each input, indexed by TGSI input. */
 	unsigned char tex_units[16];
 	/* Each input's own semantic and semantic index, as TGSI names them.
