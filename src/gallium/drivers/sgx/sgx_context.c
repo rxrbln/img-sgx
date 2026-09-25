@@ -3420,15 +3420,15 @@ int sgx_set_clear_color(struct sgx_context *ctx, uint32_t packed)
 {
 	if (!ctx)
 		return -EINVAL;
-	/* All twenty-four bits are carried now: the immediate is spread over
+	/* All thirty-two bits, alpha on top: the immediate is spread over
 	 * three fields of the instruction and xpsb_gen_usse() writes all of
-	 * them, where it used to write only the low twenty-one. */
-	packed &= 0x00ffffffu;
+	 * them. */
 	{
 		const char *f = SGX_ENVS("SGX_FORCE_CLEAR");
 
 		if (f)
-			packed = (uint32_t)strtoul(f, NULL, 0) & 0x00ffffffu;
+			packed = 0xff000000u |
+				 ((uint32_t)strtoul(f, NULL, 0) & 0x00ffffffu);
 	}
 	if (ctx->clear_color == packed)
 		return 0;

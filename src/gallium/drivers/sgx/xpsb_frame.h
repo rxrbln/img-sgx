@@ -323,7 +323,7 @@ unsigned xpsb_heap_pds_dw(const uint32_t *h, unsigned w);
 #define XPSB_USSE_NSLOT      16
 #define XPSB_FRAG_DEFAULT_LO 0xa0000080u
 #define XPSB_FRAG_DEFAULT_HI 0x81840005u
-#define XPSB_CLEAR_DEFAULT   0x1a1a26u
+#define XPSB_CLEAR_DEFAULT   0xff1a1a26u
 
 /* Slot for the precompiled YUV program of one FOURCC, past the sixteen the
  * captured frame carries. 0x80 bytes holds the longest of them, packed YUV's

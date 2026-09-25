@@ -2830,9 +2830,10 @@ unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 		 * clear of 0xff there stored as 0x1f. The captured default
 		 * 0x1a1a26 hid it, its top byte being under 0x20, and the
 		 * instruction's own high fields already carry the 0xff alpha,
-		 * which is what identified them. */
+		 * which is what identified them. The top byte is the alpha,
+		 * which the caller's clear colour gives. */
 		if (slots[k].off == 0x0040) {
-			uint32_t imm = 0xff000000u | (clear & 0x00ffffffu);
+			uint32_t imm = clear;
 			uint32_t w1 = (uint32_t)(i0 >> 32) & ~0x0003f1f0u;
 
 			w1 |= ((imm >> 21) & 0x1fu) << 4;

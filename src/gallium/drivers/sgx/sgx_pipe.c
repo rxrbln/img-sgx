@@ -2397,7 +2397,8 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 	 * tool happens to interpret the bytes, the reversed order put red and
 	 * blue in each other's channels. Two observers with different
 	 * conventions is what made this take three attempts. */
-	packed = (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
+	packed = (uint32_t)(CLAMP(color->f[3], 0.0f, 1.0f) * 255.0f + 0.5f) << 24 |
+		 (uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16 |
 		 (uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8 |
 		 (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
 	/* A one-byte target keeps the low byte of this, which is blue - so a
