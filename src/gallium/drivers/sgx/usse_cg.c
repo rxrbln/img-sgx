@@ -740,6 +740,26 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 		in.mask = (uint8_t)mask;
 	}
 	span = insn_span(&in);
+	/* A channel at a time where an operand would need the MOE's swizzle
+	 * mode: measured on the part, a .yxzw read that way came back with
+	 * its first two channels zero in every source slot and bank, where
+	 * replicates and runs, which are increment modes, are right.
+	 * SGX_MOE_SWZ keeps the swizzle mode for probing it. */
+	if (!getenv("SGX_MOE_SWZ")) {
+		for (i = 0; i < 3; i++) {
+			unsigned off;
+
+			if (!((slots >> i) & 1))
+				continue;
+			if (!(moe_slot_for(c, s[i].swz, span, &off) & 0x100))
+				continue;
+			for (i = 0; i < 4; i++)
+				if ((mask >> i) & 1)
+					emit_vec(c, uop, d, 1u << i, s, slots,
+						 proto);
+			return;
+		}
+	}
 	in.dst.bank = d->bank;
 	in.dst.num = (uint8_t)d->base;
 	for (i = 0; i < 3; i++) {
