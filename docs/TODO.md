@@ -423,8 +423,31 @@ port carries 100-200 MHz, so 1920x1200 reduced-blanking at 154.0 MHz and
 1920x1080 at 148.5 MHz both fit, and 1920x1200 at standard blanking fits the
 port but needs the pipe driven double wide.
 
-Four things stood between a plugged monitor and a picture, all now patched and
-none yet run on hardware:
+Four things stood between a plugged monitor and a picture, all patched and now
+**run on hardware for the first time** (booklet, a Nokia Booklet 3G, 2026-09-25).
+The digital port enumerates as `HDMI-A-1` on encoder 45, type TMDS, with
+`possible crtcs 0x1` - pipe A, which is what `sdvo_mask` intends and confirms
+the `crtc_mask = (1 << 0) | (1 << 1)` left in psb_intel_sdvo.c is dead code:
+DRM reads `possible_crtcs`, which `psb_setup_outputs()` overwrites afterwards.
+
+With no sink attached the connector was forced on. Mode filtering behaved:
+of the fallback list only 800x600, 848x480 and 640x480 survived, which are
+exactly the modes whose pixel clock times an available multiplier lands inside
+the port's 100-200 MHz window. A modeset to 800x600-60.32Hz then succeeded, and
+page flips on that pipe completed at **60.31-60.32 Hz** - so the PLL locked at
+the requested frequency, the pipe scans out, and vblanks arrive. No driver
+error was logged; the only noise is the EDID read failing over GMBUS, which is
+expected with nothing plugged in.
+
+What that does and does not establish: the port is programmed and running, but
+no physical display has been attached, so a picture is still unconfirmed. Two
+of the four fixes were not exercised by this run - double wide needs a pixel
+clock above nine tenths of the core clock, which the forced fallback modes are
+far below, and the watermarks were programmed but not measured against
+underrun. Attaching a sink, or injecting an EDID that offers 1920x1200, is what
+closes those.
+
+The four:
 
 - **No hot-plug detection at all** - the connector's poll flags have been
   commented out since the driver was merged and there is no hot-plug hook, so
