@@ -5555,6 +5555,8 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			/* the same move, into that temporary: destination
 			 * bank becomes 0 and its register number `reg` */
 			w1 &= ~0x00080003u;
+			/* The blend behind it ends the program now */
+			w1 &= ~SGX_INSN_END_HI;
 			w0 = (w0 & ~0x0fe00000u) | ((reg & 0x7fu) << 21);
 			out[pm] = ((uint64_t)w1 << 32) | w0;
 			if (logicop) {
