@@ -1367,8 +1367,9 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 		 * unit assumes, so it has an allocator of its own rather than
 		 * six resources or a taller chain. */
 		if (templ->target == PIPE_TEXTURE_CUBE) {
-			if (sgx_resource_create_cube(&r->r, s->ws, fmt, w,
-						     bind, nl) !=
+			if (sgx_resource_create_cube_planes(&r->r, s->ws, fmt,
+					w, bind, nl,
+					sgx_format_chunks(templ->format)) !=
 			    SGX_RESOURCE_OK) {
 				FREE(r);
 				return NULL;
@@ -1380,8 +1381,9 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 			 * the next size up, which would scale its
 			 * coordinates. */
 			enum sgx_resource_status st =
-				sgx_resource_create_3d(&r->r, s->ws, fmt, w, h,
-						       templ->depth0, bind, nl);
+				sgx_resource_create_3d_planes(&r->r, s->ws,
+					fmt, w, h, templ->depth0, bind, nl,
+					sgx_format_chunks(templ->format));
 
 			if (st != SGX_RESOURCE_OK) {
 				sgx_dbg("resource: %ux%ux%u volume refused: "

@@ -212,6 +212,19 @@ sgx_resource_create_3d(struct sgx_resource *r, struct sgx_winsys *ws,
 		       enum sgx_format fmt, uint32_t w, uint32_t h, uint32_t d,
 		       unsigned bind, uint32_t nlevels);
 
+/* Both again for a texel in planes (sgx_format_chunks()): each plane holds
+ * the whole chain. */
+enum sgx_resource_status
+sgx_resource_create_cube_planes(struct sgx_resource *r,
+				struct sgx_winsys *ws, enum sgx_format fmt,
+				uint32_t size, unsigned bind,
+				uint32_t nlevels, uint32_t nchunks);
+enum sgx_resource_status
+sgx_resource_create_3d_planes(struct sgx_resource *r, struct sgx_winsys *ws,
+			      enum sgx_format fmt, uint32_t w, uint32_t h,
+			      uint32_t d, unsigned bind, uint32_t nlevels,
+			      uint32_t nchunks);
+
 /* Where a face's level begins, in bytes from the object's start. */
 uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
 				  uint32_t face, uint32_t level);

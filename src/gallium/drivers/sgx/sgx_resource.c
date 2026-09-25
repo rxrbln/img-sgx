@@ -452,13 +452,24 @@ sgx_resource_create_planes(struct sgx_resource *r, struct sgx_winsys *ws,
 }
 
 enum sgx_resource_status
+sgx_resource_create_3d_planes(struct sgx_resource *r, struct sgx_winsys *ws,
+			      enum sgx_format fmt, uint32_t w, uint32_t h,
+			      uint32_t d, unsigned bind, uint32_t nlevels,
+			      uint32_t nchunks)
+{
+	if (!r || !d)
+		return SGX_RESOURCE_BAD_SIZE;
+	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, 1, 0u, d,
+				nchunks);
+}
+
+enum sgx_resource_status
 sgx_resource_create_3d(struct sgx_resource *r, struct sgx_winsys *ws,
 		       enum sgx_format fmt, uint32_t w, uint32_t h, uint32_t d,
 		       unsigned bind, uint32_t nlevels)
 {
-	if (!r || !d)
-		return SGX_RESOURCE_BAD_SIZE;
-	return create_tex_faces(r, ws, fmt, w, h, bind, nlevels, 1, 0u, d, 1u);
+	return sgx_resource_create_3d_planes(r, ws, fmt, w, h, d, bind,
+					     nlevels, 1u);
 }
 
 /* One side of the guard, as a ruler: each texel names the 64-byte block of
@@ -533,9 +544,10 @@ sgx_resource_fill_border(struct sgx_resource *r, struct sgx_winsys *ws,
  * Twiddled, always: the cube texture type is one of the log2-size encodings,
  * which is the twiddled layout. There is no linear cube. */
 enum sgx_resource_status
-sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
-			 enum sgx_format fmt, uint32_t size,
-			 unsigned bind, uint32_t nlevels)
+sgx_resource_create_cube_planes(struct sgx_resource *r,
+				struct sgx_winsys *ws, enum sgx_format fmt,
+				uint32_t size, unsigned bind,
+				uint32_t nlevels, uint32_t nchunks)
 {
 	if (!r)
 		return SGX_RESOURCE_BAD_SIZE;
@@ -544,7 +556,16 @@ sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
 	if (!size || (size & (size - 1u)))
 		return SGX_RESOURCE_BAD_SIZE;
 	return create_tex_faces(r, ws, fmt, size, size, bind, nlevels, 1,
-				SGX_CUBE_FACES, 0u, 1u);
+				SGX_CUBE_FACES, 0u, nchunks);
+}
+
+enum sgx_resource_status
+sgx_resource_create_cube(struct sgx_resource *r, struct sgx_winsys *ws,
+			 enum sgx_format fmt, uint32_t size,
+			 unsigned bind, uint32_t nlevels)
+{
+	return sgx_resource_create_cube_planes(r, ws, fmt, size, bind,
+					       nlevels, 1u);
 }
 
 uint32_t sgx_resource_face_offset(const struct sgx_resource *r,
@@ -569,12 +590,12 @@ static int needs_stage(const struct sgx_resource *r)
 	       sgx_format_block(r->format, NULL, NULL, NULL);
 }
 
-/* The planes and blocks take the copy below; a volume, and a plain
- * twiddled 2D level, keep the twiddle helpers. */
+/* The planes and blocks take the copy below, a volume's planes too; a plain
+ * volume and a plain twiddled 2D level keep the twiddle helpers. */
 static int stage_by_copy(const struct sgx_resource *r)
 {
-	return !r->depth && (r->nchunks > 1 ||
-			     sgx_format_block(r->format, NULL, NULL, NULL));
+	return r->nchunks > 1 ||
+	       (!r->depth && sgx_format_block(r->format, NULL, NULL, NULL));
 }
 
 /* The staging copy's row, in bytes: texels interleaved across the planes,
@@ -609,8 +630,9 @@ static void stage_copy(struct sgx_resource *r, void *obj, uint32_t face,
 	const struct sgx_resource_level *lv = &r->level[level];
 	unsigned bw, bh, bb, bpp = plane_bpp(r);
 	unsigned nch = r->nchunks ? r->nchunks : 1u, unit;
-	uint32_t w = lv->width, h = lv->height, x, y, k, sstride;
-	int lw, lh, block = sgx_format_block(r->format, &bw, &bh, &bb) != 0;
+	uint32_t w = lv->width, h = lv->height, x, y, z, k, sstride;
+	uint32_t d = r->depth && lv->depth ? lv->depth : 1u;
+	int lw, lh, ld, block = sgx_format_block(r->format, &bw, &bh, &bb) != 0;
 	unsigned char *plane = (unsigned char *)obj +
 			       sgx_resource_face_offset(r, face, level);
 	unsigned char *st = r->stage;
@@ -626,14 +648,27 @@ static void stage_copy(struct sgx_resource *r, void *obj, uint32_t face,
 	}
 	lw = exact_log2(w);
 	lh = exact_log2(h);
+	ld = exact_log2(d);
+	/* A volume is always twiddled in three axes, and only a power of two
+	 * is laid out at all - the same limit as xpsb_untwiddle3_level(). */
+	if (r->depth && (lw < 0 || lh < 0 || ld < 0))
+		return;
 	for (k = 0; k < nch; k++, plane += r->chunk_size) {
+		for (z = 0; z < d; z++)
 		for (y = 0; y < h; y++) {
 			for (x = 0; x < w; x++) {
-				unsigned char *a, *b = st + (size_t)y * sstride +
+				unsigned char *a, *b = st +
+					((size_t)z * h + y) * sstride +
 					(size_t)x * (block ? unit : bpp * nch) +
 					(block ? 0u : k * bpp);
 
-				if (r->twiddled && lw >= 0 && lh >= 0)
+				if (r->depth)
+					a = plane + (size_t)unit *
+					    xpsb_twiddle3_index(x, y, z,
+						(uint32_t)lw, (uint32_t)lh,
+						(uint32_t)ld,
+						(enum xpsb_twiddle3)r->twiddle3);
+				else if (r->twiddled && lw >= 0 && lh >= 0)
 					a = plane + (size_t)unit *
 					    xpsb_twiddle_index(x, y, (uint32_t)lw,
 							       (uint32_t)lh);
@@ -710,7 +745,8 @@ sgx_resource_map_face_level_mode(struct sgx_resource *r, struct sgx_winsys *ws,
 	bpp = xpsb_format_bpp((uint32_t)r->format);
 	{
 		uint32_t need = bpp * r->width * r->height * r->level[0].depth;
-		uint32_t need2 = stage_bytes(r, r->width, r->height);
+		uint32_t need2 = stage_bytes(r, r->width, r->height) *
+				 (r->depth ? r->level[0].depth : 1u);
 
 		if (need2 > need)
 			need = need2;
