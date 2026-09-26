@@ -639,6 +639,51 @@ static struct opnd scratch_qw(struct cg *c, unsigned no, unsigned w);
 /* Emit one IR-level vector operation. slots is a bitmask of the USSE source
  * slots used; a single-channel mask is resolved to plain scalar registers so
  * no MOE programming is needed. */
+/* Whether a vector write clobbers a register a later iteration of the same
+ * instruction reads; iterations run up the mask, or down when reverse. */
+static int war_hazard(const struct opnd *d, unsigned mask,
+		      const struct opnd s[3], unsigned slots, int reverse)
+{
+	unsigned i, k1, k2;
+
+	for (i = 0; i < 3; i++) {
+		if (!((slots >> i) & 1) || s[i].bank != d->bank)
+			continue;
+		for (k2 = 0; k2 < 4; k2++) {
+			unsigned r = s[i].base + chan(s[i].swz, k2);
+
+			if (!((mask >> k2) & 1))
+				continue;
+			for (k1 = 0; k1 < 4; k1++)
+				if (((mask >> k1) & 1) &&
+				    (reverse ? k1 > k2 : k1 < k2) &&
+				    d->base + k1 == r)
+					return 1;
+		}
+	}
+	return 0;
+}
+
+static unsigned insn_span(const struct usse_insn *in);
+
+/* Whether emit_vec will split this write a channel at a time */
+static int needs_per_channel(struct cg *c, unsigned mask,
+			     const struct opnd s[3], unsigned slots)
+{
+	struct usse_insn in;
+	unsigned i, off, span;
+
+	memset(&in, 0, sizeof in);
+	in.repeat = mask == 0xF ? 4 : 0;
+	in.mask = mask == 0xF ? 0 : (uint8_t)mask;
+	span = insn_span(&in);
+	for (i = 0; i < 3; i++)
+		if (((slots >> i) & 1) &&
+		    (moe_slot_for(c, s[i].swz, span, &off) & 0x100))
+			return 1;
+	return 0;
+}
+
 static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 		     unsigned mask, const struct opnd s[3], unsigned slots,
 		     const struct usse_insn *proto)
@@ -714,14 +759,10 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 				s[0].swz, s[1].bank, s[1].base, s[1].swz,
 				s[2].bank, s[2].base, s[2].swz);
 
-		for (i = 0; i < 3; i++) {
-			if (!((slots >> i) & 1))
-				continue;
-			if (s[i].bank != d->bank || s[i].swz == UIR_SWZ_XYZW)
-				continue;
-			if (s[i].base < d->base + w && d->base < s[i].base + QUAD)
-				hazard = 1;
-		}
+		hazard = war_hazard(d, mask, s, slots, 0);
+		if (hazard && !war_hazard(d, mask, s, slots, 1) &&
+		    !getenv("SGX_MOE_SWZ") && needs_per_channel(c, mask, s, slots))
+			hazard = 0;
 		if (hazard) {
 			struct opnd t = scratch_qw(c, SCRATCH_WAR, w);
 			struct opnd mv[3];
@@ -757,6 +798,15 @@ static void emit_vec(struct cg *c, unsigned uop, const struct opnd *d,
 				continue;
 			if (!(moe_slot_for(c, s[i].swz, span, &off) & 0x100))
 				continue;
+			/* one at a time; backwards when only forwards clobbers */
+			if (war_hazard(d, mask, s, slots, 0) &&
+			    !war_hazard(d, mask, s, slots, 1)) {
+				for (i = 4; i-- > 0; )
+					if ((mask >> i) & 1)
+						emit_vec(c, uop, d, 1u << i, s,
+							 slots, proto);
+				return;
+			}
 			for (i = 0; i < 4; i++)
 				if ((mask >> i) & 1)
 					emit_vec(c, uop, d, 1u << i, s, slots,
@@ -1632,6 +1682,72 @@ int usse_ir_copy_prop(struct uir_shader *s)
  * conditions are that nothing else writes the value - a second write would
  * fill channels this no longer writes - and that every read comes after the
  * write, so no read is of the wider form. */
+/* A vector write whose destination is one of its own swizzled sources has
+ * to go through scratch and be copied back. Give the result a new virtual
+ * instead, where that cannot change what any read sees: the channels it
+ * leaves unwritten are dead, and up to the next write of the register - a
+ * whole one, or none - there is no label or branch. */
+int usse_ir_rename_hazards(struct uir_shader *s)
+{
+	size_t n = s->ninsns, i, j, k;
+	int renamed = 0;
+
+	for (i = 0; i < n; i++) {
+		struct uir_insn *in = &s->insns[i];
+		unsigned wm = in->writemask ? in->writemask : 0xfu;
+		unsigned need = 0, ch;
+		uint32_t v = in->dst.index;
+		int hazard = 0, ok = 1;
+		size_t last = n;
+
+		if (!ir_has_dst(in->op) || in->dst.cls != UIR_REG_VIRT ||
+		    (wm & (wm - 1u)) == 0 || in->op == UIR_BRC)
+			continue;
+		for (k = 0; k < in->nsrc && k < UIR_MAX_SRC; k++)
+			if (in->src[k].cls == UIR_REG_VIRT &&
+			    in->src[k].index == v &&
+			    in->src[k].swizzle != UIR_SWZ_XYZW)
+				hazard = 1;
+		if (!hazard)
+			continue;
+		for (j = i + 1; j < n && ok; j++) {
+			const struct uir_insn *r = &s->insns[j];
+
+			if (r->op == UIR_LABEL || r->op == UIR_BR ||
+			    r->op == UIR_BRC || r->op == UIR_RET) {
+				ok = 0;
+				break;
+			}
+			for (k = 0; k < r->nsrc && k < UIR_MAX_SRC; k++)
+				if (r->src[k].cls == UIR_REG_VIRT &&
+				    r->src[k].index == v)
+					for (ch = 0; ch < 4; ch++)
+						need |= 1u << chan(r->src[k].swizzle,
+								   ch);
+			if (ir_has_dst(r->op) && r->dst.cls == UIR_REG_VIRT &&
+			    r->dst.index == v) {
+				if ((r->writemask ? r->writemask : 0xfu) != 0xfu)
+					ok = 0;
+				last = j;
+				break;
+			}
+		}
+		if (!ok || (need & ~wm))
+			continue;
+		in->dst.index = s->nvirt++;
+		for (j = i + 1; j < n && j <= last; j++) {
+			struct uir_insn *r = &s->insns[j];
+
+			for (k = 0; k < r->nsrc && k < UIR_MAX_SRC; k++)
+				if (r->src[k].cls == UIR_REG_VIRT &&
+				    r->src[k].index == v)
+					r->src[k].index = in->dst.index;
+		}
+		renamed++;
+	}
+	return renamed;
+}
+
 int usse_ir_dot_scalarise(struct uir_shader *s)
 {
 	size_t n = s->ninsns, i, j;
@@ -3023,11 +3139,18 @@ static void lower_cmpset(struct cg *c, const struct uir_insn *n, unsigned test,
 	t = scratch_q(c, 0);
 	d = resolve(c, &n->dst);
 
-	/* t = a - b */
-	s[0] = legal_src0(c, a, 1, n->writemask);
+	/* t = a - b, as -b + a when only b can be src0 */
 	s[1] = konst(USSE_C_ONE, 0);
-	s[2] = b;
-	s[2].neg = !s[2].neg;
+	if (a.bank != USSE_TEMP && a.bank != USSE_PA &&
+	    (b.bank == USSE_TEMP || b.bank == USSE_PA)) {
+		s[0] = b;
+		s[0].neg = !s[0].neg;
+		s[2] = a;
+	} else {
+		s[0] = legal_src0(c, a, 1, n->writemask);
+		s[2] = b;
+		s[2].neg = !s[2].neg;
+	}
 	emit_vec(c, USSE_MAD, &t, n->writemask, s, 0x7, &proto);
 
 	memset(&proto, 0, sizeof proto);
@@ -3396,6 +3519,53 @@ static int smp_desc_reg(struct cg *c, uint32_t index, uint32_t chunk,
 	return 0;
 }
 
+/* Channels of instruction idx's result read before each is written again.
+ * Conservative: control flow ends the walk with every channel live. */
+static unsigned dst_live_chans(const struct cg *c, size_t idx)
+{
+	const struct uir_insn *n = &c->s->insns[idx];
+	unsigned need = 0, killed = 0, j, i, k;
+
+	if (n->dst.cls != UIR_REG_VIRT)
+		return 0xf;
+	for (j = (unsigned)idx + 1; j < c->s->ninsns && killed != 0xf; j++) {
+		const struct uir_insn *in = &c->s->insns[j];
+		int ew;
+
+		switch (in->op) {
+		case UIR_LABEL: case UIR_BR: case UIR_BRC: case UIR_RET:
+			return need | (~killed & 0xfu);
+		case UIR_MOV: case UIR_ADD: case UIR_SUB: case UIR_MUL:
+		case UIR_MAD: case UIR_MIN: case UIR_MAX: case UIR_FRC:
+		case UIR_FLOOR: case UIR_SLT: case UIR_SGE: case UIR_SEQ:
+		case UIR_SNE: case UIR_CMP:
+			ew = 1;
+			break;
+		default:
+			ew = in->op >= UIR_IADD && in->op <= UIR_UCMP;
+			break;
+		}
+		for (i = 0; i < in->nsrc && i < UIR_MAX_SRC; i++) {
+			const struct uir_ref *r = &in->src[i];
+			unsigned rm = ew && in->writemask ? in->writemask : 0xfu;
+
+			if (r->cls != UIR_REG_VIRT || r->index != n->dst.index)
+				continue;
+			for (k = 0; k < 4; k++)
+				if (rm & (1u << k)) {
+					unsigned ch = chan(r->swizzle, k);
+
+					if (!(killed & (1u << ch)))
+						need |= 1u << ch;
+				}
+		}
+		if (in->dst.cls == UIR_REG_VIRT && in->dst.index == n->dst.index &&
+		    in->op != UIR_BRC && in->op != UIR_KILL)
+			killed |= in->writemask ? in->writemask : 0xfu;
+	}
+	return need;
+}
+
 /* The packed 8888 dword's first byte is blue, the order the pixel back end
  * reads: byte k of the texel for channel r, g, b, a. */
 static const uint8_t u8888_byte[4] = { 2, 1, 0, 3 };
@@ -3478,7 +3648,7 @@ static struct opnd smp_raw_dest(struct cg *c, struct opnd d, unsigned cls,
  * does not carry read as GL says a texture without them samples: zero,
  * and one for alpha. */
 static void smp_unpack_class(struct cg *c, struct opnd d, struct opnd raw,
-			     unsigned cls, unsigned nchunk)
+			     unsigned cls, unsigned nchunk, unsigned live)
 {
 	static const uint16_t reset[4] = {
 		MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
@@ -3494,8 +3664,10 @@ static void smp_unpack_class(struct cg *c, struct opnd d, struct opnd raw,
 		 * quad it unpacks into, so writing that one first would
 		 * destroy the source the other three still read. */
 		for (k = QUAD; k-- > 0; )
-			emit_unpack(c, USSE_UNPCKF32U8, (uint8_t)(d.base + k),
-				    raw.bank, raw.base, u8888_byte[k], 1);
+			if (live & (1u << k))
+				emit_unpack(c, USSE_UNPCKF32U8,
+					    (uint8_t)(d.base + k), raw.bank,
+					    raw.base, u8888_byte[k], 1);
 		return;
 	case UIR_TEXCLASS_F32:
 		break;
@@ -4122,11 +4294,17 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 	case UIR_ADD:
 	case UIR_SUB:
 		d = resolve(c, &n->dst);
-		s[0] = legal_src0(c, resolve(c, &n->src[0]), 0, mask);
+		s[0] = resolve(c, &n->src[0]);
 		s[1] = konst(USSE_C_ONE, 0);
 		s[2] = resolve(c, &n->src[1]);
 		if (n->op == UIR_SUB)
 			s[2].neg = !s[2].neg;
+		/* The sum commutes: src0 takes whichever operand it can name */
+		if (s[0].bank != USSE_TEMP && s[0].bank != USSE_PA &&
+		    (s[2].bank == USSE_TEMP || s[2].bank == USSE_PA)) {
+			struct opnd tmp = s[0]; s[0] = s[2]; s[2] = tmp;
+		}
+		s[0] = legal_src0(c, s[0], 0, mask);
 		emit_vec(c, USSE_MAD, &d, mask, s, 0x7, &proto);
 		break;
 
@@ -4470,12 +4648,15 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				/* Emitted straight, so the MOE has to be put
 				 * back first or a swizzle left by the last
 				 * vector instruction redirects the source. */
+				unsigned live = dst_live_chans(c, idx);
+
 				moe_need(c, reset);
 				for (k = 0; k < QUAD; k++)
-					emit_unpack(c, USSE_UNPCKF32U8,
-						    (uint8_t)(d.base + k),
-						    USSE_PA, src[1].base,
-						    u8888_byte[k], 1);
+					if (live & (1u << k))
+						emit_unpack(c, USSE_UNPCKF32U8,
+							    (uint8_t)(d.base + k),
+							    USSE_PA, src[1].base,
+							    u8888_byte[k], 1);
 			}
 			break;
 		}
@@ -4730,7 +4911,9 @@ smp_unpack:
 		 * the surface's own form, not four floats. A program that
 		 * computes with it needs the channels as floats. */
 		if (!c->frag_out_packed && d.bank == USSE_TEMP)
-			smp_unpack_class(c, d, raw, cls, nchunk);
+			smp_unpack_class(c, d, raw, cls, nchunk,
+					 dst_live_chans(c, idx) &
+					 (n->writemask ? n->writemask : 0xfu));
 		break;
 	}
 
@@ -6076,7 +6259,13 @@ int usse_codegen_ex(const struct uir_shader *s,
 			cp->insns_cap = s->ninsns;
 			{
 				int d = usse_ir_dot_scalarise(cp);
+				/* Before the copies: their removal marks a dead
+				 * move with the first unused virtual */
+				int h = getenv("SGX_NO_RENAME") ? 0 :
+					usse_ir_rename_hazards(cp);
 				int k = usse_ir_copy_prop(cp);
+
+				(void)h;
 
 				if (getenv("SGX_IR_TRACE"))
 					fprintf(stderr, "sgx: ir: %d dot(s) "

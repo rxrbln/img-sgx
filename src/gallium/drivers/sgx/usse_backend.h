@@ -67,5 +67,6 @@ void usse_layout_free(struct usse_layout *lay);
  * shader in place and return how many instructions they removed or changed. */
 int usse_ir_copy_prop(struct uir_shader *s);
 int usse_ir_dot_scalarise(struct uir_shader *s);
+int usse_ir_rename_hazards(struct uir_shader *s);
 
 #endif /* USSE_BACKEND_H */
