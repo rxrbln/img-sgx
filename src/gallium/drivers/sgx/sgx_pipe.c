@@ -59,6 +59,11 @@
 #include "sgx_resource.h"
 #include "xpsb_frame.h"
 #include "sgx_sampler.h"
+#include "sgx_killspec.h"
+
+struct sgx_context;
+struct sgx_shader;
+static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh);
 #include "tgsi_parse.h"
 
 #include <stdint.h>
@@ -2036,6 +2041,7 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 		c->cur_fs = NULL;
 	if (c->frame_fs == state)
 		c->frame_fs = NULL;
+	sgx_fs_drop_nokill(&c->ctx, state);
 	sgx_forget_fs(&c->ctx, state);
 	sgx_shader_fini((struct sgx_shader *)state);
 	/* Kept past the compiled form so the program could be built again;
@@ -6017,6 +6023,7 @@ static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
 		free(key);
 		return -1;
 	}
+	sgx_fs_drop_nokill(&c->ctx, sh);
 	sgx_shader_fini(sh);
 	free(sh->src_insns);
 	free(sh->src_io);
@@ -6558,6 +6565,71 @@ int sgx_shader_retarget_border(struct sgx_shader *sh,
 		return -1;
 	}
 	return sgx_fs_fits(sh, cerr, sizeof cerr) ? 0 : -1;
+}
+
+/* Drop the kill-free build of a program, wherever the context names it */
+static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh)
+{
+	if (!sh || !sh->nokill)
+		return;
+	if (ctx)
+		sgx_forget_fs(ctx, sh->nokill);
+	sgx_shader_fini(sh->nokill);
+	free(sh->nokill);
+	sh->nokill = NULL;
+}
+
+/* The program without its kills, built with the keys the program has now */
+static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
+					struct sgx_shader *sh)
+{
+	struct tgsi_insn *ins;
+	struct sgx_shader *v;
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+	unsigned n;
+
+	if (sh->nokill && sh->nokill_gen == sh->gen)
+		return sh->nokill;
+	sgx_fs_drop_nokill(&c->ctx, sh);
+	if (sh->nokill_bad == 1 && sh->nokill_gen == sh->gen)
+		return NULL;
+	sh->nokill_gen = sh->gen;
+	sh->nokill_bad = 1;
+	if (!sh->src_insns || !sh->src_io)
+		return NULL;
+	ins = malloc(sh->src_n * sizeof *ins);
+	v = calloc(1, sizeof *v);
+	if (!ins || !v) {
+		free(ins);
+		free(v);
+		return NULL;
+	}
+	n = sgx_strip_kills(sh->src_insns, sh->src_n, ins);
+	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, ins, n, NULL, 0,
+				     sh->src_io, cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_fs_keys_clear();
+	sgx_shader_compile_unlock();
+	free(ins);
+	if (st != SGX_SHADER_OK || v->uses_kill ||
+	    v->tex_preiterated != sh->tex_preiterated ||
+	    !sgx_fs_fits(v, cerr, sizeof cerr)) {
+		sgx_dbg("no kill-free build of program %p: %s\n", (void *)sh,
+			st != SGX_SHADER_OK ? sgx_shader_status_name(st) :
+			"it differs from the program in form");
+		sgx_shader_fini(v);
+		free(v);
+		return NULL;
+	}
+	if (sh->coord_split_in >= 0)
+		memcpy(v->coord_c, sh->coord_c, sizeof v->coord_c);
+	sh->nokill = v;
+	sh->nokill_bad = 0;
+	return v;
 }
 
 int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
@@ -9389,6 +9461,26 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 			return;
 		}
 		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
+	}
+	/* A discard the bound constants cannot reach costs the draw hidden
+	 * surface removal for nothing: run the build without it, opaque. */
+	if (c->cur_fs && ((struct sgx_shader *)c->cur_fs)->uses_kill &&
+	    !SGX_ENVS("SGX_NO_KILLSPEC")) {
+		struct sgx_shader *fs = (struct sgx_shader *)c->cur_fs;
+		const struct sgx_shader *want = fs;
+
+		if (fs->src_insns &&
+		    !sgx_kill_possible(fs->src_insns, fs->src_n,
+				       c->ctx.fs_const, c->ctx.fs_const_dwords)) {
+			struct sgx_shader *v = sgx_fs_nokill(c, fs);
+
+			if (v) {
+				v->attribs.flatshade = fs->attribs.flatshade;
+				want = v;
+			}
+		}
+		if (c->ctx.fs != want)
+			sgx_bind_fs(&c->ctx, want);
 	}
 	/* The vertex data has to be where the draw module can read it, which
 	 * is the CPU when it is the one running the vertex shader. */

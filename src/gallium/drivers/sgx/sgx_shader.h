@@ -135,6 +135,12 @@ struct sgx_shader {
 	/* Ends by selecting against o0's incoming value (it discards), so the
 	 * draw needs the read-modify-write object type. */
 	unsigned uses_kill;
+	/* A build without the kills, run while the constants leave none of
+	 * them reachable (sgx_killspec.c); gen names each compile, so one
+	 * built for an older compile of this program is rebuilt. */
+	struct sgx_shader *nokill;
+	unsigned gen, nokill_gen;
+	unsigned char nokill_bad;
 	/* Punch-through with visibility feedback (SGX_PT): where phase 1
 	 * starts, in instructions, and the pool dword the two feedback words
 	 * go in. Zero phase 1 is the old single-phase form. */

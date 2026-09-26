@@ -3395,6 +3395,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	memcpy(sh->limm, res.limm, res.nlimm * sizeof sh->limm[0]);
 	sh->nlimm = res.nlimm;
 	sh->compiled = 1;
+	{
+		static unsigned gen;
+
+		sh->gen = __atomic_add_fetch(&gen, 1u, __ATOMIC_RELAXED);
+	}
 	return SGX_SHADER_OK;
 }
 

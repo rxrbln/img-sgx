@@ -10,6 +10,7 @@ files_sgx = files(
   'sgx_hwtcl.c',
   'sgx_shader.c',
   'sgx_sampler.c',
+  'sgx_killspec.c',
   'sgx_resource.c',
   'sgx_winsys.c',
   'sgx_winsys_drm.c',
