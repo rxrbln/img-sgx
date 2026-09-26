@@ -5172,7 +5172,7 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 		 * vendor hands CalculatePixelDMSInfo() its
 		 * ui32USESecAttribDataSizeInDwords. Bytes here counted four
 		 * secondary chunks for every real one. */
-		*dms = xpsb_pds_dms_word(*dms, pixel, fs ? fs->ntemps : 0u, n);
+		*dms = xpsb_pds_dms_word(*dms, pixel, fs ? ctx->fs_ntemps : 0u, n);
 		if (e && *e)
 			*dms = (*dms & ~0x3e000000u) |
 			       ((strtoul(e, NULL, 0) << 25) & 0x3e000000u);
@@ -6065,7 +6065,6 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	/* What the template held when the mirrors were taken */
 	struct xpsb_attribs mir_attribs;
 	unsigned mir_width = 0;
-	unsigned mir_temps = 0;
 	int mir_attribs_ok = 0;
 
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
@@ -6385,38 +6384,16 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						ctx->range[k].vtx_floats :
 						ctx->vtx_floats;
 
-					unsigned rt = ctx->range[k].fs->ntemps;
-
 					xpsb_heap_set_record_width(heap, rw, 0);
-					/* The task sizes beside the pixel size
-					 * follow this record's own registers:
-					 * computed for record 0 alone, a record
-					 * costing more per pixel asked for tasks
-					 * that cannot be allocated and locked up
-					 * the core. */
-					if (ctx->sec_sa_dwords &&
-					    !SGX_ENVS("SGX_PART_COUNT") &&
-					    !SGX_ENVS("SGX_TMP_COUNT")) {
-						uint32_t *dms = heap +
-							xpsb_heap_pds_dw(heap,
-								XPSB_PDS_W_CTL);
-
-						*dms = xpsb_pds_dms_word(*dms,
-							*dms &
-							XPSB_DMS_PIXELSIZE_MASK,
-							rt, ctx->sec_sa_dwords);
-					}
-					/* These calls rewrite the template, so a
+					/* Both calls rewrite the template, so a
 					 * record that changed it drops the mirrors. */
 					if (!mir_attribs_ok || mir_width != rw ||
-					    mir_temps != rt ||
 					    memcmp(&mir_attribs,
 						   &ctx->range[k].fs->attribs,
 						   sizeof mir_attribs)) {
 						mir_attribs =
 							ctx->range[k].fs->attribs;
 						mir_width = rw;
-						mir_temps = rt;
 						mir_attribs_ok = 1;
 						win_mir_ok = 0;
 						pri_mir_off = ~0u;
@@ -6739,6 +6716,31 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					 * none at all. */
 					if (!sgx_temp_ok(nt))
 						return -ENOSPC;
+					/* The task sizes beside the record's
+					 * pixel size follow its own registers,
+					 * blend included: computed for another
+					 * program a record costing more asked
+					 * for tasks that cannot be allocated,
+					 * and one with a blend's temporaries
+					 * unaccounted shared them between
+					 * pixels. */
+					if (ctx->sec_sa_dwords &&
+					    !SGX_ENVS("SGX_PART_COUNT") &&
+					    !SGX_ENVS("SGX_TMP_COUNT")) {
+						uint32_t *w = SGX_STATE_WINDOW_HEAP(
+							(uint32_t *)ctx->bo[
+							SGX_CTX_BO_HEAP].map,
+							SGX_STATE_COPY_OFF + k *
+							SGX_STATE_WINDOW);
+						uint32_t *dms = w +
+							xpsb_heap_pds_dw(w,
+								XPSB_PDS_W_CTL);
+
+						*dms = xpsb_pds_dms_word(*dms,
+							*dms &
+							XPSB_DMS_PIXELSIZE_MASK,
+							nt, ctx->sec_sa_dwords);
+					}
 					tf = sgx_temp_field(nt);
 					d[1] = (d[1] & ~0xf8000000u) |
 					       (tf << 27);
