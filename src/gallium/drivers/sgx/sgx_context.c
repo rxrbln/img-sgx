@@ -3902,16 +3902,27 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			ctx->vtx_row_cap = (unsigned)need;
 		}
 	}
+	/* What the caller does not supply, the record still needs - up to its
+	 * own width: a ten-float record was written an eleventh default past
+	 * its end. Those slots are the same for every record, so the staged
+	 * rows take them once here; the attributes below rewrite the rest of
+	 * each row for every record. */
+	for (e = 0; e < ctx->vtx_floats; e++) {
+		float def = e < 11u ? rec_default[e] : 0.0f;
+		unsigned q, r;
+
+		for (q = 0; q < ctx->nve; q++)
+			if (e >= src[q].slot && e < src[q].slot + src[q].ncomp)
+				break;
+		if (q < ctx->nve)
+			continue;
+		for (r = 0; r < SGX_VTX_RUN && r < count; r++)
+			ctx->vtx_row[(size_t)r * ctx->vtx_floats + e] = def;
+	}
 	for (k = 0; k < count; k++) {
 		float *o = ctx->vtx_row +
 			   (size_t)(k % SGX_VTX_RUN) * ctx->vtx_floats;
 		float oow;
-
-		/* What the caller does not supply, the record still needs - up
-		 * to its own width: a ten-float record was written an eleventh
-		 * default past its end. */
-		for (e = 0; e < ctx->vtx_floats; e++)
-			o[e] = e < 11u ? rec_default[e] : 0.0f;
 
 		for (e = 0; e < ctx->nve; e++) {
 			const unsigned char *p = src[e].p +
@@ -3919,10 +3930,14 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			float *d = &o[src[e].slot];
 
 			if (!src[e].half) {
-				unsigned i;
-
-				for (i = 0; i < src[e].ncomp; i++)
-					memcpy(&d[i], p + i * 4, 4);
+				/* Fixed sizes, which compile to moves */
+				switch (src[e].ncomp) {
+				case 4: memcpy(d, p, 16); break;
+				case 3: memcpy(d, p, 12); break;
+				case 2: memcpy(d, p, 8); break;
+				case 1: memcpy(d, p, 4); break;
+				default: break;
+				}
 			} else {
 				unsigned i;
 
@@ -3990,9 +4005,12 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 			       (size_t)(k - r0 + 1) * ctx->vtx_floats *
 			       sizeof(float));
 		}
-		if (!ctx->draw_idx)
-			idx[k] = (uint16_t)(first_v + k);
 	}
+	/* In one pass of their own: written between the record runs, the
+	 * index stores broke the write-combining of both. */
+	if (!ctx->draw_idx)
+		for (k = 0; k < count; k++)
+			idx[k] = (uint16_t)(first_v + k);
 	/* The caller's own indices, moved onto this draw's vertices. Its
 	 * values name records within the draw, so first_v is added to each -
 	 * the same offset the sequential form applies. */
