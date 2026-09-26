@@ -2374,6 +2374,17 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			    frag_in_outside(insns, n, q, 1))
 				break;
 		smp_and_read = q < io_nin && q < 16;
+		/* Two different pairs sampled from one varying, which is
+		 * ioquake3's diffuse .xy and lightmap .zw: the iterated form
+		 * serves both units from the set's first pair, and the
+		 * lightmap atlas was read at the diffuse coordinate. */
+		for (q = 0; !smp_and_read && q < io_nin && q < 16; q++) {
+			unsigned char c0[2], c1[2];
+
+			if (((sh->tex_inputs >> q) & 1) &&
+			    frag_coord_pairs(insns, n, q, c0, c1) > 1)
+				smp_and_read = 1;
+		}
 	}
 	opts.vtx_pack_colour = stage == UIR_STAGE_VERTEX && sgx_vtx_pack_colour;
 	/* A wrapped coordinate is computed, so the iterated form cannot serve
