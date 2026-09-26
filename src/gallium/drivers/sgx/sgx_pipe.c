@@ -6456,8 +6456,8 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	} else {
 		free(insns);
 	}
-	sgx_dbg("stage %d: %u TGSI in, %u USSE out, %u temps\n", stage, n,
-		sh->ninsns, sh->ntemps);
+	sgx_dbg("stage %d: %u TGSI in, %u USSE out, %u temps, program %p\n",
+		stage, n, sh->ninsns, sh->ntemps, (void *)sh);
 	return sh;
 }
 

@@ -1659,7 +1659,9 @@ static uint32_t sgx_isp_passtype(uint32_t w, unsigned type)
  * shades every covered fragment of every alpha-tested surface. */
 static unsigned ctx_isp_passtype(const struct sgx_context *ctx)
 {
-	int kill = ctx->fs && ctx->fs->uses_kill;
+	/* SGX_KILL_OPAQUE: measure what punch-through costs hidden surface
+	 * removal; wrong wherever a discard fires */
+	int kill = ctx->fs && ctx->fs->uses_kill && !SGX_ENV("SGX_KILL_OPAQUE");
 	int trans = ctx->blend_translucent;
 
 	if (kill)

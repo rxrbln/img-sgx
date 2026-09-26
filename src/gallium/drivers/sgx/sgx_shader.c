@@ -824,6 +824,44 @@ static void npot_insn(struct uir_insn *o, enum uir_op op, uint32_t dst,
  * what tells the caller the coordinate is computed now: a sample the iterator
  * serves reads the varying the rasteriser produced, which a fraction of it is
  * not, so the two cannot both be chosen. */
+/* Replace a fragment program by a probe of what a pixel costs without it */
+static void sgx_fs_trivial(struct uir_shader *s, int mode)
+{
+	struct uir_insn keep, *o;
+	size_t i;
+	int have = 0;
+
+	for (i = 0; mode == 2 && i < s->ninsns && !have; i++)
+		if (s->insns[i].op == UIR_TEX || s->insns[i].op == UIR_TEXPROJ ||
+		    s->insns[i].op == UIR_TEXLOD || s->insns[i].op == UIR_TEXBIAS) {
+			keep = s->insns[i];
+			have = 1;
+		}
+	s->ninsns = 0;
+	if (have) {
+		if (keep.src[0].cls != UIR_REG_IN) {
+			keep.src[0] = uir_reg(UIR_REG_IN, 0);
+			keep.src[0].swizzle = UIR_SWZ(0, 1, 1, 1);
+		}
+		o = uir_emit(s, keep.op);
+		if (o)
+			*o = keep;
+	}
+	o = uir_emit(s, UIR_MOV);
+	if (o) {
+		o->type = UIR_F32;
+		o->writemask = 0xf;
+		o->dst = uir_reg(UIR_REG_OUT, 0);
+		o->src[0] = have ? keep.dst : uir_imm4(0.5f, 0.25f, 0.75f, 1.0f);
+		o->src[0].swizzle = UIR_SWZ_XYZW;
+		o->nsrc = 1;
+	}
+	o = uir_emit(s, UIR_EMIT);
+	if (o)
+		o->type = UIR_F32;
+	s->uses_kill = 0;
+}
+
 static int sgx_npot_wrap(struct uir_shader *s, unsigned mask)
 {
 	size_t r, w, add = 0;
@@ -1993,6 +2031,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	}
 	/* Before the sRGB conversion, so that decoding sees the channel the
 	 * texture actually holds rather than a constant the swizzle put there. */
+	/* SGX_FS_TRIVIAL, a cost probe: 1 writes a constant colour, 2 keeps
+	 * only the first sample, read at an input, and writes it. */
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
+	    getenv("SGX_FS_TRIVIAL"))
+		sgx_fs_trivial(s, atoi(getenv("SGX_FS_TRIVIAL")));
 	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
 	    sgx_swz_units_n &&
 	    sgx_swz_apply(s, sgx_swz_units_arr, sgx_swz_units_n)) {
