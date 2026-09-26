@@ -422,12 +422,12 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 #define XPSB_PRI_PDS_DW      (XPSB_PRI_PDS_OFF / 4)
 /* Where a list that does not fit the captured slot goes instead, and how far
  * it may run. A frame that fits stays byte-identical to the capture. */
-#define XPSB_PRI_PDS_ALT     0x480
-/* 0x100 is what the widest list the arrays hold needs: eight issues reach
- * memory dword 40, and their code is eighteen more - 236 bytes. Sized to that
- * rather than to the whole free block, because the per-record copies step by
- * it and a wider step runs them into the vertex PDS copies above. */
-#define XPSB_PRI_PDS_ALT_END 0x580
+/* Past the state window at 0x4500..0x4600, in heap nothing else names: at 0x480
+ * it shared its bytes with the hardware transform's uniforms and secondary
+ * program. Ten issues reach data dword 44 and 23 code words, 280 bytes; the
+ * per-record copies step by this size. */
+#define XPSB_PRI_PDS_ALT     0x4600
+#define XPSB_PRI_PDS_ALT_END 0x4800
 
 /* Unit u's state and address dwords, from the base the frame's program is
  * built at. The data segment's banks alternate every eight dwords, so these
@@ -1115,7 +1115,7 @@ void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex);
  * third never arrived, its lighting saturated and the logo and its cast shadow
  * rendered white instead of purple. The part addresses TC0..TC9. */
 /* Coordinate sets the part iterates. */
-#define XPSB_NCOORD_MAX	3
+#define XPSB_NCOORD_MAX	8
 /* Set entries a program may hold: the coordinate sets and one more
  * carried on the V0 colour iterator, which is not a coordinate set and
  * rides in the record's colour quad rather than widening it. */

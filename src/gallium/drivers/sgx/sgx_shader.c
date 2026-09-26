@@ -3312,6 +3312,24 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		uir_codegen_result_fini(&res);
 		return SGX_SHADER_CODEGEN_FAILED;
 	}
+	/* SGX_USSE_PATCH=n:i=word,...: replace words of an n-instruction
+	 * program, to test what the part does with a hand-edited form */
+	if (getenv("SGX_USSE_PATCH") && res.ninsns <= sh->code_cap) {
+		const char *p = getenv("SGX_USSE_PATCH");
+		char *e;
+
+		if (strtoul(p, &e, 0) == res.ninsns && *e == ':')
+			for (p = e + 1; *p; p = *e ? e + 1 : e) {
+				unsigned long i = strtoul(p, &e, 0);
+
+				if (*e != '=')
+					break;
+				if (i < res.ninsns)
+					sh->code[i] = strtoull(e + 1, &e, 16);
+				else
+					strtoull(e + 1, &e, 16);
+			}
+	}
 	if (getenv("SGX_DEBUG")) {
 		unsigned k;
 

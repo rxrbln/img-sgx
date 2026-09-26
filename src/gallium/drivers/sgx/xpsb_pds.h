@@ -17,7 +17,7 @@
  * way the driver already moves its per-record copies. */
 /* One per coordinate set, plus the dummy texture issue that keeps a
  * textureless pixel task at full rate. */
-#define XPSB_PDS_MAX_ISSUE 8
+#define XPSB_PDS_MAX_ISSUE 10
 #define XPSB_PDS_MAX_DATA  48
 #define XPSB_PDS_MAX_CODE  24  /* 2 + one per issue + one per sampled unit, and the test hook */
 /* Data dwords the captured slot holds. The arrays above are sized for the

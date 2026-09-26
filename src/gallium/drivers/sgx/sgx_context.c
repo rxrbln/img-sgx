@@ -1746,6 +1746,11 @@ static void ctx_cull_word(const struct sgx_context *ctx, uint32_t *rw, int *on)
 		*rw &= ~(1u << 16);
 		*on = 1;
 	}
+	/* SGX_MTE_GROUP=word: the group present with this word when absent */
+	if (!*on && SGX_ENVS("SGX_MTE_GROUP")) {
+		*rw = (uint32_t)strtoul(SGX_ENVS("SGX_MTE_GROUP"), NULL, 0);
+		*on = 1;
+	}
 }
 
 static int ctx_emit_state(struct sgx_context *ctx)
@@ -2284,7 +2289,8 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 				XPSB_VARYING_MASK,
 				heap[xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL)],
 				heap[xpsb_heap_state_off(heap, XPSB_STATE_TEXSIZE)],
-				heap[XPSB_PRI_PDS_DW + 8 + 1]);
+				heap[(ctx->pri_pds_off ? ctx->pri_pds_off :
+				      XPSB_PRI_PDS_OFF) / 4 + 8 + 1]);
 		if (SGX_ENV("SGX_DEBUG") && a) {
 			unsigned q;
 
@@ -4021,6 +4027,27 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	 * exactly like one that was never there. SGX_DUMP_RECORD prints what
 	 * the frame will actually be read from, which is the other end of
 	 * that comparison. */
+	/* SGX_REC_POKE=i=v,...: overwrite float i of every uploaded record */
+	if (SGX_ENVS("SGX_REC_POKE")) {
+		unsigned q;
+
+		for (q = 0; q < count; q++) {
+			const char *p = SGX_ENVS("SGX_REC_POKE");
+			char *e;
+
+			while (*p) {
+				unsigned long i = strtoul(p, &e, 0);
+				float v;
+
+				if (*e != '=')
+					break;
+				v = strtof(e + 1, &e);
+				if (i < ctx->vtx_floats)
+					out[(size_t)q * ctx->vtx_floats + i] = v;
+				p = *e ? e + 1 : e;
+			}
+		}
+	}
 	if (SGX_ENV("SGX_DUMP_RECORD")) {
 		const char *rn = SGX_ENVS("SGX_DUMP_RECORD_N");
 		unsigned lim = rn && *rn ? (unsigned)atoi(rn) : 6u;
@@ -5282,7 +5309,11 @@ static unsigned ctx_pri_pds_off(const struct sgx_context *ctx)
  * never runs into the next one's; the length copied is the region the frame's
  * program actually occupies. */
 #define SGX_PDS_COPY_BYTES	0x80u
-#define SGX_PDS_COPY_STEP	0x80u
+/* A spare-block program is copied whole, 0x100 bytes, into the same slots */
+#define SGX_PDS_COPY_STEP	(XPSB_PRI_PDS_ALT_END - XPSB_PRI_PDS_ALT > \
+				 SGX_PDS_COPY_BYTES ? \
+				 XPSB_PRI_PDS_ALT_END - XPSB_PRI_PDS_ALT : \
+				 SGX_PDS_COPY_BYTES)
 
 static unsigned ctx_rec_pri_pds_off(const struct sgx_context *ctx, unsigned k);
 
@@ -5884,6 +5915,68 @@ static void ctx_pt_feedback(const struct sgx_isp_set *ff,
 		 ((cc >> 19) & 7u) << 3 | ((cc >> 16) & 7u);
 }
 
+/* Sets the iterator hands the program as values. The frame's own block
+ * delivers only the first of several: every later one reads NaN, whatever the
+ * record carries and whichever vertex path wrote it, while the same frame
+ * through a record's own copy is correct. The cause is not found, so such a
+ * frame takes that path. */
+static unsigned ctx_iterated_sets(const struct xpsb_attribs *a)
+{
+	unsigned q, n = 0;
+
+	for (q = 0; q < a->nset; q++)
+		if (a->set[q].iterated)
+			n++;
+	return n;
+}
+
+/* Give every texture issue of a program a mapped address and a descriptor.
+ *
+ * Described as well as addressed. A mapped address alone left the issue's own
+ * control words naming whatever extent the data was built with, and the fetch
+ * then ran off the end of this object: the cache faulted at 0x82555000, more
+ * than a megabyte past a buffer of 256 KiB, on every glmark2 terrain frame. A
+ * 32x1 texture fits inside whatever is mapped and nothing reads the texel.
+ * The frame's own block needs it as much as a record's copy: its unit words
+ * live in the data the attribute builder clears, so a rebuild handed the
+ * dummy issue of a textureless program a descriptor of zeros, and the fetch
+ * behind the last iterated set left that set NaN. only_empty spares issues a
+ * bound unit already describes. */
+static void ctx_describe_tex_issues(uint32_t *d, const struct xpsb_attribs *a,
+				    int only_empty)
+{
+	unsigned char iof[XPSB_MAX_TEX];
+	unsigned ni = 0, nu, u;
+	struct sgx_sampler_state dst;
+	struct sgx_sampler_view dv;
+	uint32_t dw0 = 0, dw1 = 0;
+	int dok;
+
+	memset(&dv, 0, sizeof dv);
+	memset(&dst, 0, sizeof dst);
+	dv.gpu_va = (uint32_t)sgx_ctx_va[SGX_CTX_BO_TEX];
+	dv.width = 32u;
+	dv.height = 1u;
+	dv.stride = 32u * 4u;
+	dv.format = SGX_FMT_A8R8G8B8;
+	dv.nlevels = 1;
+	dok = sgx_sampler_words(&dv, &dst, &dw0, &dw1) == SGX_SAMPLER_OK;
+	nu = a ? xpsb_attrib_issues(a, &ni, iof) : 0;
+	for (u = 0; u < nu && u < XPSB_MAX_TEX; u++) {
+		unsigned ds = (unsigned)iof[u];
+
+		if (only_empty && d[xpsb_texctl_dw_at(0, ds)])
+			continue;
+		if (!only_empty || !d[xpsb_texaddr_dw_at(0, ds)])
+			d[xpsb_texaddr_dw_at(0, ds)] =
+				(uint32_t)sgx_ctx_va[SGX_CTX_BO_TEX];
+		if (!dok || SGX_ENV("SGX_NO_DUMMY_DESC"))
+			continue;
+		d[xpsb_texctl_dw_at(0, ds)] = dw0;
+		d[xpsb_texstate_dw_at(0, ds)] = dw1;
+	}
+}
+
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
 	uint32_t pri_mir[XPSB_PRI_PDS_ALT_END / 4 - XPSB_PRI_PDS_ALT / 4];
@@ -5965,7 +6058,9 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	      ctx->range[0].tex[1].va != (uint32_t)ctx->bo[SGX_CTX_BO_TEX2].gpu_va) &&
 	    !(ctx->nrange && ctx->range[0].fs &&
 	      ctx->range[0].fs->attribs.nset == 0 &&
-	      (ctx->range[0].tex[0].bound || ctx->range[0].tex[1].bound)))
+	      (ctx->range[0].tex[0].bound || ctx->range[0].tex[1].bound)) &&
+	    !(ctx->nrange && ctx->range[0].fs &&
+	      ctx_iterated_sets(&ctx->range[0].fs->attribs) > 1))
 		return 0;		/* the frame already holds the one */
 	if ((ctx_ta_prefix(ctx) + (at + ctx->nrange + 1) * XPSB_DRAW_STRIDE) * 4 >
 	    XPSB_VTX_OFF)
@@ -6350,57 +6445,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * render faulted on it with the cache as the
 				 * requestor. The context's own texture is
 				 * always bound and nothing reads the texel. */
-				{
-					unsigned char iof[XPSB_MAX_TEX];
-					unsigned ni = 0, nu, u;
-					struct sgx_sampler_state dst;
-					struct sgx_sampler_view dv;
-					uint32_t dw0 = 0, dw1 = 0;
-					int dok;
-
-					/* Described as well as addressed. A
-					 * mapped address alone left the issue's
-					 * own control words naming whatever
-					 * extent the record was built with, and
-					 * the fetch then ran off the end of
-					 * this object: the cache faulted at
-					 * 0x82555000, more than a megabyte past
-					 * a buffer of 256 KiB, on every
-					 * glmark2 terrain frame. A 32x1
-					 * texture fits inside whatever is
-					 * mapped and nothing reads the texel. */
-					memset(&dv, 0, sizeof dv);
-					memset(&dst, 0, sizeof dst);
-					dv.gpu_va = (uint32_t)
-						sgx_ctx_va[SGX_CTX_BO_TEX];
-					dv.width = 32u;
-					dv.height = 1u;
-					dv.stride = 32u * 4u;
-					dv.format = SGX_FMT_A8R8G8B8;
-					dv.nlevels = 1;
-					dok = sgx_sampler_words(&dv, &dst, &dw0,
-								&dw1) ==
-					      SGX_SAMPLER_OK;
-					nu = ctx->range[k].fs ?
-					     xpsb_attrib_issues(
-						&ctx->range[k].fs->attribs,
-						&ni, iof) : 0;
-					for (u = 0; u < nu && u < XPSB_MAX_TEX;
-					     u++) {
-						unsigned ds = (unsigned)iof[u];
-
-						d[xpsb_texaddr_dw_at(0, ds)] =
-							(uint32_t)
-							sgx_ctx_va[SGX_CTX_BO_TEX];
-						if (!dok ||
-						    SGX_ENV("SGX_NO_DUMMY_DESC"))
-							continue;
-						d[xpsb_texctl_dw_at(0, ds)] =
-							dw0;
-						d[xpsb_texstate_dw_at(0, ds)] =
-							dw1;
-					}
-				}
+				ctx_describe_tex_issues(d, ctx->range[k].fs ?
+					&ctx->range[k].fs->attribs : NULL, 0);
 				for (t = 0; t < SGX_MAX_TEX_UNITS; t++) {
 					unsigned ds;
 
@@ -6637,6 +6683,16 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				if (rec_pri_dwords)
 					*w = (*w & 0x00ffffffu) |
 					     ((rec_pri_dwords & 0xffu) << 24);
+				if (SGX_ENV("SGX_PDS_WROTE")) {
+					unsigned q;
+
+					fprintf(sgx_log(), "sgx: record %u pds:",
+						k);
+					for (q = 0; q < 24; q++)
+						fprintf(sgx_log(), "%s %08x",
+							q % 8 ? "" : " |", d[q]);
+					fprintf(sgx_log(), "\n");
+				}
 			}
 
 			/* And its own uniforms. The secondary program names
@@ -7805,13 +7861,43 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		{
 			const struct sgx_shader *ffs = sgx_frame_fs(ctx);
 			uint32_t *hp = ctx->bo[SGX_CTX_BO_HEAP].map;
+			/* The block the frame runs: temps are set in the
+			 * captured one, which a spare-block program never reads */
+			uint32_t *pb = hp ? hp + ctx_pri_pds_off(ctx) / 4 : NULL;
 
+			/* SGX_HEAP_POKE=dw=val,...: heap dwords as submitted */
+			if (hp && SGX_ENVS("SGX_HEAP_POKE")) {
+				const char *p = SGX_ENVS("SGX_HEAP_POKE");
+				char *e;
+
+				while (*p) {
+					unsigned long i = strtoul(p, &e, 0);
+					uint32_t val;
+
+					if (*e != '=')
+						break;
+					val = (uint32_t)strtoul(e + 1, &e, 0);
+					if (i < ctx->bo[SGX_CTX_BO_HEAP].size / 4)
+						hp[i] = val;
+					p = *e ? e + 1 : e;
+				}
+			}
+			if (pb && ffs && !SGX_ENV("SGX_NO_FRAME_DUMMY_DESC"))
+				ctx_describe_tex_issues(pb, &ffs->attribs, 1);
+			if (pb && pb != hp + XPSB_PRI_PDS_DW) {
+				uint32_t *t1 = &pb[xpsb_pds_ds_dword(0, 1)];
+				uint32_t *t2 = &pb[xpsb_pds_ds_dword(1, 0)];
+
+				*t1 = (*t1 & ~0xf8000000u) |
+				      (hp[XPSB_HEAP_USE_TEMPS] & 0xf8000000u);
+				*t2 = (*t2 & ~0x3fu) |
+				      (hp[XPSB_HEAP_USE_TEMPS_HI] & 0x3fu);
+			}
 			if (ffs && ffs->pt_phase1 && hp) {
 				uint32_t fo = ctx->fs_use_off ? ctx->fs_use_off :
 					      XPSB_USSE_FRAG_OFF;
 				uint32_t w0 = 0, w1 = 0;
-				uint32_t *u1 = &hp[XPSB_PRI_PDS_DW +
-						   xpsb_pds_ds_dword(0, 1)];
+				uint32_t *u1 = &pb[xpsb_pds_ds_dword(0, 1)];
 
 				ret = ctx_use_word(ctx, fo, &w0);
 				if (!ret)
@@ -7827,8 +7913,7 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 				      ((w1 >> 8) & 0x7ffu) << 1 | 1u;
 			} else if (hp) {
 				/* The word outlives the frame: no stale phase 1 */
-				hp[XPSB_PRI_PDS_DW + xpsb_pds_ds_dword(0, 1)] &=
-					~XPSB_DOUTU1_EXE1;
+				pb[xpsb_pds_ds_dword(0, 1)] &= ~XPSB_DOUTU1_EXE1;
 			}
 		}
 		/* The background objects as they now stand in memory, after
@@ -7948,7 +8033,8 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 			for (q = 0; q < 24; q++)
 				fprintf(sgx_log(), "%s %08x",
 					q % 8 ? "" : " |",
-					h[XPSB_PRI_PDS_OFF / 4 + q]);
+					h[(ctx->pri_pds_off ? ctx->pri_pds_off :
+					   XPSB_PRI_PDS_OFF) / 4 + q]);
 			fprintf(sgx_log(), "\n");
 			/* The data-master word as submitted, so a forced
 			 * pixel size can be seen to have survived. */
@@ -7960,6 +8046,18 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 				& 3u,
 				(h[xpsb_heap_pds_dw(h, XPSB_PDS_W_CTL)] >> 25)
 				& 0x1fu);
+			/* The vertex side of a record the CPU transformed */
+			if (ctx->bo[SGX_CTX_BO_USSE].map) {
+				const uint32_t *u = ctx->bo[SGX_CTX_BO_USSE].map;
+
+				fprintf(sgx_log(), "sgx: vtx at submit: dma %08x "
+					"stride %u copy", h[XPSB_VTXDMA_DW],
+					h[XPSB_VTXSTRIDE_DW]);
+				for (q = 0; q < 8; q++)
+					fprintf(sgx_log(), " %08x",
+						u[XPSB_USSE_VTX_OFF / 4 + q]);
+				fprintf(sgx_log(), "\n");
+			}
 		}
 	}
 	if (!ret && SGX_ENV("SGX_DUMP_RECORDS")) {

@@ -1261,7 +1261,8 @@ unsigned xpsb_attrib_pt_base(const struct xpsb_attribs *a)
 		if (issue[i].texissue != XPSB_DOUTI_NONE)
 			reg++;
 	}
-	return reg;
+	/* No room was left for the iteration: no punch-through form */
+	return 0;
 }
 
 /* Rebuilds the primary PDS program in place. The USE task words and the
@@ -1955,7 +1956,7 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	if (XPSB_ENVS("SGX_PDS_WROTE"))
 		fprintf(stderr, "xpsb: pds wrote: %u issue(s), data %u dword(s)"
 			", code %u at 0x%x, first code word %08x, 0x380 now "
-			"%08x\n", n, nd, nc, XPSB_PRI_PDS_OFF + off, code[0],
+			"%08x\n", n, nd, nc, base + off, code[0],
 			h[XPSB_SEC_PDS_NULL / 4]);
 
 	/* The whole word, not only the pixel size: the task sizes beside it
@@ -2035,11 +2036,18 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords)
 {
 	uint32_t *w = u + XPSB_USSE_VTX_OFF / 4;
-	unsigned at = 0, from = 0;
+	unsigned at = 0, from = 0, chunk = 16u;
 
 	if (!dwords)
 		return;
-	if (dwords <= 16u || XPSB_ENVS("SGX_NO_WIDE_VTX")) {
+	/* SGX_VTX_COPY_CHUNK: at most this many dwords per mov */
+	if (XPSB_ENVS("SGX_VTX_COPY_CHUNK")) {
+		chunk = (unsigned)atoi(XPSB_ENVS("SGX_VTX_COPY_CHUNK"));
+		if (chunk < 1u || chunk > 16u)
+			chunk = 16u;
+	}
+	if (((dwords <= 16u && chunk == 16u) || XPSB_ENVS("SGX_NO_WIDE_VTX")) &&
+	    !XPSB_ENVS("SGX_VTX_COPY_NOP") && !XPSB_ENVS("SGX_VTX_COPY_EXTRA")) {
 		w[1] = (w[1] & ~XPSB_USSE_VTX_MASK) |
 		       (((dwords - 1u) << 12) & XPSB_USSE_VTX_MASK);
 		return;
@@ -2047,14 +2055,46 @@ void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords)
 	/* Three movs and the emit is the whole slot; a record past that would
 	 * run into the next program, so it keeps the narrow form and the
 	 * caller's own width check refuses it. */
-	if (dwords > 48u)
+	if ((dwords + chunk - 1u) / chunk > 3u)
 		return;
 	while (from < dwords) {
-		unsigned k = dwords - from > 16u ? 16u : dwords - from;
+		unsigned k = dwords - from > chunk ? chunk : dwords - from;
 
 		w[at++] = XPSB_VTX_COPY_MOV_W0 | (from << 21) | (from << 7);
 		w[at++] = XPSB_VTX_COPY_MOV_W1 | ((k - 1u) << 12);
 		from += k;
+	}
+	/* SGX_VTX_COPY_EXTRA=dst,src,n: one more mov of n dwords, pa src to o dst */
+	if (XPSB_ENVS("SGX_VTX_COPY_EXTRA") && at + 4u <= 8u) {
+		unsigned d = 0, sr = 0, k = 0;
+
+		if (sscanf(XPSB_ENVS("SGX_VTX_COPY_EXTRA"), "%u,%u,%u", &d, &sr,
+			   &k) == 3 && k >= 1u && k <= 16u) {
+			w[at++] = XPSB_VTX_COPY_MOV_W0 | (d << 21) | (sr << 7);
+			w[at++] = XPSB_VTX_COPY_MOV_W1 | ((k - 1u) << 12);
+		}
+	}
+	/* SGX_VTX_COPY_REV: the movs in reverse order */
+	if (XPSB_ENVS("SGX_VTX_COPY_REV") && at >= 4u) {
+		unsigned i;
+
+		for (i = 0; i < at / 4u; i++) {
+			uint32_t a0 = w[2 * i], a1 = w[2 * i + 1];
+
+			w[2 * i] = w[at - 2 - 2 * i];
+			w[2 * i + 1] = w[at - 1 - 2 * i];
+			w[at - 2 - 2 * i] = a0;
+			w[at - 1 - 2 * i] = a1;
+		}
+	}
+	/* SGX_VTX_COPY_NOP=n: padding before the emit, while the slot holds it */
+	if (XPSB_ENVS("SGX_VTX_COPY_NOP")) {
+		unsigned k = (unsigned)atoi(XPSB_ENVS("SGX_VTX_COPY_NOP"));
+
+		while (k-- && at + 4u <= 8u) {
+			w[at++] = 0x00000000u;
+			w[at++] = 0xf8000140u;
+		}
 	}
 	w[at++] = XPSB_VTX_COPY_EMIT_W0;
 	w[at++] = XPSB_VTX_COPY_EMIT_W1;

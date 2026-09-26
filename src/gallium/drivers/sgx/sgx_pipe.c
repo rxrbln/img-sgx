@@ -445,6 +445,14 @@ struct sgx_pipe_velems {
  * built at create time because which one a draw uses is not known until the
  * draw - a shader whose uniforms do not fit the primary attribute bank has to
  * go back to the draw module. */
+/* What a vertex program variant is compiled for, compared whole */
+struct sgx_vs_vkey {
+	uint32_t tex_inputs;
+	int packed_in;
+	unsigned nset;
+	uint8_t set_varying[XPSB_NSET_MAX];
+};
+
 struct sgx_pipe_vs {
 	void *draw_vs;
 	struct sgx_shader *hw;
@@ -469,7 +477,7 @@ struct sgx_pipe_vs {
 	 * and fell back to a form compiled for another layout, which fetched
 	 * the record at a stride nothing had written and faulted the MMU. */
 	struct sgx_shader **hw_var;
-	unsigned *var_key;
+	struct sgx_vs_vkey *var_key;
 	unsigned nvar, avar;
 	/* Every colour the program writes is clamped to [0,1], as the state
 	 * tracker's clamp lowering leaves them. */
@@ -7387,24 +7395,27 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 	unsigned char dw[16];
 	struct pipe_shader_state copy;
 	struct sgx_shader *sh;
-	unsigned key, n, i, q;
+	struct sgx_vs_vkey key;
+	unsigned n, i, q;
 
 	if (!v->have_src || !fs)
 		return NULL;
 	n = sgx_fs_inputs(&c->ctx, &fsem, &fidx);
 	if (!n || !fsem)
 		return NULL;
-	key = ((unsigned)fs->tex_inputs << 8) ^ (unsigned)(fs->packed_in + 1) ^
-	      ((unsigned)fs->attribs.nset << 24);
+	memset(&key, 0, sizeof key);
+	key.tex_inputs = fs->tex_inputs;
+	key.packed_in = fs->packed_in;
+	key.nset = fs->attribs.nset;
 	for (q = 0; q < fs->attribs.nset && q < XPSB_NSET_MAX; q++)
-		key ^= (unsigned)fs->set_varying[q] << (4 * q + 16);
+		key.set_varying[q] = fs->set_varying[q];
 	for (i = 0; i < v->nvar; i++)
-		if (v->var_key[i] == key)
+		if (!memcmp(&v->var_key[i], &key, sizeof key))
 			return v->hw_var[i];
 	if (v->nvar == v->avar) {
 		unsigned want = v->avar ? v->avar * 2u : 4u;
 		struct sgx_shader **hv;
-		unsigned *vk;
+		struct sgx_vs_vkey *vk;
 
 		hv = realloc(v->hw_var, want * sizeof(*hv));
 		if (!hv)
@@ -7497,7 +7508,8 @@ static struct sgx_shader *sgx_vs_variant(struct pipe_context *pc,
 	v->hw_var[v->nvar] = sh;
 	v->var_key[v->nvar] = key;
 	v->nvar++;
-	sgx_dbg("vs variant %u: key %08x for %u input(s)\n", v->nvar, key, n);
+	sgx_dbg("vs variant %u: %u set(s), tex inputs %x, for %u input(s)\n",
+		v->nvar, key.nset, key.tex_inputs, n);
 	return sh;
 }
 

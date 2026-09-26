@@ -119,7 +119,8 @@ struct sgx_framebuffer {
 /* What a draw needs from the caller's vertex state. The hardware's vertex
  * record is a fixed 11 floats - position, colour, one coordinate set - so an
  * element is described by where its floats are and how many there are. */
-#define SGX_MAX_VERTEX_ELEMENTS	8
+/* Position, a colour as four single-component elements and eight sets */
+#define SGX_MAX_VERTEX_ELEMENTS	16
 /* Draw records per frame. Each is a primitive block and the tiler allocates
  * parameter memory per block, so these are groups of draws that share their
  * state rather than one per draw. */
