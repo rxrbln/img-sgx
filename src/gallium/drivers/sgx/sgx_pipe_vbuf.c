@@ -459,7 +459,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	 * The JIT and the interpreter each build the post-vertex vertex
 	 * from this, so a position read as -nan under one and not the
 	 * other is answered here. */
-	if (getenv("SGX_DUMP_VINFO")) {
+	if (SGX_ENVS("SGX_DUMP_VINFO")) {
 		unsigned q;
 
 		fprintf(sgx_log(), "sgx: vinfo: %u attrib(s), size %u:",
@@ -535,7 +535,7 @@ static float sgx_vbuf_s_bias(void)
 	static float bias;
 
 	if (have < 0) {
-		const char *e = getenv("SGX_3D_S_BIAS");
+		const char *e = SGX_ENVS("SGX_3D_S_BIAS");
 
 		bias = e && *e ? strtof(e, NULL) : 0.0f;
 		have = 1;
@@ -723,7 +723,7 @@ static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 	/* The module's own vertex, before anything here rewrites it: a
 	 * position that is already -nan at this point came out of the
 	 * vertex shader that way, and one that is not was made so here. */
-	if (getenv("SGX_DUMP_DRAWVTX")) {
+	if (SGX_ENVS("SGX_DUMP_DRAWVTX")) {
 		struct sgx_vbuf *dv = (struct sgx_vbuf *)r;
 
 		unsigned vi;
@@ -741,7 +741,7 @@ static void sgx_vbuf_unmap_vertices(struct vbuf_render *r, uint16_t min,
 			for (q = 0; q < nf && q < 12u; q++)
 				fprintf(sgx_log(), " %g", f[q]);
 			fprintf(sgx_log(), "\n");
-			if (strcmp(getenv("SGX_DUMP_DRAWVTX"), "all"))
+			if (strcmp(SGX_ENVS("SGX_DUMP_DRAWVTX"), "all"))
 				break;
 		}
 	}
@@ -1775,7 +1775,7 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		int rb = sgx_set_vertex_buffers(v->ctx, &vb, 1);
 		int re = rb ? 0 : sgx_set_vertex_elements(v->ctx, ve, n);
 
-		if (getenv("SGX_DUMP_ELEMENTS")) {
+		if (SGX_ENVS("SGX_DUMP_ELEMENTS")) {
 			unsigned q;
 
 			for (q = 0; q < n; q++)

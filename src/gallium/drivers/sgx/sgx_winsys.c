@@ -271,7 +271,7 @@ void sgx_winsys_set_async(struct sgx_winsys *ws, int on)
 		return;
 	memset(&a, 0, sizeof a);
 	if (ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_WAIT, &a)) {
-		if (getenv("SGX_DEBUG"))
+		if (SGX_ENVS_WS("SGX_DEBUG"))
 			fprintf(sgx_ws_log(), "sgx: the kernel has no drain; the "
 				"submit stays synchronous\n");
 		return;
@@ -319,7 +319,7 @@ int sgx_wait_idle_where(struct sgx_winsys *ws, const char *where)
 	if (SGX_ENVS_WS("SGX_WAIT_STATS"))
 		fprintf(sgx_ws_log(), "sgx: wait at %s\n",
 			where ? where : "wait");
-	if (getenv("SGX_ASYNC_STATS"))
+	if (SGX_ENVS_WS("SGX_ASYNC_STATS"))
 		wait_count(ws, where ? where : "?");
 	memset(&a, 0, sizeof a);
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_WAIT, &a);
@@ -406,7 +406,7 @@ void sgx_winsys_destroy(struct sgx_winsys *ws)
 	twod_flush_all(ws, "destroy");
 	sgx_twod_abort(ws->job);
 	ws->job = NULL;
-	if (getenv("SGX_ASYNC_STATS") && ws->deferred) {
+	if (SGX_ENVS_WS("SGX_ASYNC_STATS") && ws->deferred) {
 		const struct sgx_wait_site *s;
 
 		fprintf(sgx_ws_log(), "sgx: %u deferred submit(s); the waits landed "
@@ -673,7 +673,7 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	a.size = bo->size;
 	a.window = window;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_VM_BIND, &a);
-	if (getenv("SGX_DEBUG"))
+	if (SGX_ENVS_WS("SGX_DEBUG"))
 		fprintf(sgx_ws_log(), "sgx: bind fd %d win %u handle %u at 0x%llx "
 			"+0x%llx -> %d\n", ws->fd, window, bo->handle,
 			(unsigned long long)va, (unsigned long long)bo->size,
@@ -1498,7 +1498,7 @@ static int twod_submit(struct sgx_twod *t)
 	 * those, and what it prevents is a copy that comes back black. Left
 	 * set, the cost is one wait that finds nothing to do. */
 	if (!ret && ws->busy) {
-		if (getenv("SGX_ASYNC_STATS"))
+		if (SGX_ENVS_WS("SGX_ASYNC_STATS"))
 			wait_count(ws, "sgx_twod");
 		ws->busy = 0;
 		ws->completed++;

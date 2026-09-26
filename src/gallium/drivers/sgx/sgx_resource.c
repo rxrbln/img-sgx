@@ -16,8 +16,18 @@
 /* A refused allocation reaches the caller as GL_OUT_OF_MEMORY and nothing
  * else, so the size that was refused has to be reportable. */
 #define sgx_dbg(...) \
-	do { if (getenv("SGX_DEBUG")) fprintf(sgx_log(), "sgx: " __VA_ARGS__); } \
+	do { if (sgx_res_debug()) fprintf(sgx_log(), "sgx: " __VA_ARGS__); } \
 	while (0)
+
+/* Asked once: this sits on the map and upload paths */
+static int sgx_res_debug(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("SGX_DEBUG") != NULL;
+	return on;
+}
 
 const char *sgx_resource_status_name(enum sgx_resource_status st)
 {

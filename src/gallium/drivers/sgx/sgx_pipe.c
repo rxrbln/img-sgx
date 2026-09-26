@@ -414,14 +414,6 @@ static int sgx_hud_trace(void)
  * time appearing as a feature that worked under debugging and not otherwise. */
 #define sgx_dbg(...) do { if (sgx_debug()) fprintf(sgx_log(), "sgx: " __VA_ARGS__); } while (0)
 
-/* Whether a switch that is on by default was turned off. */
-static int sgx_pipe_env_off(const char *name)
-{
-	const char *e = getenv(name);
-
-	return e && *e == '0';
-}
-
 struct sgx_pipe_rast {
 	struct pipe_rasterizer_state pipe;
 	struct sgx_rasterizer_state hw;
@@ -9645,7 +9637,8 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		 * later draw in it joins there. SGX_HWTCL_REARM=0 keeps the
 		 * old behaviour. */
 		c->hwtcl_rearm = c->hwtcl_want &&
-				 !sgx_pipe_env_off("SGX_HWTCL_REARM");
+				 !(SGX_ENVS("SGX_HWTCL_REARM") &&
+				   *SGX_ENVS("SGX_HWTCL_REARM") == '0');
 	}
 	{
 		/* The stipple stage binds its pattern texture and sampler on
