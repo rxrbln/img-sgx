@@ -5461,7 +5461,28 @@ smp_unpack:
 		break;
 
 	case UIR_EMIT:
-		if (c->fragment && (c->frag_out_packed || c->mod_done)) {
+		if (c->fragment && c->opts.frag_out_f16 && !c->frag_out_packed &&
+		    !c->mod_done) {
+			/* The pass's two channels as one f16 pair, in place */
+			static const uint16_t reset[4] = {
+				MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+			};
+			unsigned lo = c->opts.frag_out_f16 == 2 ? 2u : 0u;
+
+			moe_need(c, reset);
+			memset(&proto, 0, sizeof proto);
+			proto.op = USSE_PCKF16F32;
+			proto.mask = 1;
+			proto.bytemask = 0xF;
+			proto.dst.bank = USSE_TEMP;
+			proto.dst.num = (uint8_t)c->fragout;
+			proto.src[1].bank = USSE_TEMP;
+			proto.src[1].num = (uint8_t)(c->fragout + lo);
+			proto.src[2].bank = USSE_TEMP;
+			proto.src[2].num = (uint8_t)(c->fragout + lo + 1u);
+			emit(c, &proto);
+			emit_frag_tail(c);
+		} else if (c->fragment && (c->frag_out_packed || c->mod_done)) {
 			emit_frag_tail(c);
 		} else if (c->fragment) {
 			struct pkstep { unsigned bm, s1, s2; };
@@ -6576,7 +6597,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.fragment = s->stage == UIR_STAGE_FRAGMENT;
 	c.frag_out_packed = opts && opts->frag_out_packed;
 	c.u8 = c.fragment && opts && opts->frag_modulate &&
-	       !c.frag_out_packed;
+	       !c.frag_out_packed && !opts->frag_out_f16;
 	c.frag_out_rgba = opts && opts->frag_out_rgba;
 	c.uses_kill = c.fragment && s->uses_kill;
 	c.pt = c.uses_kill && opts && opts->frag_pt && opts->frag_pt_pa >= 1u &&

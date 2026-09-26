@@ -701,6 +701,15 @@ void sgx_shader_face_swap(int swap)
 	sgx_face_swap = swap != 0;
 }
 
+/* The pass of a two-plane half-float target the next compile packs for:
+ * 0 an ordinary target, 1 red and green, 2 blue and alpha. */
+static int sgx_f16_out;
+
+void sgx_shader_f16_out(int pass)
+{
+	sgx_f16_out = pass;
+}
+
 /* gl_FrontFacing without a varying: the ISP sets bit 0 of the USE's global
  * register BFCONTROL for a triangle wound clockwise in device space, and the
  * vendor's compiler reads it with a bitwise test (usc2/icvt_core.c
@@ -2362,6 +2371,13 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			     !(sgx_depth_mask & sh->sampler_mask) &&
 			     !(wide_texel && sh->sampler_mask) &&
 			     !getenv("SGX_NO_MODULATE");
+	/* A half-float pass computes in floats and packs its own pair */
+	if (stage == UIR_STAGE_FRAGMENT && sgx_f16_out) {
+		opts.frag_out_f16 = sgx_f16_out;
+		opts.frag_out_packed = 0;
+		opts.frag_modulate = 0;
+	}
+	sh->f16_key = stage == UIR_STAGE_FRAGMENT ? (unsigned)sgx_f16_out : 0u;
 	if (sh->modulate && getenv("SGX_DEBUG"))
 		fprintf(sgx_log(), "sgx: modulate shape, clamp key %u -> %s\n",
 			sh->clamp_key, opts.frag_modulate ? "on" : "off");

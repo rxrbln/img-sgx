@@ -11,6 +11,7 @@
 #include "xpsb_frame.h"
 #include "xpsb_shader.h"
 #include "sgx_sampler.h"
+#include "usse_isa.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -5583,6 +5584,237 @@ static uint64_t sgx_insn_take_pred(uint64_t insn, uint64_t from, unsigned tail)
 	return ((uint64_t)w1 << 32) | (insn & 0xffffffffu);
 }
 
+struct f16_bl {
+	uint64_t *out;
+	unsigned n, cap;
+	int err;
+};
+
+static void f16_put(struct f16_bl *b, const struct usse_insn *in)
+{
+	struct usse_insn i = *in;
+
+	if (b->err)
+		return;
+	/* An instance this primitive does not cover must not write */
+	i.skipinv = 1;
+	if (b->n >= b->cap)
+		b->err = -ENOSPC;
+	else if (usse_encode(&i, &b->out[b->n], NULL))
+		b->err = -EINVAL;
+	else
+		b->n++;
+}
+
+static struct usse_operand f16_reg(unsigned bank, unsigned num, int neg)
+{
+	struct usse_operand o;
+
+	memset(&o, 0, sizeof o);
+	o.bank = (uint8_t)bank;
+	o.num = (uint8_t)num;
+	o.neg = (uint8_t)neg;
+	return o;
+}
+
+/* dst = a * m + c */
+static void f16_mad(struct f16_bl *b, unsigned dst, struct usse_operand a,
+		    struct usse_operand m, struct usse_operand c)
+{
+	struct usse_insn in;
+
+	memset(&in, 0, sizeof in);
+	in.op = USSE_MAD;
+	in.mask = 1;
+	in.dst = f16_reg(USSE_TEMP, dst, 0);
+	in.src[0] = a;
+	in.src[1] = m;
+	in.src[2] = c;
+	f16_put(b, &in);
+}
+
+/* A blend factor for channel ch of a half-float pass as an operand, computed
+ * into scratch when it has to be. The destination's alpha is in the second
+ * plane, so only that pass can read it (dalpha). */
+static int f16_factor(struct f16_bl *b, unsigned f, unsigned ch,
+		      struct usse_operand s, struct usse_operand dc,
+		      struct usse_operand sa, const struct usse_operand *dalpha,
+		      uint32_t constant, unsigned scratch,
+		      struct usse_operand *out)
+{
+	struct usse_operand one = f16_reg(USSE_CONST, USSE_C_ONE, 0);
+	struct usse_operand x;
+	unsigned inv = (f & 0x10u) != 0;
+	struct usse_insn in;
+
+	switch (f & 0xfu) {
+	case 0x1:	/* ONE, or ZERO complemented */
+		*out = inv ? f16_reg(USSE_CONST, USSE_C_ZERO, 0) : one;
+		return 0;
+	case 0x2:
+		x = s;
+		break;
+	case 0x3:
+		x = sa;
+		break;
+	case 0x4:
+		if (!dalpha)
+			return -ENOTSUP;
+		x = *dalpha;
+		break;
+	case 0x5:
+		x = dc;
+		break;
+	case 0x6:	/* min(As, 1 - Ad), one for alpha */
+		if (inv || !dalpha)
+			return -ENOTSUP;
+		if (ch == 3) {
+			*out = one;
+			return 0;
+		}
+		x = *dalpha;
+		x.neg = 1;
+		f16_mad(b, scratch, x, one, one);
+		memset(&in, 0, sizeof in);
+		in.op = USSE_MIN;
+		in.mask = 1;
+		in.dst = f16_reg(USSE_TEMP, scratch, 0);
+		in.src[1] = f16_reg(USSE_TEMP, scratch, 0);
+		in.src[2] = sa;
+		f16_put(b, &in);
+		*out = f16_reg(USSE_TEMP, scratch, 0);
+		return 0;
+	case 0x7:
+	case 0x8: {
+		/* The blend colour, as the packed ARGB8888 the state keeps */
+		static const unsigned shift[4] = { 16, 8, 0, 24 };
+		unsigned c = (f & 0xfu) == 0x8 ? 3u : ch;
+		float v = (float)((constant >> shift[c]) & 0xffu) / 255.0f;
+
+		memset(&in, 0, sizeof in);
+		in.op = USSE_LIMM;
+		in.dst = f16_reg(USSE_TEMP, scratch, 0);
+		memcpy(&in.imm, &v, 4);
+		f16_put(b, &in);
+		x = f16_reg(USSE_TEMP, scratch, 0);
+		break;
+	}
+	default:
+		return -ENOTSUP;
+	}
+	if (!inv) {
+		*out = x;
+		return 0;
+	}
+	x.neg = 1;
+	f16_mad(b, scratch, x, one, one);
+	*out = f16_reg(USSE_TEMP, scratch, 0);
+	return 0;
+}
+
+/* The blend into one pass of a half-float target, in floats: the pair the
+ * program packed into src and the pair the tile holds in o0, unpacked, each
+ * channel blended as GL says with the source alpha still in src + 3, then
+ * packed back and written. */
+static int ctx_blend_f16(const struct sgx_blend_desc *d, uint32_t constant,
+			 unsigned pass, unsigned src, unsigned tmp,
+			 uint64_t *out, unsigned cap, unsigned *n,
+			 unsigned *used)
+{
+	struct f16_bl b = { out, 0, cap, 0 };
+	struct usse_operand sa = f16_reg(USSE_TEMP, src + 3u, 0);
+	struct usse_operand da = f16_reg(USSE_TEMP, tmp + 3u, 0);
+	struct usse_operand zero = f16_reg(USSE_CONST, USSE_C_ZERO, 0);
+	struct usse_insn in;
+	unsigned k;
+
+	if (tmp + 7u > SGX_TEMP_FIELD_MAX)
+		return -ENOSPC;
+	/* s0 s1 at tmp, d0 d1 at tmp + 2, scratch from tmp + 4 */
+	for (k = 0; k < 4; k++) {
+		memset(&in, 0, sizeof in);
+		in.op = USSE_UNPCKF32F16;
+		in.mask = 1;
+		in.bytemask = 0xF;
+		in.dst = f16_reg(USSE_TEMP, tmp + k, 0);
+		in.src[1] = k < 2 ? f16_reg(USSE_TEMP, src, 0) :
+				    f16_reg(USSE_OUT, 0, 0);
+		in.src[1].comp = (uint8_t)((k & 1u) * 2u);
+		in.src[2] = in.src[1];
+		f16_put(&b, &in);
+	}
+	for (k = 0; k < 2; k++) {
+		unsigned ch = pass * 2u + k;
+		struct usse_operand s = f16_reg(USSE_TEMP, tmp + k, 0);
+		struct usse_operand dc = f16_reg(USSE_TEMP, tmp + 2u + k, 0);
+		struct usse_operand fs, fd;
+		unsigned sf = ch < 3 ? d->rgb_src : d->alpha_src;
+		unsigned df = ch < 3 ? d->rgb_dst : d->alpha_dst;
+		unsigned func = ch < 3 ? d->rgb_func : d->alpha_func;
+		int r;
+
+		if (!(d->mask & (1u << ch))) {
+			memset(&in, 0, sizeof in);
+			in.op = USSE_MOV;
+			in.mask = 1;
+			in.dst = s;
+			in.src[1] = dc;
+			f16_put(&b, &in);
+			continue;
+		}
+		if (!d->enable)
+			continue;
+		if (func == 3u || func == 4u) {	/* MIN, MAX */
+			memset(&in, 0, sizeof in);
+			in.op = func == 3u ? USSE_MIN : USSE_MAX;
+			in.mask = 1;
+			in.dst = s;
+			in.src[1] = s;
+			in.src[2] = dc;
+			f16_put(&b, &in);
+			continue;
+		}
+		if (func > 2u)
+			return -ENOTSUP;
+		r = f16_factor(&b, sf, ch, s, dc, sa, pass ? &da : NULL,
+			       constant, tmp + 4u, &fs);
+		if (!r)
+			r = f16_factor(&b, df, ch, s, dc, sa,
+				       pass ? &da : NULL, constant, tmp + 5u,
+				       &fd);
+		if (r)
+			return r;
+		/* one term into scratch, the other onto it */
+		if (func == 2u) {		/* REVERSE_SUBTRACT: D - S */
+			f16_mad(&b, tmp + 6u, s, fs, zero);
+			f16_mad(&b, tmp + k, dc, fd,
+				f16_reg(USSE_TEMP, tmp + 6u, 1));
+		} else {			/* ADD, SUBTRACT: S +- D */
+			f16_mad(&b, tmp + 6u, dc, fd, zero);
+			f16_mad(&b, tmp + k, s, fs,
+				f16_reg(USSE_TEMP, tmp + 6u, func == 1u));
+		}
+	}
+	memset(&in, 0, sizeof in);
+	in.op = USSE_PCKF16F32;
+	in.mask = 1;
+	in.bytemask = 0xF;
+	in.dst = f16_reg(USSE_TEMP, src, 0);
+	in.src[1] = f16_reg(USSE_TEMP, tmp, 0);
+	in.src[2] = f16_reg(USSE_TEMP, tmp + 1u, 0);
+	f16_put(&b, &in);
+	memset(&in, 0, sizeof in);
+	in.op = USSE_MOV;
+	in.mask = 1;
+	in.end = 1;
+	in.dst = f16_reg(USSE_OUT, 0, 0);
+	in.src[1] = f16_reg(USSE_TEMP, src, 0);
+	f16_put(&b, &in);
+	*n = b.n;
+	*used = 7u;
+	return b.err;
+}
+
 static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 			     const struct sgx_blend_desc *d, uint32_t constant,
 			     int have_insn, uint64_t *out, unsigned cap,
@@ -5730,7 +5962,10 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 		*ntemps = fs->ntemps;
 		return 0;
 	}
-	r = sgx_blend_build(d, constant, reg, fs->src1_reg, tmp,
+	r = fs->f16_key ?
+	    ctx_blend_f16(d, constant, fs->f16_key - 1u, reg, tmp, ins,
+			  SGX_BLEND_MAX_INSNS, &ln, &used) :
+	    sgx_blend_build(d, constant, reg, fs->src1_reg, tmp,
 			    SGX_TEMP_FIELD_MAX - tmp,
 			    flags, ins, SGX_BLEND_MAX_INSNS, &ln, &used);
 	if (r)
@@ -7475,10 +7710,70 @@ static void ctx_pipeline_next(struct sgx_context *ctx)
 	ctx_refresh_sampler_state(ctx);
 }
 
+void sgx_set_clear_planes(struct sgx_context *ctx, const uint32_t p[2])
+{
+	if (ctx && p)
+		memcpy(ctx->clear_plane, p, sizeof ctx->clear_plane);
+}
+
+/* A half-float target stored as two planes is rendered one plane a pass: the
+ * pixel back end writes 32 bits a pixel, so each pass runs the frame with
+ * every program built to pack that plane's two channels, at that plane's
+ * address, with its own clear. The first pass stores no depth, so the second
+ * starts from the depth the first did. */
+static int ctx_flush_planes(struct sgx_context *ctx)
+{
+	const struct sgx_shader **keep = NULL;
+	const struct sgx_shader *keep_fs = ctx->fs;
+	unsigned n = ctx->nrange, k, p;
+	int ret = 0;
+
+	if (!ctx->draws && !ctx->clear_pending)
+		return 0;
+	if (!ctx->fs_pass)
+		return -EINVAL;
+	if (n) {
+		keep = malloc(n * sizeof *keep);
+		if (!keep)
+			return -ENOMEM;
+		for (k = 0; k < n; k++)
+			keep[k] = ctx->range[k].fs;
+	}
+	for (p = 0; p < ctx->fb.planes && !ret; p++) {
+		for (k = 0; k < n; k++)
+			if (keep[k] &&
+			    !(ctx->range[k].fs = ctx->fs_pass(ctx, keep[k], p)))
+				ret = -EINVAL;
+		ctx->fs = keep_fs ? ctx->fs_pass(ctx, keep_fs, p) : NULL;
+		if (ret || (keep_fs && !ctx->fs)) {
+			sgx_ctx_dbg("planes: no pass %u build of a program, "
+				    "the frame is dropped\n", p);
+			sgx_context_drop_frame(ctx);
+			ret = -EINVAL;
+			break;
+		}
+		ctx->pass = p;
+		ctx->pass_keep = p + 1u < ctx->fb.planes;
+		ctx->bo[SGX_CTX_BO_TARGET].gpu_va += (uint64_t)p *
+						     ctx->fb.plane_size;
+		ret = sgx_flush_inner(ctx);
+		ctx->bo[SGX_CTX_BO_TARGET].gpu_va -= (uint64_t)p *
+						     ctx->fb.plane_size;
+		if (ret)
+			sgx_ctx_dbg("planes: pass %u failed: %d\n", p, ret);
+	}
+	ctx->pass = 0;
+	ctx->pass_keep = 0;
+	ctx->fs = keep_fs;
+	free(keep);
+	return ret;
+}
+
 int sgx_flush(struct sgx_context *ctx)
 {
 	uint64_t t = sgx_perf_mark();
-	int r = sgx_flush_inner(ctx);
+	int r = ctx && ctx->fb.planes > 1 ? ctx_flush_planes(ctx) :
+		sgx_flush_inner(ctx);
 
 	sgx_perf_add(2, t);
 	return r;
@@ -7537,13 +7832,15 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	 * defect somewhere above this and the message is the only thread
 	 * back to it. */
 	if (ctx->target_bo &&
-	    ctx->bo[SGX_CTX_BO_TARGET].gpu_va != ctx->target_bo->gpu_va) {
+	    ctx->bo[SGX_CTX_BO_TARGET].gpu_va != ctx->target_bo->gpu_va +
+	    (uint64_t)ctx->pass * ctx->fb.plane_size) {
 		fprintf(sgx_log(),
 			"sgx: the frame's target address 0x%llx is not where "
 			"the buffer is (0x%llx); using the buffer's\n",
 			(unsigned long long)ctx->bo[SGX_CTX_BO_TARGET].gpu_va,
 			(unsigned long long)ctx->target_bo->gpu_va);
-		ctx->bo[SGX_CTX_BO_TARGET].gpu_va = ctx->target_bo->gpu_va;
+		ctx->bo[SGX_CTX_BO_TARGET].gpu_va = ctx->target_bo->gpu_va +
+			(uint64_t)ctx->pass * ctx->fb.plane_size;
 	}
 
 	/* The frame before this one may still be on the core, and everything
@@ -7591,6 +7888,10 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	if (ctx->bo[SGX_CTX_BO_USSE].map && ctx->vtx_floats)
 		xpsb_usse_set_vtx_dwords(ctx->bo[SGX_CTX_BO_USSE].map,
 					 ctx->vtx_floats);
+	/* This pass's plane of a half-float clear */
+	if (ctx->fb.planes > 1 && ctx->bo[SGX_CTX_BO_USSE].map)
+		xpsb_usse_set_clear(ctx->bo[SGX_CTX_BO_USSE].map,
+				    ctx->clear_plane[ctx->pass & 1u]);
 	ret = ctx_upload_fs(ctx);
 	if (ret) {
 		step = "uploading the fragment program";
@@ -7675,7 +7976,7 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		 !SGX_ENV("SGX_NO_ZLOAD");
 	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras, z_load);
 	xpsb_ta_raster_set_z_store(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
-				   !ctx->depth_discard);
+				   !ctx->depth_discard && !ctx->pass_keep);
 	sgx_ctx_dbg("zload %d (stored %d, clear %d, zclear %d)\n", z_load,
 		    ctx->depth_stored, ctx->clear_on, ctx->zclear_on);
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
@@ -7768,9 +8069,10 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		cfg.bg_load = !ctx->clear_on && !SGX_ENV("SGX_NO_BGLOAD");
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: frame: %ux%u bg_load %u "
-				"(clear_on %u), %u draw(s)\n", ctx->fb.width,
-				ctx->fb.height, cfg.bg_load, ctx->clear_on,
-				ctx->draws);
+				"(clear_on %u), %u draw(s), plane %u of %u\n",
+				ctx->fb.width, ctx->fb.height, cfg.bg_load,
+				ctx->clear_on, ctx->draws, ctx->pass,
+				ctx->fb.planes);
 		/* One unit unless the part runs the transform.
 		 *
 		 * The heap's own count follows nviews, but this one cannot yet:
@@ -8616,6 +8918,10 @@ drop:
 			sq++;
 	}
 	ctx_damage_restore(ctx, dmg_off, dmg_extent);
+	/* A pass of a two-plane frame leaves the frame for the next; that
+	 * one rewrites the template the render reads, so it waits. */
+	if (ctx->pass_keep)
+		return sgx_wait_idle(ctx->ws);
 	ctx->dmg_on = 0;
 	/* A clearing pass covered every region with its background object, so
 	 * every region's depth was stored and the buffer is whole. A damage

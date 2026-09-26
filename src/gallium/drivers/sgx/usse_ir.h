@@ -222,6 +222,9 @@ struct uir_codegen_opts {
 	 * captured frame hands the fragment program a packed 8888 dword in a
 	 * primary attribute, and packing that again produces nonsense. */
 	int frag_out_packed;
+	/* A half-float target stored as two planes, rendered one per pass:
+	 * 1 packs x and y as an f16 pair into the output, 2 packs z and w. */
+	int frag_out_f16;
 	/* The program only moves and multiplies pre-fetched 8888 texels and
 	 * colours, constants and immediates known to lie in [0,1]: each output
 	 * channel is built as a product of packed dwords by masked sopwm,

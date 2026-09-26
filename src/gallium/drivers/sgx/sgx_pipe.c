@@ -24,6 +24,7 @@
 #include "pipe/p_defines.h"
 #include "util/format/u_formats.h"
 #include "util/format/u_format.h"
+#include "util/half_float.h"
 #include "util/u_screen.h"
 #include "util/u_memory.h"
 #include "util/u_inlines.h"
@@ -64,6 +65,7 @@
 struct sgx_context;
 struct sgx_shader;
 static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh);
+static void sgx_fs_drop_f16(struct sgx_context *ctx, struct sgx_shader *sh);
 #include "tgsi_parse.h"
 
 #include <math.h>
@@ -834,6 +836,7 @@ static bool sgx_pipe_format_answer(struct pipe_screen *ps,
 		 */
 		if (format != PIPE_FORMAT_B8G8R8A8_UNORM &&
 		    format != PIPE_FORMAT_B8G8R8X8_UNORM &&
+		    format != PIPE_FORMAT_R16G16B16A16_FLOAT &&
 		    format != PIPE_FORMAT_B5G6R5_UNORM &&
 		    format != PIPE_FORMAT_B5G5R5A1_UNORM &&
 		    format != PIPE_FORMAT_R8_UNORM &&
@@ -2050,6 +2053,7 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 	if (c->frame_fs == state)
 		c->frame_fs = NULL;
 	sgx_fs_drop_nokill(&c->ctx, state);
+	sgx_fs_drop_f16(&c->ctx, state);
 	sgx_forget_fs(&c->ctx, state);
 	sgx_shader_fini((struct sgx_shader *)state);
 	/* Kept past the compiled form so the program could be built again;
@@ -2243,6 +2247,17 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 		f.cbuf_format =
 			(uint32_t)sgx_format_of(fb->cbufs[0].format);
 		f.cbuf_no_alpha = !util_format_has_alpha(fb->cbufs[0].format);
+		/* Two F16 planes: each pass writes its plane's pair raw */
+		if (fb->cbufs[0].format == PIPE_FORMAT_R16G16B16A16_FLOAT &&
+		    fb->cbufs[0].texture) {
+			const struct sgx_pipe_resource *pr =
+				(const struct sgx_pipe_resource *)
+				fb->cbufs[0].texture;
+
+			f.cbuf_format = XPSB_FMT_8888;
+			f.planes = pr->r.nchunks;
+			f.plane_size = pr->r.chunk_size;
+		}
 	}
 	/* The sample count the frame is built at. util_framebuffer_get_num_
 	 * samples() is the same rule mesa/st uses to decide whether the sample
@@ -2495,6 +2510,17 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 	 * first rather than being drawn at the origin. */
 	if (c->ctx.dmg_on > 0 && c->ctx.draws)
 		sgx_pipe_submit_pending_why(c, "a clear over a damaged frame");
+	if (c->fb.nr_cbufs &&
+	    c->fb.cbufs[0].format == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+		uint32_t pl[2];
+
+		pl[0] = _mesa_float_to_half(color->f[0]) |
+			(uint32_t)_mesa_float_to_half(color->f[1]) << 16;
+		pl[1] = _mesa_float_to_half(color->f[2]) |
+			(uint32_t)_mesa_float_to_half(color->f[3]) << 16;
+		sgx_set_clear_planes(&c->ctx, pl);
+		packed = pl[0];
+	}
 	sgx_set_clear_enable(&c->ctx, 1);
 	sgx_set_clear_color(&c->ctx, packed);
 	sgx_request_clear(&c->ctx);
@@ -6147,6 +6173,7 @@ static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
 		return -1;
 	}
 	sgx_fs_drop_nokill(&c->ctx, sh);
+	sgx_fs_drop_f16(&c->ctx, sh);
 	sgx_shader_fini(sh);
 	free(sh->src_insns);
 	free(sh->src_io);
@@ -6697,7 +6724,10 @@ static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh)
 		return;
 	if (ctx)
 		sgx_forget_fs(ctx, sh->nokill);
+	sgx_fs_drop_f16(ctx, sh->nokill);
 	sgx_shader_fini(sh->nokill);
+	free(sh->nokill->src_insns);
+	free(sh->nokill->src_io);
 	free(sh->nokill);
 	sh->nokill = NULL;
 }
@@ -6737,7 +6767,13 @@ static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
 	sgx_shader_prefer_preiterated(-1);
 	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
-	free(ins);
+	/* Kept, like any program's, so its own builds can follow it */
+	v->key_src = sh;
+	v->src_insns = ins;
+	v->src_n = n;
+	v->src_io = malloc(sizeof *v->src_io);
+	if (v->src_io)
+		*v->src_io = *sh->src_io;
 	if (st != SGX_SHADER_OK || v->uses_kill ||
 	    v->tex_preiterated != sh->tex_preiterated ||
 	    !sgx_fs_fits(v, cerr, sizeof cerr)) {
@@ -6745,6 +6781,8 @@ static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
 			st != SGX_SHADER_OK ? sgx_shader_status_name(st) :
 			"it differs from the program in form");
 		sgx_shader_fini(v);
+		free(v->src_insns);
+		free(v->src_io);
 		free(v);
 		return NULL;
 	}
@@ -6753,6 +6791,83 @@ static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
 	sh->nokill = v;
 	sh->nokill_bad = 0;
 	return v;
+}
+
+static void sgx_fs_drop_f16(struct sgx_context *ctx, struct sgx_shader *sh)
+{
+	unsigned p;
+
+	for (p = 0; sh && p < 2; p++) {
+		if (!sh->f16v[p])
+			continue;
+		if (ctx)
+			sgx_forget_fs(ctx, sh->f16v[p]);
+		sgx_shader_fini(sh->f16v[p]);
+		free(sh->f16v[p]);
+		sh->f16v[p] = NULL;
+	}
+}
+
+/* The build of a program for one pass of a half-float target: the same
+ * source and keys, packing that pass's two channels as an f16 pair. Kept
+ * until the program is rebuilt. */
+static struct sgx_shader *sgx_fs_f16(struct sgx_context *ctx,
+				     struct sgx_shader *sh, unsigned pass)
+{
+	struct sgx_shader *v;
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || pass > 1 || sh->stage != UIR_STAGE_FRAGMENT)
+		return NULL;
+	if (sh->f16v[pass] && sh->f16v_gen[pass] == sh->gen)
+		return sh->f16v[pass];
+	if (sh->f16v[pass]) {
+		sgx_forget_fs(ctx, sh->f16v[pass]);
+		sgx_shader_fini(sh->f16v[pass]);
+		free(sh->f16v[pass]);
+		sh->f16v[pass] = NULL;
+	}
+	if (!sh->src_insns || !sh->src_io) {
+		sgx_dbg("no half-float pass %u build of program %p: no source "
+			"kept (f16 key %u)\n", pass, (void *)sh, sh->f16_key);
+		return NULL;
+	}
+	v = calloc(1, sizeof *v);
+	if (!v)
+		return NULL;
+	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh->key_src ? sh->key_src : sh);
+	sgx_shader_f16_out((int)pass + 1);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io, cerr,
+				     sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_shader_f16_out(0);
+	sgx_fs_keys_clear();
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: no half-float pass %u build of program "
+			"%p: %s%s%s\n", pass, (void *)sh,
+			sgx_shader_status_name(st), cerr[0] ? " - " : "", cerr);
+		sgx_shader_fini(v);
+		free(v);
+		return NULL;
+	}
+	if (sh->coord_split_in >= 0)
+		memcpy(v->coord_c, sh->coord_c, sizeof v->coord_c);
+	sh->f16v[pass] = v;
+	sh->f16v_gen[pass] = sh->gen;
+	return v;
+}
+
+/* sgx_context's hook for the pass variants of a record's program */
+static const struct sgx_shader *sgx_fs_pass_hook(struct sgx_context *ctx,
+						 const struct sgx_shader *fs,
+						 unsigned pass)
+{
+	return sgx_fs_f16(ctx, (struct sgx_shader *)fs, pass);
 }
 
 int sgx_shader_retarget_swz(struct sgx_shader *sh, const uint16_t *swz,
@@ -9960,6 +10075,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.screen = screen;
 	c->base.priv = priv;
 	sgx_context_init(&c->ctx, s->ws);
+	c->ctx.fs_pass = sgx_fs_pass_hook;
 
 	/* Hardware transform, on by default. This only says the driver may
 	 * try; sgx_pipe_settle_hwtcl() decides per program pair whether the

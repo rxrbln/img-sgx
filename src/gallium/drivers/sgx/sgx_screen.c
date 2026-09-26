@@ -118,7 +118,8 @@ static const struct {
 	{ SGX_FMT_F16,      SGX_FMT_BIND_SAMPLER, 2 },
 	{ SGX_FMT_U1616,    SGX_FMT_BIND_SAMPLER, 4 },
 	{ SGX_FMT_S1616,    SGX_FMT_BIND_SAMPLER, 4 },
-	{ SGX_FMT_F1616,    SGX_FMT_BIND_SAMPLER, 4 },
+	/* Rendered too, as the planes of a half-float target */
+	{ SGX_FMT_F1616,    SGX_FMT_BIND_SAMPLER | SGX_FMT_BIND_RENDER, 4 },
 	{ SGX_FMT_F32,      SGX_FMT_BIND_SAMPLER, 4 },
 	/* Eight bytes a 4x4 block; no fixed size a texel. */
 	{ SGX_FMT_ETC1,     SGX_FMT_BIND_SAMPLER, 0 },

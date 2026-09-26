@@ -2898,6 +2898,18 @@ unsigned xpsb_gen_quad(float *vtx, uint16_t *idx, const struct xpsb_quad *q,
  * 64-bit instruction words they are there. Only two are parameterised: the
  * clear colour's 21-bit immediate, and the fragment slot, which the composite
  * path overwrites. */
+/* The clear colour is a full 32-bit immediate in the clear program, spread
+ * across three fields: bits 20:0 in the low word, 25:21 at w1[8:4] and 31:26
+ * at w1[17:12]. */
+void xpsb_usse_set_clear(uint32_t *u, uint32_t clear)
+{
+	uint32_t *w = u + 0x0040 / 4;
+
+	w[1] = (w[1] & ~0x0003f1f0u) | ((clear >> 21) & 0x1fu) << 4 |
+	       ((clear >> 26) & 0x3fu) << 12;
+	w[0] = clear & 0x001fffffu;
+}
+
 unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 {
 	static const struct { unsigned off; uint64_t insn[4]; }
@@ -2930,26 +2942,12 @@ unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 		uint32_t *w = u + slots[k].off / 4;
 		uint64_t i0 = slots[k].insn[0];
 
-		/* The clear colour is a full 32-bit immediate inside this
-		 * instruction, and it is spread across three fields: bits
-		 * 20:0 in the low word, 25:21 at w1[8:4] and 31:26 at
-		 * w1[17:12]. Only the first was ever written, so the top three
-		 * bits of the channel that lands at <<16 were dropped - a
-		 * clear of 0xff there stored as 0x1f. The captured default
-		 * 0x1a1a26 hid it, its top byte being under 0x20, and the
-		 * instruction's own high fields already carry the 0xff alpha,
-		 * which is what identified them. The top byte is the alpha,
-		 * which the caller's clear colour gives. */
-		if (slots[k].off == 0x0040) {
-			uint32_t imm = clear;
-			uint32_t w1 = (uint32_t)(i0 >> 32) & ~0x0003f1f0u;
-
-			w1 |= ((imm >> 21) & 0x1fu) << 4;
-			w1 |= ((imm >> 26) & 0x3fu) << 12;
-			i0 = ((uint64_t)w1 << 32) | (imm & 0x001fffffu);
-		}
+		/* All 32 bits of the clear colour; only bits 20:0 used to be
+		 * written, which dropped the alpha's top three bits. */
 		w[0] = (uint32_t)i0;
 		w[1] = (uint32_t)(i0 >> 32);
+		if (slots[k].off == 0x0040)
+			xpsb_usse_set_clear(u, clear);
 		for (j = 1; j < 4; j++) {
 			w[j * 2]     = (uint32_t)slots[k].insn[j];
 			w[j * 2 + 1] = (uint32_t)(slots[k].insn[j] >> 32);

@@ -165,6 +165,14 @@ struct sgx_shader {
 	 * whether they were when this form was built. */
 	int modulate;
 	unsigned clamp_key;
+	/* The half-float pass this build packs for, sgx_shader_f16_out(),
+	 * and the builds for each pass of a program kept for an ordinary
+	 * target: sgx_fs_f16(). */
+	unsigned f16_key;
+	struct sgx_shader *f16v[2];
+	unsigned f16v_gen[2];
+	/* A variant built from another program's keys, whose builds use them */
+	const struct sgx_shader *key_src;
 	/* The constants it reads, one bit each, and whether a COLOR input. */
 	uint32_t modulate_consts;
 	int modulate_colour;
@@ -312,6 +320,7 @@ int sgx_shader_retarget_npot(struct sgx_shader *sh, unsigned mask);
 /* Whether a program compiled now reads the face bit inverted: set from the
  * rasterizer's winding and the target's flip, sgx_face_swap_of(). */
 void sgx_shader_face_swap(int swap);
+void sgx_shader_f16_out(int pass);
 
 /* What a sampled value means is the view's business, not the texture's:
  * GL_ALPHA reads (0,0,0,a) out of the one byte the part fetched and

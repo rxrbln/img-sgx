@@ -175,7 +175,7 @@ int sgx_blend_translucent(unsigned rgb_src, unsigned rgb_dst,
  * constant, a pre-scaled destination and the masked result, and *used says
  * how many were taken. The last instruction carries .end. Returns 0, or
  * -ENOTSUP for what no form expresses and -ENOSPC when out of room. */
-#define SGX_BLEND_MAX_INSNS	8u
+#define SGX_BLEND_MAX_INSNS	32u
 /* Carry a mixed equation as two write-masked instructions (RGB, then A)
  * rather than one SOP2 with per-side selects - the alternative form, for
  * the hardware to decide between. */

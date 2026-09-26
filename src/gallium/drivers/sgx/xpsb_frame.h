@@ -1045,6 +1045,7 @@ unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
 /* The sixteen USSE programs of the captured frame, clear being the 21-bit
  * immediate of the clear-colour program. Returns the dword count written. */
 unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear);
+void xpsb_usse_set_clear(uint32_t *u, uint32_t clear);
 
 /* Fragment slot, eight dwords. The composite form writes the shader's two
  * instructions and zeroes the rest of the slot; the default form restores the

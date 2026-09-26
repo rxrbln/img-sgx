@@ -55,6 +55,10 @@ struct sgx_framebuffer {
 	/* The target stores no alpha (XRGB, R, RG): GL reads its destination
 	 * alpha as one, whatever the blend left in the padding. */
 	int cbuf_no_alpha;
+	/* A half-float target stored as two F16 planes plane_size bytes
+	 * apart, rendered a plane per pass; 0 for an ordinary target. */
+	unsigned planes;
+	uint32_t plane_size;
 	int has_zsbuf;
 	/* Samples a pixel: 1, or 4 for the part's 2x2 mode. Zero is read as
 	 * one, so a caller that does not know about multisampling gets what
@@ -472,6 +476,17 @@ struct sgx_context {
 	struct sgx_bo *tex_bo[SGX_MAX_TEX_UNITS];
 	uint64_t tex_prev_va[SGX_MAX_TEX_UNITS];
 	uint32_t clear_color;
+	/* A half-float target's clear, each plane's f16 pair */
+	uint32_t clear_plane[2];
+	/* The plane a two-plane target's submit renders, and whether a pass
+	 * of the same frame follows it. */
+	unsigned pass;
+	int pass_keep;
+	/* The build of a program for one pass of a two-plane target, from
+	 * the pipe layer, which holds the program's source. */
+	const struct sgx_shader *(*fs_pass)(struct sgx_context *ctx,
+					    const struct sgx_shader *fs,
+					    unsigned pass);
 	unsigned logicop, logicop_func;	/* GL_COLOR_LOGIC_OP, when enabled */
 	enum sgx_blend_op blend_op;	/* SGX_BLEND_NONE for no blending */
 	struct sgx_blend_desc blend_desc;	/* what the factors asked for */
@@ -666,6 +681,7 @@ int sgx_set_clear_enable(struct sgx_context *ctx, int on);
 int sgx_set_zclear_enable(struct sgx_context *ctx, int on);
 /* The bound depth buffer's contents are no longer needed. */
 void sgx_invalidate_depth(struct sgx_context *ctx);
+void sgx_set_clear_planes(struct sgx_context *ctx, const uint32_t p[2]);
 
 int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims);
 
