@@ -319,7 +319,8 @@ unsigned xpsb_heap_pds_dw(const uint32_t *h, unsigned w);
 #define XPSB_USSE_SLOT_DW    8
 /* What xpsb_composite_shader() builds: two instructions. */
 #define XPSB_COMPOSITE_DW    4
-#define XPSB_USSE_DW         (0x2360 / 4)	/* the slots, then the state copies */
+/* the slots, then the state copies, then the vertex copies */
+#define XPSB_USSE_DW         (XPSB_USSE_VTXCOPY_END / 4)
 #define XPSB_USSE_NSLOT      16
 #define XPSB_FRAG_DEFAULT_LO 0xa0000080u
 #define XPSB_FRAG_DEFAULT_HI 0x81840005u
@@ -1285,6 +1286,17 @@ static inline int xpsb_attrib_unit_issue(const struct xpsb_attribs *a,
 
 /* The vertex USE program's emit count, which follows the same record. */
 void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords);
+
+/* A pass-through vertex program per record width, so each record's vertex
+ * PDS copy can name the one that emits its own width: records of different
+ * widths then share a frame. A slot each from XPSB_USSE_VTXCOPY_OFF. */
+#define XPSB_USSE_VTXCOPY_OFF  XPSB_USSE_STATE_END
+#define XPSB_USSE_VTXCOPY_SLOT 0x20
+#define XPSB_USSE_VTXCOPY_MAX  48
+#define XPSB_USSE_VTXCOPY_END  (XPSB_USSE_VTXCOPY_OFF + \
+				XPSB_USSE_VTXCOPY_MAX * XPSB_USSE_VTXCOPY_SLOT)
+unsigned xpsb_usse_vtx_copy(uint32_t *slot, unsigned dwords);
+unsigned xpsb_usse_vtx_copy_off(unsigned dwords);
 
 /* first_draw > 0 drops that many leading draw blocks and, with it, the same
  * number of clearing rastgeom records. Returns the record count, terminator

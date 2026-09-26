@@ -4086,7 +4086,8 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 	ctx->nidx = ctx->vtx_uploaded;
 	/* Extend the open record rather than opening another: draws that share
 	 * their state share a primitive block. */
-	if (ctx->range_open && ctx->nrange)
+	if (ctx->range_open && ctx->nrange &&
+	    ctx->range[ctx->nrange - 1].vtx_floats == ctx->vtx_floats)
 		ctx->range[ctx->nrange - 1].count += nidx;
 	else if (ctx_range_room(ctx)) {
 		/* The vertices are already written and the frame's records
@@ -4104,7 +4105,7 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].vpds_prog =
 			(ctx->hwtcl && ctx->vs && ctx->vs->nlimm) ? 1 : 0;
 		ctx->range[ctx->nrange].hwtcl = ctx->hwtcl ? 1 : 0;
-	ctx->range[ctx->nrange].vtx_floats = ctx->vtx_floats;
+		ctx->range[ctx->nrange].vtx_floats = ctx->vtx_floats;
 		if (ctx->range[ctx->nrange].uni >= SGX_HWTCL_MAX_UNI_SETS) {
 			sgx_ctx_dbg("upload: vertex uniform sets spent\n");
 			return ctx_split("vertex uniform sets spent");
@@ -4329,6 +4330,8 @@ unsigned sgx_draw_room(const struct sgx_context *ctx)
 
 int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 {
+	int own_width;
+
 	if (!ctx || !vertex_count)
 		return -EINVAL;
 	if (!ctx->cookie_valid)
@@ -4538,7 +4541,16 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * asks for truncates its last attributes - measured as an iterated set
 	 * arriving with its fourth component zero, and as a second set reading
 	 * the first one's registers. That ends the frame below instead. */
-	if (ctx->draws && ctx->frame_vtx_floats &&
+	/* Each record now carries its width in all four places - the vertex
+	 * PDS copy's DMA control and stride, the pass-through program that
+	 * emits it, group 10 and the draw word - so records of any widths
+	 * a copy program exists for share a frame at their own widths.
+	 * SGX_WIDTH_SPLIT puts back one width per frame. */
+	own_width = !ctx->hwtcl && !SGX_ENV("SGX_NO_VPDS_COPY") &&
+		    !SGX_ENV("SGX_WIDTH_SPLIT") &&
+		    ctx->vtx_floats <= XPSB_USSE_VTXCOPY_MAX &&
+		    ctx->frame_vtx_floats <= XPSB_USSE_VTXCOPY_MAX;
+	if (ctx->draws && ctx->frame_vtx_floats && !own_width &&
 	    ctx->frame_vtx_floats > ctx->vtx_floats &&
 	    !SGX_ENV("SGX_WIDTH_SPLIT"))
 		ctx->vtx_floats = ctx->frame_vtx_floats;
@@ -4556,7 +4568,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * which writes its vertices at the frame's width and is safe.
 	 * SGX_NO_WIDTH_SPLIT keeps them in one frame for anyone working on
 	 * making the per-record width actually carry. */
-	if (ctx->draws && ctx->frame_vtx_floats &&
+	if (ctx->draws && ctx->frame_vtx_floats && !own_width &&
 	    ctx->frame_vtx_floats != ctx->vtx_floats &&
 	    !SGX_ENV("SGX_NO_WIDTH_SPLIT")) {
 		if (SGX_ENV("SGX_DEBUG"))
@@ -5995,6 +6007,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	/* What the template held when the mirrors were taken */
 	struct xpsb_attribs mir_attribs;
 	unsigned mir_width = 0;
+	unsigned mir_temps = 0;
 	int mir_attribs_ok = 0;
 
 	uint32_t *v = ctx->bo[SGX_CTX_BO_VTX].map;
@@ -6191,7 +6204,9 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		 * record's real width is settled at flush - so a program
 		 * whose attributes widened the record left every draw
 		 * describing the narrower one. */
-		r[6] = XPSB_DRAW_KIND((ctx->vtx_floats + 3u) / 4u);
+		r[6] = XPSB_DRAW_KIND(((ctx->range[k].vtx_floats ?
+					ctx->range[k].vtx_floats :
+					ctx->vtx_floats) + 3u) / 4u);
 		/* And this record's own corner, which a frame of several
 		 * rasterizer states does not share. */
 		r[XPSB_DRAW_IDX_WORD] = xpsb_vdm_idx_word(
@@ -6216,6 +6231,7 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 			uint64_t end = (uint64_t)SGX_VPDS_REC_COPY_OFF +
 				(uint64_t)(k + 1) * SGX_HWTCL_VPDS_COPY_STRIDE;
 			uint32_t exe = 0;
+			int has_exe = 0;
 
 			if (!heap || end > ctx->bo[SGX_CTX_BO_HEAP].size)
 				return -EINVAL;
@@ -6228,12 +6244,24 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 
 				if (ret)
 					return ret;
+				has_exe = 1;
+			} else if (ctx->range[k].vtx_floats &&
+				   ctx->range[k].vtx_floats <=
+				   XPSB_USSE_VTXCOPY_MAX) {
+				/* the pass-through program of its own width */
+				int ret = ctx_use_word_for(ctx,
+					xpsb_usse_vtx_copy_off(
+						ctx->range[k].vtx_floats),
+					XPSB_USSE_VTXCOPY_SLOT, 0u, 0u, &exe);
+
+				if (ret)
+					return ret;
+				has_exe = 1;
 			}
 			r[5] = sgx_vpds_rec_copy(heap,
 						 ctx->bo[SGX_CTX_BO_HEAP].gpu_va,
 						 k, ctx->range[k].vtx_floats,
-						 ctx->range[k].vpds_prog ? &exe :
-									   NULL);
+						 has_exe ? &exe : NULL);
 		}
 
 		/* Every record gets a copy of the state block, so that what it
@@ -6299,16 +6327,38 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						ctx->range[k].vtx_floats :
 						ctx->vtx_floats;
 
+					unsigned rt = ctx->range[k].fs->ntemps;
+
 					xpsb_heap_set_record_width(heap, rw, 0);
-					/* Both calls rewrite the template, so a
+					/* The task sizes beside the pixel size
+					 * follow this record's own registers:
+					 * computed for record 0 alone, a record
+					 * costing more per pixel asked for tasks
+					 * that cannot be allocated and locked up
+					 * the core. */
+					if (ctx->sec_sa_dwords &&
+					    !SGX_ENVS("SGX_PART_COUNT") &&
+					    !SGX_ENVS("SGX_TMP_COUNT")) {
+						uint32_t *dms = heap +
+							xpsb_heap_pds_dw(heap,
+								XPSB_PDS_W_CTL);
+
+						*dms = xpsb_pds_dms_word(*dms,
+							*dms &
+							XPSB_DMS_PIXELSIZE_MASK,
+							rt, ctx->sec_sa_dwords);
+					}
+					/* These calls rewrite the template, so a
 					 * record that changed it drops the mirrors. */
 					if (!mir_attribs_ok || mir_width != rw ||
+					    mir_temps != rt ||
 					    memcmp(&mir_attribs,
 						   &ctx->range[k].fs->attribs,
 						   sizeof mir_attribs)) {
 						mir_attribs =
 							ctx->range[k].fs->attribs;
 						mir_width = rw;
+						mir_temps = rt;
 						mir_attribs_ok = 1;
 						win_mir_ok = 0;
 						pri_mir_off = ~0u;

@@ -2038,6 +2038,31 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 #define XPSB_VTX_COPY_EMIT_W0	0xa0200000u
 #define XPSB_VTX_COPY_EMIT_W1	0xfb275000u
 
+/* A record of n dwords passed through: a mov of up to sixteen per 16-dword
+ * run, then the emit. Returns the size in bytes, 0 for a width no slot holds. */
+unsigned xpsb_usse_vtx_copy(uint32_t *slot, unsigned dwords)
+{
+	unsigned at = 0, from = 0;
+
+	if (!slot || !dwords || dwords > XPSB_USSE_VTXCOPY_MAX)
+		return 0;
+	while (from < dwords) {
+		unsigned k = dwords - from > 16u ? 16u : dwords - from;
+
+		slot[at++] = XPSB_VTX_COPY_MOV_W0 | (from << 21) | (from << 7);
+		slot[at++] = XPSB_VTX_COPY_MOV_W1 | ((k - 1u) << 12);
+		from += k;
+	}
+	slot[at++] = XPSB_VTX_COPY_EMIT_W0;
+	slot[at++] = XPSB_VTX_COPY_EMIT_W1;
+	return at * 4u;
+}
+
+unsigned xpsb_usse_vtx_copy_off(unsigned dwords)
+{
+	return XPSB_USSE_VTXCOPY_OFF + (dwords - 1u) * XPSB_USSE_VTXCOPY_SLOT;
+}
+
 void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords)
 {
 	uint32_t *w = u + XPSB_USSE_VTX_OFF / 4;
@@ -2899,6 +2924,8 @@ unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 	memset(u, 0, XPSB_USSE_DW * 4);
 	for (k = 1; k <= XPSB_USSE_STATE_MAX; k++)
 		xpsb_usse_state_copy(u + xpsb_usse_state_copy_off(k) / 4, k);
+	for (k = 1; k <= XPSB_USSE_VTXCOPY_MAX; k++)
+		xpsb_usse_vtx_copy(u + xpsb_usse_vtx_copy_off(k) / 4, k);
 	for (k = 0; k < XPSB_USSE_NSLOT; k++) {
 		uint32_t *w = u + slots[k].off / 4;
 		uint64_t i0 = slots[k].insn[0];
