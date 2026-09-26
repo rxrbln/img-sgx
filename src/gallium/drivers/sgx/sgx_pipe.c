@@ -66,6 +66,7 @@ struct sgx_shader;
 static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh);
 #include "tgsi_parse.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -5034,6 +5035,66 @@ out:
 		sgx_resource_unmap_level(&((struct sgx_pipe_resource *)dst)->r);
 }
 
+/* A blit the part can draw: the source sampled, the destination a linear
+ * render target. A depth blit would go as the raw 32-bit words it is - a
+ * depth surface is sampled as BGRA and put back together in the shader, so a
+ * nearest BGRA copy moves every bit - for ioquake3's per-frame flipped depth
+ * copy, 3.6 MB read back through write-combining memory on the CPU. */
+static int sgx_pipe_blit_gpu(struct sgx_pipe_context *c,
+			     const struct pipe_blit_info *info)
+{
+	const struct sgx_pipe_resource *sr =
+		(const struct sgx_pipe_resource *)info->src.resource;
+	const struct sgx_pipe_resource *dr =
+		(const struct sgx_pipe_resource *)info->dst.resource;
+	struct pipe_blit_info b = *info;
+	int zs = util_format_is_depth_or_stencil(info->src.format) ||
+		 util_format_is_depth_or_stencil(info->dst.format);
+
+	if (!c->blitter || c->in_blit || SGX_ENVS("SGX_NO_GPU_BLIT") ||
+	    info->src.resource->target == PIPE_BUFFER ||
+	    info->dst.resource->target == PIPE_BUFFER ||
+	    sr->r.twiddled || dr->r.twiddled ||
+	    info->scissor_enable || info->render_condition_enable ||
+	    info->dst.box.width <= 0 || info->dst.box.height <= 0)
+		return 0;
+	/* Only between surfaces made to be drawn to. A texture upload is a
+	 * blit too, from a staging copy in another format, and converting on
+	 * the part broke every texture test and recovered the core. */
+	/* Opt-in: ioquake3's flipped depth copy drawn this way leaves every
+	 * render unfinished and the core recovered, cause not yet found */
+	if (zs) {
+		if (!SGX_ENVS("SGX_GPU_DEPTH_BLIT") ||
+		    !util_format_is_depth_or_stencil(info->src.format) ||
+		    !util_format_is_depth_or_stencil(info->dst.format) ||
+		    util_format_get_blocksize(info->src.format) != 4 ||
+		    util_format_get_blocksize(info->dst.format) != 4 ||
+		    !(info->dst.resource->bind & PIPE_BIND_DEPTH_STENCIL))
+			return 0;
+		b.src.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+		b.dst.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+		b.mask = PIPE_MASK_RGBA;
+		b.filter = PIPE_TEX_FILTER_NEAREST;
+	} else if (info->mask != PIPE_MASK_RGBA ||
+		   info->src.format != info->dst.format ||
+		   !(info->dst.resource->bind & PIPE_BIND_RENDER_TARGET)) {
+		return 0;
+	}
+	if (!util_blitter_is_blit_supported(c->blitter, &b))
+		return 0;
+	sgx_dbg("gpu blit: %s %dx%d -> %s %dx%d%s\n",
+		util_format_short_name(info->src.format), info->src.box.width,
+		info->src.box.height, util_format_short_name(info->dst.format),
+		info->dst.box.width, info->dst.box.height,
+		zs ? " (as raw words)" : "");
+	c->in_blit = 1;
+	sgx_pipe_submit_pending_why(c, "blit");
+	sgx_blitter_save(c);
+	util_blitter_blit(c->blitter, &b, NULL);
+	c->in_blit = 0;
+	return 1;
+}
+
 static void sgx_pipe_blit(struct pipe_context *pc,
 			  const struct pipe_blit_info *info)
 {
@@ -5043,6 +5104,20 @@ static void sgx_pipe_blit(struct pipe_context *pc,
 	void *dp, *sp;
 	int x, y;
 
+	if (SGX_ENVS("SGX_BLIT_TRACE"))
+		fprintf(sgx_log(), "sgx: blit %s %dx%d lvl %u tw %u -> %s %dx%d "
+			"lvl %u tw %u, mask %x filter %u\n",
+			util_format_short_name(info->src.format),
+			info->src.box.width, info->src.box.height,
+			info->src.level,
+			((struct sgx_pipe_resource *)info->src.resource)->r.twiddled,
+			util_format_short_name(info->dst.format),
+			info->dst.box.width, info->dst.box.height,
+			info->dst.level,
+			((struct sgx_pipe_resource *)info->dst.resource)->r.twiddled,
+			info->mask, info->filter);
+	if (sgx_pipe_blit_gpu(c, info))
+		return;
 	if (info->src.box.width == info->dst.box.width &&
 	    info->src.box.height == info->dst.box.height) {
 		sgx_pipe_resource_copy_region(pc, info->dst.resource,
@@ -5052,10 +5127,16 @@ static void sgx_pipe_blit(struct pipe_context *pc,
 					      info->src.level, &info->src.box);
 		return;
 	}
-	/* Scaled, so each destination pixel is sampled rather than copied.
-	 * Nearest only, which is what glGenerateMipmap gets: a box filter
-	 * would be the better reduction, but the state tracker only asks for
-	 * this when the caller declined to supply the level itself. */
+	/* Scaled or flipped, so each destination pixel is sampled rather than
+	 * copied. Nearest only, which is what glGenerateMipmap gets: a box
+	 * filter would be the better reduction, but the state tracker only
+	 * asks for this when the caller declined to supply the level itself.
+	 * ioquake3's opengl2 renderer lands here every frame with its depth
+	 * buffer flipped upside down, 1280x-720: a translate per pixel made
+	 * that 2.6 s a frame, so a row whose width is unchanged goes in one. */
+	/* The CPU reads it, so the draws still pending have to land first */
+	sgx_pipe_submit_pending_why(c, "blit");
+	sgx_wait_idle(c->ctx.ws);
 	dp = sgx_pipe_map_res_level(c, info->dst.resource, info->dst.level,
 				    &ds, &df);
 	sp = sgx_pipe_map_res_level(c, info->src.resource, info->src.level,
@@ -5064,17 +5145,30 @@ static void sgx_pipe_blit(struct pipe_context *pc,
 		sgx_dbg("blit: a resource would not map\n");
 		goto out;
 	}
-	for (y = 0; y < info->dst.box.height; y++) {
-		for (x = 0; x < info->dst.box.width; x++) {
-			int sx = info->src.box.x + x * info->src.box.width /
-				 info->dst.box.width;
-			int sy = info->src.box.y + y * info->src.box.height /
-				 info->dst.box.height;
+	{
+		const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+		/* Destination extent, which the state tracker keeps positive */
+		int dw = db->width, dh = db->height;
 
-			util_format_translate(df, dp, ds,
-					      info->dst.box.x + x,
-					      info->dst.box.y + y,
-					      sf, sp, ss, sx, sy, 1, 1);
+		for (y = 0; y < dh; y++) {
+			/* Pixel centres, so a flipped box starts at its last row */
+			int sy = sb->y + (int)floor(((double)y + 0.5) *
+						    sb->height / dh);
+
+			if (sb->width == dw) {
+				util_format_translate(df, dp, ds, db->x,
+						      db->y + y, sf, sp, ss,
+						      sb->x, sy, dw, 1);
+				continue;
+			}
+			for (x = 0; x < dw; x++) {
+				int sx = sb->x + (int)floor(((double)x + 0.5) *
+							    sb->width / dw);
+
+				util_format_translate(df, dp, ds, db->x + x,
+						      db->y + y, sf, sp, ss,
+						      sx, sy, 1, 1);
+			}
 		}
 	}
 out:
