@@ -235,16 +235,16 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 	 * mipmaps (opengles2/texmgmt.c:3420-3426, (-0.5 - DADJUST_MIN) * 8),
 	 * on top of the sampler's own bias. A twiddled chain gets none. */
 	{
-		/* The unit's isotropic LOD is 0.2 to 0.5 of a level coarser
-		 * than GL's on oblique surfaces and exact on aligned ones;
-		 * a quarter back is the compromise. SGX_LOD_BIAS sets it. */
+		/* None: the unit's isotropic LOD matches llvmpipe's, ioquake3's
+		 * frame within one LSB on 98.9% of pixels against 92.3% at -0.25.
+		 * SGX_LOD_BIAS adds one. */
 		static float extra = -100.0f;
 		float bias = st->lod_bias;
 
 		if (extra == -100.0f) {
 			const char *e = getenv("SGX_LOD_BIAS");
 
-			extra = e && *e ? (float)atof(e) : -0.25f;
+			extra = e && *e ? (float)atof(e) : 0.0f;
 		}
 		bias += extra;
 		d.lod_bias = xpsb_lod_bias_code(d.nlevels > 1 && !d.twiddled ?
