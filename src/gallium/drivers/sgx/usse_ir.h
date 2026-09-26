@@ -258,6 +258,11 @@ struct uir_codegen_opts {
 	 * the captured frame; the field exists so the driver can sweep it on
 	 * hardware rather than the number being written in twice. */
 	int frag_tex_pa_base;
+	/* The texture issue whose texel sampler n reads, when
+	 * frag_tex_slot_set: texels follow issue order, and a program that
+	 * samples only unit 1 has its one texel from issue 0. */
+	unsigned char frag_tex_slot[32];
+	int frag_tex_slot_set;
 	/* Inputs delivered as one packed 8888 dword rather than four floats,
 	 * by index. The frame hands a varying over that way for a good deal
 	 * less than it costs to iterate it as a coordinate set - measured, the

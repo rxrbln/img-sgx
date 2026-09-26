@@ -774,6 +774,10 @@ struct xpsb_reloc_cfg {
 	 * captured frames have. */
 	unsigned nissue;
 	unsigned char tex_issue[XPSB_MAX_TEX];
+	/* The unit each of those texture issues samples, when tex_unit_set;
+	 * otherwise issue t is unit t (xpsb_attribs::issue_unit). */
+	unsigned char tex_unit[XPSB_MAX_TEX];
+	unsigned tex_unit_set;
 	/* How many of those slots carry a texture address. The generator binds
 	 * the first ntex to the caller's units; the rest are issues no unit
 	 * patches - the dummy a textureless program carries, or a third unit
@@ -1189,6 +1193,11 @@ struct xpsb_attribs {
 	 * vs-float-main-return, any move-only program reading a float
 	 * varying), where the same list with a single constant renders. */
 	unsigned no_dummy;
+	/* The sampler unit whose texture state each texture issue carries,
+	 * in issue order, when issue_unit_set; otherwise issue t is unit t.
+	 * A program sampling only unit 1 has one issue, and it is unit 1's. */
+	uint8_t issue_unit[XPSB_MAX_TEX];
+	uint8_t issue_unit_set;
 	/* The program is punch-through with visibility feedback: the list
 	 * ends in the plane-coefficient iteration its PCOEFF reads, three
 	 * primary attributes at xpsb_attrib_pt_base(). */
@@ -1254,6 +1263,25 @@ int xpsb_attrib_proj_float(const struct xpsb_attribs *a, unsigned set);
  * Returns the number of sampled units; issue_of may be NULL. */
 unsigned xpsb_attrib_issues(const struct xpsb_attribs *a, unsigned *nissue,
 			    unsigned char *issue_of);
+
+/* The sampler unit texture issue t carries, and the texture issue sampling
+ * unit u, or -1 when no issue does. */
+static inline unsigned xpsb_attrib_issue_unit(const struct xpsb_attribs *a,
+					      unsigned t)
+{
+	return a && a->issue_unit_set && t < XPSB_MAX_TEX ? a->issue_unit[t] : t;
+}
+
+static inline int xpsb_attrib_unit_issue(const struct xpsb_attribs *a,
+					 unsigned u, unsigned nissue)
+{
+	unsigned t;
+
+	for (t = 0; t < nissue && t < XPSB_MAX_TEX; t++)
+		if (xpsb_attrib_issue_unit(a, t) == u)
+			return (int)t;
+	return -1;
+}
 
 /* The vertex USE program's emit count, which follows the same record. */
 void xpsb_usse_set_vtx_dwords(uint32_t *u, unsigned dwords);

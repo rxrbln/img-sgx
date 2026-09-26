@@ -3106,6 +3106,41 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		}
 		sh->attribs.colour = in_packed || opts.frag_in_packed ? 1u : 0u;
 		xpsb_attrib_bases(&sh->attribs, &colour, set_base, tex_base);
+		/* Which sampler each texture issue serves: the issues follow
+		 * the sets, each as many as the units reading it, and a set's
+		 * samplers go in ascending order. Sampler n was taken to be
+		 * issue n, which is only so while the program samples units
+		 * 0..n-1 in set order - ioquake3's r_lightmap samples only
+		 * unit 1, and its one issue was given unit 0's texture while
+		 * unit 1's address ran into the program's code. */
+		{
+			unsigned q, s, t = 0;
+
+			memset(opts.frag_tex_slot, 0, sizeof opts.frag_tex_slot);
+			for (q = 0; q < sh->attribs.nset && q < XPSB_NSET_MAX; q++) {
+				unsigned in = sh->set_varying[q];
+				unsigned nt = sh->attribs.set[q].sampled >
+					      sh->attribs.set[q].units ?
+					      sh->attribs.set[q].sampled :
+					      sh->attribs.set[q].units;
+
+				for (s = 0; s < 32 && nt && in < 16 &&
+					    t < XPSB_MAX_TEX; s++) {
+					if (!((tex_smp[in] >> s) & 1))
+						continue;
+					sh->attribs.issue_unit[t] = (uint8_t)s;
+					opts.frag_tex_slot[s] = (unsigned char)t;
+					t++;
+					nt--;
+				}
+				/* samplers the program did not name keep the
+				 * slot of their own number */
+				for (; nt && t < XPSB_MAX_TEX; nt--, t++)
+					sh->attribs.issue_unit[t] = (uint8_t)t;
+			}
+			sh->attribs.issue_unit_set = 1;
+			opts.frag_tex_slot_set = 1;
+		}
 		if (getenv("SGX_DEBUG")) {
 			unsigned q;
 

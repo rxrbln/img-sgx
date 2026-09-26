@@ -258,6 +258,10 @@ struct sgx_pipe_context {
 	 * the real state back. */
 	unsigned char border_sub[SGX_MAX_TEX_UNITS];
 	struct pipe_sampler_view *cur_views[SGX_MAX_TEX_UNITS];
+	/* What the open record was built with, per unit: a draw that changes
+	 * any unit's texture or sampler cannot join it */
+	struct pipe_sampler_view *frame_views[SGX_MAX_TEX_UNITS];
+	void *frame_samplers[SGX_MAX_TEX_UNITS];
 	/* The buffer address each unit's descriptor was built from. A
 	 * resource that is displaced from the depth or target slot moves, and
 	 * the descriptor still names where it used to be. */
@@ -2018,9 +2022,12 @@ static void sgx_pipe_delete_state(struct pipe_context *pc, void *state)
 			c->cur_rast = NULL;
 		if (c->cur_blend == state)
 			c->cur_blend = NULL;
-		for (i = 0; i < SGX_MAX_TEX_UNITS; i++)
+		for (i = 0; i < SGX_MAX_TEX_UNITS; i++) {
 			if (c->cur_samplers[i] == state)
 				c->cur_samplers[i] = NULL;
+			if (c->frame_samplers[i] == state)
+				c->frame_samplers[i] = NULL;
+		}
 	}
 	free(state);
 }
@@ -3557,9 +3564,12 @@ static void sgx_pipe_sampler_view_destroy(struct pipe_context *pc,
 	/* Same reason as the state objects above: the blitter would reference
 	 * a view that no longer exists. */
 	if (c)
-		for (i = 0; i < SGX_MAX_TEX_UNITS; i++)
+		for (i = 0; i < SGX_MAX_TEX_UNITS; i++) {
 			if (c->cur_views[i] == v)
 				c->cur_views[i] = NULL;
+			if (c->frame_views[i] == v)
+				c->frame_views[i] = NULL;
+		}
 	pipe_resource_reference(&v->texture, NULL);
 	FREE(v);
 }
@@ -9634,6 +9644,12 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	if (c->ctx.draws &&
 	    (c->cur_fs != c->frame_fs || c->cur_blend != c->frame_blend ||
 	     c->cur_tex != c->frame_tex ||
+	     /* Every unit, not the last one bound: ioquake3 changes the
+	      * diffuse texture under an unchanged lightmap, and those draws
+	      * joined the record before them with its texture */
+	     memcmp(c->cur_views, c->frame_views, sizeof c->frame_views) ||
+	     memcmp(c->cur_samplers, c->frame_samplers,
+		    sizeof c->frame_samplers) ||
 	     c->fs_const_serial != c->frame_fs_const_serial ||
 	     c->cur_dsa != c->frame_dsa || c->cur_rast != c->frame_rast ||
 	     memcmp(&c->stencil_ref, &c->frame_sref, sizeof c->frame_sref) ||
@@ -9651,6 +9667,8 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	c->frame_blend_const_serial = c->blend_const_serial;
 	c->frame_blend = c->cur_blend;
 	c->frame_tex = c->cur_tex;
+	memcpy(c->frame_views, c->cur_views, sizeof c->frame_views);
+	memcpy(c->frame_samplers, c->cur_samplers, sizeof c->frame_samplers);
 	c->frame_dsa = c->cur_dsa;
 	c->frame_rast = c->cur_rast;
 	c->frame_sref = c->stencil_ref;

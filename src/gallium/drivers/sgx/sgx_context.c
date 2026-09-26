@@ -1840,6 +1840,9 @@ static const struct sgx_shader *sgx_frame_fs(const struct sgx_context *ctx)
  * issue list decides it, so it has to be read off the program that record
  * actually runs - a record carries its own now, and taking the frame's here
  * patched the descriptor into another program's slots. */
+/* A unit the program samples through no issue: it has no slots to fill */
+#define SGX_TEX_NO_DS	0xffu
+
 static unsigned ctx_tex_ds_fs(const struct sgx_shader *fs, unsigned unit)
 {
 	unsigned char issue_of[XPSB_MAX_TEX];
@@ -1850,13 +1853,19 @@ static unsigned ctx_tex_ds_fs(const struct sgx_shader *fs, unsigned unit)
 	 * dwords, so they are not a fixed stride apart once the fourth issue
 	 * is reached - ds1[8] is memory dword 24, not 16. Each caller asks
 	 * for the one it wants rather than stepping from a base. */
+	int t;
+
 	if (!fs || !fs->attribs.nset)
 		return unit;
 	memset(issue_of, 0, sizeof issue_of);
 	nu = xpsb_attrib_issues(&fs->attribs, &nissue, issue_of);
-	if (!nu || unit >= nu || unit >= XPSB_MAX_TEX)
+	if (!nu || unit >= XPSB_MAX_TEX)
 		return unit;
-	return (unsigned)issue_of[unit];
+	/* By the issue that samples the unit, not by the unit's number */
+	t = xpsb_attrib_unit_issue(&fs->attribs, unit, nu);
+	if (t < 0)
+		return SGX_TEX_NO_DS;
+	return (unsigned)issue_of[t];
 }
 
 static unsigned ctx_tex_ds(const struct sgx_context *ctx, unsigned unit)
@@ -6454,6 +6463,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						continue;
 					ds = ctx_tex_ds_fs(ctx->range[k].fs,
 							   t);
+					if (ds == SGX_TEX_NO_DS)
+						continue;
 					d[xpsb_texctl_dw_at(0, ds)] =
 						ctx->range[k].tex[t].w0;
 					d[xpsb_texstate_dw_at(0, ds)] =
@@ -6512,6 +6523,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 				 * was rather than leaving the fault report to
 				 * name only the address. */
 				if (SGX_ENV("SGX_CHECK_TEX") &&
+				    ctx_tex_ds_fs(ctx->range[k].fs, 0) !=
+				    SGX_TEX_NO_DS &&
 				    !d[xpsb_texaddr_dw_at(0,
 				       ctx_tex_ds_fs(ctx->range[k].fs, 0))])
 					fprintf(sgx_log(),
@@ -6639,7 +6652,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						unsigned tq = ctx_tex_ds_fs(
 							ctx->range[k].fs, uq);
 
-						if (d[xpsb_texaddr_dw_at(0, tq)])
+						if (tq == SGX_TEX_NO_DS ||
+						    d[xpsb_texaddr_dw_at(0, tq)])
 							continue;
 						fprintf(sgx_log(), "sgx: record "
 							"%u unit %u: zero "
@@ -6658,6 +6672,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						ctx->range[k].fs, 0);
 					unsigned q1 = ctx_tex_ds_fs(
 						ctx->range[k].fs, 1);
+
+					if (q0 == SGX_TEX_NO_DS)
+						q0 = 0;
+					if (q1 == SGX_TEX_NO_DS)
+						q1 = 0;
 
 					fprintf(sgx_log(), "sgx: pds after k=%u: "
 						"u0 ctl %08x fmt %08x addr "
@@ -7151,7 +7170,8 @@ static void ctx_check_tex_addrs(struct sgx_context *ctx)
 	if (ntex > SGX_MAX_TEX_UNITS)
 		ntex = SGX_MAX_TEX_UNITS;
 	for (u = 0; u < ntex; u++)
-		if (!d[xpsb_texaddr_dw_at(0, ctx_tex_ds(ctx, u))])
+		if (ctx_tex_ds(ctx, u) != SGX_TEX_NO_DS &&
+		    !d[xpsb_texaddr_dw_at(0, ctx_tex_ds(ctx, u))])
 			fprintf(sgx_log(), "sgx: frame pds: unit %u has a zero "
 				"texture address (nviews %u, bound 0x%x, "
 				"ctx tex2 va 0x%llx bound %d, tex_bo1 %p va 0x%llx, "
@@ -7693,9 +7713,23 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 				 * data, so the per-record copies do not cover
 				 * this. The hardware path binds the two units
 				 * it declares whatever the program samples. */
+				/* Each slot is relocated to the unit its issue
+				 * samples, and the units bound run to the
+				 * highest one sampled: one issue on unit 1
+				 * needs unit 1's buffer. */
+				unsigned tq, top = 0;
+
+				for (tq = 0; tq < nu && tq < XPSB_MAX_TEX; tq++) {
+					cfg.tex_unit[tq] = (unsigned char)
+						xpsb_attrib_issue_unit(
+							&frame_fs->attribs, tq);
+					if (cfg.tex_unit[tq] + 1u > top)
+						top = cfg.tex_unit[tq] + 1u;
+				}
+				cfg.tex_unit_set = 1;
 				if (!ctx->hwtcl)
-					cfg.ntex = nu > XPSB_NTEX_MAX ?
-						   XPSB_NTEX_MAX : nu;
+					cfg.ntex = top > XPSB_NTEX_MAX ?
+						   XPSB_NTEX_MAX : top;
 				cfg.ntexslot = nu;
 				/* Zero while the program is where the capture
 				 * had it, so the relocation stream for a

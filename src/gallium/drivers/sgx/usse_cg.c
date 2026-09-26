@@ -50,6 +50,8 @@ struct cg {
 	int failed, allow_unlowered, fragment, frag_out_packed;
 	int frag_out_rgba;
 	int frag_tex_preiterated, frag_tex_pa_base;
+	unsigned char frag_tex_slot[32];
+	int frag_tex_slot_set;
 	int vtx_uniform_pa_base, vtx_no_pool, vtx_limm, frag_in_bases;
 	int vtx_imm;		/* materialise immediates as LIMM      */
 	uint32_t uni_temp;		/* scratch quads the uniforms land in */
@@ -4610,7 +4612,9 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			/* A move takes its source in slot 1. */
 			src[1].bank = USSE_PA;
 			src[1].base = (uint8_t)(c->frag_tex_pa_base +
-						n->src[1].index);
+				(c->frag_tex_slot_set && n->src[1].index < 32 ?
+				 c->frag_tex_slot[n->src[1].index] :
+				 n->src[1].index));
 			/* A probe. Where the primary emitter puts the texel
 			 * of a second sampled set is not established - see
 			 * work/attrib-binding README 13 - and the two are not
@@ -6177,6 +6181,11 @@ int usse_codegen_ex(const struct uir_shader *s,
 	 * composite came out with the mask fully opaque. Negative means unset. */
 	c.frag_tex_pa_base = (opts && opts->frag_tex_pa_base >= 0) ?
 			     opts->frag_tex_pa_base : 1;
+	if (opts && opts->frag_tex_slot_set) {
+		memcpy(c.frag_tex_slot, opts->frag_tex_slot,
+		       sizeof c.frag_tex_slot);
+		c.frag_tex_slot_set = 1;
+	}
 	c.vtx_uniform_pa_base = opts ? opts->vtx_uniform_pa_base : 0;
 	c.vtx_no_pool = opts ? opts->vtx_no_literal_pool : 0;
 	c.frag_in_bases = opts && opts->frag_in_bases;

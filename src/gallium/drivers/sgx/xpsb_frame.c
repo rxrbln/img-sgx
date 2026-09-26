@@ -1819,10 +1819,15 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 		/* Always from the captured slot: that is where the driver
 		 * writes a unit's words, whichever base the program is built
 		 * at, so the two never have to agree on where they are. */
-		u = t < XPSB_NTEX_MAX ? t : 0;
+		/* The unit this issue samples: a program reading only unit 1
+		 * has one issue, and unit 0's words there sampled the wrong
+		 * texture while unit 1's ran into the program's code. */
+		u = xpsb_attrib_issue_unit(a, t);
+		if (u >= XPSB_MAX_TEX)
+			u = 0;
 		issue[i].ctl = h[xpsb_texctl_dw_at(xpsb_tex_unit_base(u), u)];
 		issue[i].fmt = h[xpsb_texstate_dw_at(xpsb_tex_unit_base(u), u)];
-		issue[i].addr = pds_tex_addr[u];
+		issue[i].addr = pds_tex_addr[u < XPSB_NTEX_MAX ? u : 0];
 		t++;
 	}
 	nd = nc = off = 0;
@@ -3260,7 +3265,11 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 			if (ns > XPSB_MAX_TEX)
 				ns = XPSB_MAX_TEX;
 			for (u = 0; u < ns; u++) {
-				unsigned b = u < c->ntex ? u : 0;
+				/* The unit this texture issue samples, which
+				 * is not the issue's own ordinal when the
+				 * program skips a unit */
+				unsigned un = c->tex_unit_set ? c->tex_unit[u] : u;
+				unsigned b = un < c->ntex ? un : 0;
 				unsigned at = c->nissue ? c->tex_issue[u] : u;
 
 				out[n] = xpsb_ta_relocs[i];
@@ -3268,8 +3277,8 @@ unsigned xpsb_gen_ta_relocs(struct xpsb_reloc *out,
 					c->pri_pds_off ? c->pri_pds_off :
 							 XPSB_PRI_PDS_OFF, at);
 				out[n].buffer = XPSB_BUF_TEX + b;
-				out[n++].pre_add = u < c->ntex ?
-						   c->tex_offset[u] : 0;
+				out[n++].pre_add = un < c->ntex ?
+						   c->tex_offset[un] : 0;
 			}
 			break;
 		}
