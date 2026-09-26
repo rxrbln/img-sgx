@@ -3555,11 +3555,11 @@ static void sgx_pipe_sampler_view_destroy(struct pipe_context *pc,
 	FREE(v);
 }
 
-/* Whether to program the texture unit's anisotropic ratio. The field and the
- * filter modes are the DDK's for this core and carry no feature gate, but no
- * vendor code path writes a ratio - the transfer queue selects the ANISO
- * filter mode and then forces the ratio to none - so this has never been seen
- * to work on silicon. SGX_ANISO=1 takes it up. */
+/* Whether to program the texture unit's anisotropic ratio. No vendor code
+ * path writes one, but measured on the part each doubling of the ratio picks
+ * one level finer on an oblique plane (driver/test/sgx_egl_lodplane.c), which
+ * is what the isotropic formula needs: it picks up to half a level coarser
+ * than GL there. SGX_ANISO=0 turns it off. */
 static int sgx_aniso_enabled(void)
 {
 	static int on = -1;
@@ -3567,7 +3567,7 @@ static int sgx_aniso_enabled(void)
 	if (on < 0) {
 		const char *e = SGX_ENVS("SGX_ANISO");
 
-		on = e && *e && *e != '0';
+		on = !(e && *e == '0');
 	}
 	return on;
 }

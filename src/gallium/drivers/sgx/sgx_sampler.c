@@ -234,8 +234,22 @@ enum sgx_sampler_status sgx_sampler_words(const struct sgx_sampler_view *v,
 	 * a -0.5 LOD adjust to any NPOT texture whose minification filter
 	 * mipmaps (opengles2/texmgmt.c:3420-3426, (-0.5 - DADJUST_MIN) * 8),
 	 * on top of the sampler's own bias. A twiddled chain gets none. */
-	d.lod_bias = xpsb_lod_bias_code(d.nlevels > 1 && !d.twiddled ?
-					st->lod_bias - 0.5f : st->lod_bias);
+	{
+		/* The unit's isotropic LOD is 0.2 to 0.5 of a level coarser
+		 * than GL's on oblique surfaces and exact on aligned ones;
+		 * a quarter back is the compromise. SGX_LOD_BIAS sets it. */
+		static float extra = -100.0f;
+		float bias = st->lod_bias;
+
+		if (extra == -100.0f) {
+			const char *e = getenv("SGX_LOD_BIAS");
+
+			extra = e && *e ? (float)atof(e) : -0.25f;
+		}
+		bias += extra;
+		d.lod_bias = xpsb_lod_bias_code(d.nlevels > 1 && !d.twiddled ?
+						bias - 0.5f : bias);
+	}
 	d.aniso = sgx_aniso_code(st->max_anisotropy);
 
 	/* The captured mode, not the blob's: it is the word the working stream
