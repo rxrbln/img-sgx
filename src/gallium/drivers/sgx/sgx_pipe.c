@@ -3890,6 +3890,14 @@ static void *sgx_pipe_texture_map(struct pipe_context *pc,
 			box->depth);
 		return NULL;
 	}
+	/* A planar or twiddled surface is read through a staging copy the map
+	 * takes from the part's memory, so the draws pending for it have to
+	 * be done first: afterwards they land in the surface, not the copy. */
+	if (r && (usage & PIPE_MAP_READ) &&
+	    (r->r.twiddled || r->r.nchunks > 1)) {
+		sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_texture_map");
+		sgx_wait_idle(c->ctx.ws);
+	}
 	if (!r || sgx_resource_map_face_level(&r->r, c->ctx.ws, face, level,
 					      &p, &lstride) != SGX_RESOURCE_OK)
 		return NULL;
