@@ -263,16 +263,20 @@ static int frag_is_passthrough(const struct tgsi_insn *insns, unsigned n)
 	return moved_in;
 }
 
-/* A sample times a colour and nothing else: TEX or TXP into a temporary,
- * one MUL of it by a COLOR input or a constant into the output, and at most
- * the coordinate moves in front. The fixed-function MODULATE shape. *cidx is
- * the constant's index, or -1 for the input. */
+/* Samples, and moves and products of samples, COLOR inputs, constants and
+ * immediates in [0,1]: fixed-function texture combining, which the backend
+ * runs as 8-bit products while every operand stays in range. *consts gets the
+ * constants read and *colour whether a COLOR input is, for the draw-time
+ * check that keeps them in range. */
 static int frag_is_modulate(const struct tgsi_insn *insns, unsigned n,
-			    const struct tgsi_io *io, int *cidx)
+			    const struct tgsi_io *io, uint32_t *consts,
+			    int *colour)
 {
-	int tex = -1, mul = 0;
-	unsigned i, k;
+	int comb = 0;
+	unsigned i, k, q;
 
+	*consts = 0;
+	*colour = 0;
 	if (!io)
 		return 0;
 	for (i = 0; i < n; i++) {
@@ -281,47 +285,47 @@ static int frag_is_modulate(const struct tgsi_insn *insns, unsigned n,
 		/* END */
 		if (in->opcode == 117)
 			continue;
-		if (in->opcode == 1 && in->dst.file == TGSI_F_TEMPORARY &&
-		    in->nsrc == 1 && in->src[0].file == TGSI_F_INPUT &&
-		    tex < 0)
+		if (in->dst.file != TGSI_F_TEMPORARY &&
+		    !(in->dst.file == TGSI_F_OUTPUT && in->dst.index == 0))
+			return 0;
+		/* TEX, TXP: the backend takes delivered texels only */
+		if (in->opcode == 52 || in->opcode == 54)
 			continue;
-		if ((in->opcode == 52 || in->opcode == 54) && tex < 0 &&
-		    in->dst.file == TGSI_F_TEMPORARY &&
-		    in->dst.writemask == 0xF && !in->saturate) {
-			tex = (int)in->dst.index;
-			continue;
-		}
-		/* MUL */
-		if (in->opcode == 7 && tex >= 0 && !mul && !in->saturate &&
-		    in->dst.file == TGSI_F_OUTPUT && in->dst.index == 0 &&
-		    in->dst.writemask == 0xF && in->nsrc == 2) {
-			for (k = 0; k < 2; k++) {
-				const struct tgsi_src *t = &in->src[k];
-				const struct tgsi_src *o = &in->src[k ^ 1];
+		/* MOV, MUL */
+		if (in->opcode != 1 && in->opcode != 7)
+			return 0;
+		for (k = 0; k < in->nsrc; k++) {
+			const struct tgsi_src *t = &in->src[k];
 
-				if (t->file != TGSI_F_TEMPORARY ||
-				    (int)t->index != tex || t->swizzle != 0xe4 ||
-				    t->negate || t->absolute || o->negate ||
-				    o->absolute)
-					continue;
-				if (o->file == TGSI_F_INPUT && o->index < 16 &&
-				    io->in_semantic[o->index] == SGX_SEM_COLOR) {
-					*cidx = -1;
-					break;
-				}
-				if (o->file == TGSI_F_CONSTANT) {
-					*cidx = (int)o->index;
-					break;
-				}
-			}
-			if (k == 2)
+			if (t->negate || t->absolute)
 				return 0;
-			mul = 1;
-			continue;
+			switch (t->file) {
+			case TGSI_F_TEMPORARY:
+				break;
+			case TGSI_F_INPUT:
+				if (t->index >= 16 ||
+				    io->in_semantic[t->index] != SGX_SEM_COLOR)
+					return 0;
+				*colour = 1;
+				break;
+			case TGSI_F_CONSTANT:
+				if (t->index >= 32)
+					return 0;
+				*consts |= 1u << t->index;
+				break;
+			case TGSI_F_IMMEDIATE:
+				for (q = 0; q < 4; q++)
+					if (!(t->imm[q] >= 0.0f &&
+					      t->imm[q] <= 1.0f))
+						return 0;
+				break;
+			default:
+				return 0;
+			}
 		}
-		return 0;
+		comb = 1;
 	}
-	return mul;
+	return comb;
 }
 
 /* Whether the program's inputs can arrive as the iterated colour, one packed
@@ -2335,12 +2339,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			       !(wide_texel && sh->sampler_mask);
 	/* The same exclusions, for the same reason: anything inserted after
 	 * the sample computes with its channels as floats. */
-	sh->modulate_const = -1;
 	sh->modulate = stage == UIR_STAGE_FRAGMENT &&
-		       frag_is_modulate(insns, n, io, &sh->modulate_const);
+		       frag_is_modulate(insns, n, io, &sh->modulate_consts,
+					&sh->modulate_colour);
 	opts.frag_modulate = sh->modulate && sh->clamp_key &&
 			     !opts.frag_out_packed && !border_sites &&
-			     !swz_any_nonidentity() &&
 			     !(sgx_srgb_mask & sh->sampler_mask) &&
 			     !(sgx_depth_mask & sh->sampler_mask) &&
 			     !(wide_texel && sh->sampler_mask) &&

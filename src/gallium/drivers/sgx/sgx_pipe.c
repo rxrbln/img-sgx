@@ -9517,13 +9517,17 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		struct sgx_shader *fs = c->cur_fs;
 		const struct sgx_pipe_vs *v = c->vs;
 		const struct sgx_pipe_rast *r = c->cur_rast;
-		unsigned want = (r && r->pipe.clamp_vertex_color) ||
+		unsigned want = !fs->modulate_colour ||
+				(r && r->pipe.clamp_vertex_color) ||
 				(v && v->colour_sat) ? 1u : 0u;
+		unsigned q, k;
 
 		/* A constant is checked as it stands. */
-		if (fs->modulate_const >= 0) {
-			unsigned at = (unsigned)fs->modulate_const * 4u, k;
+		for (q = 0; q < 32 && want; q++) {
+			unsigned at = q * 4u;
 
+			if (!(fs->modulate_consts & (1u << q)))
+				continue;
 			want = at + 4u <= c->ctx.fs_const_dwords;
 			for (k = 0; want && k < 4; k++) {
 				float f;

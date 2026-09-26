@@ -37,6 +37,29 @@ struct opnd {
 	uint8_t neg, abs;
 };
 
+/* frag_modulate: each channel of a value as a product of packed 8888 sources,
+ * every factor read in the channel it is written to. */
+#define U8_MAXREG	16u
+#define U8_MAXF		4u
+enum { U8F_TEX, U8F_FLT, U8F_IMM };
+struct u8_fac {
+	uint8_t kind;
+	uint8_t pa;			/* U8F_TEX: the texel's register    */
+	uint8_t byte;			/* U8F_IMM: this channel's value    */
+	enum uir_regclass cls;		/* U8F_FLT: the float source        */
+	uint32_t index;
+};
+struct u8_prod {
+	unsigned n;			/* no factor at all is one          */
+	struct u8_fac f[U8_MAXF];
+};
+struct u8_reg {
+	enum uir_regclass cls;
+	uint32_t index;
+	unsigned set;			/* channels written                 */
+	struct u8_prod ch[4];
+};
+
 struct cg {
 	const struct uir_shader *s;
 	struct uir_codegen_opts opts;
@@ -118,10 +141,11 @@ struct cg {
 	 * where it lies. */
 	uint32_t fragout1;
 	int has_fragout1;
-	/* frag_modulate: the temporary the texel would have been unpacked
-	 * into, or -1, and the primary attribute it arrived in. */
-	int mod_texel, mod_done;
-	uint8_t mod_pa;
+	/* frag_modulate: the program runs as 8-bit products, its values
+	 * tracked here rather than computed, and the output is packed. */
+	int u8, mod_done;
+	unsigned u8_n;
+	struct u8_reg u8_reg[U8_MAXREG];
 	uint32_t killreg;		/* discard condition, kept until EMIT */
 	int uses_kill, killed;
 	/* Punch-through with feedback: the pool entry holding the two
@@ -3263,68 +3287,6 @@ static void materialise_uniforms(struct cg *c, const struct uir_insn *n)
  * discards selects between it and o0's incoming value first - the destination,
  * which the read-modify-write object type preloads - so a discarded fragment
  * leaves the pixel it found. */
-/* The texel held back by frag_modulate times the other operand, as one
- * 8-bit multiply: the operand's floats packed in the texel's byte order,
- * then sop2wm with src2 selecting the product. The result is the packed
- * output, so the program ends as a pass-through does. */
-static void emit_modulate(struct cg *c, const struct opnd *d, unsigned mask,
-			  const struct opnd *s)
-{
-	static const uint16_t reset[4] = {
-		MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
-	};
-	static const unsigned char pk[2][3] = { { 0x6, 1, 0 }, { 0x9, 2, 3 } };
-	struct usse_insn p;
-	struct opnd o, t;
-	unsigned k, i;
-
-	i = (s[0].bank == USSE_TEMP && s[0].base == (unsigned)c->mod_texel) ?
-	    0u : 1u;
-	o = s[i ^ 1u];
-	if (s[i].bank != USSE_TEMP || s[i].base != (unsigned)c->mod_texel ||
-	    s[i].swz != UIR_SWZ_XYZW || s[i].neg || s[i].abs ||
-	    d->bank != USSE_TEMP || d->base != c->fragout || mask != 0xF ||
-	    (o.bank != USSE_PA && o.bank != USSE_SA && o.bank != USSE_TEMP) ||
-	    o.neg || o.abs) {
-		fail(c, "the modulate is not texel times a colour");
-		return;
-	}
-	moe_need(c, reset);
-	t = scratch_qw(c, 0, 1);
-	for (k = 0; k < 2; k++) {
-		memset(&p, 0, sizeof p);
-		p.op = USSE_PCKU8F32;
-		p.mask = 1;
-		p.scale = 1;
-		p.bytemask = pk[k][0];
-		p.dst.bank = USSE_TEMP;
-		p.dst.num = t.base;
-		p.src[1].bank = o.bank;
-		p.src[1].num = (uint8_t)(o.base + chan(o.swz, pk[k][1]));
-		p.src[2].bank = o.bank;
-		p.src[2].num = (uint8_t)(o.base + chan(o.swz, pk[k][2]));
-		emit(c, &p);
-	}
-	memset(&p, 0, sizeof p);
-	p.op = USSE_SOPWM;
-	p.mask = 1;
-	p.dst.bank = USSE_TEMP;
-	p.dst.num = (uint8_t)c->fragout;
-	p.src[1].bank = USSE_PA;
-	p.src[1].num = c->mod_pa;
-	p.src[2].bank = USSE_TEMP;
-	p.src[2].num = t.base;
-	p.sop_sel1 = USSE_SOP_SRC2;
-	p.sop_sel2 = USSE_SOP_ZERO;
-	p.sop_cop = USSE_SOP_ADD;
-	p.sop_aop = USSE_SOP_ADD;
-	p.sop_wmask = USSE_SOP_WM_R | USSE_SOP_WM_G | USSE_SOP_WM_B |
-		      USSE_SOP_WM_A;
-	emit(c, &p);
-	c->mod_done = 1;
-	c->mod_texel = -1;
-}
-
 /* The vendor's punch-through preamble (opengles2/use.c:3661-3683): a NOP and
  * PCOEFF, which hands the ISP the depth plane the three coefficient
  * attributes carry. Operands skewed by one register, as the MOE steps them
@@ -3798,6 +3760,300 @@ static void ilimm(struct cg *c, unsigned num, uint32_t v)
 	emit(c, &in);
 }
 
+static struct u8_reg *u8_find(struct cg *c, enum uir_regclass cls,
+			      uint32_t index, int create)
+{
+	unsigned i;
+
+	for (i = 0; i < c->u8_n; i++)
+		if (c->u8_reg[i].cls == cls && c->u8_reg[i].index == index)
+			return &c->u8_reg[i];
+	if (!create || c->u8_n >= U8_MAXREG)
+		return NULL;
+	memset(&c->u8_reg[c->u8_n], 0, sizeof c->u8_reg[0]);
+	c->u8_reg[c->u8_n].cls = cls;
+	c->u8_reg[c->u8_n].index = index;
+	return &c->u8_reg[c->u8_n++];
+}
+
+/* Channel ch of an operand as a product. A factor lands in the byte of the
+ * channel it is read in, so a source channel other than ch has to be a value
+ * that is the same in every byte - a constant. */
+static int u8_value(struct cg *c, const struct uir_ref *r, unsigned ch,
+		    struct u8_prod *out)
+{
+	unsigned sc = (r->swizzle >> (2u * ch)) & 3u;
+	const struct u8_reg *v;
+
+	memset(out, 0, sizeof *out);
+	if (r->negate || r->absolute)
+		return -1;
+	switch (r->cls) {
+	case UIR_REG_IMM:
+		if (!(r->imm[sc] >= 0.0f && r->imm[sc] <= 1.0f))
+			return -1;
+		if (r->imm[sc] == 1.0f)
+			return 0;
+		out->n = 1;
+		out->f[0].kind = U8F_IMM;
+		out->f[0].byte = (uint8_t)(r->imm[sc] * 255.0f + 0.5f);
+		return 0;
+	case UIR_REG_IN:
+	case UIR_REG_UNIFORM:
+		if (sc != ch)
+			return -1;
+		out->n = 1;
+		out->f[0].kind = U8F_FLT;
+		out->f[0].cls = r->cls;
+		out->f[0].index = r->index;
+		return 0;
+	case UIR_REG_VIRT:
+	case UIR_REG_OUT:
+		v = u8_find(c, r->cls, r->index, 0);
+		if (!v || !(v->set & (1u << sc)))
+			return -1;
+		*out = v->ch[sc];
+		if (sc != ch) {
+			unsigned k;
+
+			for (k = 0; k < out->n; k++)
+				if (out->f[k].kind != U8F_IMM)
+					return -1;
+		}
+		return 0;
+	default:
+		return -1;
+	}
+}
+
+/* A MOV or MUL, tracked rather than emitted. */
+static void u8_eval(struct cg *c, const struct uir_insn *n, size_t idx)
+{
+	struct u8_prod a, b;
+	struct u8_reg *d;
+	unsigned ch, k;
+
+	if ((n->dst.cls != UIR_REG_VIRT &&
+	     !(n->dst.cls == UIR_REG_OUT && n->dst.index == 0)) ||
+	    !(d = u8_find(c, n->dst.cls, n->dst.index, 1))) {
+		fail(c, "instruction %zu: not a value the 8-bit form tracks",
+		     idx);
+		return;
+	}
+	for (ch = 0; ch < 4; ch++) {
+		if (!((n->writemask ? n->writemask : 0xfu) & (1u << ch)))
+			continue;
+		if (u8_value(c, &n->src[0], ch, &a) ||
+		    (n->op == UIR_MUL && u8_value(c, &n->src[1], ch, &b))) {
+			fail(c, "instruction %zu: an operand the 8-bit form "
+				"cannot read", idx);
+			return;
+		}
+		if (n->op == UIR_MUL) {
+			if (a.n + b.n > U8_MAXF) {
+				fail(c, "instruction %zu: more than %u factors",
+				     idx, U8_MAXF);
+				return;
+			}
+			for (k = 0; k < b.n; k++)
+				a.f[a.n++] = b.f[k];
+		}
+		d->ch[ch] = a;
+		d->set |= 1u << ch;
+	}
+}
+
+static int u8_same(const struct u8_fac *a, const struct u8_fac *b)
+{
+	if (a->kind != b->kind)
+		return 0;
+	if (a->kind == U8F_TEX)
+		return a->pa == b->pa;
+	if (a->kind == U8F_FLT)
+		return a->cls == b->cls && a->index == b->index;
+	return 1;
+}
+
+static int u8_cmp(const void *x, const void *y)
+{
+	const struct u8_fac *a = x, *b = y;
+
+	if (a->kind != b->kind)
+		return a->kind < b->kind ? -1 : 1;
+	if (a->pa != b->pa)
+		return a->pa < b->pa ? -1 : 1;
+	if (a->cls != b->cls)
+		return a->cls < b->cls ? -1 : 1;
+	return a->index < b->index ? -1 : a->index > b->index;
+}
+
+/* The operand one factor reads, for the channels in wm: a texel as it
+ * arrived, a float source packed in front, or a constant made here. */
+static struct opnd u8_source(struct cg *c, const struct u8_prod *p,
+			     const unsigned *pos, unsigned off, unsigned wm,
+			     const struct u8_fac *flt, unsigned nflt,
+			     unsigned slot)
+{
+	static const uint8_t bit[4] = { USSE_SOP_WM_R, USSE_SOP_WM_G,
+					USSE_SOP_WM_B, USSE_SOP_WM_A };
+	const struct u8_fac *f = NULL;
+	struct opnd o;
+	uint32_t v = 0;
+	unsigned ch, k;
+
+	memset(&o, 0, sizeof o);
+	for (ch = 0; ch < 4; ch++)
+		if (wm & bit[ch]) {
+			f = &p[ch].f[pos[ch] + off];
+			v |= (uint32_t)f->byte << (8u * u8888_byte[ch]);
+		}
+	if (f->kind == U8F_TEX) {
+		o.bank = USSE_PA;
+		o.base = f->pa;
+		return o;
+	}
+	if (f->kind == U8F_FLT) {
+		for (k = 0; k < nflt && !u8_same(&flt[k], f); k++)
+			;
+		return scratch_qw(c, k, 1);
+	}
+	o = scratch_qw(c, nflt + slot, 1);
+	ilimm(c, o.base, v);
+	return o;
+}
+
+/* The tracked output, built in the fragment output's register: the float
+ * sources packed once each, then per step one sopwm for each set of
+ * channels that share a source, masked to them. A first step that multiplies
+ * two sources for every one of its channels takes both at once. */
+static void emit_u8(struct cg *c)
+{
+	static const uint16_t reset[4] = {
+		MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+	};
+	static const unsigned char pk[2][3] = { { 0x6, 1, 0 }, { 0x9, 2, 3 } };
+	static const uint8_t bit[4] = { USSE_SOP_WM_R, USSE_SOP_WM_G,
+					USSE_SOP_WM_B, USSE_SOP_WM_A };
+	const struct u8_reg *out = u8_find(c, UIR_REG_OUT, 0, 0);
+	struct u8_prod p[4];
+	struct u8_fac flt[SCRATCH_QUADS - 2u];
+	unsigned pos[4] = { 0, 0, 0, 0 }, started = 0, nflt = 0, ones = 0;
+	unsigned ch, j, k;
+	struct usse_insn in;
+
+	if (!out || out->set != 0xfu) {
+		fail(c, "the 8-bit form's output is not written in every "
+			"channel");
+		return;
+	}
+	if (c->opts.frag_out_reverse || c->frag_out_rgba) {
+		fail(c, "the 8-bit form packs in the pixel's own order");
+		return;
+	}
+	for (ch = 0; ch < 4; ch++) {
+		p[ch] = out->ch[ch];
+		qsort(p[ch].f, p[ch].n, sizeof p[ch].f[0], u8_cmp);
+		if (!p[ch].n)
+			ones |= bit[ch];
+		for (j = 0; j < p[ch].n; j++) {
+			if (p[ch].f[j].kind != U8F_FLT)
+				continue;
+			for (k = 0; k < nflt && !u8_same(&flt[k], &p[ch].f[j]);
+			     k++)
+				;
+			if (k < nflt)
+				continue;
+			if (nflt == SCRATCH_QUADS - 2u) {
+				fail(c, "more than %u float operands in the "
+					"8-bit form", SCRATCH_QUADS - 2u);
+				return;
+			}
+			flt[nflt++] = p[ch].f[j];
+		}
+	}
+	moe_need(c, reset);
+	for (k = 0; k < nflt; k++) {
+		struct uir_ref r;
+		struct opnd t = scratch_qw(c, k, 1), o;
+		unsigned h;
+
+		memset(&r, 0, sizeof r);
+		r.cls = flt[k].cls;
+		r.index = flt[k].index;
+		r.swizzle = UIR_SWZ_XYZW;
+		o = resolve(c, &r);
+		for (h = 0; h < 2; h++) {
+			memset(&in, 0, sizeof in);
+			in.op = USSE_PCKU8F32;
+			in.mask = 1;
+			in.scale = 1;
+			in.bytemask = pk[h][0];
+			in.dst.bank = USSE_TEMP;
+			in.dst.num = t.base;
+			in.src[1].bank = o.bank;
+			in.src[1].num = (uint8_t)(o.base + chan(o.swz, pk[h][1]));
+			in.src[2].bank = o.bank;
+			in.src[2].num = (uint8_t)(o.base + chan(o.swz, pk[h][2]));
+			emit(c, &in);
+		}
+	}
+	if (ones)
+		ilimm(c, c->fragout, 0xffffffffu);
+	for (;;) {
+		struct opnd s1, s2;
+		unsigned c0 = 4, wm = 0, first, fuse;
+
+		for (ch = 0; ch < 4 && c0 == 4; ch++)
+			if (pos[ch] < p[ch].n)
+				c0 = ch;
+		if (c0 == 4)
+			break;
+		first = !(started & bit[c0]);
+		for (ch = c0; ch < 4; ch++)
+			if (pos[ch] < p[ch].n &&
+			    (!(started & bit[ch])) == first &&
+			    u8_same(&p[ch].f[pos[ch]], &p[c0].f[pos[c0]]))
+				wm |= bit[ch];
+		fuse = first;
+		for (ch = 0; ch < 4 && fuse; ch++)
+			if ((wm & bit[ch]) &&
+			    (pos[ch] + 1u >= p[ch].n ||
+			     !u8_same(&p[ch].f[pos[ch] + 1u],
+				      &p[c0].f[pos[c0] + 1u])))
+				fuse = 0;
+		memset(&in, 0, sizeof in);
+		in.op = USSE_SOPWM;
+		in.mask = 1;
+		in.dst.bank = USSE_TEMP;
+		in.dst.num = (uint8_t)c->fragout;
+		if (first) {
+			s1 = u8_source(c, p, pos, 0, wm, flt, nflt, 0);
+			s2 = fuse ? u8_source(c, p, pos, 1, wm, flt, nflt, 1) :
+				    s1;
+		} else {
+			s1 = temp(c->fragout);
+			s2 = u8_source(c, p, pos, 0, wm, flt, nflt, 0);
+		}
+		in.src[1].bank = s1.bank;
+		in.src[1].num = s1.base;
+		in.src[2].bank = s2.bank;
+		in.src[2].num = s2.base;
+		/* src1 times src2, or src1 times one for a copy */
+		in.sop_sel1 = first && !fuse ? USSE_SOP_ZERO : USSE_SOP_SRC2;
+		in.sop_mod1 = first && !fuse;
+		in.sop_sel2 = USSE_SOP_ZERO;
+		in.sop_cop = USSE_SOP_ADD;
+		in.sop_aop = USSE_SOP_ADD;
+		in.sop_wmask = (uint8_t)wm;
+		emit(c, &in);
+		for (ch = 0; ch < 4; ch++)
+			if (wm & bit[ch])
+				pos[ch] += fuse ? 2u : 1u;
+		started |= wm;
+	}
+	c->mod_done = 1;
+}
+
 /* d = hilo(s0) * hilo(s1) + s2 as the given type; s0 must be temp or pa */
 static void iimae(struct cg *c, struct usse_operand d, struct usse_operand s0,
 		  struct usse_operand s1, struct usse_operand s2, unsigned type)
@@ -4253,6 +4509,33 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 	memset(&proto, 0, sizeof proto);
 	memset(s, 0, sizeof s);
 
+	if (c->u8)
+		switch (n->op) {
+		case UIR_MOV:
+		case UIR_MUL:
+			u8_eval(c, n, idx);
+			return;
+		case UIR_TEX:
+		case UIR_TEXPROJ:
+			if (!c->frag_tex_preiterated) {
+				fail(c, "instruction %zu: the 8-bit form "
+					"reads delivered texels only", idx);
+				return;
+			}
+			break;
+		case UIR_EMIT:
+			emit_u8(c);
+			break;
+		case UIR_NOP:
+		case UIR_RET:
+		case UIR_LABEL:
+			break;
+		default:
+			fail(c, "instruction %zu: op %u is not in the 8-bit "
+				"form", idx, (unsigned)n->op);
+			return;
+		}
+
 	switch (n->op) {
 	case UIR_NOP:
 	case UIR_RET:
@@ -4314,10 +4597,6 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		d = resolve(c, &n->dst);
 		s[0] = resolve(c, &n->src[0]);
 		s[1] = resolve(c, &n->src[1]);
-		if (c->mod_texel >= 0) {
-			emit_modulate(c, &d, mask, s);
-			break;
-		}
 		if (s[0].bank != USSE_TEMP && s[0].bank != USSE_PA &&
 		    (s[1].bank == USSE_TEMP || s[1].bank == USSE_PA)) {
 			struct opnd tmp = s[0]; s[0] = s[1]; s[1] = tmp;
@@ -4631,11 +4910,27 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				emit_vec(c, USSE_MOV, &d, 1, src, 0x2, &p2);
 				break;
 			}
-			/* Left where it landed: the modulate reads the dword. */
-			if (c->opts.frag_modulate && d.bank == USSE_TEMP &&
-			    c->mod_texel < 0) {
-				c->mod_texel = d.base;
-				c->mod_pa = src[1].base;
+			/* Left where it landed: the 8-bit form reads the
+			 * dword as a factor of every channel written. */
+			if (c->u8) {
+				struct u8_reg *v = n->dst.cls == UIR_REG_VIRT ?
+					u8_find(c, n->dst.cls, n->dst.index, 1) :
+					NULL;
+
+				if (!v) {
+					fail(c, "instruction %zu: a texel the "
+						"8-bit form cannot track", idx);
+					return;
+				}
+				for (k = 0; k < 4; k++) {
+					if (!((mask ? mask : 0xfu) & (1u << k)))
+						continue;
+					memset(&v->ch[k], 0, sizeof v->ch[k]);
+					v->ch[k].n = 1;
+					v->ch[k].f[0].kind = U8F_TEX;
+					v->ch[k].f[0].pa = src[1].base;
+					v->set |= 1u << k;
+				}
 				break;
 			}
 			/* The texel arrives as one packed 8888 dword, which a
@@ -5280,7 +5575,7 @@ static void reset_emit(struct cg *c)
 	c->npa = 0;
 	c->nsa = 0;
 	c->killed = 0;
-	c->mod_texel = -1;
+	c->u8_n = 0;
 	c->mod_done = 0;
 	c->uni_used = 0;
 	c->scratch_used = 0;
@@ -6167,7 +6462,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 	c.allow_unlowered = allow_unlowered;
 	c.fragment = s->stage == UIR_STAGE_FRAGMENT;
 	c.frag_out_packed = opts && opts->frag_out_packed;
-	c.mod_texel = -1;
+	c.u8 = c.fragment && opts && opts->frag_modulate &&
+	       !c.frag_out_packed;
 	c.frag_out_rgba = opts && opts->frag_out_rgba;
 	c.uses_kill = c.fragment && s->uses_kill;
 	c.pt = c.uses_kill && opts && opts->frag_pt && opts->frag_pt_pa >= 1u &&

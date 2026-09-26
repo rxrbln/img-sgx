@@ -160,14 +160,14 @@ struct sgx_shader {
 	 * change of glFrontFace rebuilds it the way an sRGB view does. */
 	int face_in;
 	unsigned face_key;
-	/* The program is a sampled texel times a colour, which can multiply
-	 * as two 8-bit dwords while vertex colours are clamped to [0,1]:
-	 * clamp_key is the clamping this form was built for. */
+	/* The program combines texels, colours and constants by products,
+	 * which run in 8 bits while every operand is in [0,1]: clamp_key says
+	 * whether they were when this form was built. */
 	int modulate;
 	unsigned clamp_key;
-	/* The constant the texel is multiplied by, or -1 for a COLOR input;
-	 * then clamp_key says its four values were in range when built. */
-	int modulate_const;
+	/* The constants it reads, one bit each, and whether a COLOR input. */
+	uint32_t modulate_consts;
+	int modulate_colour;
 	/* How many texture units sample each input, indexed by TGSI input. */
 	unsigned char tex_units[16];
 	/* Each input's own semantic and semantic index, as TGSI names them.
