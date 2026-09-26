@@ -4875,17 +4875,26 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 			unsigned cap = fs->ninsns + 1u + SGX_BLEND_MAX_INSNS;
 			uint64_t *code = malloc((size_t)cap * sizeof *code);
 			unsigned n = 0, nt = 0, i;
-			struct sgx_blend_desc bd = ctx->blend_desc;
+			/* Record 0's blend, like its operator: the state bound
+			 * now may be a later draw's, or none at all. */
+			struct sgx_blend_desc bd = ctx->nrange ?
+				ctx->range[0].blend_desc : ctx->blend_desc;
+			uint32_t bc = ctx->nrange ? ctx->range[0].blend_const :
+				      ctx->blend_const;
+			int bi = ctx->nrange ? ctx->range[0].blend_insn :
+				 ctx->blend_insn;
+			unsigned lo = ctx->nrange ? ctx->range[0].logicop :
+				      ctx->logicop;
+			unsigned lf = ctx->nrange ?
+				ctx->range[0].logicop_func : ctx->logicop_func;
 			int r;
 
 			if (!code)
 				return -ENOMEM;
-			if (ctx->fb.cbuf_no_alpha)
+			if (ctx->fb.cbuf_no_alpha && !ctx->nrange)
 				sgx_blend_dst_alpha_one(&bd);
-			r = ctx_blend_program(fs, op, &bd,
-					      ctx->blend_const, ctx->blend_insn,
-					      code, cap, &n, &nt, ctx->logicop,
-					      ctx->logicop_func);
+			r = ctx_blend_program(fs, op, &bd, bc, bi, code, cap,
+					      &n, &nt, lo, lf);
 			/* An operator this cannot build draws unblended -
 			 * visibly wrong, but the geometry is there. Failing
 			 * here fails the flush instead, and the whole frame
