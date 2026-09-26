@@ -1316,6 +1316,11 @@ int sgx_fs_packed_in(const struct sgx_context *ctx)
 	return (ctx && ctx->fs) ? ctx->fs->packed_in : -1;
 }
 
+int sgx_fs_colour_u8(const struct sgx_context *ctx)
+{
+	return ctx && ctx->fs && ctx->fs->colour_u8;
+}
+
 int sgx_fs_sets_swapped(const struct sgx_context *ctx)
 {
 	return (ctx && ctx->fs) ? ctx->fs->sets_swapped : 0;

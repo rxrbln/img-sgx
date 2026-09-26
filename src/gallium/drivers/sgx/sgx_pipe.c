@@ -146,6 +146,7 @@ struct sgx_pipe_context {
 	 * comes out is what the hardware's pass-through program expects. */
 	struct draw_context *draw;
 	struct vbuf_render *vbuf;
+	struct draw_stage *vbuf_stage;
 	/* The staging record sgx_hwtcl_draw() builds, kept across draws.
 	 * It was calloc'd and freed per draw - 1.2 MB for a seven thousand
 	 * triangle model - so every draw took fresh pages from the kernel and
@@ -9929,6 +9930,7 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		{
 			unsigned nvt = sgx_pipe_map_vtx_textures(c);
 
+			sgx_vbuf_revalidate(c->vbuf, c->vbuf_stage);
 			draw_vbo(c->draw, info, drawid_offset, indirect, draws,
 				 num_draws, 0);
 			draw_flush(c->draw);
@@ -10145,6 +10147,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 			return NULL;
 		}
 		draw_set_rasterize_stage(c->draw, stage);
+		c->vbuf_stage = stage;
 		/* The stage and the backend are set separately; the fast path
 		 * that bypasses the pipeline goes straight to the backend. */
 		draw_set_render(c->draw, c->vbuf);

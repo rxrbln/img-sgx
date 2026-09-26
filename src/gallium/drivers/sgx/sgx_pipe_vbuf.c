@@ -101,6 +101,8 @@ struct sgx_vbuf {
 
 	struct vertex_info vinfo;
 	int have_color, have_tex;
+	/* The fragment program vinfo was laid out for */
+	const void *layout_fs;
 
 	void *verts;			/* what the draw module fills */
 	size_t verts_size;
@@ -455,6 +457,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	}
 	draw_compute_vertex_size(vi);
 	v->vertex_size = vi->size * 4;
+	v->layout_fs = v->ctx->fs;
 	/* What the module is asked to emit, and from which shader output.
 	 * The JIT and the interpreter each build the post-vertex vertex
 	 * from this, so a position read as -nan under one and not the
@@ -478,6 +481,16 @@ static const struct vertex_info *sgx_vbuf_get_vertex_info(struct vbuf_render *r)
 
 	sgx_vbuf_layout(v);
 	return &v->vinfo;
+}
+
+void sgx_vbuf_revalidate(struct vbuf_render *r, struct draw_stage *stage)
+{
+	struct sgx_vbuf *v = (struct sgx_vbuf *)r;
+
+	/* the draw module re-lays out only on its own state changes, and a
+	 * program change can move the colour between a set and the packed slot */
+	if (v->layout_fs != v->ctx->fs)
+		draw_set_rasterize_stage(v->draw, stage);
 }
 
 static bool sgx_vbuf_allocate_vertices(struct vbuf_render *r,
@@ -1648,11 +1661,15 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		 * permutation, z y x w, and the base is where the layout put
 		 * it. */
 		static const unsigned char ord[4] = { 8, 4, 0, 12 };
+		/* The 8-bit form multiplies the dword with texels, so it
+		 * wants their order, red in byte 2: red first */
+		static const unsigned char ord_u8[4] = { 0, 4, 8, 12 };
+		const unsigned char *o = sgx_fs_colour_u8(v->ctx) ? ord_u8 : ord;
 		unsigned base = sgx_vbuf_emit_off(v, 1);
 		unsigned c;
 
 		for (c = 0; c < 4; c++) {
-			ve[n].src_offset = base + ord[c]; ve[n].vb_index = 0;
+			ve[n].src_offset = base + o[c]; ve[n].vb_index = 0;
 			ve[n].ncomp = 1; ve[n].stride = v->vertex_size;
 			ve[n].slot = 4 + c; n++;
 		}

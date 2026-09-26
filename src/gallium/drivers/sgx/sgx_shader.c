@@ -2582,8 +2582,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		int beside = has_sampled && nunsampled == 1 && ncolour == 1 &&
 			     last_sampled >= 0 && last_sampled < nvarying - 1 &&
 			     !getenv("SGX_NO_SMP_PACK");
+		/* A program the 8-bit combine can run reads its colour as
+		 * the packed dword it multiplies with */
+		int u8_colour = sh->modulate && !getenv("SGX_NO_U8_COLOUR");
 		int unpack_in = !in_packed &&
-				(getenv("SGX_IN_UNPACK") != NULL ||
+				(getenv("SGX_IN_UNPACK") != NULL || u8_colour ||
 				 ((nvarying - nface > XPSB_NSET_MAX || beside) &&
 				  !getenv("SGX_NO_AUTO_UNPACK")));
 
@@ -2699,6 +2702,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			 * register. */
 			if (!sampled && unpack_in && sh->packed_in < 0 &&
 			    (getenv("SGX_IN_UNPACK") ||
+			     (u8_colour &&
+			      io->in_semantic[i] == SGX_SEM_COLOR) ||
 			     (beside && io->in_semantic[i] == SGX_SEM_COLOR &&
 			      (int)i > last_sampled) ||
 			     (!on_v0 && ncoord >= XPSB_NCOORD_MAX &&
@@ -3391,6 +3396,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		uir_codegen_result_fini(&res);
 		return SGX_SHADER_CODEGEN_FAILED;
 	}
+	sh->colour_u8 = opts.frag_modulate && sh->packed_in >= 0;
 	/* SGX_USSE_PATCH=n:i=word,...: replace words of an n-instruction
 	 * program, to test what the part does with a hand-edited form */
 	if (getenv("SGX_USSE_PATCH") && res.ninsns <= sh->code_cap) {

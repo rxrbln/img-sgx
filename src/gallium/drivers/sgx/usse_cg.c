@@ -3023,6 +3023,9 @@ static void emit_in_unpack(struct cg *c)
 
 		if (c->in_unpack[i] == NOREG)
 			continue;
+		/* the 8-bit form reads a packed colour as it is */
+		if (c->u8 && !(c->opts.frag_in_f16 & (1u << i)))
+			continue;
 		src = (uint8_t)(c->frag_in_bases ?
 				c->opts.frag_in_base[i] : QUAD * i);
 		/* SGX_PACKED_BASE sweeps the register the packed varying is
@@ -3800,6 +3803,19 @@ static int u8_value(struct cg *c, const struct uir_ref *r, unsigned ch,
 		out->f[0].byte = (uint8_t)(r->imm[sc] * 255.0f + 0.5f);
 		return 0;
 	case UIR_REG_IN:
+		/* A packed colour is a factor as it arrived, like a texel */
+		if (r->index < 16 && (c->opts.frag_in_packed & (1u << r->index)) &&
+		    !(c->opts.frag_in_f16 & (1u << r->index))) {
+			if (sc != ch || c->opts.frag_packed_rgba)
+				return -1;
+			out->n = 1;
+			out->f[0].kind = U8F_TEX;
+			out->f[0].pa = (uint8_t)(c->frag_in_bases ?
+				c->opts.frag_in_base[r->index] :
+				QUAD * r->index);
+			return 0;
+		}
+		/* fall through */
 	case UIR_REG_UNIFORM:
 		if (sc != ch)
 			return -1;

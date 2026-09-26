@@ -10,6 +10,7 @@
 struct sgx_context;
 struct draw_context;
 struct vbuf_render;
+struct draw_stage;
 
 struct vbuf_render *sgx_vbuf_create(struct sgx_context *ctx,
 				    struct draw_context *draw);
@@ -23,5 +24,8 @@ void sgx_vbuf_set_sprite(struct vbuf_render *r, unsigned coord_enable,
  * from the rasterizer's constant (pipe_rasterizer_state::point_size_per_vertex;
  * GL_VERTEX_PROGRAM_POINT_SIZE, always on under ES2). */
 void sgx_vbuf_set_psize_per_vertex(struct vbuf_render *r, int on);
+/* Makes the draw module ask for the vertex layout again when the fragment
+ * program it was laid out for is no longer the bound one. */
+void sgx_vbuf_revalidate(struct vbuf_render *r, struct draw_stage *stage);
 
 #endif

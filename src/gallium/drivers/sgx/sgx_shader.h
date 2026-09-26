@@ -173,6 +173,9 @@ struct sgx_shader {
 	unsigned f16v_gen[2];
 	/* A variant built from another program's keys, whose builds use them */
 	const struct sgx_shader *key_src;
+	/* Built in the 8-bit form with its colour packed: that dword is a
+	 * factor as it stands, so the record carries it in a texel's order. */
+	int colour_u8;
 	/* The constants it reads, one bit each, and whether a COLOR input. */
 	uint32_t modulate_consts;
 	int modulate_colour;
