@@ -133,14 +133,16 @@ static const uint64_t sgx_ctx_va[SGX_CTX_BO_COUNT] = {
 	[SGX_CTX_BO_TEX2]     = 0x83a00000ull,
 };
 
-/* A second address for the colour target, halfway to the depth window's own
- * start. A double buffered client alternates two objects, and binding the
- * incoming one here leaves the outgoing one exactly where the render still
- * running into it expects to find it - which is what lets the frame be built
- * without waiting for that render. Nine megabytes each; a target larger than
- * that keeps the single slot and the wait. */
-#define SGX_CTX_TARGET_VA2	0x80900000ull
-#define SGX_CTX_TARGET_SLOT	0x00900000ull
+/* The colour target's window, up to the depth buffer's own address, is cut
+ * into slots the size of the target, a megabyte granular. A client cycling
+ * several buffers - a double buffered one, or three when Mesa's loader flips
+ * - keeps each in a slot of its own, so the incoming one is not moved and the
+ * outgoing one stays exactly where the render still running into it expects
+ * to find it: the frame is built without waiting for that render. A target
+ * too large for two slots keeps the single address and the wait. */
+#define SGX_CTX_TARGET_ALIGN	0x00100000ull
+#define SGX_CTX_TARGET_REGION	(sgx_ctx_va[SGX_CTX_BO_DEPTH] - \
+				 sgx_ctx_va[SGX_CTX_BO_TARGET])
 
 /* Two target slots, off by default: it changes when a frame may be built
  * against a render still running, which is the kind of thing that renders a
@@ -2456,30 +2458,31 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 		ctx->bo[SGX_CTX_BO_TARGET] = *bo;
 		return 0;
 	}
-	/* Under SGX_TARGET_SLOTS a double buffered client's two targets take
-	 * the two target addresses and keep them: one already in a slot is
-	 * used where it is, and the busy outgoing one is left in its own, so
-	 * a swap neither moves nor waits for anything. Decided before anything
-	 * is unbound - the outgoing target's address is what says it holds a
-	 * slot. */
-	uint64_t want = sgx_ctx_va[SGX_CTX_BO_TARGET];
-	int two_slots = sgx_target_slots() && !ctx->bound[SGX_CTX_BO_TARGET] &&
-			ctx->bo[SGX_CTX_BO_TARGET].size <= SGX_CTX_TARGET_SLOT &&
-			bo->size <= SGX_CTX_TARGET_SLOT;
+	/* Under SGX_TARGET_SLOTS a target already in a slot is used where it
+	 * is, and the outgoing one is left in its own, so a swap neither moves
+	 * nor waits for anything. Decided before anything is unbound - the
+	 * outgoing target's address is what says it holds a slot. */
+	uint64_t base = sgx_ctx_va[SGX_CTX_BO_TARGET], want = base;
+	uint64_t slot = (bo->size + SGX_CTX_TARGET_ALIGN - 1) &
+			~(SGX_CTX_TARGET_ALIGN - 1);
+	unsigned nslot = slot ? (unsigned)(SGX_CTX_TARGET_REGION / slot) : 0u;
+	int slots = sgx_target_slots() && !ctx->bound[SGX_CTX_BO_TARGET] &&
+		    nslot >= 2;
+	unsigned i;
 
-	if (two_slots && bo->window == sgx_ctx_window[SGX_CTX_BO_TARGET] &&
-	    (bo->gpu_va == sgx_ctx_va[SGX_CTX_BO_TARGET] ||
-	     bo->gpu_va == SGX_CTX_TARGET_VA2)) {
+	if (slots && bo->window == sgx_ctx_window[SGX_CTX_BO_TARGET] &&
+	    bo->gpu_va >= base && bo->gpu_va < base + nslot * slot &&
+	    (bo->gpu_va - base) % slot == 0) {
 		ctx->target_prev_va = bo->gpu_va;
 		ctx->target_bo = bo;
 		ctx->target_is_scanout = 0;
 		ctx->bo[SGX_CTX_BO_TARGET] = *bo;
 		return 0;
 	}
-	if (two_slots && ctx->target_bo && ctx->target_bo != bo &&
-	    ctx->target_bo->gpu_va == want &&
-	    sgx_bo_is_busy(ctx->ws, ctx->target_bo))
-		want = SGX_CTX_TARGET_VA2;
+	/* Not the outgoing target's slot: that one stays */
+	if (slots && ctx->target_bo && ctx->target_bo != bo &&
+	    ctx->target_bo->gpu_va == want)
+		want = base + slot;
 
 	/* Whatever holds the target address gives it up first: the context's
 	 * own allocation, or the object bound last time. The one bound last
@@ -2545,7 +2548,7 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 				sgx_bo_is_busy(ctx->ws, ctx->target_bo),
 				ctx->target_bo ? (unsigned long long)
 				ctx->target_bo->gpu_va : 0ull,
-				sgx_bo_is_busy(ctx->ws, prev), two_slots,
+				sgx_bo_is_busy(ctx->ws, prev), slots,
 				(unsigned long long)want);
 		sgx_wait_idle(ctx->ws);
 	}
@@ -2553,6 +2556,16 @@ int sgx_use_target(struct sgx_context *ctx, struct sgx_bo *bo)
 		sgx_bo_unbind(ctx->ws, bo);
 	ret = sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TARGET],
 			     want);
+	/* The other slots, while another buffer holds that one */
+	for (i = 0; ret && slots && i < nslot; i++) {
+		uint64_t a = base + i * slot;
+
+		if (a == want || (ctx->target_bo && ctx->target_bo != bo &&
+				  ctx->target_bo->gpu_va == a))
+			continue;
+		ret = sgx_bo_bind_at(ctx->ws, bo,
+				     sgx_ctx_window[SGX_CTX_BO_TARGET], a);
+	}
 	/* The fixed address is a convention, not a requirement: the frame's
 	 * relocations read the target out of the object below, so anywhere in
 	 * the window serves. Refusing the framebuffer when something else
