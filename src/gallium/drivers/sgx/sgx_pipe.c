@@ -9546,6 +9546,13 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 			}
 		}
 
+		if (SGX_ENVS("SGX_DEBUG") && fs->clamp_key != want)
+			fprintf(sgx_log(), "sgx: modulate: colour %d clamped "
+				"%d/%d, consts 0x%x -> %u\n",
+				fs->modulate_colour,
+				r ? (int)r->pipe.clamp_vertex_color : -1,
+				v ? v->colour_sat : -1, fs->modulate_consts,
+				want);
 		if (fs->clamp_key != want) {
 			if (c->ctx.draws) {
 				sgx_perf_note("colour clamp rebuild");

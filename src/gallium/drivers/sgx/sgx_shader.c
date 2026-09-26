@@ -285,12 +285,26 @@ static int frag_is_modulate(const struct tgsi_insn *insns, unsigned n,
 		/* END */
 		if (in->opcode == 117)
 			continue;
+		/* TEX, TXP: the backend takes delivered texels only */
+		if ((in->opcode == 52 || in->opcode == 54) &&
+		    in->dst.file == TGSI_F_TEMPORARY)
+			continue;
+		/* SLT, SGE, SEQ, SNE and KILL_IF, the alpha test: the backend
+		 * runs them in float on the values unpacked */
+		if (in->opcode == 14 || in->opcode == 15 || in->opcode == 45 ||
+		    in->opcode == 50 || in->opcode == 116) {
+			if (in->dst.file == TGSI_F_OUTPUT)
+				return 0;
+			for (k = 0; k < in->nsrc; k++)
+				if (in->src[k].file != TGSI_F_TEMPORARY &&
+				    in->src[k].file != TGSI_F_CONSTANT &&
+				    in->src[k].file != TGSI_F_IMMEDIATE)
+					return 0;
+			continue;
+		}
 		if (in->dst.file != TGSI_F_TEMPORARY &&
 		    !(in->dst.file == TGSI_F_OUTPUT && in->dst.index == 0))
 			return 0;
-		/* TEX, TXP: the backend takes delivered texels only */
-		if (in->opcode == 52 || in->opcode == 54)
-			continue;
 		/* MOV, MUL */
 		if (in->opcode != 1 && in->opcode != 7)
 			return 0;

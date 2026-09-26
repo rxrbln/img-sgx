@@ -57,6 +57,7 @@ struct u8_reg {
 	enum uir_regclass cls;
 	uint32_t index;
 	unsigned set;			/* channels written                 */
+	int flt;			/* unpacked to its float registers  */
 	struct u8_prod ch[4];
 };
 
@@ -3922,11 +3923,12 @@ static struct opnd u8_source(struct cg *c, const struct u8_prod *p,
 	return o;
 }
 
-/* The tracked output, built in the fragment output's register: the float
- * sources packed once each, then per step one sopwm for each set of
- * channels that share a source, masked to them. A first step that multiplies
- * two sources for every one of its channels takes both at once. */
-static void emit_u8(struct cg *c)
+/* A product set built as packed bytes in register dst: the float sources
+ * packed once each, then per step one sopwm for each set of channels that
+ * share a source, masked to them. A first step that multiplies two sources for
+ * every one of its channels takes both at once. */
+static void u8_build(struct cg *c, const struct u8_prod *src,
+		     unsigned chmask, unsigned dst)
 {
 	static const uint16_t reset[4] = {
 		MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
@@ -3934,24 +3936,24 @@ static void emit_u8(struct cg *c)
 	static const unsigned char pk[2][3] = { { 0x6, 1, 0 }, { 0x9, 2, 3 } };
 	static const uint8_t bit[4] = { USSE_SOP_WM_R, USSE_SOP_WM_G,
 					USSE_SOP_WM_B, USSE_SOP_WM_A };
-	const struct u8_reg *out = u8_find(c, UIR_REG_OUT, 0, 0);
 	struct u8_prod p[4];
 	struct u8_fac flt[SCRATCH_QUADS - 2u];
 	unsigned pos[4] = { 0, 0, 0, 0 }, started = 0, nflt = 0, ones = 0;
 	unsigned ch, j, k;
 	struct usse_insn in;
 
-	if (!out || out->set != 0xfu) {
-		fail(c, "the 8-bit form's output is not written in every "
-			"channel");
-		return;
-	}
 	if (c->opts.frag_out_reverse || c->frag_out_rgba) {
 		fail(c, "the 8-bit form packs in the pixel's own order");
 		return;
 	}
 	for (ch = 0; ch < 4; ch++) {
-		p[ch] = out->ch[ch];
+		/* Channels not asked for count as done */
+		if (!(chmask & (1u << ch))) {
+			memset(&p[ch], 0, sizeof p[ch]);
+			started |= bit[ch];
+			continue;
+		}
+		p[ch] = src[ch];
 		qsort(p[ch].f, p[ch].n, sizeof p[ch].f[0], u8_cmp);
 		if (!p[ch].n)
 			ones |= bit[ch];
@@ -3998,7 +4000,7 @@ static void emit_u8(struct cg *c)
 		}
 	}
 	if (ones)
-		ilimm(c, c->fragout, 0xffffffffu);
+		ilimm(c, dst, 0xffffffffu);
 	for (;;) {
 		struct opnd s1, s2;
 		unsigned c0 = 4, wm = 0, first, fuse;
@@ -4025,13 +4027,13 @@ static void emit_u8(struct cg *c)
 		in.op = USSE_SOPWM;
 		in.mask = 1;
 		in.dst.bank = USSE_TEMP;
-		in.dst.num = (uint8_t)c->fragout;
+		in.dst.num = (uint8_t)dst;
 		if (first) {
 			s1 = u8_source(c, p, pos, 0, wm, flt, nflt, 0);
 			s2 = fuse ? u8_source(c, p, pos, 1, wm, flt, nflt, 1) :
 				    s1;
 		} else {
-			s1 = temp(c->fragout);
+			s1 = temp(dst);
 			s2 = u8_source(c, p, pos, 0, wm, flt, nflt, 0);
 		}
 		in.src[1].bank = s1.bank;
@@ -4051,6 +4053,110 @@ static void emit_u8(struct cg *c)
 				pos[ch] += fuse ? 2u : 1u;
 		started |= wm;
 	}
+}
+
+static void lower_insn(struct cg *c, const struct uir_insn *n, size_t idx);
+
+static int u8_deferred_op(enum uir_op op)
+{
+	return op == UIR_SLT || op == UIR_SGE || op == UIR_SEQ ||
+	       op == UIR_SNE || op == UIR_KILL;
+}
+
+/* A discard's compares read tracked values as floats: each is built packed in
+ * the discard register, its bytes unpacked into the value's own registers, and
+ * the compares and the discard are then lowered as a float program would. */
+static void emit_u8_deferred(struct cg *c)
+{
+	static const uint16_t reset[4] = {
+		MOE_INC1, MOE_INC1, MOE_INC1, MOE_INC1
+	};
+	const struct uir_shader *s = c->s;
+	uint32_t base = c->scratch, bases[SCRATCH_QUADS];
+	uint8_t off[SCRATCH_QUADS], qw[SCRATCH_QUADS];
+	unsigned nreg = c->scratch_nreg, ch;
+	size_t j, k;
+
+	for (j = 0; s && j < s->ninsns; j++) {
+		const struct uir_insn *n = &s->insns[j];
+
+		if (!u8_deferred_op(n->op))
+			continue;
+		if (!c->uses_kill) {
+			fail(c, "a compare in the 8-bit form without a discard");
+			return;
+		}
+		for (k = 0; k < n->nsrc; k++) {
+			struct u8_reg *v;
+			struct uir_ref r;
+			struct opnd d;
+
+			size_t q;
+
+			if (n->src[k].cls != UIR_REG_VIRT)
+				continue;
+			/* a compare's own result is the float lowering's */
+			for (q = 0; q < j; q++)
+				if (u8_deferred_op(s->insns[q].op) &&
+				    s->insns[q].op != UIR_KILL &&
+				    s->insns[q].dst.cls == UIR_REG_VIRT &&
+				    s->insns[q].dst.index == n->src[k].index)
+					break;
+			if (q < j)
+				continue;
+			v = u8_find(c, UIR_REG_VIRT, n->src[k].index, 0);
+			if (!v) {
+				fail(c, "instruction %zu: a compare of a value "
+				     "the 8-bit form does not track", j);
+				return;
+			}
+			if (v->flt)
+				continue;
+			u8_build(c, v->ch, v->set, c->killreg);
+			memset(&r, 0, sizeof r);
+			r.cls = UIR_REG_VIRT;
+			r.index = v->index;
+			r.swizzle = UIR_SWZ_XYZW;
+			d = resolve(c, &r);
+			moe_need(c, reset);
+			for (ch = 0; ch < 4; ch++)
+				if (v->set & (1u << ch))
+					emit_unpack(c, USSE_UNPCKF32U8,
+						    (uint8_t)(d.base +
+							      chan(d.swz, ch)),
+						    USSE_TEMP,
+						    (uint8_t)c->killreg,
+						    u8888_byte[ch], 1);
+			v->flt = 1;
+		}
+	}
+	memcpy(bases, c->scratch_base, sizeof bases);
+	memcpy(off, c->scratch_off, sizeof off);
+	memcpy(qw, c->scratch_qwidth, sizeof qw);
+	c->u8 = 0;
+	for (j = 0; s && j < s->ninsns; j++)
+		if (u8_deferred_op(s->insns[j].op))
+			lower_insn(c, &s->insns[j], j);
+	c->u8 = 1;
+	c->scratch = base;
+	c->scratch_nreg = nreg;
+	memcpy(c->scratch_base, bases, sizeof bases);
+	memcpy(c->scratch_off, off, sizeof off);
+	memcpy(c->scratch_qwidth, qw, sizeof qw);
+}
+
+/* The tracked output, in the fragment output's register. */
+static void emit_u8(struct cg *c)
+{
+	const struct u8_reg *out = u8_find(c, UIR_REG_OUT, 0, 0);
+
+	if (!out || out->set != 0xfu) {
+		fail(c, "the 8-bit form's output is not written in every "
+			"channel");
+		return;
+	}
+	u8_build(c, out->ch, 0xfu, c->fragout);
+	emit_u8_deferred(c);
 	c->mod_done = 1;
 }
 
@@ -4523,6 +4629,13 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				return;
 			}
 			break;
+		case UIR_SLT:
+		case UIR_SGE:
+		case UIR_SEQ:
+		case UIR_SNE:
+		case UIR_KILL:
+			/* after the output, at the EMIT */
+			return;
 		case UIR_EMIT:
 			emit_u8(c);
 			break;
