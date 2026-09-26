@@ -1004,6 +1004,11 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on);
  * stays so the object still runs its colour load-back. */
 #define XPSB_BGOBJ_MASK		0x00000100u
 void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on);
+/* Off drops the depth and stencil store, for a frame whose depth nobody reads
+ * again. */
+#define XPSB_ZLS_STORE		(XPSB_ZLS_ZSTOREEN | XPSB_ZLS_FORCEZSTORE | \
+				 XPSB_ZLS_SSTOREEN)
+void xpsb_ta_raster_set_z_store(uint32_t *p, unsigned n, int on);
 
 /* The values a frame begins from where nothing is loaded: the background
  * object's depth (EUR_CR_ISP_BGOBJDEPTH, 0x04b8, a float) and its stencil

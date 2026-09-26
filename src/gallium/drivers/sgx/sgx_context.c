@@ -3093,11 +3093,22 @@ int sgx_set_clear_enable(struct sgx_context *ctx, int on)
 	return ctx->cookie_valid ? ctx_build_frame(ctx) : 0;
 }
 
+/* Mesa invalidates a window's depth at the swap, before the flush that ends
+ * the frame: that frame need not store it. A draw or a depth clear after the
+ * invalidate makes the depth wanted again. */
+void sgx_invalidate_depth(struct sgx_context *ctx)
+{
+	if (ctx && ctx->fb.has_zsbuf)
+		ctx->depth_discard = 1;
+}
+
 int sgx_set_zclear_enable(struct sgx_context *ctx, int on)
 {
 	if (!ctx)
 		return -EINVAL;
 	on = !!on;
+	if (on)
+		ctx->depth_discard = 0;
 	if (ctx->zclear_on == on)
 		return 0;
 	ctx->zclear_on = on;
@@ -4355,6 +4366,7 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 
 	if (!ctx || !vertex_count)
 		return -EINVAL;
+	ctx->depth_discard = 0;
 	if (!ctx->cookie_valid)
 		return -EINVAL;		/* no framebuffer bound */
 	/* The parameter heap is sized for max_prims triangles and the DPM is
@@ -7621,8 +7633,9 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	 * triangle covering the surface four times over paints exactly what
 	 * the captured one does, and collapsing it to a point changes the
 	 * picture completely. Its presence is what matters, not its shape. */
+	/* SGX_NO_BGLOAD leaves the tiles undefined instead: a cost probe */
 	xpsb_ta_raster_set_bg_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
-				   !ctx->clear_on);
+				   !ctx->clear_on && !SGX_ENV("SGX_NO_BGLOAD"));
 	/* And the same for depth, or a pass that continues a frame starts every
 	 * tile at the background depth and occludes nothing its predecessor
 	 * drew - which is ioquake3's dynamic lights shining through walls,
@@ -7637,6 +7650,8 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	z_load = ctx->depth_stored && !ctx->clear_on && !ctx->zclear_on &&
 		 !SGX_ENV("SGX_NO_ZLOAD");
 	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras, z_load);
+	xpsb_ta_raster_set_z_store(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
+				   !ctx->depth_discard);
 	sgx_ctx_dbg("zload %d (stored %d, clear %d, zclear %d)\n", z_load,
 		    ctx->depth_stored, ctx->clear_on, ctx->zclear_on);
 	nras    = xpsb_gen_raster_stream(cmd + XPSB_RAS_CMD_OFF / 4,
@@ -7726,7 +7741,7 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		cfg.first_draw = 0u;
 		/* Without a clear the target has to survive, so the tiles the
 		 * tiler did not bin load back instead of clearing. */
-		cfg.bg_load = !ctx->clear_on;
+		cfg.bg_load = !ctx->clear_on && !SGX_ENV("SGX_NO_BGLOAD");
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: frame: %ux%u bg_load %u "
 				"(clear_on %u), %u draw(s)\n", ctx->fb.width,
@@ -8583,10 +8598,13 @@ drop:
 	 * pass stored a different layout over part of it, so it is not. Any
 	 * other pass leaves the answer as it was: what it touched it
 	 * re-stored, what it left empty kept the depth already there. */
-	if (ctx->clear_on || ctx->zclear_on)
+	if (ctx->depth_discard)
+		ctx->depth_stored = 0;
+	else if (ctx->clear_on || ctx->zclear_on)
 		ctx->depth_stored = 1;
 	else if (dmg_off)
 		ctx->depth_stored = 0;
+	ctx->depth_discard = 0;
 	sgx_context_drop_frame(ctx);
 	ctx->flushes++;
 	ctx_pipeline_next(ctx);

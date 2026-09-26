@@ -3641,6 +3641,15 @@ void xpsb_ta_raster_set_bg_load(uint32_t *p, unsigned n, int on)
  * against the far plane before. SGX_ZLS_AND, SGX_ZLS_OR and SGX_ZLS_SET
  * rewrite the stream for experiments; SGX_ZLS_ALL applies the rewrite to a
  * clearing pass too, and SGX_ZLS_BG replaces the background depth at 0x4b8. */
+void xpsb_ta_raster_set_z_store(uint32_t *p, unsigned n, int on)
+{
+	unsigned i;
+
+	for (i = 0; p && !on && i + 1 < n; i += 2)
+		if (p[i] == 0x0480)
+			p[i + 1] &= ~XPSB_ZLS_STORE;
+}
+
 void xpsb_ta_raster_set_z_load(uint32_t *p, unsigned n, int on)
 {
 	const char *ea = XPSB_ENVS("SGX_ZLS_AND"), *eo = XPSB_ENVS("SGX_ZLS_OR");

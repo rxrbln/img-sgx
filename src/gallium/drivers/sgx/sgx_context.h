@@ -492,6 +492,9 @@ struct sgx_context {
 	 * frame split restarts depth at the far plane, which is ioquake3's
 	 * dynamic lights shining through walls. */
 	int depth_stored;
+	/* The depth buffer was invalidated with nothing drawn since: the frame
+	 * skips its store. */
+	int depth_discard;
 	/* A clear with no draw behind it is still a frame that has to reach
 	 * the hardware. Without this a glClear that nothing follows is simply
 	 * lost, which is most of what a display server asks for. */
@@ -661,6 +664,8 @@ int sgx_set_clear_enable(struct sgx_context *ctx, int on);
 /* Clear depth while the colour survives. Turning the colour clear off turns
  * this off with it: both end when the frame's clear does. */
 int sgx_set_zclear_enable(struct sgx_context *ctx, int on);
+/* The bound depth buffer's contents are no longer needed. */
+void sgx_invalidate_depth(struct sgx_context *ctx);
 
 int sgx_set_max_prims(struct sgx_context *ctx, unsigned prims);
 

@@ -4523,6 +4523,15 @@ static void sgx_pipe_flush_resource(struct pipe_context *pc,
 	sgx_twod_flush(c->ctx.ws);
 }
 
+static void sgx_pipe_invalidate_resource(struct pipe_context *pc,
+					 struct pipe_resource *r)
+{
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+
+	if (r && r == c->fb.zsbuf.texture)
+		sgx_invalidate_depth(&c->ctx);
+}
+
 static void sgx_pipe_set_debug_callback(struct pipe_context *pc,
 					const struct util_debug_callback *cb)
 {
@@ -10105,6 +10114,7 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.end_query = sgx_pipe_end_query;
 	c->base.get_query_result = sgx_pipe_get_query_result;
 	c->base.flush_resource = sgx_pipe_flush_resource;
+	c->base.invalidate_resource = sgx_pipe_invalidate_resource;
 	c->base.set_debug_callback = sgx_pipe_set_debug_callback;
 	c->base.resource_copy_region = sgx_pipe_resource_copy_region;
 	c->base.blit = sgx_pipe_blit;
