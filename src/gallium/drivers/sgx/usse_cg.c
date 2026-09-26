@@ -980,8 +980,11 @@ static int hwconst_wanted(void)
 {
 	static int on = -1;
 
-	if (on < 0)
-		on = getenv("SGX_HWCONST") != NULL;
+	if (on < 0) {
+		const char *e = getenv("SGX_HWCONST");
+
+		on = e && *e && *e != '0';
+	}
 	return on;
 }
 
