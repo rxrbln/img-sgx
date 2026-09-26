@@ -783,6 +783,32 @@ int sgx_blend_uses_src1(const struct sgx_blend_desc *d)
 	       (!bf_decode(d->alpha_dst, &e) && e.kind == SGX_BK_SRC1);
 }
 
+/* A target without alpha reads its destination alpha as one, so the factors
+ * naming it become constants - what mesa/st does for an FBO, and what a
+ * window's XRGB surface needs from the driver. */
+static unsigned char bf_dst_alpha_one(unsigned char f)
+{
+	switch (f) {
+	case SGX_BF_DST_ALPHA:
+		return SGX_BF_ONE;
+	case SGX_BF_INV_DST_ALPHA:
+	case SGX_BF_SRC_ALPHA_SAT:	/* min(As, 1 - 1) */
+		return SGX_BF_ZERO;
+	default:
+		return f;
+	}
+}
+
+void sgx_blend_dst_alpha_one(struct sgx_blend_desc *d)
+{
+	if (!d)
+		return;
+	d->rgb_src = bf_dst_alpha_one(d->rgb_src);
+	d->rgb_dst = bf_dst_alpha_one(d->rgb_dst);
+	d->alpha_src = bf_dst_alpha_one(d->alpha_src);
+	d->alpha_dst = bf_dst_alpha_one(d->alpha_dst);
+}
+
 int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
 		    unsigned src, unsigned src1, unsigned tmp, unsigned ntmp,
 		    unsigned flags, uint64_t *out, unsigned cap, unsigned *n,

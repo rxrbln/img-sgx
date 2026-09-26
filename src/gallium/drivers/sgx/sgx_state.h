@@ -150,6 +150,7 @@ struct sgx_blend_state {
 /* Gallium's blend factor codes, for the places that classify a blend rather
  * than encode it. Named here because sgx_state.c is built without the pipe
  * headers so it can be tested on the host. */
+#define SGX_BF_ONE		0x01u
 #define SGX_BF_ZERO		0x11u
 #define SGX_BF_DST_ALPHA	0x04u
 #define SGX_BF_DST_COLOR	0x05u
@@ -190,6 +191,7 @@ int sgx_blend_build(const struct sgx_blend_desc *d, uint32_t constant,
 /* Whether any of a state's factors is a dual-source one, so the caller knows
  * it has to have a second colour to give. */
 int sgx_blend_uses_src1(const struct sgx_blend_desc *d);
+void sgx_blend_dst_alpha_one(struct sgx_blend_desc *d);
 
 /* The single SOP2 for a full-mask blend without a constant, its source
  * register left as zero: what the host checks and the logic-op path use. */

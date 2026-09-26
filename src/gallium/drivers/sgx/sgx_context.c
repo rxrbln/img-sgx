@@ -4148,6 +4148,9 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].blend = ctx->blend_on ? ctx->blend_op :
 							       SGX_BLEND_NONE;
 		ctx->range[ctx->nrange].blend_desc = ctx->blend_desc;
+		if (ctx->fb.cbuf_no_alpha)
+			sgx_blend_dst_alpha_one(
+				&ctx->range[ctx->nrange].blend_desc);
 		ctx->range[ctx->nrange].blend_const = ctx->blend_const;
 		ctx->range[ctx->nrange].blend_insn =
 			ctx->blend_on ? ctx->blend_insn : 0;
@@ -4829,11 +4832,14 @@ static int ctx_upload_fs(struct sgx_context *ctx)
 			unsigned cap = fs->ninsns + 1u + SGX_BLEND_MAX_INSNS;
 			uint64_t *code = malloc((size_t)cap * sizeof *code);
 			unsigned n = 0, nt = 0, i;
+			struct sgx_blend_desc bd = ctx->blend_desc;
 			int r;
 
 			if (!code)
 				return -ENOMEM;
-			r = ctx_blend_program(fs, op, &ctx->blend_desc,
+			if (ctx->fb.cbuf_no_alpha)
+				sgx_blend_dst_alpha_one(&bd);
+			r = ctx_blend_program(fs, op, &bd,
 					      ctx->blend_const, ctx->blend_insn,
 					      code, cap, &n, &nt, ctx->logicop,
 					      ctx->logicop_func);

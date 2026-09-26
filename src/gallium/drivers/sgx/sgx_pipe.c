@@ -2239,9 +2239,11 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 	f.width = fb->width;
 	f.height = fb->height;
 	f.has_zsbuf = fb->zsbuf.texture != NULL;
-	if (fb->nr_cbufs)
+	if (fb->nr_cbufs) {
 		f.cbuf_format =
 			(uint32_t)sgx_format_of(fb->cbufs[0].format);
+		f.cbuf_no_alpha = !util_format_has_alpha(fb->cbufs[0].format);
+	}
 	/* The sample count the frame is built at. util_framebuffer_get_num_
 	 * samples() is the same rule mesa/st uses to decide whether the sample
 	 * mask is live: a pipe_surface's own nr_samples when it has one - the
