@@ -18,22 +18,24 @@
 
 #include "sgx_kick.h"
 
+/* Named as sgx535defs.h has them */
 #define SGX_I_CORE_REVISION	0x0014
-#define SGX_I_USE_CTRL		0x0804
-#define SGX_I_TSP_CTRL		0x0a00
-#define SGX_I_MTE_CTRL		0x0a58
-#define SGX_I_DPM_LIMIT_A	0x0a74
-#define SGX_I_DPM_LIMIT_B	0x0a78
-#define SGX_I_DPM_LIMIT_C	0x0a7c
-#define SGX_I_DPM_LIMIT_D	0x0a80
-#define SGX_I_DPM_THRESH_A	0x0aac
-#define SGX_I_DPM_THRESH_B	0x0abc
-#define SGX_I_DPM_ALLOC_MODE	0x0630
-#define SGX_I_BIF_CTRL2		0x0ca0
-#define SGX_I_UNKNOWN_13C	0x013c
+#define SGX_I_CACHE_CTRL	0x0804
+#define SGX_I_USE_CTRL		0x0a00
+#define SGX_I_EVENT_PDS_ENABLE	0x0a58
+#define SGX_I_DMS_CTRL		0x0a74
+#define SGX_I_DMS_AGE		0x0a78
+#define SGX_I_USE_G0		0x0a7c
+#define SGX_I_USE_G1		0x0a80
+#define SGX_I_USE_TMPREG	0x0aac
+#define SGX_I_PDS		0x0abc
+#define SGX_I_PDS_DOUT_TIMEOUT_DISABLE	0x40
+#define SGX_I_DPM_STATE_CONTEXT_ID	0x0630
+#define SGX_I_BIF_MEM_ARB_CONFIG	0x0ca0
+#define SGX_I_PDS_CACHE_HOST_ENABLE	0x013c
 
 #define SGX_VOPT_N		42
-#define SGX_VOPT_DPM_LIMIT	8
+#define SGX_VOPT_DMS_CTRL	8
 #define SGX_VOPT_CLKGATE	38
 
 /* The core revision selects a set of errata workarounds. The key is
@@ -70,21 +72,24 @@ static inline u32 sgx_hw_init(const struct sgx_kick_env *e, const u8 *vopt)
 {
 	u32 use_ctrl = 0xffff;
 
-	sgx_wrb(e, SGX_I_BIF_CTRL2, 0xc07c);
-	e->wr(e->priv, SGX_I_UNKNOWN_13C, 0);
-	e->wr(e->priv, SGX_I_DPM_LIMIT_C, 0);
-	sgx_wrb(e, SGX_I_DPM_LIMIT_D, 0);
-	e->wr(e->priv, SGX_I_DPM_LIMIT_A,
-	      vopt[SGX_VOPT_DPM_LIMIT] ? 0x5021900u : 0x5188200u);
-	sgx_wrb(e, SGX_I_DPM_LIMIT_B, 0);
-	e->wr(e->priv, SGX_I_DPM_THRESH_A, 0x44);
-	e->wr(e->priv, SGX_I_DPM_THRESH_B, 0x0c);
+	sgx_wrb(e, SGX_I_BIF_MEM_ARB_CONFIG, 0xc07c);
+	e->wr(e->priv, SGX_I_PDS_CACHE_HOST_ENABLE, 0);
+	e->wr(e->priv, SGX_I_USE_G0, 0);
+	sgx_wrb(e, SGX_I_USE_G1, 0);
+	e->wr(e->priv, SGX_I_DMS_CTRL,
+	      vopt[SGX_VOPT_DMS_CTRL] ? 0x5021900u : 0x5188200u);
+	sgx_wrb(e, SGX_I_DMS_AGE, 0);
+	/* 384 temporaries, attributes from chunk 12 as sgxinit.c places
+	 * them; a DOUT that times out leaves its registers unwritten and the
+	 * task runs on stale data, so the timeout is off as sgxinit.c has it */
+	e->wr(e->priv, SGX_I_USE_TMPREG, 0x44);
+	e->wr(e->priv, SGX_I_PDS, 0x0c | SGX_I_PDS_DOUT_TIMEOUT_DISABLE);
 	if (vopt[SGX_VOPT_CLKGATE])
 		use_ctrl = 0x100ffff;
-	sgx_wrb(e, SGX_I_USE_CTRL, use_ctrl);
-	sgx_wrb(e, SGX_I_TSP_CTRL, 0x7c000);
-	e->wr(e->priv, SGX_I_DPM_ALLOC_MODE, 0);
-	e->wr(e->priv, SGX_I_MTE_CTRL, 0);
+	sgx_wrb(e, SGX_I_CACHE_CTRL, use_ctrl);
+	sgx_wrb(e, SGX_I_USE_CTRL, 0x7c000);
+	e->wr(e->priv, SGX_I_DPM_STATE_CONTEXT_ID, 0);
+	e->wr(e->priv, SGX_I_EVENT_PDS_ENABLE, 0);
 	return use_ctrl;
 }
 
