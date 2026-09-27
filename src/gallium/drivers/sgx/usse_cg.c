@@ -5248,6 +5248,19 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				l = flatten_w(c, l, 0, 1, 1);
 			lod = l;
 		}
+		/* A vertex task has no neighbours to take a gradient from, so
+		 * its implicit level is level 0, as GLSL defines it there */
+		if (!c->fragment && lodm == USSE_SMP_LODM_NONE) {
+			struct opnd zs[3];
+			struct usse_insn zp;
+
+			memset(zs, 0, sizeof zs);
+			memset(&zp, 0, sizeof zp);
+			zs[1] = konst(USSE_C_ZERO, 0);
+			lod = scratch_qw(c, 2, 1);
+			emit_vec(c, USSE_MOV, &lod, 1, zs, 0x2, &zp);
+			lodm = USSE_SMP_LODM_REPLACE;
+		}
 		/* The coordinate comes from the iterator.
 		 *
 		 * Measured on hardware (work/smp-reverse/README.md section 4):

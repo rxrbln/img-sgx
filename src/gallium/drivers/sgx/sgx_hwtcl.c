@@ -260,6 +260,8 @@ int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
 		unsigned q, miss = 0, hi = 0;
 
 		for (q = 0; q < nlimm; q++) {
+			if (limm[q].dword & UIR_LIMM_SMP)
+				continue;
 			if (limm[q].dword >= n)
 				miss++;
 			if (limm[q].dword > hi)
