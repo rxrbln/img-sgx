@@ -2591,8 +2591,28 @@ static void sgx_pipe_set_viewport_states(struct pipe_context *pc,
 		sgx_set_clear_enable(&c->ctx, 0);
 	}
 	c->viewport = vp[0];
-	sgx_set_viewport(&c->ctx, vp[0].scale, vp[0].translate);
-	draw_set_viewport_states(c->draw, start, n, vp);
+	/* SGX_SNAP_DX/DY shift the window position by n/256 pixel. The part
+	 * snaps vertices to 1/16 (the vendor's GLES1_MAX_SUBPIXEL_BITS) and
+	 * hands a pixel on an edge over at +8/256 where softpipe does at 0
+	 * (driver/test/sgx_egl_edgesnap.c); shifting moves the sampling too,
+	 * and on ioquake3 that measured worse, so it is off. */
+	{
+		static int dx = -1000, dy;
+		struct pipe_viewport_state v = vp[0];
+
+		if (dx == -1000) {
+			const char *e = SGX_ENVS("SGX_SNAP_DX");
+
+			dx = e && *e ? atoi(e) : 0;
+			e = SGX_ENVS("SGX_SNAP_DY");
+			dy = e && *e ? atoi(e) : 0;
+		}
+		v.translate[0] += dx / 256.0f;
+		v.translate[1] += dy / 256.0f;
+		c->viewport = v;
+		sgx_set_viewport(&c->ctx, v.scale, v.translate);
+		draw_set_viewport_states(c->draw, start, 1, &v);
+	}
 }
 
 /* State the hardware has no path for yet. Accepting it and doing nothing is
