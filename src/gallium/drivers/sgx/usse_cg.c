@@ -128,6 +128,10 @@ struct cg {
 	uint8_t last_op;		/* what the previous slot holds     */
 	uint8_t in_war_fix;		/* emit_vec() is already fixing one */
 	uint32_t pairfix;		/* padding inserted to split pairs  */
+	/* Samples whose wait is deferred to the first use of their result:
+	 * the register each writes and the DRC it counts on */
+	struct { uint8_t bank, num; } pend[14];
+	unsigned npend, pend_drc[2], drc_next, flushing;
 	uint32_t npool, pool_base;	/* literal pool, sa bank            */
 	uint32_t nkept;			/* pool entries the bank holds      */
 	int imm_temp;		/* a literal the bank cannot hold goes to a temp */
@@ -359,6 +363,9 @@ static int pair_ctrl(unsigned op)
 static void emit(struct cg *c, struct usse_insn *in);
 static void moe_reconcile(struct cg *c, const struct usse_insn *in);
 
+static void wdf_flush(struct cg *c);
+static int wdf_needed(const struct cg *c, const struct usse_insn *in);
+
 static void emit(struct cg *c, struct usse_insn *in)
 {
 	const char *e = NULL;
@@ -367,6 +374,8 @@ static void emit(struct cg *c, struct usse_insn *in)
 
 	if (c->failed)
 		return;
+	if (c->npend && !c->flushing && wdf_needed(c, in))
+		wdf_flush(c);
 	moe_reconcile(c, in);
 	if (c->failed)
 		return;
@@ -3584,6 +3593,85 @@ static void emit_wdf(struct cg *c, unsigned drc)
 	}
 }
 
+/* Whether an operand reaches a register a deferred sample still writes;
+ * every operand is taken to reach three above its base, which covers any
+ * repeat or swizzle the MOE may apply */
+static int wdf_touches(const struct cg *c, const struct usse_operand *o)
+{
+	unsigned k;
+
+	for (k = 0; k < c->npend; k++)
+		if (o->bank == c->pend[k].bank &&
+		    c->pend[k].num >= o->num && c->pend[k].num <= o->num + 3u)
+			return 1;
+	return 0;
+}
+
+static int wdf_needed(const struct cg *c, const struct usse_insn *in)
+{
+	unsigned slots = usse_op_srcs(in->op), i;
+
+	if (in->end || in->syncstart || in->op == USSE_BR ||
+	    in->op == USSE_BA || in->op == USSE_EMIT || in->op == USSE_WDF)
+		return 1;
+	/* another sample writing the same register is ordered behind it */
+	if (in->op == USSE_SMP)
+		return wdf_touches(c, &in->src[0]);
+	if (usse_op_has_dst(in->op) && wdf_touches(c, &in->dst))
+		return 1;
+	for (i = 0; i < 3; i++)
+		if (((slots >> i) & 1) && wdf_touches(c, &in->src[i]))
+			return 1;
+	return 0;
+}
+
+static void wdf_flush(struct cg *c)
+{
+	uint16_t req[4];
+	int req_set = c->moe_req_set;
+	unsigned d;
+
+	/* the MOE state asked for belongs to the instruction being emitted,
+	 * not to the waits put in front of it */
+	memcpy(req, c->moe_req, sizeof req);
+	c->moe_req_set = 0;
+	c->flushing = 1;
+	for (d = 0; d < 2; d++)
+		if (c->pend_drc[d])
+			emit_wdf(c, d);
+	c->flushing = 0;
+	memcpy(c->moe_req, req, sizeof req);
+	c->moe_req_set = req_set;
+	c->npend = 0;
+	c->pend_drc[0] = c->pend_drc[1] = 0;
+}
+
+/* Emit a sample and its wait. The wait goes where the result is first
+ * needed rather than right behind it (usc2 finalise.c InsertWaitsBP), the
+ * two DRCs taking alternate samples, seven at most each; SGX_NO_WDF_DEFER
+ * waits behind every sample. */
+static void emit_smp(struct cg *c, struct usse_insn *in)
+{
+	unsigned d;
+
+	if (getenv("SGX_NO_WDF_DEFER") || in->end) {
+		emit(c, in);
+		emit_wdf(c, in->smp_drc);
+		return;
+	}
+	d = c->drc_next;
+	c->drc_next ^= 1u;
+	if (c->pend_drc[d] >= 7u ||
+	    c->npend >= sizeof c->pend / sizeof c->pend[0])
+		wdf_flush(c);
+	in->smp_drc = (uint8_t)d;
+	emit(c, in);
+	c->pend[c->npend].bank = in->dst.bank;
+	c->pend[c->npend].num = in->dst.num;
+	c->npend++;
+	c->pend_drc[d]++;
+}
+
 /* How many channels a class delivers per chunk. */
 static unsigned tex_class_chans(unsigned cls)
 {
@@ -4679,6 +4767,8 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		 * names is fallen into, so the state the instruction before
 		 * it left still stands - and every shader this front end
 		 * emits ends in such a label. */
+		if (join && c->npend)
+			wdf_flush(c);
 		if (join)
 			moe_block_end(c);
 		if (n->label_id < c->s->next_label)
@@ -5171,8 +5261,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				proto.dst.num = (uint8_t)(raw.base + k);
 				if (smp_desc_reg(c, unit, k, &proto.src[1].num))
 					return;
-				emit(c, &proto);
-				emit_wdf(c, 0);
+				emit_smp(c, &proto);
 			}
 			goto smp_unpack;
 		}
@@ -5224,9 +5313,24 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 		 * as many as the target has components, since that is what
 		 * the unit reads from src0 on. */
 		{
-			unsigned nc = n->tex_dim == 3 ? 3u : 2u;
+			unsigned nc = n->tex_dim == 3 ? 3u : 2u, i;
+			unsigned c0 = chan(coord.swz, 0);
+			int run = !coord.neg && !coord.abs &&
+				  (coord.bank == USSE_TEMP ||
+				   coord.bank == USSE_PA) &&
+				  !getenv("SGX_SMP_COORD_COPY");
 
-			coord = flatten_w(c, coord, 3, (1u << nc) - 1u, nc);
+			/* components already in consecutive registers are read
+			 * where they are, from the first one on */
+			for (i = 1; run && i < nc; i++)
+				run = chan(coord.swz, i) == c0 + i;
+			if (run) {
+				coord.base += c0;
+				coord.swz = UIR_SWZ_XYZW;
+			} else {
+				coord = flatten_w(c, coord, 3, (1u << nc) - 1u,
+						  nc);
+			}
 		}
 		if (coord.bank == USSE_CONST || coord.bank == USSE_IMMB) {
 			fail(c, "instruction %zu: sample coordinate bank not "
@@ -5324,13 +5428,11 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 				 * to explain it. The vendor's own output
 				 * carries neither .syncs nor .skipinv on a
 				 * sample. */
-				emit(c, &proto);
 				/* The sample is a dependent read: without
 				 * waiting on it the program reads the texel
 				 * register before the texture unit has written
-				 * it. The vendor emits one of these after
-				 * every sample. */
-				emit_wdf(c, proto.smp_drc);
+				 * it. */
+				emit_smp(c, &proto);
 			}
 		}
 
