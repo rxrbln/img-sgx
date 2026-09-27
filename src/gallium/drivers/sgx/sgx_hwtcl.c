@@ -77,22 +77,11 @@ int sgx_hwtcl_inrec_uniforms(void)
 	return e && *e && *e != '0';
 }
 
-/* What the vertex task is known to run.
- *
- * Not a field and not a documented limit: it is where the measurements sit on
- * either side. Programs of a handful of instructions at sixteen temporaries
- * render byte-identically to the CPU transform, and glxgears' fixed-function
- * lighting program - 87 to 95 instructions, 28 temporaries - engages the path
- * and stops the core on its first frame, with no MMU fault and no event, after
- * which the driver refuses every submit until the machine is power-cycled.
- * Nothing in between has been run, so the budget sits below the one that
- * stalls and above what a fixed-function transform with a texture matrix
- * needs. A program past it goes to the draw module, which is slow and right.
- *
- * SGX_HWTCL_MAX_TEMPS and SGX_HWTCL_MAX_INSNS move them, to find where the
- * real limit is. Thirty-one is the DOUTU's temporary field and 128 the
- * instructions a per-record program copy has room for, so neither is useful
- * past that. */
+/* The temporaries a vertex task may be granted: the DOUTU's nine-bit field,
+ * so the compiler's own register budget is the limit in practice. The old 24
+ * sat under glxgears' stall, which was later shown not to depend on the count;
+ * driver/test/sgx_egl_vtxtemps.c runs 28 to 68 on the part byte-identical to
+ * the CPU transform. SGX_HWTCL_MAX_TEMPS and SGX_HWTCL_MAX_INSNS lower them. */
 unsigned sgx_hwtcl_max_temps(void)
 {
 	static int n = -1;
@@ -100,11 +89,11 @@ unsigned sgx_hwtcl_max_temps(void)
 	if (n < 0) {
 		const char *e = HWTCL_ENV("SGX_HWTCL_MAX_TEMPS");
 
-		n = e && *e ? (int)strtol(e, NULL, 0) : 24;
+		n = e && *e ? (int)strtol(e, NULL, 0) : 0x1ff;
 		if (n < 1)
 			n = 1;
-		if (n > 31)
-			n = 31;
+		if (n > 0x1ff)
+			n = 0x1ff;
 	}
 	return (unsigned)n;
 }
@@ -448,10 +437,10 @@ int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 	if (g && *g) {
 		unsigned v = (unsigned)strtoul(g, NULL, 0);
 
-		if (v >= n && v <= 31u)
+		if (v >= n)
 			n = v;
 	}
-	if (n > 31)
+	if (n > 0x1ffu)
 		return -ENOSPC;
 	/* SGX_VTX_DOUTU_VENDOR writes the vendor's hardware-path literals
 	 * instead of a count derived from the program: word 1 = 0xe0000000
@@ -477,8 +466,11 @@ int sgx_hwtcl_set_temps(uint32_t *heap, unsigned n)
 		}
 		return 0;
 	}
+	/* nine bits: [4:0] in word 1, [8:5] in word 2, as the vendor's
+	 * WritePDSStaticVertexShaderProgram() writes them */
 	heap[SGX_HWTCL_VTX_TEMPS_DW] =
 		(heap[SGX_HWTCL_VTX_TEMPS_DW] & ~0xf8000000u) | (n << 27);
+	heap[VPDS_DOUTU2_DW] = (heap[VPDS_DOUTU2_DW] & ~0xfu) | (n >> 5);
 	return 0;
 }
 

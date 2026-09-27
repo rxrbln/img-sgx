@@ -2015,6 +2015,9 @@ static unsigned ctx_hwtcl_record_floats(const struct sgx_context *ctx,
 	const struct sgx_shader *fs = sgx_frame_fs(ctx);
 	unsigned need;
 
+	/* input i is fetched into pa[4 * i] */
+	if (ctx->vs_inputs * 4u > w)
+		w = ctx->vs_inputs * 4u;
 	if (!fs || !fs->attribs.nset)
 		return w;
 	need = xpsb_attrib_stride(&fs->attribs);
@@ -3046,6 +3049,10 @@ int sgx_refresh_texture(struct sgx_context *ctx, struct sgx_bo *bo)
 
 	if (!ctx || !bo || !bo->gpu_va)
 		return -EINVAL;
+	/* what the part rendered needs no flush, only what the CPU wrote */
+	if (!bo->cpu_dirty && !SGX_ENV("SGX_ALWAYS_REFRESH"))
+		return 0;
+	bo->cpu_dirty = 0;
 	va = bo->gpu_va;
 	sgx_bo_unbind(ctx->ws, bo);
 	return sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TEX], va);
@@ -3637,6 +3644,16 @@ int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n)
 	if (ctx->hwtcl)
 		ctx->vtx_floats = ctx_hwtcl_record_floats(ctx, n);
 	return 0;
+}
+
+void sgx_set_vs_inputs(struct sgx_context *ctx, unsigned n)
+{
+	if (!ctx || ctx->vs_inputs == n)
+		return;
+	ctx->vs_inputs = n;
+	if (ctx->hwtcl)
+		ctx->vtx_floats = ctx_hwtcl_record_floats(ctx,
+							  ctx->vs_const_dwords);
 }
 
 /* The set index for what is bound now, adding it if the frame has not seen it.

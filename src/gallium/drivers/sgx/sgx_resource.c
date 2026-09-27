@@ -1194,6 +1194,7 @@ sgx_resource_map_nowait(struct sgx_resource *r, struct sgx_winsys *ws,
 		r->map = r->bo.map;
 	}
 	r->map_count++;
+	r->bo.cpu_dirty = 1;
 	*out = r->map;
 	return SGX_RESOURCE_OK;
 }

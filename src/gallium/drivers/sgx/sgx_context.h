@@ -463,6 +463,8 @@ struct sgx_context {
 	int point_size_in_record;
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];	/* its uniforms, as the program reads them */
 	unsigned vs_const_dwords;
+	/* inputs the hardware transform's record carries, four dwords each */
+	unsigned vs_inputs;
 	/* A vertex program's texture state words, patched into its LIMMs */
 	uint32_t vs_smp[SGX_MAX_VS_SMP_DW];
 	unsigned vs_smp_dwords;
@@ -703,6 +705,7 @@ int sgx_set_hwtcl(struct sgx_context *ctx, int on);
  * primary attribute bank just past the vertex record, so there are at most
  * eighteen dwords of them. */
 int sgx_set_vs_constants(struct sgx_context *ctx, const float *v, unsigned n);
+void sgx_set_vs_inputs(struct sgx_context *ctx, unsigned n);
 
 /* Run the built-in transform-only program rather than the bound one. It reads
  * a row-major matrix from the uniforms and emits window coordinates, which is

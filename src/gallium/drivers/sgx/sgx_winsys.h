@@ -31,6 +31,8 @@ struct sgx_bo {
 	 * whoever wants to move it waits, but only for a buffer the core can
 	 * still be using rather than for the core as a whole. */
 	unsigned busy_gen;
+	/* written through the CPU mapping since it was last bound */
+	unsigned cpu_dirty;
 };
 
 /* Every ioctl the winsys makes, so a test can supply its own. */

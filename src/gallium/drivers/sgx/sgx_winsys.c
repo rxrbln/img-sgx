@@ -691,6 +691,8 @@ static int bind_at(struct sgx_winsys *ws, struct sgx_bo *bo, uint32_t window,
 	}
 	bo->gpu_va = va;
 	bo->window = window;
+	/* the kernel flushed the pages it bound */
+	bo->cpu_dirty = 0;
 	return 0;
 }
 

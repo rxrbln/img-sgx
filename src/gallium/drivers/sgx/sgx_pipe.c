@@ -481,6 +481,9 @@ struct sgx_pipe_vs {
 	 * caller's tokens are freed once create returns. */
 	struct pipe_shader_state src;
 	int have_src;
+	/* reads a vertex or instance number, so equal attributes are not an
+	 * equal vertex */
+	int reads_id;
 	/* Kept rather than replaced: a frame already submitted can still be
 	 * reading the one a new pairing would displace, and freeing it under
 	 * the X server is a use-after-free that took it down. Grown as the
@@ -4222,7 +4225,12 @@ static void sgx_pipe_buffer_subdata(struct pipe_context *pc,
 		return;
 	if ((uint64_t)offset + size <= r->r.size)
 		memcpy((char *)p + offset, data, size);
-	sgx_pipe_shadow_dirty(pres);
+	/* a valid copy takes the write too, rather than being read back */
+	if (r->r.shadow && !r->r.shadow_stale && !r->write_mapped &&
+	    (uint64_t)offset + size <= r->r.shadow_size)
+		memcpy((char *)r->r.shadow + offset, data, size);
+	else
+		sgx_pipe_shadow_dirty(pres);
 	sgx_resource_unmap(&r->r);
 }
 
@@ -7952,7 +7960,16 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 	 * which is exactly what it did, as a segfault inside nir_to_tgsi. */
 	copy = *st;
 	pcopy = *st;
+	v->reads_id = 1;
 	if (st->type == PIPE_SHADER_IR_NIR && st->ir.nir) {
+		const BITSET_WORD *sv = st->ir.nir->info.system_values_read;
+
+		v->reads_id = BITSET_TEST(sv, SYSTEM_VALUE_VERTEX_ID) ||
+			      BITSET_TEST(sv, SYSTEM_VALUE_VERTEX_ID_ZERO_BASE) ||
+			      BITSET_TEST(sv, SYSTEM_VALUE_INSTANCE_ID) ||
+			      BITSET_TEST(sv, SYSTEM_VALUE_BASE_VERTEX) ||
+			      BITSET_TEST(sv, SYSTEM_VALUE_FIRST_VERTEX) ||
+			      BITSET_TEST(sv, SYSTEM_VALUE_DRAW_ID);
 		v->colour_sat = sgx_vs_colours_saturated(st->ir.nir);
 		v->colour_in = sgx_vs_colour_input(st->ir.nir);
 		copy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
@@ -8157,8 +8174,11 @@ static int sgx_vs_view(const struct sgx_pipe_context *c, unsigned u,
 		u < SGX_MAX_VTX_SAMPLERS ? c->vtx_samplers[u] : NULL;
 	struct sgx_pipe_resource *r;
 
-	if (!pv || !pv->texture || !s)
+	if (!pv || !pv->texture || !s) {
+		sgx_dbg("vs view %u refused: view %p sampler %p\n", u,
+			(const void *)pv, (const void *)s);
 		return -1;
+	}
 	r = (struct sgx_pipe_resource *)pv->texture;
 	if ((pv->texture->target != PIPE_TEXTURE_2D &&
 	     pv->texture->target != PIPE_TEXTURE_RECT) ||
@@ -8168,8 +8188,17 @@ static int sgx_vs_view(const struct sgx_pipe_context *c, unsigned u,
 	    sgx_format_of(pv->format) != r->r.format ||
 	    pv->swizzle_r != PIPE_SWIZZLE_X || pv->swizzle_g != PIPE_SWIZZLE_Y ||
 	    pv->swizzle_b != PIPE_SWIZZLE_Z || pv->swizzle_a != PIPE_SWIZZLE_W ||
-	    s->compare || s->border_axes)
+	    s->compare || s->border_axes) {
+		sgx_dbg("vs view %u refused: target %d zfmt %d faces %u depth %u "
+			"chunks %u border %d level %u fmt %d/%d swz %d%d%d%d "
+			"cmp %d baxes %d\n", u, pv->texture->target, r->zfmt,
+			r->r.nfaces, r->r.depth, r->r.nchunks, !!r->r.border_map,
+			pv->u.tex.first_level, sgx_format_of(pv->format),
+			r->r.format, pv->swizzle_r, pv->swizzle_g,
+			pv->swizzle_b, pv->swizzle_a, s->compare,
+			s->border_axes);
 		return -1;
+	}
 	memset(v, 0, sizeof *v);
 	v->gpu_va = (uint32_t)r->r.bo.gpu_va + r->r.border_guard;
 	v->format = r->r.format;
@@ -8199,8 +8228,10 @@ static int sgx_vs_samplers_ok(const struct sgx_pipe_context *c,
 	if (!hw || !hw->nsamp)
 		return 1;
 	/* opt-in until it has run on the part */
-	if (!SGX_ENVS("SGX_VTX_TEX") || hw->nsamp > SGX_MAX_VTX_SAMPLERS)
+	if (!SGX_ENVS("SGX_VTX_TEX") || hw->nsamp > SGX_MAX_VTX_SAMPLERS) {
+		sgx_dbg("vs samplers: %u\n", hw->nsamp);
 		return 0;
+	}
 	for (u = 0; u < hw->nsamp; u++)
 		if (sgx_vs_view(c, u, &v, NULL, NULL))
 			return 0;
@@ -8980,7 +9011,7 @@ static void sgx_pipe_shadow_dirty(struct pipe_resource *pres)
  * path entirely: what the hardware fetches is the caller's own vertex data,
  * and the program reads it as primary attributes. The compiler puts input i
  * at pa[4*i], so the record is the caller's attributes at four-dword strides
- * - and the record is fourteen dwords, so there is room for three of them.
+ * - fourteen dwords for three of them, widened four dwords an input past that.
  *
  * The hardware's draw record is a triangle list, so anything else has to be
  * expanded into one here. That is index arithmetic, not vertex processing:
@@ -8997,8 +9028,9 @@ static void sgx_pipe_shadow_dirty(struct pipe_resource *pres)
  *
  * Two is what the suite was measured at (56 of 63, no faults, 2026-08-28);
  * three is the same record with the dwords the viewport vacated used for what
- * they were always meant to carry. A fourth attribute needs a sixteen-dword
- * record, which nothing has run yet. SGX_HWTCL_MAX_IN pins it either way.
+ * they were always meant to carry. Past that the record widens to four dwords
+ * an input (sgx_set_vs_inputs()), up to the fetch's primary attribute depth.
+ * SGX_HWTCL_MAX_IN pins it either way.
  *
  * One was the value before, and it is why almost nothing used this path: any
  * real draw has a position and a colour or a coordinate, so it fell back to
@@ -9012,9 +9044,9 @@ static unsigned sgx_hwtcl_max_in(void)
 
 	if (n < 0) {
 		const char *e = SGX_ENVS("SGX_HWTCL_MAX_IN");
-		unsigned room = sgx_hwtcl_record_dwords(0) / 4u;
+		unsigned room = SGX_HWTCL_PA_DEPTH / 4u;
 
-		n = e && *e ? atoi(e) : (sgx_mte_viewport() ? 3 : 2);
+		n = e && *e ? atoi(e) : (sgx_mte_viewport() ? (int)room : 2);
 		if (n < 1)
 			n = 1;
 		/* An attribute past the record's end would be written outside
@@ -9432,6 +9464,7 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 	 * and got fourteen - so the second set's coordinates were never
 	 * written and the draw sampled with whatever the record happened to
 	 * hold. */
+	sgx_set_vs_inputs(&c->ctx, c->velems->n);
 	stride_dw = sgx_hwtcl_record_dwords(c->vs_const_n);
 	if (c->ctx.vtx_floats > stride_dw)
 		stride_dw = c->ctx.vtx_floats;
@@ -9484,6 +9517,73 @@ static int sgx_hwtcl_draw(struct sgx_pipe_context *c,
 					"indexed, %u corners -> %u record(s)\n",
 					n, took, corners, verts);
 		}
+	}
+	/* A triangle list without indices repeats each shared vertex as
+	 * equal attribute bytes, so equal corners are merged into one record
+	 * and the part indexes them. */
+	if (!ib && info->mode == MESA_PRIM_TRIANGLES && !c->ctx.rast.flatshade &&
+	    c->vs && !((const struct sgx_pipe_vs *)c->vs)->reads_id && !no_hoist &&
+	    !SGX_ENVS("SGX_NO_HWTCL_DEDUP") && ncorner >= 96 &&
+	    ncorner <= c->hwidx_max_n && c->velems->n <= SGX_MAX_VERTEX_ELEMENTS) {
+		struct sgx_hwtcl_elem el[SGX_MAX_VERTEX_ELEMENTS];
+		unsigned bytes[SGX_MAX_VERTEX_ELEMENTS];
+		unsigned mask = 1u, ok = 1;
+
+		for (e = 0; e < c->velems->n && ok; e++) {
+			ok = !hwtcl_resolve_elem(c, e, &el[e]);
+			bytes[e] = el[e].ncomp * (el[e].half ? 2u :
+						  el[e].u8n ? 1u : 4u);
+			if (el[e].limit &&
+			    el[e].off + (size_t)(d->start + ncorner - 1) *
+			    el[e].stride + bytes[e] > el[e].limit)
+				ok = 0;
+		}
+		while (mask < ncorner * 2u)
+			mask <<= 1;
+		mask -= 1u;
+		if (ok && hwtcl_idx_room(c, ncorner, mask + 1u))
+			return -ENOMEM;
+		if (ok)
+			memset(c->hwmap, 0xff, (mask + 1u) * sizeof *c->hwmap);
+		for (t = 0; ok && t < ncorner; t++) {
+			unsigned v = d->start + t, h = 2166136261u;
+
+			for (e = 0; e < c->velems->n; e++) {
+				const unsigned char *p = (const unsigned char *)
+					el[e].base + el[e].off +
+					(size_t)v * el[e].stride;
+				unsigned b;
+
+				for (b = 0; b < bytes[e]; b++)
+					h = (h ^ p[b]) * 16777619u;
+			}
+			h &= mask;
+			for (;; h = (h + 1u) & mask) {
+				unsigned w = c->hwmap[h];
+
+				if (w == 0xffffffffu) {
+					c->hwmap[h] = nvert;
+					c->hwsrc[nvert++] = v;
+					break;
+				}
+				for (e = 0; e < c->velems->n; e++)
+					if (memcmp(el[e].base + el[e].off +
+						   (size_t)v * el[e].stride,
+						   el[e].base + el[e].off +
+						   (size_t)c->hwsrc[w] *
+						   el[e].stride, bytes[e]))
+						break;
+				if (e == c->velems->n)
+					break;
+			}
+			c->hwidx[t] = (uint16_t)c->hwmap[h];
+		}
+		if (ok && nvert < ncorner && nvert <= 0xffffu) {
+			idxmode = 1;
+			nout = nvert;
+		}
+		sgx_dbg("hwtcl: %u corner(s) are %u vertices\n", ncorner,
+			ok ? nvert : ncorner);
 	}
 	{
 		size_t want = (size_t)nout * stride_dw;
@@ -10381,8 +10481,28 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	if (sgx_hwtcl_can(c, info)) {
 		int ret = 0;
 
-		for (i = 0; i < num_draws && !ret; i++)
-			ret = sgx_hwtcl_draw(c, info, &draws[i]);
+		for (i = 0; i < num_draws && !ret; i++) {
+			struct pipe_draw_start_count_bias sub = draws[i];
+			unsigned left = sub.count;
+
+			/* A large triangle list goes as whole-triangle pieces
+			 * the de-duplication takes, so each vertex is
+			 * transformed once rather than once per corner. */
+			if (info->mode != MESA_PRIM_TRIANGLES ||
+			    c->ctx.rast.flatshade ||
+			    (!info->index_size && (!c->vs ||
+			      ((const struct sgx_pipe_vs *)c->vs)->reads_id))) {
+				ret = sgx_hwtcl_draw(c, info, &sub);
+				continue;
+			}
+			while (left && !ret) {
+				sub.count = left > c->hwidx_max_n ?
+					    c->hwidx_max_n : left;
+				ret = sgx_hwtcl_draw(c, info, &sub);
+				sub.start += sub.count;
+				left -= sub.count;
+			}
+		}
 		if (!ret)
 			return;
 		/* The draw module's path flushes and retries here; this one
@@ -10487,6 +10607,13 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 }
 
 /* pipe_context::buffer_map and ::texture_map. */
+/* A buffer mapping; wc is set when the caller writes the cached copy and
+ * the buffer at wc takes it at unmap. */
+struct sgx_buf_xfer {
+	struct threaded_transfer tt;
+	char *wc;
+};
+
 static void *sgx_pipe_buffer_map(struct pipe_context *pc,
 				 struct pipe_resource *res, unsigned level,
 				 unsigned usage, const struct pipe_box *box,
@@ -10533,9 +10660,9 @@ static void *sgx_pipe_buffer_map(struct pipe_context *pc,
 	 * transfer through its own slab and reads the fields past
 	 * pipe_transfer, so a bare one is too small. */
 	{
-		struct threaded_transfer *tt = CALLOC_STRUCT(threaded_transfer);
+		struct sgx_buf_xfer *x = CALLOC_STRUCT(sgx_buf_xfer);
 
-		t = tt ? &tt->b : NULL;
+		t = x ? &x->tt.b : NULL;
 	}
 	if (!t) {
 		sgx_resource_unmap(&r->r);
@@ -10549,6 +10676,26 @@ static void *sgx_pipe_buffer_map(struct pipe_context *pc,
 	t->stride = 0;
 	t->layer_stride = 0;
 	*out = t;
+	/* A write goes into the cached copy and reaches the buffer at unmap,
+	 * as one sequential write: written through the mapping, the copy went
+	 * stale and the next draw read the whole buffer back out of
+	 * write-combined memory. Not for a mapping that outlives a draw. */
+	if ((usage & PIPE_MAP_WRITE) &&
+	    !(usage & (PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT)) &&
+	    res->target == PIPE_BUFFER && !r->write_mapped &&
+	    !SGX_ENVS("SGX_NO_SHADOW_MAP")) {
+		const void *sh;
+
+		if ((usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) && r->r.shadow &&
+		    r->r.shadow_size >= res->width0)
+			r->r.shadow_stale = 0;
+		sh = sgx_pipe_resource_cpu_cached(pc, res);
+		if (sh && sh == r->r.shadow &&
+		    (uint64_t)box->x + box->width <= r->r.shadow_size) {
+			((struct sgx_buf_xfer *)t)->wc = p;
+			return (char *)r->r.shadow + box->x;
+		}
+	}
 	if (usage & PIPE_MAP_WRITE) {
 		r->write_mapped++;
 		sgx_pipe_shadow_dirty(res);
@@ -10565,7 +10712,11 @@ static void sgx_pipe_buffer_unmap(struct pipe_context *pc,
 	if (!t)
 		return;
 	r = (struct sgx_pipe_resource *)t->resource;
-	if (r) {
+	if (r && ((struct sgx_buf_xfer *)t)->wc) {
+		memcpy(((struct sgx_buf_xfer *)t)->wc + t->box.x,
+		       (const char *)r->r.shadow + t->box.x, t->box.width);
+		sgx_resource_unmap(&r->r);
+	} else if (r) {
 		/* Whether or not the map said write: a read-only one costs a
 		 * bulk copy to re-take and a missed write costs a wrong
 		 * frame. */
@@ -10722,10 +10873,20 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	 * would have drawn nothing until the first set_sample_mask arrived. */
 	c->sample_mask = ~0u;
 	/* The most corners a draw may have and still be de-duplicated into
-	 * per-vertex records: comfortably more than this driver sees -
-	 * ioquake3's draws are a couple of hundred - and small enough that the
-	 * record block always fits without chunking. */
-	c->hwidx_max_n = 4096;
+	 * per-vertex records, and the piece a larger one is drawn in: whole
+	 * triangles. Measured on refract and terrain, pieces past this are
+	 * slower and move more edge pixels away from llvmpipe; one that
+	 * outgrows an empty frame at the widest record is refused and lost. */
+	c->hwidx_max_n = 6144;
+	{
+		const char *e = SGX_ENVS("SGX_HWIDX_MAX");
+		unsigned cap = XPSB_MAX_VTX_AT(SGX_HWTCL_PA_DEPTH) / 3u * 3u;
+
+		if (e && *e && atoi(e) >= 3)
+			c->hwidx_max_n = (unsigned)atoi(e) / 3u * 3u;
+		if (c->hwidx_max_n > cap)
+			c->hwidx_max_n = cap;
+	}
 	c->fb_samples = 1;
 	sgx_dbg("context create\n");
 	c->base.destroy = sgx_pipe_context_destroy;
