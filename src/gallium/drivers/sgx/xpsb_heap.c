@@ -331,7 +331,7 @@ static void heap_size_fields(uint32_t *h, int w, int hgt, unsigned sp,
 	float hw2 = fw * 0.5f, hh2 = fh * 0.5f, nh2 = -hh2;
 	uint32_t *vp;
 
-	h[0x000] = (sp - 1u) << 15;
+	h[0x000] = xpsb_pbe_packmode(fmt) << 28 | (sp - 1u) << 15;
 	h[0x003] = ((unsigned)(hgt - 1) << 12) | (sp - 1u);
 	h[0x04b] = XPSB_SURF_FMT(fmt) |
 		   ((unsigned)(w - 1) << 12) | (unsigned)(hgt - 1);

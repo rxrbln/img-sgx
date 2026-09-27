@@ -55,6 +55,9 @@ struct sgx_framebuffer {
 	/* The target stores no alpha (XRGB, R, RG): GL reads its destination
 	 * alpha as one, whatever the blend left in the padding. */
 	int cbuf_no_alpha;
+	/* A one-byte target: the channel it stores, 0 alpha, 1 red (the
+	 * end-of-tile emit's source select) */
+	unsigned byte_sel;
 	/* A half-float target stored as two F16 planes plane_size bytes
 	 * apart, rendered a plane per pass; 0 for an ordinary target. */
 	unsigned planes;

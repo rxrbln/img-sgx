@@ -2349,6 +2349,8 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 		/* a level or face other than the first, rendered in place */
 		if (fb->cbufs[0].texture) {
 			const struct sgx_pipe_resource *pr =
+		/* the one byte an 8-bit target keeps: red, but alpha for A8 */
+		f.byte_sel = fb->cbufs[0].format != PIPE_FORMAT_A8_UNORM;
 				(const struct sgx_pipe_resource *)
 				fb->cbufs[0].texture;
 			unsigned l = fb->cbufs[0].level;

@@ -694,6 +694,8 @@ static int ctx_build_frame_inner(struct sgx_context *ctx)
 			heap[1], heap[3]);
 	}
 	xpsb_gen_usse(use, ctx->clear_color);
+	if (ctx->fb.cbuf_format == XPSB_FMT_A8)
+		xpsb_usse_set_emit(use, ctx->fb.byte_sel);
 
 	/* The wide record first, then the program that reads it: installing
 	 * the uniform DMA before the record is described would have it patch

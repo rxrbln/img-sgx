@@ -279,7 +279,7 @@ static void heap_dest_fields(uint32_t *h, int w, int hgt, unsigned sp,
 	float hw2 = fw * 0.5f, hh2 = fh * 0.5f, nh2 = -hh2;
 	unsigned i;
 
-	h[0x000] = (sp - 1u) << 15;
+	h[0x000] = xpsb_pbe_packmode(fmt) << 28 | (sp - 1u) << 15;
 	h[0x003] = ((unsigned)(hgt - 1) << 12) | (unsigned)(w - 1);
 	h[0x04b] = XPSB_SURF_FMT(fmt) |
 		   ((unsigned)(w - 1) << 12) | (unsigned)(hgt - 1);
@@ -2626,13 +2626,21 @@ int xpsb_tex_state(uint32_t *w0, uint32_t *w1,
 int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d)
 {
 	unsigned bpp = xpsb_format_bpp(d->format);
+/* The pixel back end's pack mode for a target, EURASIA_PIXELBE2S0_PACKMODE
+ * (sgxdefs.h), in the surface word's [31:28] as the vendor's 2D driver writes
+ * it: a one-byte target is MONO8 (8). Without it every target was stored as
+ * A8R8G8B8, four bytes a pixel whatever its depth. */
+uint32_t xpsb_pbe_packmode(uint32_t fmt)
+{
+	return fmt == XPSB_FMT_A8 ? 8u : 0u;
+}
 
-	if (xpsb_surface_check(d)) return -1;
-	/* The line-stride register counts dwords, not pixels; the two are the
-	 * same only on a four-byte target, which is every target the capture
-	 * had. */
-	(void)bpp;
-	heap_dest_fields(h, (int)d->w, (int)d->h, d->stride / 4u, d->format);
+
+	if (xpsb_surface_check(d) || !bpp) return -1;
+	/* The line stride counts pixels, as the vendor's 2D driver writes it
+	 * (stride / bpp). Counted in dwords it was right only for a four-byte
+	 * target, which is every target the capture had. */
+	heap_dest_fields(h, (int)d->w, (int)d->h, d->stride / bpp, d->format);
 	return 0;
 }
 
@@ -2965,6 +2973,24 @@ unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 unsigned xpsb_usse_video(uint32_t *u, uint32_t fourcc)
 {
 	const uint32_t *prog;
+/* The end-of-tile emitpix2's state immediate, (srcsel << 6) | 0x204, spread
+ * over both instruction words as the vendor's 2D driver writes it: srcsel is
+ * the byte of the pixel a one-byte pack mode stores, 1 for a 16-bit one. */
+void xpsb_usse_set_emit(uint32_t *u, unsigned srcsel)
+{
+	static const unsigned at[2] = { 0x0000, 0x2000 };
+	uint32_t v = (srcsel & 7u) << 6 | 0x204u;
+	unsigned k;
+
+	for (k = 0; k < 2; k++) {
+		uint32_t *w = u + at[k] / 4;
+
+		w[2] = 0x80200080u | ((v << 22) & 0x0fc00000u);
+		w[3] = 0xfb240004u | ((v << 10) & 0x00c00000u) |
+		       ((v >> 3) & 0x000001f8u);
+	}
+}
+
 	unsigned n = 0;
 
 	prog = xpsb_vidshader(fourcc, &n);

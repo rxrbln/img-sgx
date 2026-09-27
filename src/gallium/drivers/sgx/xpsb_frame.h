@@ -1046,6 +1046,8 @@ unsigned xpsb_gen_ta_raster_stream_coeffs(uint32_t *p, int w, int h,
  * immediate of the clear-colour program. Returns the dword count written. */
 unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear);
 void xpsb_usse_set_clear(uint32_t *u, uint32_t clear);
+/* The byte of the pixel the pixel back end stores for a one-byte target */
+void xpsb_usse_set_emit(uint32_t *u, unsigned srcsel);
 
 /* Fragment slot, eight dwords. The composite form writes the shader's two
  * instructions and zeroes the rest of the slot; the default form restores the
@@ -1331,6 +1333,8 @@ unsigned xpsb_gen_raster_relocs(struct xpsb_reloc *out,
 /* Surface helpers. bpp returns 0 for a format the hardware has no code for;
  * check returns -1 unless stride == bpp * ALIGN(w,32). */
 unsigned xpsb_format_bpp(uint32_t format);
+/* The pixel back end pack mode a target format is stored with */
+uint32_t xpsb_pbe_packmode(uint32_t fmt);
 /* The row pitch a linear surface is read at, in bytes; see the definition. */
 unsigned xpsb_linear_stride(uint32_t format, uint32_t width);
 int xpsb_surface_check(const struct xpsb_surface_desc *s);
