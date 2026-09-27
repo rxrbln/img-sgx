@@ -199,7 +199,8 @@ unsigned sgx_hwtcl_prog_off(unsigned slot);
 /* Patch the materialised uniforms of a program already written to the USSE. */
 int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
 			     const struct uir_limm_ref *limm,
-			     unsigned nlimm, const float *v, unsigned n);
+			     unsigned nlimm, const float *v, unsigned n,
+			     const uint32_t *smp, unsigned nsmp);
 int sgx_hwtcl_ta_record(void);
 
 /* The parameter stream is a sequence of self-describing records and word 1's

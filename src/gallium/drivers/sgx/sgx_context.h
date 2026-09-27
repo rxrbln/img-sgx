@@ -59,6 +59,9 @@ struct sgx_framebuffer {
 	 * apart, rendered a plane per pass; 0 for an ordinary target. */
 	unsigned planes;
 	uint32_t plane_size;
+	/* Where the colour level (and face) starts in its object, so a mip
+	 * level other than the first is rendered into in place. */
+	uint32_t target_off;
 	int has_zsbuf;
 	/* Samples a pixel: 1, or 4 for the part's 2x2 mode. Zero is read as
 	 * one, so a caller that does not know about multisampling gets what
@@ -215,6 +218,8 @@ struct sgx_vertex_buffer {
 /* How much of that block the driver will fill: the uniforms, the sampler
  * state blocks between them and the literal pool, and the pool itself. */
 #define SGX_MAX_FS_CONST_DW	256u
+/* Vertex texture state: four units, two planes each, three words a block */
+#define SGX_MAX_VS_SMP_DW	(4u * 2u * SGX_SMP_SLOT)
 /* The longest transfer one DOUTD control word describes: fifteen lines
  * of sixteen dwords. */
 #define SGX_SEC_PDS_MAX_DW	240u
@@ -458,6 +463,9 @@ struct sgx_context {
 	int point_size_in_record;
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];	/* its uniforms, as the program reads them */
 	unsigned vs_const_dwords;
+	/* A vertex program's texture state words, patched into its LIMMs */
+	uint32_t vs_smp[SGX_MAX_VS_SMP_DW];
+	unsigned vs_smp_dwords;
 	int vs_fixed;		/* run the built-in transform, not the caller's */
 	unsigned vtx_uploaded;	/* vertices written for the last draw */
 	int target_is_scanout;	/* the display owns it; do not allocate */
@@ -629,6 +637,8 @@ int sgx_release_texture(struct sgx_context *ctx, unsigned unit);
 int sgx_frame_add_tex(struct sgx_context *ctx, struct sgx_bo *bo);
 void sgx_frame_drop_tex(struct sgx_context *ctx, const struct sgx_bo *bo);
 int sgx_refresh_texture(struct sgx_context *ctx, struct sgx_bo *bo);
+/* Give a texture an address in the texture window, if it has none */
+int sgx_bind_texture_bo(struct sgx_context *ctx, struct sgx_bo *bo);
 int sgx_note_texture(struct sgx_context *ctx, unsigned unit,
 		     struct sgx_bo *bo);
 int sgx_context_frame_uses(const struct sgx_context *ctx,
@@ -728,6 +738,9 @@ int sgx_fs_sets_swapped(const struct sgx_context *ctx);
 int sgx_fs_set_varying(const struct sgx_context *ctx, unsigned set);
 int sgx_fs_packed_in(const struct sgx_context *ctx);
 int sgx_fs_colour_u8(const struct sgx_context *ctx);
+/* The vertex program's texture state words; returns 1 when they changed */
+int sgx_set_vs_sampler_words(struct sgx_context *ctx, const uint32_t *w,
+			     unsigned n);
 int sgx_fs_set_coord(const struct sgx_context *ctx, unsigned set,
 		     unsigned char *c0, unsigned char *c1);
 int sgx_fs_coord_split(const struct sgx_context *ctx, int *set,

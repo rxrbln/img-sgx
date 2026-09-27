@@ -3496,6 +3496,49 @@ static int smp_desc_reg(struct cg *c, uint32_t index, uint32_t chunk,
 	return 0;
 }
 
+/* The state operand of a sample: the sa block the driver fills for a
+ * fragment program; for a vertex program, which has no secondary bank, three
+ * temporaries loaded with LIMMs the driver patches like its uniforms. */
+static int smp_state(struct cg *c, uint32_t index, uint32_t chunk,
+		     struct usse_operand *o)
+{
+	struct usse_insn in;
+	struct opnd t;
+	uint16_t req[4];
+	uint32_t slot, j;
+	int req_set;
+
+	if (c->fragment || !c->vtx_limm) {
+		o->bank = USSE_SA;
+		return smp_desc_reg(c, index, chunk, &o->num);
+	}
+	slot = smp_slot_of(c, index) + chunk;
+	t = scratch_qw(c, 0, SMP_SLOT);
+	/* the MOE state asked for is the sample's, not the loads' */
+	memcpy(req, c->moe_req, sizeof req);
+	req_set = c->moe_req_set;
+	c->moe_req_set = 0;
+	for (j = 0; j < SMP_SLOT; j++) {
+		if (c->nlimm >= UIR_MAX_LIMM) {
+			fail(c, "more than %u materialised dwords", UIR_MAX_LIMM);
+			return -1;
+		}
+		memset(&in, 0, sizeof in);
+		in.op = USSE_LIMM;
+		in.dst.bank = USSE_TEMP;
+		in.dst.num = (uint8_t)(t.base + j);
+		c->limm[c->nlimm].insn = (uint32_t)c->n;
+		c->limm[c->nlimm].dword = UIR_LIMM_SMP | (SMP_SLOT * slot + j);
+		c->nlimm++;
+		emit(c, &in);
+	}
+	memcpy(c->moe_req, req, sizeof req);
+	c->moe_req_set = req_set;
+	o->bank = USSE_TEMP;
+	o->num = t.base;
+	return 0;
+}
+
 /* Channels of instruction idx's result read before each is written again.
  * Conservative: control flow ends the walk with every channel live. */
 static unsigned dst_live_chans(const struct cg *c, size_t idx)
@@ -5259,7 +5302,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			for (k = 0; k < nchunk; k++) {
 				proto.dst.bank = raw.bank;
 				proto.dst.num = (uint8_t)(raw.base + k);
-				if (smp_desc_reg(c, unit, k, &proto.src[1].num))
+				if (smp_state(c, unit, k, &proto.src[1]))
 					return;
 				emit_smp(c, &proto);
 			}
@@ -5419,7 +5462,7 @@ static void lower_insn_body(struct cg *c, const struct uir_insn *n, size_t idx)
 			for (k = 0; k < nchunk; k++) {
 				proto.dst.bank = raw.bank;
 				proto.dst.num = (uint8_t)(raw.base + k);
-				if (smp_desc_reg(c, unit, k, &proto.src[1].num))
+				if (smp_state(c, unit, k, &proto.src[1]))
 					return;
 				/* No .syncs. SyncStart on a sample forces a
 				 * deschedule the task never resumes from: the

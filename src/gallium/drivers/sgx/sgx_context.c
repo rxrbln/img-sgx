@@ -859,6 +859,10 @@ int sgx_set_framebuffer(struct sgx_context *ctx,
 	}
 	ctx->fb = *fb;
 	ctx->fb.samples = samples;
+	/* the frame is built and loaded back at the level it renders */
+	if (ctx->target_bo)
+		ctx->bo[SGX_CTX_BO_TARGET].gpu_va = ctx->target_bo->gpu_va +
+						    fb->target_off;
 	/* The scene at the sample resolution: the tail-pointer and
 	 * region-header arrays hold one entry per sample tile, so both grow
 	 * by four at 2x2. The kernel builds its own copy of this from the
@@ -1330,6 +1334,20 @@ unsigned sgx_fs_set_depth(const struct sgx_context *ctx, unsigned set)
 int sgx_fs_packed_in(const struct sgx_context *ctx)
 {
 	return (ctx && ctx->fs) ? ctx->fs->packed_in : -1;
+}
+
+int sgx_set_vs_sampler_words(struct sgx_context *ctx, const uint32_t *w,
+			     unsigned n)
+{
+	if (!ctx || n > SGX_MAX_VS_SMP_DW)
+		return -EINVAL;
+	if (n == ctx->vs_smp_dwords &&
+	    (!n || !memcmp(ctx->vs_smp, w, n * sizeof *w)))
+		return 0;
+	if (n)
+		memcpy(ctx->vs_smp, w, n * sizeof *w);
+	ctx->vs_smp_dwords = n;
+	return 1;
 }
 
 int sgx_fs_colour_u8(const struct sgx_context *ctx)
@@ -3031,6 +3049,15 @@ int sgx_refresh_texture(struct sgx_context *ctx, struct sgx_bo *bo)
 	va = bo->gpu_va;
 	sgx_bo_unbind(ctx->ws, bo);
 	return sgx_bo_bind_at(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TEX], va);
+}
+
+int sgx_bind_texture_bo(struct sgx_context *ctx, struct sgx_bo *bo)
+{
+	if (!ctx || !bo)
+		return -EINVAL;
+	if (bo->gpu_va)
+		return 0;
+	return sgx_bo_bind(ctx->ws, bo, sgx_ctx_window[SGX_CTX_BO_TEX]);
 }
 
 int sgx_note_texture(struct sgx_context *ctx, unsigned unit, struct sgx_bo *bo)
@@ -6321,6 +6348,31 @@ static void ctx_describe_tex_issues(uint32_t *d, const struct xpsb_attribs *a,
 	}
 }
 
+/* Whether a record's textures are still the ones bound: the one-record
+ * shortcut describes them from the views bound at the flush, and a view
+ * rebound since the draw - the same object at the next mip level, as a chain
+ * generated level by level binds it - is not what the record sampled. */
+static int ctx_range_tex_current(const struct sgx_context *ctx,
+				 const struct sgx_ctx_range *r)
+{
+	unsigned u;
+
+	for (u = 0; u < SGX_MAX_TEX_UNITS; u++) {
+		uint32_t w0 = 0, w1 = 0;
+
+		if (!r->tex[u].bound)
+			continue;
+		if (!(ctx->view_bound & (1u << u)) ||
+		    sgx_sampler_words(&ctx->views[u], &ctx->samplers[u],
+				      &w0, &w1) != SGX_SAMPLER_OK ||
+		    w0 != r->tex[u].w0 || w1 != r->tex[u].w1 ||
+		    sgx_sampler_view_base(&ctx->views[u], &ctx->samplers[u]) !=
+		    r->tex[u].va)
+			return 0;
+	}
+	return 1;
+}
+
 static int ctx_emit_draw_records(struct sgx_context *ctx)
 {
 	uint32_t pri_mir[XPSB_PRI_PDS_ALT_END / 4 - XPSB_PRI_PDS_ALT / 4];
@@ -6404,7 +6456,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	      ctx->range[0].fs->attribs.nset == 0 &&
 	      (ctx->range[0].tex[0].bound || ctx->range[0].tex[1].bound)) &&
 	    !(ctx->nrange && ctx->range[0].fs &&
-	      ctx_iterated_sets(&ctx->range[0].fs->attribs) > 1))
+	      ctx_iterated_sets(&ctx->range[0].fs->attribs) > 1) &&
+	    !(ctx->nrange && !ctx_range_tex_current(ctx, &ctx->range[0])))
 		return 0;		/* the frame already holds the one */
 	if ((ctx_ta_prefix(ctx) + (at + ctx->nrange + 1) * XPSB_DRAW_STRIDE) * 4 >
 	    XPSB_VTX_OFF)
@@ -7473,7 +7526,9 @@ static int ctx_upload_vs(struct sgx_context *ctx)
 				ret = sgx_hwtcl_patch_uniforms(use, off,
 							       ctx->vs->limm,
 							       ctx->vs->nlimm,
-							       v, n);
+							       v, n,
+							       ctx->vs_smp,
+							       ctx->vs_smp_dwords);
 				if (ret)
 					return ret;
 			}
@@ -7863,13 +7918,14 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	 * back to it. */
 	if (ctx->target_bo &&
 	    ctx->bo[SGX_CTX_BO_TARGET].gpu_va != ctx->target_bo->gpu_va +
-	    (uint64_t)ctx->pass * ctx->fb.plane_size) {
+	    ctx->fb.target_off + (uint64_t)ctx->pass * ctx->fb.plane_size) {
 		fprintf(sgx_log(),
 			"sgx: the frame's target address 0x%llx is not where "
 			"the buffer is (0x%llx); using the buffer's\n",
 			(unsigned long long)ctx->bo[SGX_CTX_BO_TARGET].gpu_va,
 			(unsigned long long)ctx->target_bo->gpu_va);
 		ctx->bo[SGX_CTX_BO_TARGET].gpu_va = ctx->target_bo->gpu_va +
+			ctx->fb.target_off +
 			(uint64_t)ctx->pass * ctx->fb.plane_size;
 	}
 

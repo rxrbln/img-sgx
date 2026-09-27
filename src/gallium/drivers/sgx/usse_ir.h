@@ -376,6 +376,10 @@ struct uir_codegen_opts {
 };
 
 #define UIR_MAX_LIMM	128u
+/* A limm ref whose dword carries this bit names a sampler state word, index
+ * SMP_SLOT * slot + word, rather than a uniform dword: a vertex program has
+ * no secondary bank, so it loads its texture state as immediates. */
+#define UIR_LIMM_SMP	0x80000000u
 
 /* Where a uniform's four LIMM instructions sit, when they were materialised
  * into the instruction stream: instruction `insn` carries uniform dword

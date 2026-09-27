@@ -249,7 +249,8 @@ uint32_t sgx_vpds_rec_copy(uint32_t *heap, uint64_t heap_va, unsigned rec,
 
 int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
 			     const struct uir_limm_ref *limm,
-			     unsigned nlimm, const float *v, unsigned n)
+			     unsigned nlimm, const float *v, unsigned n,
+			     const uint32_t *smp, unsigned nsmp)
 {
 	unsigned k;
 
@@ -272,8 +273,13 @@ int sgx_hwtcl_patch_uniforms(uint32_t *use, unsigned off,
 		uint32_t *w = use + off / 4 + limm[k].insn * 2;
 		uint32_t bits = 0;
 
-		if (limm[k].dword < n)
+		if (limm[k].dword & UIR_LIMM_SMP) {
+			uint32_t i = limm[k].dword & ~UIR_LIMM_SMP;
+
+			bits = smp && i < nsmp ? smp[i] : 0u;
+		} else if (limm[k].dword < n) {
 			memcpy(&bits, &v[limm[k].dword], 4);
+		}
 		w[0] = (w[0] & ~0x001fffffu) | (bits & 0x001fffffu);
 		w[1] = (w[1] & ~0x0003f1f0u) |
 		       (((bits >> 21) & 0x1fu) << 4) |

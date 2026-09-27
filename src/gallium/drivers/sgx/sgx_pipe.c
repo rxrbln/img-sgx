@@ -275,6 +275,8 @@ struct sgx_pipe_context {
 	 * module's to do. Kept apart from the fragment stage's above. */
 	struct pipe_sampler_view *vtx_views[SGX_MAX_VTX_SAMPLERS];
 	void *vtx_samplers[SGX_MAX_VTX_SAMPLERS];
+	/* The same, as the draw module takes them */
+	struct pipe_sampler_state *vtx_pipe_samplers[SGX_MAX_VTX_SAMPLERS];
 	unsigned nvtx_views;
 	unsigned nvtx_samplers;
 	unsigned ncur_views;
@@ -2035,6 +2037,11 @@ static void sgx_pipe_delete_state(struct pipe_context *pc, void *state)
 			if (c->frame_samplers[i] == state)
 				c->frame_samplers[i] = NULL;
 		}
+		for (i = 0; i < SGX_MAX_VTX_SAMPLERS; i++)
+			if (c->vtx_samplers[i] == state) {
+				c->vtx_samplers[i] = NULL;
+				c->vtx_pipe_samplers[i] = NULL;
+			}
 	}
 	free(state);
 }
@@ -2263,6 +2270,20 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 			f.planes = pr->r.nchunks;
 			f.plane_size = pr->r.chunk_size;
 		}
+		/* a level or face other than the first, rendered in place */
+		if (fb->cbufs[0].texture) {
+			const struct sgx_pipe_resource *pr =
+				(const struct sgx_pipe_resource *)
+				fb->cbufs[0].texture;
+			unsigned l = fb->cbufs[0].level;
+
+			if (pr->r.nlevels > 1 && l < pr->r.nlevels)
+				f.target_off = pr->r.level[l].offset -
+					       pr->r.level[0].offset;
+			if (pr->r.nfaces)
+				f.target_off += fb->cbufs[0].first_layer *
+						pr->r.face_stride;
+		}
 	}
 	/* The sample count the frame is built at. util_framebuffer_get_num_
 	 * samples() is the same rule mesa/st uses to decide whether the sample
@@ -2412,6 +2433,7 @@ static void sgx_unsupported(const char *what)
  * Depth and stencil are cleared by the same frame whenever depth is on, which
  * is why only the colour is taken here. */
 static void sgx_blitter_save(struct sgx_pipe_context *c);
+static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c);
 static void sgx_pipe_submit_pending_why(struct sgx_pipe_context *c,
 					const char *why);
 
@@ -3287,6 +3309,7 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				c->nvtx_views = i + 1u;
 		draw_set_sampler_views(c->draw, MESA_SHADER_VERTEX,
 				       c->vtx_views, c->nvtx_views);
+		sgx_pipe_settle_hwtcl(c);
 		return;
 	}
 	if (stage != MESA_SHADER_FRAGMENT)
@@ -3491,8 +3514,10 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 			v.levels_undescribed = r->r.nlevels > 1 &&
 					       !r->r.twiddled &&
 					       !sgx_linear_mips();
+			/* a single level is always described on its own */
 			if (r->r.nlevels > 1 &&
-			    (r->r.twiddled || sgx_linear_mips()) &&
+			    (r->r.twiddled || sgx_linear_mips() ||
+			     pv->u.tex.first_level == pv->u.tex.last_level) &&
 			    pv->u.tex.first_level < r->r.nlevels) {
 				unsigned f = pv->u.tex.first_level;
 				unsigned l = pv->u.tex.last_level < r->r.nlevels
@@ -3509,6 +3534,8 @@ static void sgx_pipe_set_sampler_views(struct pipe_context *pc,
 				v.depth = r->r.level[f].depth > 1 ?
 					  r->r.level[f].depth : 0u;
 				v.nlevels = l - f + 1u;
+				if (v.nlevels == 1)
+					v.levels_undescribed = 0;
 				/* The map's rings for the smaller levels sit
 				 * at its start, not at a fixed distance ahead
 				 * of level f, so a view from a lower level
@@ -3697,15 +3724,24 @@ static enum sgx_wrap sgx_wrap_of(unsigned pipe_wrap, int fixed_colour)
 	}
 }
 
+/* The hardware's reduction, and the caller's state as given for the draw
+ * module, which samples for a vertex program the part does not run. */
+struct sgx_pipe_sampler {
+	struct sgx_sampler_state s;
+	struct pipe_sampler_state pipe;
+};
+
 static void *sgx_pipe_create_sampler_state(struct pipe_context *pc,
 					   const struct pipe_sampler_state *st)
 {
-	struct sgx_sampler_state *s = CALLOC_STRUCT(sgx_sampler_state);
+	struct sgx_pipe_sampler *ps = CALLOC_STRUCT(sgx_pipe_sampler);
+	struct sgx_sampler_state *s = ps ? &ps->s : NULL;
 	int fixed;
 
 	(void)pc;
 	if (!s)
 		return NULL;
+	ps->pipe = *st;
 	s->min_filter = st->min_img_filter == PIPE_TEX_FILTER_LINEAR ?
 			SGX_FILTER_LINEAR : SGX_FILTER_NEAREST;
 	s->mag_filter = st->mag_img_filter == PIPE_TEX_FILTER_LINEAR ?
@@ -3791,15 +3827,20 @@ static void sgx_pipe_bind_sampler_states(struct pipe_context *pc,
 	unsigned i;
 
 	if (stage == MESA_SHADER_VERTEX) {
-		for (i = 0; i < n && start + i < SGX_MAX_VTX_SAMPLERS; i++)
+		for (i = 0; i < n && start + i < SGX_MAX_VTX_SAMPLERS; i++) {
 			c->vtx_samplers[start + i] = states ? states[i] : NULL;
+			c->vtx_pipe_samplers[start + i] =
+				states && states[i] ?
+				&((struct sgx_pipe_sampler *)states[i])->pipe :
+				NULL;
+		}
 		c->nvtx_samplers = 0;
 		for (i = 0; i < SGX_MAX_VTX_SAMPLERS; i++)
 			if (c->vtx_samplers[i])
 				c->nvtx_samplers = i + 1u;
 		draw_set_samplers(c->draw, MESA_SHADER_VERTEX,
-				  (struct pipe_sampler_state **)
-				  c->vtx_samplers, c->nvtx_samplers);
+				  c->vtx_pipe_samplers, c->nvtx_samplers);
+		sgx_pipe_settle_hwtcl(c);
 		return;
 	}
 	if (stage != MESA_SHADER_FRAGMENT)
@@ -5353,6 +5394,28 @@ static bool sgx_pipe_generate_mipmap(struct pipe_context *pc,
 	(void)format;
 	if (!r || !bpp || !r->r.nlevels || last_level >= r->r.nlevels)
 		return false;
+	/* A linear level can be rendered into, so the part reduces each from
+	 * the one above: a bilinear sample at the centre of a level's texel
+	 * is the mean of the 2x2 block under it. SGX_CPU_GENMIP reduces here
+	 * instead. */
+	if (!r->r.twiddled && !r->r.depth && c->blitter && !c->in_blit &&
+	    (pres->bind & PIPE_BIND_RENDER_TARGET) &&
+	    pres->target != PIPE_TEXTURE_3D &&
+	    !SGX_ENVS("SGX_CPU_GENMIP") &&
+	    pc->screen->is_format_supported(pc->screen, format, pres->target,
+					    0, 0, PIPE_BIND_RENDER_TARGET |
+					    PIPE_BIND_SAMPLER_VIEW)) {
+		c->in_blit = 1;
+		sgx_pipe_submit_pending_why(c, "mipmap");
+		sgx_blitter_save(c);
+		util_blitter_generate_mipmap(c->blitter, pres, format,
+					     base_level, last_level,
+					     first_layer, last_layer);
+		c->in_blit = 0;
+		sgx_dbg("genmip: levels %u..%u of %ux%u on the part\n",
+			base_level + 1u, last_level, r->r.width, r->r.height);
+		return true;
+	}
 	/* A format the filter cannot take apart is refused so Mesa does it,
 	 * and so is a volume: the reduction here is a 2D one. */
 	nch = sgx_texel_channels(r->r.format, ch);
@@ -8081,6 +8144,126 @@ static int sgx_hwtcl_adapt_off(void)
 	return e && *e == '0';
 }
 
+/* A vertex sampler the part can serve: a plain 2D view of one plane at its
+ * base level, read as stored. Anything else is sampled by the draw module. */
+static int sgx_vs_view(const struct sgx_pipe_context *c, unsigned u,
+		       struct sgx_sampler_view *v,
+		       const struct sgx_sampler_state **st,
+		       struct sgx_pipe_resource **pr)
+{
+	const struct pipe_sampler_view *pv =
+		u < SGX_MAX_VTX_SAMPLERS ? c->vtx_views[u] : NULL;
+	const struct sgx_sampler_state *s =
+		u < SGX_MAX_VTX_SAMPLERS ? c->vtx_samplers[u] : NULL;
+	struct sgx_pipe_resource *r;
+
+	if (!pv || !pv->texture || !s)
+		return -1;
+	r = (struct sgx_pipe_resource *)pv->texture;
+	if ((pv->texture->target != PIPE_TEXTURE_2D &&
+	     pv->texture->target != PIPE_TEXTURE_RECT) ||
+	    r->zfmt != PIPE_FORMAT_NONE || r->r.nfaces || r->r.depth ||
+	    r->r.nchunks > 1 || r->r.border_map || pv->u.tex.first_level ||
+	    util_format_is_srgb(pv->format) ||
+	    sgx_format_of(pv->format) != r->r.format ||
+	    pv->swizzle_r != PIPE_SWIZZLE_X || pv->swizzle_g != PIPE_SWIZZLE_Y ||
+	    pv->swizzle_b != PIPE_SWIZZLE_Z || pv->swizzle_a != PIPE_SWIZZLE_W ||
+	    s->compare || s->border_axes)
+		return -1;
+	memset(v, 0, sizeof *v);
+	v->gpu_va = (uint32_t)r->r.bo.gpu_va + r->r.border_guard;
+	v->format = r->r.format;
+	v->width = r->r.width;
+	v->height = r->r.height;
+	v->stride = r->r.stride;
+	v->twiddled = r->r.twiddled;
+	v->nchunks = r->r.nchunks;
+	v->chunk_size = r->r.chunk_size;
+	v->nlevels = r->r.nlevels ? r->r.nlevels : 1u;
+	v->levels_undescribed = r->r.nlevels > 1 && !r->r.twiddled &&
+				!sgx_linear_mips();
+	if (st)
+		*st = s;
+	if (pr)
+		*pr = r;
+	return 0;
+}
+
+/* Whether every sampler a vertex program reads can be served on the part */
+static int sgx_vs_samplers_ok(const struct sgx_pipe_context *c,
+			      const struct sgx_shader *hw)
+{
+	struct sgx_sampler_view v;
+	unsigned u;
+
+	if (!hw || !hw->nsamp)
+		return 1;
+	/* opt-in until it has run on the part */
+	if (!SGX_ENVS("SGX_VTX_TEX") || hw->nsamp > SGX_MAX_VTX_SAMPLERS)
+		return 0;
+	for (u = 0; u < hw->nsamp; u++)
+		if (sgx_vs_view(c, u, &v, NULL, NULL))
+			return 0;
+	return 1;
+}
+
+/* The vertex program's texture state words, in its limm layout: SMP_SLOT a
+ * block, blocks in its sampler slot order. The buffers join the frame. */
+static int sgx_vs_sampler_words(struct sgx_pipe_context *c,
+				const struct sgx_shader *hw)
+{
+	uint32_t w[SGX_MAX_VS_SMP_DW];
+	unsigned u, n = 0;
+
+	memset(w, 0, sizeof w);
+	for (u = 0; hw && u < hw->nsamp; u++) {
+		const struct sgx_sampler_state *st;
+		struct sgx_pipe_resource *r;
+		struct sgx_sampler_view v;
+		unsigned slot = hw->smp_slot ? hw->smp_slot[u] : u, k, nch;
+		uint32_t w0 = 0, w1 = 0;
+
+		nch = (u + 1u < hw->nsamp && hw->smp_slot ?
+		       hw->smp_slot[u + 1] : hw->nsmp_slots) - slot;
+		if (!nch)
+			nch = 1;
+		if (sgx_vs_view(c, u, &v, &st, &r))
+			return -1;
+		if (sgx_bind_texture_bo(&c->ctx, &r->r.bo))
+			return -1;
+		v.gpu_va = (uint32_t)r->r.bo.gpu_va + r->r.border_guard;
+		sgx_refresh_texture(&c->ctx, &r->r.bo);
+		if (sgx_frame_add_tex(&c->ctx, &r->r.bo)) {
+			sgx_perf_note("texture budget");
+			sgx_flush(&c->ctx);
+			sgx_set_clear_enable(&c->ctx, 0);
+			sgx_frame_add_tex(&c->ctx, &r->r.bo);
+		}
+		if (sgx_sampler_words(&v, st, &w0, &w1) != SGX_SAMPLER_OK)
+			return -1;
+		for (k = 0; k < nch; k++) {
+			unsigned b = SGX_SMP_SLOT * (slot + k);
+
+			if (b + 3u > SGX_MAX_VS_SMP_DW)
+				return -1;
+			w[b] = w0;
+			w[b + 1] = w1;
+			w[b + 2] = sgx_sampler_view_base(&v, st);
+			if (b + 3u > n)
+				n = b + 3u;
+		}
+	}
+	/* a frame patches one set of them into its programs */
+	if (c->ctx.draws && (n != c->ctx.vs_smp_dwords ||
+			     memcmp(w, c->ctx.vs_smp, n * sizeof *w))) {
+		sgx_perf_note("vertex texture state");
+		sgx_flush(&c->ctx);
+		sgx_set_clear_enable(&c->ctx, 0);
+	}
+	sgx_set_vs_sampler_words(&c->ctx, w, n);
+	return 0;
+}
+
 static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 {
 	const struct sgx_shader *fs = c->cur_fs;
@@ -8126,7 +8309,8 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * to the part anyway, such a program samples texture state nothing
 	 * wrote: the submit comes back -16 and the frame is lost with it.
 	 * sgx_egl_vtxnormal reproduces that in one quad. */
-	int vsamp = v && v->hw && v->hw->nsamp;
+	int vsamp = v && v->hw && v->hw->nsamp &&
+		    !sgx_vs_samplers_ok(c, v->hw);
 
 	int on = c->hwtcl && !c->hwtcl_unprofitable && v && v->hw && !vsamp &&
 		 (!(fs && fs->nprimattr && sampled) || SGX_ENVS("SGX_SAMPITER")) &&
@@ -9024,6 +9208,19 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 		sgx_dbg("hwtcl: refused, the vertex uniforms were truncated to "
 			"%u dword(s)\n", c->vs_const_n);
 		return 0;
+	}
+	/* A vertex program that samples reads its texture state from words
+	 * patched into it, built here from the views bound now */
+	if (v->hw->nsamp) {
+		const struct sgx_shader *hw = c->ctx.vs ? c->ctx.vs : v->hw;
+
+		if (!sgx_vs_samplers_ok(c, hw) || sgx_vs_sampler_words(c, hw)) {
+			sgx_dbg("hwtcl: refused, a vertex texture the part "
+				"cannot sample\n");
+			return 0;
+		}
+	} else {
+		sgx_set_vs_sampler_words(&c->ctx, NULL, 0);
 	}
 	/* A frame is built for one record width, so it is all hardware or all
 	 * draw module - a draw that falls back into a frame the part shaped
