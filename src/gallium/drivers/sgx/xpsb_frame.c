@@ -1616,6 +1616,12 @@ uint32_t xpsb_pds_dms_word(uint32_t cur, unsigned pixel_regs, unsigned temps,
 		pds_blocks = XPSB_DMS_PDSTASK_MAX;
 	if (pds_blocks > XPSB_DMS_USE_PDS_RATIO * use_task)
 		pds_blocks = XPSB_DMS_USE_PDS_RATIO * use_task;
+	/* One USE task a PDS task: spanning several, the later ones read some
+	 * of their pixels' texels and iterated values before they had landed,
+	 * the registers still holding an earlier task's data - ioquake3 at the
+	 * vendor's ratio showed tens of such 2x2 quads a frame. */
+	if (pds_blocks > use_task && !XPSB_ENVS("SGX_PDS_MULTI_USE"))
+		pds_blocks = use_task;
 	if (!pds_blocks)
 		pds_blocks = 1u;
 
