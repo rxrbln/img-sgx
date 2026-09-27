@@ -39,6 +39,7 @@
 #include "nir/nir_to_tgsi.h"
 #include "compiler/nir/nir.h"
 #include "tgsi/tgsi_dump.h"
+#include "tgsi/tgsi_from_mesa.h"
 #include "util/u_upload_mgr.h"
 #include "util/u_threaded_context.h"
 #include "util/slab.h"
@@ -64,6 +65,7 @@
 
 struct sgx_context;
 struct sgx_shader;
+static void sgx_fs_drop_cspec(struct sgx_context *ctx, struct sgx_shader *sh);
 static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh);
 static void sgx_fs_drop_f16(struct sgx_context *ctx, struct sgx_shader *sh);
 static void sgx_fs_drop_white(struct sgx_context *ctx, struct sgx_shader *sh);
@@ -505,6 +507,17 @@ struct sgx_pipe_vs {
 	int colour_sat;
 	/* The input the primary colour output copies unchanged, or -1 */
 	int colour_in;
+	/* Output components that copy a vertex input's, by TGSI semantic */
+	struct sgx_vs_pass *pass;
+	unsigned npass;
+};
+
+/* One varying's copies: input and component per component, -1 for one that
+ * is computed */
+struct sgx_vs_pass {
+	unsigned sem_name, sem_index;
+	int in[4];
+	unsigned char comp[4];
 };
 
 struct sgx_pipe_fence {
@@ -2139,6 +2152,7 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 		c->cur_fs = NULL;
 	if (c->frame_fs == state)
 		c->frame_fs = NULL;
+	sgx_fs_drop_cspec(&c->ctx, state);
 	sgx_fs_drop_nokill(&c->ctx, state);
 	sgx_fs_drop_white(&c->ctx, state);
 	sgx_fs_drop_f16(&c->ctx, state);
@@ -2335,6 +2349,8 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 		f.cbuf_format =
 			(uint32_t)sgx_format_of(fb->cbufs[0].format);
 		f.cbuf_no_alpha = !util_format_has_alpha(fb->cbufs[0].format);
+		/* the one byte an 8-bit target keeps: red, but alpha for A8 */
+		f.byte_sel = fb->cbufs[0].format != PIPE_FORMAT_A8_UNORM;
 		/* Two F16 planes: each pass writes its plane's pair raw */
 		if (fb->cbufs[0].format == PIPE_FORMAT_R16G16B16A16_FLOAT &&
 		    fb->cbufs[0].texture) {
@@ -2349,8 +2365,6 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 		/* a level or face other than the first, rendered in place */
 		if (fb->cbufs[0].texture) {
 			const struct sgx_pipe_resource *pr =
-		/* the one byte an 8-bit target keeps: red, but alpha for A8 */
-		f.byte_sel = fb->cbufs[0].format != PIPE_FORMAT_A8_UNORM;
 				(const struct sgx_pipe_resource *)
 				fb->cbufs[0].texture;
 			unsigned l = fb->cbufs[0].level;
@@ -6008,6 +6022,30 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 }
 
 
+/* SGX_DUMP_TGSI: a program as the backend is handed it */
+static void sgx_dump_tgsi(int stage, const struct tgsi_insn *insns,
+			  unsigned n)
+{
+	unsigned k, s2;
+
+	if (!SGX_ENVS("SGX_DUMP_TGSI"))
+		return;
+	fprintf(sgx_log(), "sgx: stage %d, %u instruction(s):\n", stage, n);
+	for (k = 0; k < n; k++) {
+		fprintf(sgx_log(), "sgx:  %3u: op %3u  dst f%u[%u].%x",
+			k, insns[k].opcode, insns[k].dst.file,
+			insns[k].dst.index, insns[k].dst.writemask);
+		for (s2 = 0; s2 < insns[k].nsrc; s2++)
+			fprintf(sgx_log(), "  src%u f%u[%u] swz %02x%s%s",
+				s2, insns[k].src[s2].file,
+				insns[k].src[s2].index,
+				insns[k].src[s2].swizzle,
+				insns[k].src[s2].negate ? " neg" : "",
+				insns[k].src[s2].absolute ? " abs" : "");
+		fprintf(sgx_log(), "\n");
+	}
+}
+
 /* Lay a sampled varying out as the record will carry it.
  *
  * A varying the unit samples and the program also reads is given one set of
@@ -6382,6 +6420,7 @@ static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
 		free(key);
 		return -1;
 	}
+	sgx_fs_drop_cspec(&c->ctx, sh);
 	sgx_fs_drop_nokill(&c->ctx, sh);
 	sgx_fs_drop_white(&c->ctx, sh);
 	sgx_fs_drop_f16(&c->ctx, sh);
@@ -6632,24 +6671,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 	 * TGSI Mesa prints is not this: the driver parses it into its own
 	 * form, and a coordinate the iterator could serve or not is decided on
 	 * these operands. */
-	if (SGX_ENVS("SGX_DUMP_TGSI")) {
-		unsigned k, s2;
-
-		fprintf(sgx_log(), "sgx: stage %d, %u instruction(s):\n", stage, n);
-		for (k = 0; k < n; k++) {
-			fprintf(sgx_log(), "sgx:  %3u: op %3u  dst f%u[%u].%x",
-				k, insns[k].opcode, insns[k].dst.file,
-				insns[k].dst.index, insns[k].dst.writemask);
-			for (s2 = 0; s2 < insns[k].nsrc; s2++)
-				fprintf(sgx_log(), "  src%u f%u[%u] swz %02x%s%s",
-					s2, insns[k].src[s2].file,
-					insns[k].src[s2].index,
-					insns[k].src[s2].swizzle,
-					insns[k].src[s2].negate ? " neg" : "",
-					insns[k].src[s2].absolute ? " abs" : "");
-			fprintf(sgx_log(), "\n");
-		}
-	}
+	sgx_dump_tgsi(stage, insns, n);
 	{
 		char cerr[256] = "";
 		enum sgx_shader_status st;
@@ -6964,37 +6986,33 @@ static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh)
 	sh->nokill = NULL;
 }
 
-/* The program without its kills, built with the keys the program has now */
-static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
-					struct sgx_shader *sh)
+/* A build of the program from the TGSI ins (n instructions, owned from here),
+ * with the keys the program has now, the border units bu (nb of them; -1
+ * keeps the program's) and the laid-out coordinate cc (NULL, the program's);
+ * NULL when it does not build. preiter is the form wanted, or -1 for the
+ * program's own, which it then must have */
+static struct sgx_shader *sgx_fs_variant(struct sgx_shader *sh,
+					 struct tgsi_insn *ins, unsigned n,
+					 int preiter, int nb,
+					 const struct sgx_border_unit *bu,
+					 const unsigned char *cc,
+					 const char *what)
 {
-	struct tgsi_insn *ins;
-	struct sgx_shader *v;
+	struct sgx_shader *v = calloc(1, sizeof *v);
 	char cerr[256] = "";
 	enum sgx_shader_status st;
-	unsigned n;
 
-	if (sh->nokill && sh->nokill_gen == sh->gen)
-		return sh->nokill;
-	sgx_fs_drop_nokill(&c->ctx, sh);
-	if (sh->nokill_bad == 1 && sh->nokill_gen == sh->gen)
-		return NULL;
-	sh->nokill_gen = sh->gen;
-	sh->nokill_bad = 1;
-	if (!sh->src_insns || !sh->src_io)
-		return NULL;
-	ins = malloc(sh->src_n * sizeof *ins);
-	v = calloc(1, sizeof *v);
-	if (!ins || !v) {
+	if (!v) {
 		free(ins);
-		free(v);
 		return NULL;
 	}
-	n = sgx_strip_kills(sh->src_insns, sh->src_n, ins);
 	sgx_shader_compile_lock();
 	sgx_fs_keys_set(sh);
+	if (nb >= 0)
+		sgx_shader_border_units(bu, (unsigned)nb);
 	sgx_fs_lend_keys(v, sh);
-	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	sgx_shader_prefer_preiterated(preiter >= 0 ? preiter :
+				      sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, ins, n, NULL, 0,
 				     sh->src_io, cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
@@ -7008,23 +7026,442 @@ static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
 	v->src_io = malloc(sizeof *v->src_io);
 	if (v->src_io)
 		*v->src_io = *sh->src_io;
-	if (st != SGX_SHADER_OK || v->uses_kill ||
-	    v->tex_preiterated != sh->tex_preiterated ||
+	if (st != SGX_SHADER_OK || !v->src_io ||
+	    (preiter < 0 && v->tex_preiterated != sh->tex_preiterated) ||
+	    (preiter >= 0 && v->tex_preiterated != (unsigned)preiter) ||
 	    !sgx_fs_fits(v, cerr, sizeof cerr)) {
-		sgx_dbg("no kill-free build of program %p: %s\n", (void *)sh,
-			st != SGX_SHADER_OK ? sgx_shader_status_name(st) :
-			"it differs from the program in form");
+		sgx_dbg("no %s build of program %p: %s (%s)\n", what,
+			(void *)sh, st != SGX_SHADER_OK ?
+			sgx_shader_status_name(st) :
+			"it differs from the program in form", cerr);
 		sgx_shader_fini(v);
 		free(v->src_insns);
 		free(v->src_io);
 		free(v);
 		return NULL;
 	}
-	if (sh->coord_split_in >= 0)
-		memcpy(v->coord_c, sh->coord_c, sizeof v->coord_c);
+	if (v->coord_split_in >= 0)
+		memcpy(v->coord_c, cc ? cc : sh->coord_c, sizeof v->coord_c);
+	return v;
+}
+
+static void sgx_fs_free_variant(struct sgx_context *ctx, struct sgx_shader *v)
+{
+	if (ctx)
+		sgx_forget_fs(ctx, v);
+	sgx_fs_drop_nokill(ctx, v);
+	sgx_fs_drop_white(ctx, v);
+	sgx_fs_drop_f16(ctx, v);
+	sgx_shader_fini(v);
+	free(v->src_insns);
+	free(v->src_io);
+	free(v);
+}
+
+/* The program without its kills, built with the keys the program has now */
+static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
+					struct sgx_shader *sh)
+{
+	struct tgsi_insn *ins;
+	struct sgx_shader *v;
+
+	if (sh->nokill && sh->nokill_gen == sh->gen)
+		return sh->nokill;
+	sgx_fs_drop_nokill(&c->ctx, sh);
+	if (sh->nokill_bad == 1 && sh->nokill_gen == sh->gen)
+		return NULL;
+	sh->nokill_gen = sh->gen;
+	sh->nokill_bad = 1;
+	if (!sh->src_insns || !sh->src_io)
+		return NULL;
+	ins = malloc(sh->src_n * sizeof *ins);
+	if (!ins)
+		return NULL;
+	v = sgx_fs_variant(sh, ins, sgx_strip_kills(sh->src_insns, sh->src_n,
+						     ins), -1, -1, NULL, NULL,
+			   "kill-free");
+	if (v && v->uses_kill) {
+		sgx_fs_free_variant(&c->ctx, v);
+		v = NULL;
+	}
+	if (!v)
+		return NULL;
 	sh->nokill = v;
 	sh->nokill_bad = 0;
 	return v;
+}
+
+/* One build of a constant specialisation, for the border units it emulates */
+struct sgx_cspec_build {
+	struct sgx_cspec_build *next;
+	struct sgx_shader *v;
+	unsigned nb;
+	struct sgx_border_unit *bu;
+};
+
+/* One constant specialisation: the constant dwords and values it holds for,
+ * the program's TGSI with the IFs they decide resolved (NULL when none was:
+ * the program's own), which input and components each unit samples, and its
+ * builds */
+struct sgx_cspec {
+	struct sgx_cspec *next;
+	unsigned nkey;
+	uint32_t *kidx, *kval;
+	struct tgsi_insn *ins;
+	unsigned n;
+	unsigned char coord_c[3];
+	int laid;
+	int unit_in[SGX_MAX_TEX_UNITS];
+	unsigned char unit_c[SGX_MAX_TEX_UNITS][2];
+	struct sgx_cspec_build *builds;
+	unsigned nbuilds;
+};
+
+/* Past this many a program's IFs depend on constants that keep changing;
+ * it runs as it is from then on rather than building for each. The same
+ * bound for the border keys of one specialisation. */
+#define SGX_CSPEC_MAX	16u
+
+static void sgx_fs_drop_cspec(struct sgx_context *ctx, struct sgx_shader *sh)
+{
+	while (sh && sh->cspec) {
+		struct sgx_cspec *e = sh->cspec;
+
+		sh->cspec = e->next;
+		while (e->builds) {
+			struct sgx_cspec_build *b = e->builds;
+
+			e->builds = b->next;
+			if (b->v)
+				sgx_fs_free_variant(ctx, b->v);
+			free(b->bu);
+			free(b);
+		}
+		free(e->kidx);
+		free(e->kval);
+		free(e->ins);
+		free(e);
+	}
+	if (sh)
+		sh->ncspec = 0;
+}
+
+/* Which input and components each unit's samples read: -1 for a unit not
+ * sampled, -2 for one sampled at anything else */
+static void sgx_cspec_units(struct sgx_cspec *e, const struct tgsi_insn *in,
+			    unsigned n)
+{
+	unsigned i, u;
+
+	for (u = 0; u < SGX_MAX_TEX_UNITS; u++)
+		e->unit_in[u] = -1;
+	for (i = 0; i < n; i++) {
+		const struct tgsi_insn *t = &in[i];
+		unsigned c0, c1;
+
+		if (t->nsrc < 2 || t->src[1].file != TGSI_F_SAMPLER)
+			continue;
+		u = t->src[1].index;
+		if (u >= SGX_MAX_TEX_UNITS)
+			continue;
+		c0 = t->src[0].swizzle & 3u;
+		c1 = (t->src[0].swizzle >> 2) & 3u;
+		if (t->opcode != TGSI_OPCODE_TEX ||
+		    t->src[0].file != TGSI_F_INPUT || t->src[0].negate ||
+		    t->src[0].absolute || t->tex_target != TGSI_TEX_2D ||
+		    (e->unit_in[u] >= 0 &&
+		     (e->unit_in[u] != (int)t->src[0].index ||
+		      e->unit_c[u][0] != c0 || e->unit_c[u][1] != c1))) {
+			e->unit_in[u] = -2;
+			continue;
+		}
+		if (e->unit_in[u] == -2)
+			continue;
+		e->unit_in[u] = (int)t->src[0].index;
+		e->unit_c[u][0] = (unsigned char)c0;
+		e->unit_c[u][1] = (unsigned char)c1;
+	}
+}
+
+/* The range of one float component of a vertex input over the draw's
+ * vertices; 0 when it cannot be read */
+static int sgx_draw_input_range(struct sgx_pipe_context *c,
+				const struct pipe_draw_info *info,
+				const struct pipe_draw_start_count_bias *draws,
+				unsigned num_draws, unsigned in, unsigned comp,
+				float *lo_v, float *hi_v)
+{
+	const struct pipe_vertex_element *el;
+	const struct pipe_vertex_buffer *vb;
+	const unsigned char *p;
+	int64_t lo, hi, k;
+	size_t size, base;
+	unsigned stride, nc;
+
+	if (!c->velems || num_draws != 1 || in >= c->velems->n)
+		return 0;
+	el = &c->velems->el[in];
+	if (el->instance_divisor || el->vertex_buffer_index >= c->nvb)
+		return 0;
+	switch (el->src_format) {
+	case PIPE_FORMAT_R32_FLOAT: nc = 1; break;
+	case PIPE_FORMAT_R32G32_FLOAT: nc = 2; break;
+	case PIPE_FORMAT_R32G32B32_FLOAT: nc = 3; break;
+	case PIPE_FORMAT_R32G32B32A32_FLOAT: nc = 4; break;
+	default: return 0;
+	}
+	if (comp >= nc)
+		return 0;
+	vb = &c->vb[el->vertex_buffer_index];
+	p = vb->is_user_buffer ? vb->buffer.user :
+	    vb->buffer.resource ? sgx_pipe_resource_cpu(&c->base,
+							vb->buffer.resource) :
+	    NULL;
+	if (!p)
+		return 0;
+	size = !vb->is_user_buffer ? (size_t)vb->buffer.resource->width0 :
+				     SIZE_MAX;
+	if (info->index_size) {
+		if (!info->index_bounds_valid)
+			return 0;
+		lo = (int64_t)info->min_index + draws[0].index_bias;
+		hi = (int64_t)info->max_index + draws[0].index_bias;
+	} else {
+		if (!draws[0].count)
+			return 0;
+		lo = draws[0].start;
+		hi = (int64_t)draws[0].start + draws[0].count - 1;
+	}
+	stride = el->src_stride;
+	if (!stride)
+		lo = hi = 0;
+	base = (size_t)vb->buffer_offset + el->src_offset + comp * 4u;
+	if (lo < 0 || hi < lo || base + (size_t)hi * stride + 4u > size)
+		return 0;
+	for (k = lo; k <= hi; k++) {
+		float f;
+
+		memcpy(&f, p + base + (size_t)k * stride, sizeof f);
+		if (f != f)
+			return 0;
+		if (k == lo || f < *lo_v)
+			*lo_v = f;
+		if (k == lo || f > *hi_v)
+			*hi_v = f;
+	}
+	return 1;
+}
+
+/* Whether the unit's coordinates stay inside the texture over the draw, so
+ * its border can never be sampled: the varying copies a vertex input, and an
+ * interpolated value lies between the vertices'. Nearest reads inside for
+ * [0, 1]; filtered, half a texel in from each edge. */
+static int sgx_cspec_unit_inside(struct sgx_pipe_context *c,
+				 const struct sgx_cspec *e,
+				 const struct sgx_shader *sh, unsigned u,
+				 const struct sgx_border_unit *b,
+				 const struct pipe_draw_info *info,
+				 const struct pipe_draw_start_count_bias *draws,
+				 unsigned num_draws)
+{
+	const struct sgx_pipe_vs *v = c->vs;
+	const struct sgx_vs_pass *pass = NULL;
+	int fi = e->unit_in[u];
+	unsigned k, a;
+
+	if (fi < 0 || !v || !sh->src_io || (unsigned)fi >= sh->src_io->nin ||
+	    b->clamp || (b->axes & 4u))
+		return 0;
+	for (k = 0; k < v->npass; k++)
+		if (v->pass[k].sem_name == sh->src_io->in_semantic[fi] &&
+		    v->pass[k].sem_index == sh->src_io->in_index[fi])
+			pass = &v->pass[k];
+	if (!pass)
+		return 0;
+	for (a = 0; a < 2; a++) {
+		unsigned vc = e->unit_c[u][a];
+		float lo = 0.0f, hi = 0.0f, size = b->size[a], m, top;
+
+		if (!((b->axes >> a) & 1u))
+			continue;
+		if (pass->in[vc] < 0 ||
+		    !sgx_draw_input_range(c, info, draws, num_draws,
+					  (unsigned)pass->in[vc],
+					  pass->comp[vc], &lo, &hi))
+			return 0;
+		top = b->rect ? size : 1.0f;
+		m = !b->linear ? 0.0f : b->rect ? 0.5f : 0.5f / size;
+		if (lo < m || hi > top - m)
+			return 0;
+	}
+	return 1;
+}
+
+/* The build of the program for the constants and the draw: an IF the
+ * constants decide costs every pixel both arms and its test otherwise -
+ * glamor's composite program tests its repeat modes, uniforms, and ran all
+ * four for both source and mask, 398 instructions a pixel - and a border
+ * the draw cannot reach costs the unit its fetch before the program runs.
+ * bu is the border key of the bound samplers; NULL when the program itself
+ * is to run. */
+static struct sgx_shader *sgx_fs_cspec(struct sgx_pipe_context *c,
+				       struct sgx_shader *sh,
+				       const struct sgx_border_unit *bu,
+				       unsigned nb,
+				       const struct pipe_draw_info *info,
+				       const struct pipe_draw_start_count_bias
+				       *draws, unsigned num_draws)
+{
+	const uint32_t *k = c->ctx.fs_const;
+	unsigned nk = c->ctx.fs_const_dwords, dw = (nk + 31u) / 32u, i, m;
+	struct sgx_border_unit eff[SGX_MAX_TEX_UNITS];
+	unsigned neff = 0, dropped = 0;
+	struct sgx_cspec_build *b;
+	struct sgx_cspec *e;
+	struct tgsi_insn *ins;
+	uint32_t *key;
+
+	if (!sh->src_insns || !sh->src_io)
+		return NULL;
+	if (sh->cspec_gen != sh->gen) {
+		sgx_fs_drop_cspec(&c->ctx, sh);
+		sh->cspec_gen = sh->gen;
+	}
+	for (e = sh->cspec; e; e = e->next) {
+		for (i = 0; i < e->nkey; i++)
+			if (e->kidx[i] >= nk || k[e->kidx[i]] != e->kval[i])
+				break;
+		if (i == e->nkey)
+			break;
+	}
+	if (!e) {
+		if (sh->ncspec >= SGX_CSPEC_MAX)
+			return NULL;
+		e = calloc(1, sizeof *e);
+		key = calloc(dw ? dw : 1u, sizeof *key);
+		ins = malloc(sh->src_n * sizeof *ins);
+		if (!e || !key || !ins) {
+			free(e);
+			free(key);
+			free(ins);
+			return NULL;
+		}
+		m = sgx_branch_spec(sh->src_insns, sh->src_n, k, nk, ins, key);
+		for (i = 0; i < nk; i++)
+			e->nkey += (key[i / 32] >> (i % 32)) & 1u;
+		e->kidx = malloc((e->nkey ? e->nkey : 1u) * sizeof *e->kidx);
+		e->kval = malloc((e->nkey ? e->nkey : 1u) * sizeof *e->kval);
+		if (!e->kidx || !e->kval) {
+			free(e->kidx);
+			free(e->kval);
+			free(e);
+			free(key);
+			free(ins);
+			return NULL;
+		}
+		e->nkey = 0;
+		for (i = 0; i < nk; i++)
+			if ((key[i / 32] >> (i % 32)) & 1u) {
+				e->kidx[e->nkey] = i;
+				e->kval[e->nkey++] = k[i];
+			}
+		free(key);
+		e->coord_c[0] = 0;
+		e->coord_c[1] = 1;
+		e->coord_c[2] = 2;
+		if (m) {
+			/* Branch-free now, so a sample the IFs kept reading
+			 * a temporary can name its varying */
+			int cin = -1;
+
+			if (sh->coord_split_in < 0)
+				e->laid = sgx_fs_lay_coord(ins, m, &cin,
+							   e->coord_c);
+			sgx_fs_fold_coord(ins, m);
+			m = sgx_fs_drop_dead_moves(ins, m);
+			sgx_dump_tgsi(UIR_STAGE_FRAGMENT, ins, m);
+			e->ins = ins;
+			e->n = m;
+		} else {
+			free(ins);
+		}
+		sgx_cspec_units(e, e->ins ? e->ins : sh->src_insns,
+				e->ins ? e->n : sh->src_n);
+		e->next = sh->cspec;
+		sh->cspec = e;
+		sh->ncspec++;
+		if (m)
+			sgx_dbg("program %p: %u of %u instructions for %u "
+				"constant dword(s)\n", (void *)sh, m,
+				sh->src_n, e->nkey);
+	}
+	/* The border units this draw can reach */
+	memset(eff, 0, sizeof eff);
+	for (i = 0; i < nb && i < SGX_MAX_TEX_UNITS; i++) {
+		if (!bu[i].axes)
+			continue;
+		if (!SGX_ENVS("SGX_NO_BORDER_DROP") &&
+		    sgx_cspec_unit_inside(c, e, sh, i, &bu[i], info, draws,
+					  num_draws)) {
+			dropped++;
+			continue;
+		}
+		eff[i] = bu[i];
+		neff = i + 1;
+	}
+	if (!e->ins && !dropped)
+		return NULL;
+	for (b = e->builds; b; b = b->next)
+		if (b->nb == neff &&
+		    (!neff || !memcmp(b->bu, eff, neff * sizeof *eff)))
+			return b->v;
+	if (e->nbuilds >= SGX_CSPEC_MAX)
+		return NULL;
+	b = calloc(1, sizeof *b);
+	ins = malloc((e->ins ? e->n : sh->src_n) * sizeof *ins);
+	if (b && neff)
+		b->bu = malloc(neff * sizeof *b->bu);
+	if (!b || !ins || (neff && !b->bu)) {
+		if (b)
+			free(b->bu);
+		free(b);
+		free(ins);
+		return NULL;
+	}
+	b->nb = neff;
+	if (neff)
+		memcpy(b->bu, eff, neff * sizeof *eff);
+	memcpy(ins, e->ins ? e->ins : sh->src_insns,
+	       (e->ins ? e->n : sh->src_n) * sizeof *ins);
+	/* The fetch before the program runs first, then the program's own
+	 * form. A border the program emulates computes the coordinate, so a
+	 * build with one takes the program's form. */
+	if (!neff && !SGX_ENVS("SGX_CSPEC_SAME_FORM")) {
+		struct tgsi_insn *copy = malloc((e->ins ? e->n : sh->src_n) *
+						sizeof *copy);
+
+		if (copy) {
+			memcpy(copy, ins, (e->ins ? e->n : sh->src_n) *
+			       sizeof *copy);
+			b->v = sgx_fs_variant(sh, copy, e->ins ? e->n :
+					      sh->src_n, 1, neff, eff,
+					      e->laid ? e->coord_c : NULL,
+					      "pre-iterated specialised");
+		}
+	}
+	if (b->v)
+		free(ins);
+	else
+		b->v = sgx_fs_variant(sh, ins, e->ins ? e->n : sh->src_n, -1,
+				      neff, eff, e->laid ? e->coord_c : NULL,
+				      "constant-specialised");
+	sgx_dbg("program %p: build for %u border unit(s), %u dropped: %u USSE "
+		"instructions, preiterated %d\n", (void *)sh, neff, dropped,
+		b->v ? b->v->ninsns : 0, b->v ? (int)b->v->tex_preiterated : -1);
+	b->next = e->builds;
+	e->builds = b;
+	e->nbuilds++;
+	return b->v;
 }
 
 static void sgx_fs_drop_f16(struct sgx_context *ctx, struct sgx_shader *sh)
@@ -8075,6 +8512,144 @@ static int sgx_vs_colour_input(const nir_shader *nir)
 	return n == 1 ? in : -1;
 }
 
+/* The vertex input and component a scalar of def copies, through moves and
+ * vectors; 0 when it is computed */
+static int sgx_nir_copied_input(const nir_def *d, unsigned comp, int *in,
+				unsigned *c)
+{
+	const nir_instr *pi = nir_def_instr_const(d);
+
+	if (pi->type == nir_instr_type_alu) {
+		const nir_alu_instr *alu = nir_instr_as_alu(pi);
+
+		if (alu->op == nir_op_mov)
+			return sgx_nir_copied_input(alu->src[0].src.ssa,
+						    alu->src[0].swizzle[comp],
+						    in, c);
+		if ((alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+		     alu->op == nir_op_vec4) && comp < nir_op_infos[alu->op].
+							 num_inputs)
+			return sgx_nir_copied_input(alu->src[comp].src.ssa,
+						    alu->src[comp].swizzle[0],
+						    in, c);
+		return 0;
+	}
+	if (pi->type == nir_instr_type_intrinsic) {
+		const nir_intrinsic_instr *ld = nir_instr_as_intrinsic(pi);
+
+		if (ld->intrinsic == nir_intrinsic_load_input &&
+		    nir_src_is_const(ld->src[0]) &&
+		    !nir_src_as_uint(ld->src[0])) {
+			*in = (int)nir_intrinsic_base(ld);
+			*c = nir_intrinsic_component(ld) + comp;
+			return 1;
+		}
+		if (ld->intrinsic == nir_intrinsic_load_deref) {
+			nir_deref_instr *dr = nir_src_as_deref(ld->src[0]);
+			nir_variable *var = nir_intrinsic_get_var(ld, 0);
+
+			if (!dr || dr->deref_type != nir_deref_type_var ||
+			    !var || var->data.mode != nir_var_shader_in)
+				return 0;
+			*in = var->data.driver_location;
+			*c = var->data.location_frac + comp;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* Every generic output component the program copies from an input, so a
+ * draw can read a varying's range off the vertex data */
+static unsigned sgx_vs_passthrough(const nir_shader *nir,
+				   struct sgx_vs_pass **out)
+{
+	struct sgx_vs_pass *p = NULL;
+	unsigned n = 0, a = 0;
+
+	*out = NULL;
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				nir_intrinsic_instr *io;
+				const nir_def *d;
+				unsigned loc, wm, cb = 0, name, index, k, j;
+				struct sgx_vs_pass *e = NULL;
+
+				if (instr->type != nir_instr_type_intrinsic)
+					continue;
+				io = nir_instr_as_intrinsic(instr);
+				if (io->intrinsic == nir_intrinsic_store_output) {
+					loc = nir_intrinsic_io_semantics(io).location;
+					cb = nir_intrinsic_component(io);
+					wm = nir_intrinsic_write_mask(io);
+					d = io->src[0].ssa;
+				} else if (io->intrinsic ==
+					   nir_intrinsic_store_deref) {
+					nir_variable *var =
+						nir_intrinsic_get_var(io, 0);
+
+					if (!var ||
+					    var->data.mode != nir_var_shader_out)
+						continue;
+					loc = (unsigned)var->data.location;
+					cb = var->data.location_frac;
+					wm = nir_intrinsic_write_mask(io);
+					d = io->src[1].ssa;
+				} else {
+					continue;
+				}
+				if (loc < VARYING_SLOT_VAR0 &&
+				    (loc < VARYING_SLOT_TEX0 ||
+				     loc > VARYING_SLOT_TEX7))
+					continue;
+				tgsi_get_gl_varying_semantic(
+					(gl_varying_slot)loc, true, &name,
+					&index);
+				for (k = 0; k < n; k++)
+					if (p[k].sem_name == name &&
+					    p[k].sem_index == index)
+						e = &p[k];
+				if (!e) {
+					if (n == a) {
+						unsigned na = a ? 2 * a : 8;
+						struct sgx_vs_pass *np =
+							realloc(p, na * sizeof *np);
+
+						if (!np)
+							continue;
+						p = np;
+						a = na;
+					}
+					e = &p[n++];
+					e->sem_name = name;
+					e->sem_index = index;
+					for (j = 0; j < 4; j++)
+						e->in[j] = -1;
+				}
+				/* a later write replaces the copy */
+				for (j = 0; j < 4 && cb + j < 4; j++) {
+					int in;
+					unsigned c;
+
+					if (!((wm >> j) & 1))
+						continue;
+					if (j < d->num_components &&
+					    sgx_nir_copied_input(d, j, &in, &c) &&
+					    c < 4) {
+						e->in[cb + j] = in;
+						e->comp[cb + j] = (unsigned char)c;
+					} else {
+						e->in[cb + j] = -1;
+					}
+				}
+			}
+		}
+	}
+	*out = p;
+	return n;
+}
+
 static void *sgx_pipe_create_vs(struct pipe_context *pc,
 				const struct pipe_shader_state *st)
 {
@@ -8106,6 +8681,7 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 			      BITSET_TEST(sv, SYSTEM_VALUE_DRAW_ID);
 		v->colour_sat = sgx_vs_colours_saturated(st->ir.nir);
 		v->colour_in = sgx_vs_colour_input(st->ir.nir);
+		v->npass = sgx_vs_passthrough(st->ir.nir, &v->pass);
 		copy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
 		cloned = copy.ir.nir != NULL;
 		/* Both clones before the draw module takes the original, for
@@ -8916,6 +9492,7 @@ static void sgx_pipe_delete_vs(struct pipe_context *pc, void *state)
 	}
 	free(v->hw_var);
 	free(v->var_key);
+	free(v->pass);
 	if (v->have_src && v->src.ir.nir)
 		ralloc_free(v->src.ir.nir);
 	free(v);
@@ -10359,33 +10936,8 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 				    c->cur_fs);
 		}
 	}
-	/* And the units that wrap to a border colour. Usually none. */
-	if (c->cur_fs) {
-		struct sgx_border_unit bu[SGX_MAX_TEX_UNITS];
-		unsigned nb = sgx_border_key(c, bu);
-
-		if (nb)
-			sgx_dbg("draw_vbo: border units %u, unit 0 axes %x "
-				"clamp %x linear %u size %gx%g, program has "
-				"%u, sampler mask %x\n", nb, bu[0].axes,
-				bu[0].clamp, bu[0].linear, bu[0].size[0],
-				bu[0].size[1],
-				((struct sgx_shader *)c->cur_fs)->nborder_key,
-				((struct sgx_shader *)c->cur_fs)->sampler_mask);
-
-		if (sgx_shader_border_differs((struct sgx_shader *)c->cur_fs,
-					      bu, nb)) {
-			sgx_fs_before_rebuild(c, "border wrap rebuild");
-			if (sgx_shader_retarget_border(
-				    (struct sgx_shader *)c->cur_fs, bu, nb)) {
-				sgx_dbg("draw_vbo: no program for the border "
-					"wrap\n");
-				return;
-			}
-			sgx_bind_fs(&c->ctx, (const struct sgx_shader *)
-				    c->cur_fs);
-		}
-	}
+	/* The units that wrap to a border colour are settled with the build
+	 * the draw runs, below. */
 	/* An sRGB view has to be converted to linear as it is sampled. The
 	 * texture unit does that itself under DOUTT0 GAMMA; with the program
 	 * decoding instead (SGX_SRGB_SHADER) the program depends on which
@@ -10558,16 +11110,35 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	 * nothing: run the build that reads it as 1.0. */
 	if (c->cur_fs) {
 		struct sgx_shader *fs = (struct sgx_shader *)c->cur_fs;
-		struct sgx_shader *want = fs;
+		struct sgx_shader *want = fs, *cs = NULL;
+		struct sgx_border_unit bu[SGX_MAX_TEX_UNITS];
+		unsigned nb = sgx_border_key(c, bu);
 
-		if (fs->uses_kill && !SGX_ENVS("SGX_NO_KILLSPEC") &&
-		    fs->src_insns &&
-		    !sgx_kill_possible(fs->src_insns, fs->src_n,
+		if (!SGX_ENVS("SGX_NO_CSPEC"))
+			cs = sgx_fs_cspec(c, fs, bu, nb, info, draws,
+					  num_draws);
+		if (cs) {
+			want = cs;
+			want->attribs.flatshade = fs->attribs.flatshade;
+		} else if (sgx_shader_border_differs(fs, bu, nb)) {
+			/* The program itself runs: rebuilt for the units
+			 * that wrap to a border colour. Usually none. */
+			sgx_fs_before_rebuild(c, "border wrap rebuild");
+			if (sgx_shader_retarget_border(fs, bu, nb)) {
+				sgx_dbg("draw_vbo: no program for the border "
+					"wrap\n");
+				return;
+			}
+			sgx_bind_fs(&c->ctx, fs);
+		}
+		if (want->uses_kill && !SGX_ENVS("SGX_NO_KILLSPEC") &&
+		    want->src_insns &&
+		    !sgx_kill_possible(want->src_insns, want->src_n,
 				       c->ctx.fs_const, c->ctx.fs_const_dwords)) {
-			struct sgx_shader *v = sgx_fs_nokill(c, fs);
+			struct sgx_shader *v = sgx_fs_nokill(c, want);
 
 			if (v) {
-				v->attribs.flatshade = fs->attribs.flatshade;
+				v->attribs.flatshade = want->attribs.flatshade;
 				want = v;
 			}
 		}

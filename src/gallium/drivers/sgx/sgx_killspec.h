@@ -21,4 +21,12 @@ int sgx_kill_possible(const struct tgsi_insn *in, unsigned n,
 unsigned sgx_strip_kills(const struct tgsi_insn *in, unsigned n,
 			 struct tgsi_insn *out);
 
+/* The program with every IF the constants k decide reduced to the arm taken,
+ * into out (room for n). key, (nk + 31) / 32 words zeroed by the caller, gets
+ * the constant dwords those decisions read: the result holds while they do.
+ * Returns the count, 0 when nothing was decided. */
+unsigned sgx_branch_spec(const struct tgsi_insn *in, unsigned n,
+			 const uint32_t *k, unsigned nk,
+			 struct tgsi_insn *out, uint32_t *key);
+
 #endif

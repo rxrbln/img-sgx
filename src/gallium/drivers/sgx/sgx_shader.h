@@ -141,6 +141,10 @@ struct sgx_shader {
 	struct sgx_shader *nokill;
 	unsigned gen, nokill_gen;
 	unsigned char nokill_bad;
+	/* Builds with the IFs the bound constants decide resolved
+	 * (sgx_branch_spec), each valid while its key constants hold */
+	struct sgx_cspec *cspec;
+	unsigned cspec_gen, ncspec;
 	/* The build with its colour input read as 1.0, for a draw whose every
 	 * vertex colour is white: nothing is iterated for it. */
 	struct sgx_shader *white;

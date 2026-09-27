@@ -356,3 +356,227 @@ unsigned sgx_strip_kills(const struct tgsi_insn *in, unsigned n,
 			out[m++] = in[i];
 	return m;
 }
+
+/* The branches the constants decide. The same walk, with each known value
+ * carrying the constant dwords it came from (dw words a channel), and the
+ * program re-emitted with every decided IF reduced to the arm taken. */
+struct bspec {
+	struct keval e;
+	unsigned dw;
+	uint32_t *key;
+	struct tgsi_insn *out;
+	unsigned m, decided;
+};
+
+static void bdep_or(uint32_t *d, const uint32_t *s, unsigned dw)
+{
+	unsigned w;
+
+	for (w = 0; w < dw; w++)
+		d[w] |= s[w];
+}
+
+/* kread, and per destination channel the constants the value came from */
+static void bread(const struct bspec *b, const struct kval *t,
+		  const uint32_t *tdep, const struct tgsi_src *s,
+		  struct kval *o, uint32_t *odep)
+{
+	unsigned c, dw = b->dw;
+
+	kread(&b->e, t, s, o);
+	memset(odep, 0, 4 * dw * sizeof *odep);
+	for (c = 0; c < 4; c++) {
+		unsigned ch = (s->swizzle >> (2 * c)) & 3u;
+
+		if (s->file == TGSI_F_CONSTANT &&
+		    4u * s->index + ch < b->e.nk) {
+			unsigned bit = 4u * s->index + ch;
+
+			odep[c * dw + bit / 32] |= 1u << (bit % 32);
+		} else if (s->file == TGSI_F_TEMPORARY &&
+			   s->index < b->e.ntemp) {
+			memcpy(odep + c * dw,
+			       tdep + (s->index * 4u + ch) * dw,
+			       dw * sizeof *odep);
+		}
+	}
+}
+
+static void bmerge(struct kval *t, uint32_t *tdep, const struct kval *o,
+		   const uint32_t *odep, unsigned ntemp, unsigned dw)
+{
+	unsigned i, c;
+
+	kmerge(t, o, ntemp);
+	for (i = 0; i < ntemp; i++)
+		for (c = 0; c < 4; c++)
+			if ((t[i].known >> c) & 1)
+				bdep_or(tdep + (i * 4u + c) * dw,
+					odep + (i * 4u + c) * dw, dw);
+}
+
+static int bspec_range(struct bspec *b, struct kval *t, uint32_t *tdep,
+		       unsigned from, unsigned to)
+{
+	const struct keval *e = &b->e;
+	unsigned i = from, j, c, dw = b->dw;
+	uint32_t *sd = malloc(3 * 4 * dw * sizeof *sd);
+
+	if (!sd)
+		return -1;
+	while (i < to) {
+		const struct tgsi_insn *in = &e->in[i];
+		struct kval a, bb, cc;
+
+		switch (in->opcode) {
+		case K_IF: case K_UIF: {
+			unsigned el, end = kclose(e, i, &el), stop;
+
+			bread(b, t, tdep, &in->src[0], &a, sd);
+			stop = el ? el : end;
+			if (end >= to)
+				goto verbatim;
+			if (a.known & 1) {
+				int cond = in->opcode == K_UIF ? a.v[0] != 0 :
+					   fbits(a.v[0]) != 0.0f;
+
+				bdep_or(b->key, sd, dw);
+				b->decided++;
+				if (cond && bspec_range(b, t, tdep, i + 1,
+							stop) < 0)
+					goto oom;
+				if (!cond && el && bspec_range(b, t, tdep,
+							       el + 1, end) < 0)
+					goto oom;
+			} else {
+				size_t tn = e->ntemp * sizeof *t;
+				size_t dn = (size_t)e->ntemp * 4u * dw *
+					    sizeof *tdep;
+				struct kval *o = malloc(tn ? tn : 1);
+				uint32_t *od = malloc(dn ? dn : 1);
+
+				if (!o || !od) {
+					free(o);
+					free(od);
+					goto oom;
+				}
+				memcpy(o, t, tn);
+				memcpy(od, tdep, dn);
+				b->out[b->m++] = *in;
+				if (bspec_range(b, t, tdep, i + 1, stop) < 0 ||
+				    (el && (b->out[b->m++] = e->in[el],
+					    bspec_range(b, o, od, el + 1,
+							end) < 0))) {
+					free(o);
+					free(od);
+					goto oom;
+				}
+				bmerge(t, tdep, o, od, e->ntemp, dw);
+				b->out[b->m++] = e->in[end];
+				free(o);
+				free(od);
+			}
+			i = end + 1;
+			continue;
+		}
+		case K_BGNLOOP: {
+			unsigned el, end = kclose(e, i, &el);
+
+			if (end >= to)
+				goto verbatim;
+			/* not iterated: copied, and what it writes unknown */
+			for (j = i; j <= end; j++) {
+				b->out[b->m++] = e->in[j];
+				if (e->in[j].dst.file == TGSI_F_TEMPORARY &&
+				    e->in[j].dst.index < e->ntemp)
+					t[e->in[j].dst.index].known &=
+						(uint8_t)~e->in[j].dst.writemask;
+			}
+			i = end + 1;
+			continue;
+		}
+		default:
+			break;
+		}
+		b->out[b->m++] = *in;
+		if (in->dst.file == TGSI_F_TEMPORARY && in->dst.index < e->ntemp) {
+			struct kval *d = &t[in->dst.index];
+			unsigned wm = in->dst.writemask ? in->dst.writemask : 0xfu;
+
+			memset(&bb, 0, sizeof bb);
+			memset(&cc, 0, sizeof cc);
+			memset(sd, 0, 3 * 4 * dw * sizeof *sd);
+			bread(b, t, tdep, &in->src[0], &a, sd);
+			if (in->nsrc > 1)
+				bread(b, t, tdep, &in->src[1], &bb, sd + 4 * dw);
+			if (in->nsrc > 2)
+				bread(b, t, tdep, &in->src[2], &cc,
+				      sd + 8 * dw);
+			for (c = 0; c < 4; c++) {
+				uint32_t r, *dd = tdep +
+					(in->dst.index * 4u + c) * dw;
+
+				if (!((wm >> c) & 1))
+					continue;
+				if (!in->saturate && kalu(in->opcode, &a, &bb,
+							  &cc, c, &r)) {
+					d->v[c] = r;
+					d->known |= (uint8_t)(1u << c);
+					memcpy(dd, sd + c * dw, dw * sizeof *dd);
+					bdep_or(dd, sd + (4 + c) * dw, dw);
+					bdep_or(dd, sd + (8 + c) * dw, dw);
+				} else {
+					d->known &= (uint8_t)~(1u << c);
+				}
+			}
+		}
+		i++;
+	}
+	free(sd);
+	return 0;
+verbatim:
+	/* a block running past the range: copy the rest as it is */
+	for (; i < to; i++)
+		b->out[b->m++] = e->in[i];
+	free(sd);
+	return 0;
+oom:
+	free(sd);
+	return -1;
+}
+
+unsigned sgx_branch_spec(const struct tgsi_insn *in, unsigned n,
+			 const uint32_t *k, unsigned nk,
+			 struct tgsi_insn *out, uint32_t *key)
+{
+	struct bspec b;
+	struct kval *t;
+	uint32_t *tdep;
+	unsigned i, s;
+	int r;
+
+	memset(&b, 0, sizeof b);
+	b.e.in = in;
+	b.e.n = n;
+	b.e.k = k;
+	b.e.nk = nk;
+	b.dw = (nk + 31u) / 32u ? (nk + 31u) / 32u : 1u;
+	b.key = key;
+	b.out = out;
+	for (i = 0; i < n; i++) {
+		if (in[i].dst.file == TGSI_F_TEMPORARY &&
+		    in[i].dst.index + 1u > b.e.ntemp)
+			b.e.ntemp = in[i].dst.index + 1u;
+		for (s = 0; s < in[i].nsrc; s++)
+			if (in[i].src[s].file == TGSI_F_TEMPORARY &&
+			    in[i].src[s].index + 1u > b.e.ntemp)
+				b.e.ntemp = in[i].src[s].index + 1u;
+	}
+	t = calloc(b.e.ntemp ? b.e.ntemp : 1u, sizeof *t);
+	tdep = calloc((size_t)(b.e.ntemp ? b.e.ntemp : 1u) * 4u * b.dw,
+		      sizeof *tdep);
+	r = t && tdep ? bspec_range(&b, t, tdep, 0, n) : -1;
+	free(t);
+	free(tdep);
+	return r < 0 || !b.decided ? 0 : b.m;
+}
