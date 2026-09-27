@@ -2582,9 +2582,11 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		int beside = has_sampled && nunsampled == 1 && ncolour == 1 &&
 			     last_sampled >= 0 && last_sampled < nvarying - 1 &&
 			     !getenv("SGX_NO_SMP_PACK");
-		/* A program the 8-bit combine can run reads its colour as
-		 * the packed dword it multiplies with */
-		int u8_colour = sh->modulate && !getenv("SGX_NO_U8_COLOUR");
+		/* A program the 8-bit combine can run may read its colour as
+		 * the packed dword it multiplies with. SGX_U8_COLOUR only:
+		 * ioquake3 renders garbage in some 2x2 quads with it, a
+		 * nondeterministic hazard not understood yet. */
+		int u8_colour = sh->modulate && getenv("SGX_U8_COLOUR");
 		int unpack_in = !in_packed &&
 				(getenv("SGX_IN_UNPACK") != NULL || u8_colour ||
 				 ((nvarying - nface > XPSB_NSET_MAX || beside) &&
