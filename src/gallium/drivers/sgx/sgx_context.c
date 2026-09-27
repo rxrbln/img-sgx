@@ -566,12 +566,70 @@ static int ctx_build_frame(struct sgx_context *ctx)
 	return r;
 }
 
+/* The template's triangle at the head of the vertex buffer, at the record
+ * width the frame reads: a frame with no record of its own still rasterises
+ * it. */
+static int ctx_lay_builtin_tri(struct sgx_context *ctx, unsigned width,
+			       uint16_t *idx)
+{
+	char *v = ctx->bo[SGX_CTX_BO_VTX].map;
+	float vtx[4 * XPSB_VTX_STRIDE_MAX];
+	struct xpsb_quad q;
+
+	if (!v)
+		return -EINVAL;
+	memset(&q, 0, sizeof q);
+	{
+		const char *e = SGX_ENVS("SGX_TMPL_INSET");
+
+		if (e) {
+			float in = (float)strtod(e, NULL);
+
+			q.x0 = in;
+			q.y0 = in;
+			q.x1 = (float)ctx->fb.width - in;
+			q.y1 = (float)ctx->fb.height - in;
+		} else {
+			q.x0 = q.x1 = q.y0 = q.y1 = 0.0f;
+		}
+	}
+	q.u1 = 1.0f; q.v1 = 1.0f;
+	q.r = 1.0f; q.g = 1.0f; q.b = 1.0f; q.a = 1.0f;
+	/* One width for both: generated at eleven floats and copied at
+	 * fourteen, the wide record's vertices were laid out at the wrong
+	 * stride and its tail came from uninitialised stack. */
+	{
+		unsigned ntex = ctx->hwtcl ? 2u : 1u;
+
+		unsigned gs = xpsb_vtx_stride(ntex);
+		unsigned rs = width ? width : gs;
+		unsigned kv, ncopy = gs < rs ? gs : rs;
+
+		memset(vtx, 0, sizeof vtx);
+		if (!xpsb_gen_quad_n(vtx, idx, &q, ntex, NULL))
+			return -EINVAL;
+		/* At the width the frame declares, not the generator's. The
+		 * quad comes out on xpsb_vtx_stride()'s three-float sets -
+		 * fourteen dwords - while a frame carrying three four-float
+		 * sets reads records twenty apart, so its corners were fetched
+		 * from the wrong offsets and one arrived with w of zero, which
+		 * the rasteriser runs to the corner of the viewport. Only a
+		 * frame with no record of its own draws this triangle, and a
+		 * clear with no draw behind it opens exactly one: that is the
+		 * needle glmark2's refract drew from its bunny on every frame
+		 * after the first. */
+		memset(v + XPSB_VTX_OFF, 0, 4u * rs * sizeof vtx[0]);
+		for (kv = 0; kv < 4u; kv++)
+			memcpy((float *)(v + XPSB_VTX_OFF) + kv * rs,
+			       vtx + kv * gs, ncopy * sizeof vtx[0]);
+	}
+	return 0;
+}
+
 static int ctx_build_frame_inner(struct sgx_context *ctx)
 {
 	struct xpsb_surface_desc dest, tex;
-	struct xpsb_quad q;
 	uint32_t w0, w1;
-	float vtx[4 * XPSB_VTX_STRIDE_MAX];
 	uint16_t idx[6];
 	uint32_t *heap, *use;
 	char *v;
@@ -735,51 +793,9 @@ static int ctx_build_frame_inner(struct sgx_context *ctx)
 	 * once it is collapsed. Nothing else needs it: every real draw brings
 	 * its own geometry, and the four load-back cases pass with the whole
 	 * suite otherwise unchanged. SGX_TMPL_INSET restores it. */
-	memset(&q, 0, sizeof q);
-	{
-		const char *e = SGX_ENVS("SGX_TMPL_INSET");
-
-		if (e) {
-			float in = (float)strtod(e, NULL);
-
-			q.x0 = in;
-			q.y0 = in;
-			q.x1 = (float)ctx->fb.width - in;
-			q.y1 = (float)ctx->fb.height - in;
-		} else {
-			q.x0 = q.x1 = q.y0 = q.y1 = 0.0f;
-		}
-	}
-	q.u1 = 1.0f; q.v1 = 1.0f;
-	q.r = 1.0f; q.g = 1.0f; q.b = 1.0f; q.a = 1.0f;
-	/* One width for both: generated at eleven floats and copied at
-	 * fourteen, the wide record's vertices were laid out at the wrong
-	 * stride and its tail came from uninitialised stack. */
-	{
-		unsigned ntex = ctx->hwtcl ? 2u : 1u;
-
-		unsigned gs = xpsb_vtx_stride(ntex);
-		unsigned rs = ctx->vtx_floats ? ctx->vtx_floats : gs;
-		unsigned kv, ncopy = gs < rs ? gs : rs;
-
-		memset(vtx, 0, sizeof vtx);
-		if (!xpsb_gen_quad_n(vtx, idx, &q, ntex, NULL))
-			return -EINVAL;
-		/* At the width the frame declares, not the generator's. The
-		 * quad comes out on xpsb_vtx_stride()'s three-float sets -
-		 * fourteen dwords - while a frame carrying three four-float
-		 * sets reads records twenty apart, so its corners were fetched
-		 * from the wrong offsets and one arrived with w of zero, which
-		 * the rasteriser runs to the corner of the viewport. Only a
-		 * frame with no record of its own draws this triangle, and a
-		 * clear with no draw behind it opens exactly one: that is the
-		 * needle glmark2's refract drew from its bunny on every frame
-		 * after the first. */
-		memset(v + XPSB_VTX_OFF, 0, 4u * rs * sizeof vtx[0]);
-		for (kv = 0; kv < 4u; kv++)
-			memcpy((float *)(v + XPSB_VTX_OFF) + kv * rs,
-			       vtx + kv * gs, ncopy * sizeof vtx[0]);
-	}
+	ret = ctx_lay_builtin_tri(ctx, ctx->vtx_floats, idx);
+	if (ret)
+		return ret;
 	memcpy(v + XPSB_IDX_OFF, idx, sizeof idx);
 	ctx->nidx = 3;
 	*(uint32_t *)(v + ctx->draw_cmd_off) =
@@ -2403,6 +2419,15 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 			fprintf(sgx_log(), "sgx: hwtcl: record %u dword(s), the "
 				"vertex program writes %u\n", ctx->vtx_floats,
 				ctx->vs ? ctx->vs->nvtxout * 4u : 0);
+	}
+	/* A frame with no record draws the built-in triangle, laid out when
+	 * the frame was built at the width then; it reads the one settled here */
+	if (!ctx->draws && !ctx->frame_vtx_floats) {
+		uint16_t idx[6];
+		int r = ctx_lay_builtin_tri(ctx, ctx->vtx_floats, idx);
+
+		if (r)
+			return r;
 	}
 	{
 		const char *e = SGX_ENVS("SGX_HEAP_POKE_OFF");
