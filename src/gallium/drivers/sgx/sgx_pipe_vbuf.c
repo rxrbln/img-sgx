@@ -1455,10 +1455,83 @@ static int sgx_vbuf_native_prim(const struct sgx_vbuf *v)
 	return v->ctx->prim_objtype != SGX_ISP_OBJ_TRI;
 }
 
+/* SGX_PIXEL_WHO=x,y[:x,y...]: every triangle whose area holds one of those
+ * pixel centres, or a small one reaching its quad, with its program and
+ * records, to tell which draw wrote a pixel */
+static void sgx_vbuf_pixel_who(struct sgx_vbuf *v, const float *d,
+			       unsigned count)
+{
+	static int np = -1, pts[32][2];
+	unsigned t, nf = v->vertex_size / 4u, q, e;
+	int k;
+
+	if (np < 0) {
+		const char *s = getenv("SGX_PIXEL_WHO");
+
+		np = 0;
+		while (s && np < 32 && sscanf(s, "%d,%d", &pts[np][0],
+					      &pts[np][1]) == 2) {
+			np++;
+			s = strchr(s, ':');
+			s = s ? s + 1 : NULL;
+		}
+	}
+	if (!np || !d || !nf)
+		return;
+	for (t = 0; t + 2 < count; t += 3)
+		for (k = 0; k < np; k++) {
+			const float *a = d + (size_t)t * nf, *b = a + nf,
+				    *c = b + nf;
+			float x = (float)pts[k][0] + 0.5f;
+			float y = (float)pts[k][1] + 0.5f;
+			float e0 = (b[0] - a[0]) * (y - a[1]) -
+				   (b[1] - a[1]) * (x - a[0]);
+			float e1 = (c[0] - b[0]) * (y - b[1]) -
+				   (c[1] - b[1]) * (x - b[0]);
+			float e2 = (a[0] - c[0]) * (y - c[1]) -
+				   (a[1] - c[1]) * (x - c[0]);
+			float area = 0.5f * ((b[0] - a[0]) * (c[1] - a[1]) -
+					     (c[0] - a[0]) * (b[1] - a[1]));
+			int in = (e0 >= 0 && e1 >= 0 && e2 >= 0) ||
+				 (e0 <= 0 && e1 <= 0 && e2 <= 0);
+			int near = fabsf(area) < 64.0f &&
+				   fminf(a[0], fminf(b[0], c[0])) < x + 2.0f &&
+				   fmaxf(a[0], fmaxf(b[0], c[0])) > x - 2.0f &&
+				   fminf(a[1], fminf(b[1], c[1])) < y + 2.0f &&
+				   fmaxf(a[1], fmaxf(b[1], c[1])) > y - 2.0f;
+
+			if (area == 0.0f || (!in && !near))
+				continue;
+			fprintf(sgx_log(), "sgx: who %d,%d: %s tri %u of %u, "
+				"area %g, fs %p u8 %d packed %d draws %u "
+				"blend %d %u/%u %u/%u mask %x\n",
+				pts[k][0], pts[k][1], in ? "in" : "near",
+				t / 3, count / 3, (double)area,
+				(const void *)sgx_ctx_fs(v->ctx),
+				sgx_fs_colour_u8(v->ctx),
+				sgx_fs_packed_in(v->ctx), v->ctx->draws,
+				v->ctx->blend_desc.enable,
+				v->ctx->blend_desc.rgb_src,
+				v->ctx->blend_desc.rgb_dst,
+				v->ctx->blend_desc.alpha_src,
+				v->ctx->blend_desc.alpha_dst,
+				v->ctx->blend_desc.mask);
+			for (q = 0; q < 3; q++) {
+				fprintf(sgx_log(), "sgx: who   v%u:", q);
+				for (e = 0; e < nf; e++)
+					fprintf(sgx_log(), " %g",
+						(double)a[q * nf + e]);
+				fprintf(sgx_log(), "\n");
+			}
+		}
+}
+
 static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 {
 	static signed char dump = -1;
 	unsigned n;
+
+	sgx_vbuf_pixel_who(v, data, count);
 
 	if (sgx_vbuf_debug()) {
 		const struct xpsb_attribs *dat = sgx_fs_attribs(v->ctx);
