@@ -166,7 +166,7 @@ int sgx_hwtcl_set_record(uint32_t *heap, unsigned dwords)
 	return 0;
 }
 
-/* Group 10 [28:24]: how many dwords the MTE emits per vertex. On the software
+/* Group 10 [30:24]: how many dwords the MTE emits per vertex. On the software
  * path this equals the record width, because the vertex program passes the
  * record through - which is why xpsb_heap_set_record_width() writes both from
  * one number. Under hardware transform they are different numbers: the record
@@ -175,7 +175,8 @@ int sgx_hwtcl_set_out_dwords(uint32_t *heap, unsigned dwords)
 {
 	uint32_t *g10;
 
-	if (!heap || !dwords || dwords > 31u)
+	if (!heap || !dwords ||
+	    dwords > (XPSB_STATE_G10_DW >> XPSB_STATE_G10_SHIFT))
 		return -EINVAL;
 	g10 = heap + xpsb_heap_state_off(heap, XPSB_STATE_OUTSEL);
 	*g10 = (*g10 & ~XPSB_STATE_G10_DW) |

@@ -213,6 +213,19 @@ static unsigned sgx_vbuf_emit_off(const struct sgx_vbuf *v, unsigned k)
 	return off;
 }
 
+/* The fragment input coordinate set s is fed from: not s itself, since
+ * sampled sets are numbered first and an input with no set (gl_FrontFacing)
+ * takes no number. */
+static unsigned sgx_vbuf_set_input(const struct sgx_vbuf *v, unsigned s,
+				   unsigned nset)
+{
+	int fv = sgx_fs_set_varying(v->ctx, s);
+
+	if (fv >= 0)
+		return (unsigned)fv;
+	return sgx_fs_sets_swapped(v->ctx) && nset == 2 ? (s ^ 1u) : s;
+}
+
 static void sgx_vbuf_layout(struct sgx_vbuf *v)
 {
 	struct vertex_info *vi = &v->vinfo;
@@ -311,7 +324,9 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 			fprintf(sgx_log(), "sgx: vbuf: set %u width %u sampled %u"
 				" found %d\n", q, at->set[q].width,
 				at->set[q].sampled,
-				q < (unsigned)nfound ? found[q] : -1);
+				sgx_vbuf_set_input(v, q, at->nset) <
+				(unsigned)nfound ?
+				found[sgx_vbuf_set_input(v, q, at->nset)] : -1);
 	}
 	memcpy(v->found, found, sizeof found);
 	sgx_dbg("layout: %d varying(s), tex mask 0x%x -> colour %d, coord %d\n",
@@ -368,10 +383,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 			 * set's own position: sampled sets are numbered
 			 * first so their index is a texissue the frame can
 			 * hand a texture unit. */
-			int fv = sgx_fs_set_varying(v->ctx, s);
-			unsigned fs = fv >= 0 ? (unsigned)fv :
-				      (sgx_fs_sets_swapped(v->ctx) &&
-				       at->nset == 2 ? (s ^ 1u) : s);
+			unsigned fs = sgx_vbuf_set_input(v, s, at->nset);
 			int src = (int)fs < nfound ? found[fs] : -1;
 
 			/* gl_FragCoord is fed from the position the epilogue
@@ -1772,7 +1784,10 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 
 			/* A sprite's set has no vertex output behind it;
 			 * the widening wrote it and it has to go over. */
-			if (((int)s < v->nfound && v->found[s] >= 0) ||
+			unsigned fi = sgx_vbuf_set_input(v, s,
+							 v->attribs->nset);
+
+			if (((int)fi < v->nfound && v->found[fi] >= 0) ||
 			    (int)s == sgx_fs_fragcoord_set(v->ctx) ||
 			    (v->prim == MESA_PRIM_POINTS &&
 			     sgx_vbuf_set_is_sprite(v, s))) {

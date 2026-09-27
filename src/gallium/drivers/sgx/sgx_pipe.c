@@ -2440,6 +2440,23 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c);
 static void sgx_pipe_submit_pending_why(struct sgx_pipe_context *c,
 					const char *why);
 
+/* The part is about to write the bound targets. Their staging copies are
+ * stale from here, and not only from the bind: a target kept bound across
+ * frames and read back between them - ioquake3's HDR scene, copied to the
+ * window every frame - otherwise hands back the first frame read for ever. */
+static void sgx_pipe_fb_written(struct sgx_pipe_context *c)
+{
+	unsigned cb;
+
+	for (cb = 0; cb < c->fb.nr_cbufs; cb++)
+		if (c->fb.cbufs[cb].texture)
+			((struct sgx_pipe_resource *)
+			 c->fb.cbufs[cb].texture)->r.stage_valid = 0;
+	if (c->fb.zsbuf.texture)
+		((struct sgx_pipe_resource *)
+		 c->fb.zsbuf.texture)->r.stage_valid = 0;
+}
+
 static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 			   uint32_t color_mask, uint8_t stencil_mask,
 			   const struct pipe_scissor_state *scissor,
@@ -2450,6 +2467,7 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 	uint32_t packed;
 
 	(void)scissor;
+	sgx_pipe_fb_written(c);
 	/* color_mask is a per-channel write mask, so all four channels is 0xf;
 	 * stencil_mask is the bits of the stencil buffer to clear. Neither is
 	 * honoured here - the frame clears as it begins, with one colour and
@@ -5205,8 +5223,12 @@ static int sgx_pipe_blit_gpu(struct sgx_pipe_context *c,
 		b.mask = PIPE_MASK_RGBA;
 		b.filter = PIPE_TEX_FILTER_NEAREST;
 	} else if (info->mask != PIPE_MASK_RGBA ||
-		   info->src.format != info->dst.format ||
-		   !(info->dst.resource->bind & PIPE_BIND_RENDER_TARGET)) {
+		   !(info->dst.resource->bind & PIPE_BIND_RENDER_TARGET) ||
+		   (info->src.format != info->dst.format &&
+		    !(info->src.resource->bind & PIPE_BIND_RENDER_TARGET))) {
+		/* a format conversion only from a surface drawn to, as a
+		 * half-float scene copied to the window is; an upload's
+		 * staging copy converts on the CPU */
 		return 0;
 	}
 	if (!util_blitter_is_blit_supported(c->blitter, &b))
@@ -5216,6 +5238,7 @@ static int sgx_pipe_blit_gpu(struct sgx_pipe_context *c,
 		info->src.box.height, util_format_short_name(info->dst.format),
 		info->dst.box.width, info->dst.box.height,
 		zs ? " (as raw words)" : "");
+	((struct sgx_pipe_resource *)info->dst.resource)->r.stage_valid = 0;
 	c->in_blit = 1;
 	sgx_pipe_submit_pending_why(c, "blit");
 	sgx_blitter_save(c);
@@ -9241,6 +9264,26 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 			"%u\n", c->velems->n, SGX_HWTCL_MAX_IN);
 		return 0;
 	}
+	/* One record is both what the fetch reads and what the fragment
+	 * program's iterators take, so it has to hold the wider of the two
+	 * inside the fetch's depth; past it the frame is refused at flush
+	 * and everything drawn into it is lost. */
+	{
+		const struct sgx_shader *fs = c->cur_fs;
+		unsigned need = sgx_hwtcl_record_dwords(c->vs_const_n);
+
+		if (c->velems->n * 4u > need)
+			need = c->velems->n * 4u;
+		if (fs && fs->attribs.nset &&
+		    xpsb_attrib_stride(&fs->attribs) > need)
+			need = xpsb_attrib_stride(&fs->attribs);
+		if (need > SGX_HWTCL_PA_DEPTH) {
+			sgx_dbg("hwtcl: refused, the record needs %u dwords "
+				"and the fetch takes %u\n", need,
+				SGX_HWTCL_PA_DEPTH);
+			return 0;
+		}
+	}
 
 	sgx_dbg("hwtcl: %u attribute(s), %u vertex constant(s)\n",
 		c->velems->n, c->vs_const_n);
@@ -10060,6 +10103,7 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 {
 	uint64_t t = sgx_perf_mark();
 
+	sgx_pipe_fb_written((struct sgx_pipe_context *)pc);
 	sgx_pipe_draw_vbo_inner(pc, info, drawid_offset, indirect, draws,
 				num_draws);
 	sgx_perf_add(5, t);
