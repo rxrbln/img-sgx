@@ -115,6 +115,9 @@ struct sgx_pipe_screen {
 	 * two contexts on one screen counting into the same register would
 	 * each read the other's draws. */
 	unsigned vis_used;
+	/* Resources destroyed while a frame still names them or the part
+	 * may still read them: freed once neither holds */
+	struct sgx_pipe_resource *zombies;
 };
 
 struct sgx_pipe_velems;
@@ -366,6 +369,10 @@ struct sgx_pipe_resource {
 	 * and keeps it, writing through it for draw after draw without ever
 	 * unmapping, so a copy taken once is stale from the next write on. */
 	unsigned write_mapped;
+	/* Shared with another process, imported or exported: its contents
+	 * can be read where this driver does not see it */
+	unsigned external;
+	struct sgx_pipe_resource *zombie_next;
 	/* A depth resource's own format, for the CPU's view of it. The
 	 * surface holds what the ISP stores - SGX_DEPTH_SURF_FMT - whatever
 	 * the caller named, and a map converts through this staging copy:
@@ -1130,6 +1137,10 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	 * without allocating a temporary to bounce through
 	 * (glamor_copy_needs_temp). */
 	c->texture_barrier = !SGX_ENVS("SGX_NO_TEX_BARRIER");
+	/* With the barrier, glamor scrolls inside one pixmap instead of
+	 * bouncing every scroll through a temporary: sgx_pipe_order_bounce(). */
+	c->tile_raster_order = c->texture_barrier &&
+			       !SGX_ENVS("SGX_NO_TILE_ORDER");
 	c->npot_textures = sgx_screen_cap(SGX_CAP_NPOT_TEXTURES) != 0;
 	/* The part counts: eight ISP visibility registers, armed per object
 	 * through ISP word B (sgxdefs.h:1435-1438), read back by the kernel
@@ -1527,6 +1538,8 @@ static bool sgx_pipe_resource_get_handle(struct pipe_screen *ps,
 	int fd;
 
 	(void)pc; (void)usage;
+	if (r)
+		r->external = 1;
 	if (!r || !r->r.bo.handle)
 		return false;
 	/* The buffer is about to be named outside this driver, where nothing
@@ -1626,6 +1639,7 @@ sgx_pipe_resource_from_handle(struct pipe_screen *ps,
 	pipe_reference_init(&r->b.b.reference, 1);
 	if (templ->target == PIPE_BUFFER)
 		threaded_resource_init(&r->b.b, false);
+	r->external = 1;
 	r->r.format = fmt;
 	r->r.width = templ->width0;
 	r->r.height = templ->height0;
@@ -1684,20 +1698,19 @@ static void sgx_pipe_replace_buffer_storage(struct pipe_context *pc,
 	o->write_mapped = 0;
 }
 
-static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
-				      struct pipe_resource *pres)
+static void sgx_pipe_resource_free(struct pipe_screen *ps,
+				   struct pipe_resource *pres)
 {
 	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
 
-	(void)ps;
-	if (!r)
-		return;
 	if (pres->target == PIPE_BUFFER)
 		threaded_resource_deinit(pres);
 	/* Before anything is unbound or freed: the render on the core names
 	 * this buffer by address, and taking the address away underneath it
-	 * faults rather than skips. */
-	sgx_wait_idle(r->ws);
+	 * faults rather than skips. Only a buffer the part can still be
+	 * reading waits; a reaped zombie never does. */
+	if (sgx_bo_needs_wait(r->ws, &r->r.bo))
+		sgx_wait_idle(r->ws);
 	/* A resource still bound somewhere must be taken out of it first. A
 	 * pixmap glamor drops while it is the frame's texture left the unit's
 	 * fixed address unmapped, and the frame samples that address whatever
@@ -1745,6 +1758,59 @@ static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
 	free(r->zrow);
 	free(r->srow);
 	FREE(r);
+}
+
+/* Whether a destroyed resource must outlive the call: a frame not yet sent
+ * names it by address, or the part may still be reading it */
+static int sgx_pipe_resource_held(struct sgx_pipe_screen *s,
+				  struct sgx_pipe_resource *r)
+{
+	struct sgx_pipe_context *c;
+
+	for (c = s ? s->ctxs : NULL; c; c = c->next)
+		if (sgx_context_frame_uses(&c->ctx, &r->r.bo))
+			return 1;
+	return sgx_bo_needs_wait(r->ws, &r->r.bo);
+}
+
+static void sgx_pipe_reap(struct sgx_pipe_screen *s)
+{
+	struct sgx_pipe_resource **pp;
+
+	if (!s)
+		return;
+	for (pp = &s->zombies; *pp;) {
+		struct sgx_pipe_resource *r = *pp;
+
+		if (sgx_pipe_resource_held(s, r)) {
+			pp = &r->zombie_next;
+			continue;
+		}
+		*pp = r->zombie_next;
+		sgx_pipe_resource_free(&s->base, &r->b.b);
+	}
+}
+
+/* A display server frees a temporary pixmap per operation. Sending the frame
+ * that names it and waiting for the part to go idle, for each, cost GTK's
+ * menus a scene and a stall per pixmap; the buffer waits here instead.
+ * SGX_NO_DEFER_FREE frees at once, as before. */
+static void sgx_pipe_resource_destroy(struct pipe_screen *ps,
+				      struct pipe_resource *pres)
+{
+	struct sgx_pipe_screen *s = (struct sgx_pipe_screen *)ps;
+	struct sgx_pipe_resource *r = (struct sgx_pipe_resource *)pres;
+
+	if (!r)
+		return;
+	sgx_pipe_reap(s);
+	if (s && !SGX_ENVS("SGX_NO_DEFER_FREE") &&
+	    sgx_pipe_resource_held(s, r)) {
+		r->zombie_next = s->zombies;
+		s->zombies = r;
+		return;
+	}
+	sgx_pipe_resource_free(ps, pres);
 }
 
 /* --- fences ------------------------------------------------------------- */
@@ -1885,6 +1951,13 @@ static void sgx_pipe_screen_destroy(struct pipe_screen *ps)
 
 	if (!s)
 		return;
+	while (s->zombies) {
+		struct sgx_pipe_resource *r = s->zombies;
+
+		s->zombies = r->zombie_next;
+		sgx_wait_idle(s->ws);
+		sgx_pipe_resource_free(ps, &r->b.b);
+	}
 	slab_destroy_parent(&s->transfer_pool);
 	if (s->ws)
 		sgx_winsys_destroy(s->ws);
@@ -5541,7 +5614,7 @@ static void sgx_pipe_texture_barrier(struct pipe_context *pc, unsigned flags)
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
 	(void)flags;
-	if (!c || !c->ctx.draws)
+	if (!c || (!c->ctx.draws && !sgx_clear_pending(&c->ctx)))
 		return;
 	sgx_perf_note("texture barrier");
 	if (!sgx_flush(&c->ctx))
@@ -5558,8 +5631,24 @@ static void sgx_pipe_flush(struct pipe_context *pc,
 {
 	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
 
-	(void)flags;
 	c->draws_seen = 0;
+	sgx_pipe_reap(c->screen);
+	/* A plain flush into a surface only this context reads - a display
+	 * server's glFlush at idle, into an off-screen pixmap - keeps the
+	 * frame open: everything that can read the surface ends the frame
+	 * itself (a map, a target switch, a sample of it). GTK's menus cost
+	 * a one-draw scene a request otherwise. SGX_NO_LAZY_FLUSH submits. */
+	if (!fence && !(flags & PIPE_FLUSH_END_OF_FRAME) && c->ctx.draws &&
+	    c->fb.nr_cbufs && c->fb.cbufs[0].texture &&
+	    !(c->fb.cbufs[0].texture->bind &
+	      (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED |
+	       PIPE_BIND_DISPLAY_TARGET)) &&
+	    !((struct sgx_pipe_resource *)c->fb.cbufs[0].texture)->external &&
+	    !SGX_ENVS("SGX_NO_LAZY_FLUSH")) {
+		sgx_dbg("flush: kept open, %u draw(s) into an off-screen "
+			"target\n", c->ctx.draws);
+		return;
+	}
 	/* A clear with no draw behind it is still work. Testing only for
 	 * draws here is what made glClear do nothing at all: the frame's
 	 * first record is the clear itself, and sgx_flush() knows that, but
@@ -10092,6 +10181,64 @@ static void sgx_pipe_resettle_views(struct sgx_pipe_context *c)
 	}
 }
 
+/* GL_MESA_tile_raster_order. The part walks the tiles in increasing x and y
+ * and a tile reaches memory when it is done, so a draw sampling its own target
+ * reads what it has not yet written as long as the source lies right of and
+ * below the destination - a scroll up. Any other order samples a copy of the
+ * target taken first. Returns the units swapped; had/tmp hold what to undo. */
+static unsigned sgx_pipe_order_bounce(struct sgx_pipe_context *c,
+				      struct pipe_sampler_view **had,
+				      struct pipe_sampler_view **tmp)
+{
+	const struct sgx_pipe_rast *r = c->cur_rast;
+	struct pipe_resource *rt = c->fb.nr_cbufs ? c->fb.cbufs[0].texture :
+			       NULL, *copy = NULL;
+	unsigned i, mask = 0;
+
+	if (!r || !rt || !r->pipe.tile_raster_order_fixed ||
+	    (r->pipe.tile_raster_order_increasing_x &&
+	     r->pipe.tile_raster_order_increasing_y))
+		return 0;
+	for (i = 0; i < c->ncur_views && i < SGX_MAX_TEX_UNITS && i < 32; i++) {
+		struct pipe_sampler_view *pv = c->cur_views[i];
+
+		if (!pv || pv->texture != rt)
+			continue;
+		if (!copy) {
+			struct pipe_resource t = { 0 };
+			unsigned lv = c->fb.cbufs[0].level;
+			struct pipe_box b;
+
+			t.target = rt->target;
+			t.format = rt->format;
+			t.width0 = rt->width0;
+			t.height0 = rt->height0;
+			t.depth0 = 1;
+			t.array_size = 1;
+			t.last_level = rt->last_level;
+			t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+			copy = c->base.screen->resource_create(c->base.screen,
+							       &t);
+			if (!copy)
+				break;
+			u_box_2d(0, 0, u_minify(rt->width0, lv),
+				 u_minify(rt->height0, lv), &b);
+			sgx_perf_note("tile order bounce");
+			sgx_pipe_resource_copy_region(&c->base, copy, lv, 0, 0,
+						      0, rt, lv, &b);
+		}
+		tmp[i] = sgx_pipe_create_sampler_view(&c->base, copy, pv);
+		if (!tmp[i])
+			continue;
+		had[i] = pv;
+		sgx_pipe_set_sampler_views(&c->base, MESA_SHADER_FRAGMENT, i, 1,
+					   0, &tmp[i]);
+		mask |= 1u << i;
+	}
+	pipe_resource_reference(&copy, NULL);
+	return mask;
+}
+
 /* Timed as a whole - the transform the draw module runs for a program the part
  * cannot take is inside here, and the report has no other way to see it. */
 static void sgx_pipe_draw_vbo(struct pipe_context *pc,
@@ -10101,11 +10248,20 @@ static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			      const struct pipe_draw_start_count_bias *draws,
 			      unsigned num_draws)
 {
+	struct sgx_pipe_context *c = (struct sgx_pipe_context *)pc;
+	struct pipe_sampler_view *had[SGX_MAX_TEX_UNITS], *tmp[SGX_MAX_TEX_UNITS];
 	uint64_t t = sgx_perf_mark();
+	unsigned bounced = sgx_pipe_order_bounce(c, had, tmp), i;
 
-	sgx_pipe_fb_written((struct sgx_pipe_context *)pc);
+	sgx_pipe_fb_written(c);
 	sgx_pipe_draw_vbo_inner(pc, info, drawid_offset, indirect, draws,
 				num_draws);
+	for (i = 0; bounced >> i; i++)
+		if (bounced & (1u << i)) {
+			sgx_pipe_set_sampler_views(pc, MESA_SHADER_FRAGMENT, i,
+						   1, 0, &had[i]);
+			sgx_pipe_sampler_view_destroy(pc, tmp[i]);
+		}
 	sgx_perf_add(5, t);
 }
 

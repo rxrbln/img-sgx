@@ -291,6 +291,12 @@ struct sgx_context {
 	unsigned dmg_x0, dmg_y0, dmg_w, dmg_h;
 	float last_box[4];	/* the last draw's bounding box, for dumps */
 	int dmg_on;
+	/* What this damaged frame uploaded, as (float offset, vertices,
+	 * stride) triples, so the region's corner can move: the positions
+	 * are written relative to it. dmg_span_bad: some cannot be moved. */
+	uint32_t *dmg_span;
+	unsigned ndmg_span, admg_span;
+	int dmg_span_bad;
 
 	int scissor_on;		/* a rectangle has been set */
 	int scissor_enable;	/* and the rasterizer asks for it */

@@ -252,6 +252,8 @@ void sgx_context_fini(struct sgx_context *ctx)
 
 	if (!ctx)
 		return;
+	free(ctx->dmg_span);
+	ctx->dmg_span = NULL;
 	/* The context owns its four objects, so it releases them. Zeroing the
 	 * struct without this leaves them bound in the kernel for the lifetime
 	 * of the file descriptor. */
@@ -3834,6 +3836,38 @@ static int ctx_range_room(struct sgx_context *ctx)
 static struct { const char *why; unsigned n; } sgx_split_reason[16];
 static unsigned sgx_split_nreason, sgx_split_total;
 
+/* Move the damage region's corner to (x0, y0), up and left of where it is,
+ * by shifting every position this frame uploaded relative to the old one.
+ * Returns 0 when it moved; the caller ends the frame otherwise. */
+static int ctx_damage_rebase(struct sgx_context *ctx, unsigned x0, unsigned y0)
+{
+	float dx = (float)ctx->dmg_x0 - (float)x0;
+	float dy = (float)ctx->dmg_y0 - (float)y0;
+	float *v;
+	unsigned q;
+
+	if (ctx->dmg_span_bad || !ctx->bo[SGX_CTX_BO_VTX].map ||
+	    x0 > ctx->dmg_x0 || y0 > ctx->dmg_y0 ||
+	    SGX_ENV("SGX_NO_DAMAGE_REBASE"))
+		return -1;
+	v = (float *)((char *)ctx->bo[SGX_CTX_BO_VTX].map + XPSB_VTX_OFF);
+	for (q = 0; q < ctx->ndmg_span; q++) {
+		float *p = v + ctx->dmg_span[q * 3];
+		uint32_t n = ctx->dmg_span[q * 3 + 1];
+		uint32_t st = ctx->dmg_span[q * 3 + 2], i;
+
+		for (i = 0; i < n; i++, p += st) {
+			p[0] += dx;
+			p[1] += dy;
+		}
+	}
+	ctx->dmg_w += ctx->dmg_x0 - x0;
+	ctx->dmg_h += ctx->dmg_y0 - y0;
+	ctx->dmg_x0 = x0;
+	ctx->dmg_y0 = y0;
+	return 0;
+}
+
 static int ctx_split(const char *why)
 {
 	unsigned i;
@@ -3943,6 +3977,37 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		}
 		out = (float *)(b + XPSB_VTX_OFF) + cur;
 		ctx->vtx_float_cursor = cur + (size_t)count * s;
+		/* the positions go in relative to the damage corner, which
+		 * ctx_damage_rebase() may yet move */
+		if (ctx->dmg_on > 0) {
+			if (ctx->hwtcl) {
+				ctx->dmg_span_bad = 1;
+			} else {
+				if (ctx->ndmg_span == ctx->admg_span) {
+					unsigned na = ctx->admg_span ?
+						      ctx->admg_span * 2u : 64u;
+					uint32_t *ns = realloc(ctx->dmg_span,
+							       na * 3u *
+							       sizeof *ns);
+
+					if (ns) {
+						ctx->dmg_span = ns;
+						ctx->admg_span = na;
+					}
+				}
+				if (ctx->ndmg_span < ctx->admg_span) {
+					uint32_t *sp = ctx->dmg_span +
+						       ctx->ndmg_span * 3u;
+
+					sp[0] = (uint32_t)cur;
+					sp[1] = count;
+					sp[2] = (uint32_t)s;
+					ctx->ndmg_span++;
+				} else {
+					ctx->dmg_span_bad = 1;
+				}
+			}
+		}
 	}
 	idx = (uint16_t *)(b + XPSB_IDX_OFF) + base;
 
@@ -4559,7 +4624,26 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 				 * The frame ends instead; the continuation
 				 * loads each tile back, so what is already
 				 * drawn survives. */
+				/* Or the region grows to hold both, its
+				 * corner moving with what is already in */
 				if (ctx->draws &&
+				    !ctx_damage_rebase(ctx,
+						       x0 < ctx->dmg_x0 ? x0 :
+						       ctx->dmg_x0,
+						       y0 < ctx->dmg_y0 ? y0 :
+						       ctx->dmg_y0)) {
+					unsigned ux1 = ctx->dmg_x0 + ctx->dmg_w,
+						 uy1 = ctx->dmg_y0 + ctx->dmg_h;
+
+					if (x1 > ux1)
+						ux1 = x1;
+					if (y1 > uy1)
+						uy1 = y1;
+					x0 = ctx->dmg_x0;
+					y0 = ctx->dmg_y0;
+					x1 = ux1;
+					y1 = uy1;
+				} else if (ctx->draws &&
 				    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
 					sgx_ctx_dbg("damage: the region moved "
 						    "to %u,%u; the frame "
@@ -4574,7 +4658,8 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 		} else {
 			if (ctx->dmg_on > 0 && ctx->draws &&
 			    !SGX_ENV("SGX_NO_DAMAGE_SPLIT")) {
-				if (ctx->dmg_x0 || ctx->dmg_y0) {
+				if ((ctx->dmg_x0 || ctx->dmg_y0) &&
+				    ctx_damage_rebase(ctx, 0, 0)) {
 					sgx_ctx_dbg("damage: no region now; "
 						    "the frame ends\n");
 					return ctx_split("no damage region now");
@@ -4590,7 +4675,8 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 			/* The draw reaches the whole surface. From the origin
 			 * the extent can grow to it and the frame carries on;
 			 * anywhere else the corner would have to move. */
-			if (ctx->dmg_x0 || ctx->dmg_y0) {
+			if ((ctx->dmg_x0 || ctx->dmg_y0) &&
+			    ctx_damage_rebase(ctx, 0, 0)) {
 				sgx_ctx_dbg("damage: unscissored draw; the "
 					    "frame ends\n");
 				return ctx_split("an unscissored draw");
@@ -4768,6 +4854,8 @@ void sgx_context_drop_frame(struct sgx_context *ctx)
 	ctx->nrange = 0;
 	ctx->nconst_copy = 0;
 	ctx->frame_vtx_floats = 0;
+	ctx->ndmg_span = 0;
+	ctx->dmg_span_bad = 0;
 	ctx->nframe_tex = 0;
 	ctx->nuni_set = 0;
 	ctx->nfs_uni_set = 0;
@@ -8810,6 +8898,8 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 		 * something malformed reached the hardware. */
 		ctx_damage_restore(ctx, dmg_off, dmg_extent);
 		ctx->dmg_on = 0;
+		ctx->ndmg_span = 0;
+		ctx->dmg_span_bad = 0;
 		/* The frame is gone and the next one is built from scratch,
 		 * which is the whole of what a failed submit means here.
 		 * Refusing every draw after it turned one bad frame into a
@@ -9026,6 +9116,8 @@ drop:
 	if (ctx->pass_keep)
 		return sgx_wait_idle(ctx->ws);
 	ctx->dmg_on = 0;
+	ctx->ndmg_span = 0;
+	ctx->dmg_span_bad = 0;
 	/* A clearing pass covered every region with its background object, so
 	 * every region's depth was stored and the buffer is whole. A damage
 	 * pass stored a different layout over part of it, so it is not. Any
