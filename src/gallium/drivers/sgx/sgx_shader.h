@@ -141,6 +141,11 @@ struct sgx_shader {
 	struct sgx_shader *nokill;
 	unsigned gen, nokill_gen;
 	unsigned char nokill_bad;
+	/* The build with its colour input read as 1.0, for a draw whose every
+	 * vertex colour is white: nothing is iterated for it. */
+	struct sgx_shader *white;
+	unsigned white_gen;
+	unsigned char white_bad;
 	/* Punch-through with visibility feedback (SGX_PT): where phase 1
 	 * starts, in instructions, and the pool dword the two feedback words
 	 * go in. Zero phase 1 is the old single-phase form. */

@@ -66,6 +66,7 @@ struct sgx_context;
 struct sgx_shader;
 static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh);
 static void sgx_fs_drop_f16(struct sgx_context *ctx, struct sgx_shader *sh);
+static void sgx_fs_drop_white(struct sgx_context *ctx, struct sgx_shader *sh);
 #include "tgsi_parse.h"
 
 #include <math.h>
@@ -490,6 +491,8 @@ struct sgx_pipe_vs {
 	/* Every colour the program writes is clamped to [0,1], as the state
 	 * tracker's clamp lowering leaves them. */
 	int colour_sat;
+	/* The input the primary colour output copies unchanged, or -1 */
+	int colour_in;
 };
 
 struct sgx_pipe_fence {
@@ -2054,6 +2057,7 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 	if (c->frame_fs == state)
 		c->frame_fs = NULL;
 	sgx_fs_drop_nokill(&c->ctx, state);
+	sgx_fs_drop_white(&c->ctx, state);
 	sgx_fs_drop_f16(&c->ctx, state);
 	sgx_forget_fs(&c->ctx, state);
 	sgx_shader_fini((struct sgx_shader *)state);
@@ -6174,6 +6178,7 @@ static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
 		return -1;
 	}
 	sgx_fs_drop_nokill(&c->ctx, sh);
+	sgx_fs_drop_white(&c->ctx, sh);
 	sgx_fs_drop_f16(&c->ctx, sh);
 	sgx_shader_fini(sh);
 	free(sh->src_insns);
@@ -6718,6 +6723,26 @@ int sgx_shader_retarget_border(struct sgx_shader *sh,
 	return sgx_fs_fits(sh, cerr, sizeof cerr) ? 0 : -1;
 }
 
+/* A variant's compile reads these keys from its own object, so it borrows
+ * the program's for the build and hands the arrays back after */
+static void sgx_fs_lend_keys(struct sgx_shader *v, const struct sgx_shader *sh)
+{
+	v->swz_key = sh->swz_key;
+	v->nswz_key = sh->nswz_key;
+	v->cmp_key = sh->cmp_key;
+	v->ncmp_key = sh->ncmp_key;
+	v->shadow_mask = sh->shadow_mask;
+	v->clamp_key = sh->clamp_key;
+}
+
+static void sgx_fs_return_keys(struct sgx_shader *v)
+{
+	v->swz_key = NULL;
+	v->nswz_key = 0;
+	v->cmp_key = NULL;
+	v->ncmp_key = 0;
+}
+
 /* Drop the kill-free build of a program, wherever the context names it */
 static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh)
 {
@@ -6725,6 +6750,7 @@ static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh)
 		return;
 	if (ctx)
 		sgx_forget_fs(ctx, sh->nokill);
+	sgx_fs_drop_white(ctx, sh->nokill);
 	sgx_fs_drop_f16(ctx, sh->nokill);
 	sgx_shader_fini(sh->nokill);
 	free(sh->nokill->src_insns);
@@ -6762,10 +6788,12 @@ static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
 	n = sgx_strip_kills(sh->src_insns, sh->src_n, ins);
 	sgx_shader_compile_lock();
 	sgx_fs_keys_set(sh);
+	sgx_fs_lend_keys(v, sh);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, ins, n, NULL, 0,
 				     sh->src_io, cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
+	sgx_fs_return_keys(v);
 	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	/* Kept, like any program's, so its own builds can follow it */
@@ -6809,6 +6837,126 @@ static void sgx_fs_drop_f16(struct sgx_context *ctx, struct sgx_shader *sh)
 	}
 }
 
+static void sgx_fs_drop_white(struct sgx_context *ctx, struct sgx_shader *sh)
+{
+	if (!sh || !sh->white)
+		return;
+	if (ctx)
+		sgx_forget_fs(ctx, sh->white);
+	sgx_fs_drop_f16(ctx, sh->white);
+	sgx_shader_fini(sh->white);
+	free(sh->white->src_insns);
+	free(sh->white->src_io);
+	free(sh->white->cls_key);
+	free(sh->white->border_key);
+	free(sh->white);
+	sh->white = NULL;
+}
+
+/* The fragment input carrying the primary colour, or -1 */
+static int sgx_fs_colour_input(const struct sgx_shader *sh)
+{
+	unsigned i;
+
+	for (i = 0; sh->src_io && i < sh->src_io->nin; i++)
+		if (sh->src_io->in_semantic[i] == SGX_SEM_COLOR &&
+		    sh->src_io->in_index[i] == 0)
+			return (int)i;
+	return -1;
+}
+
+/* The program with its colour input read as 1.0 and no longer declared, so
+ * the record carries no colour and nothing is iterated for it. Exact for a
+ * draw whose every vertex colour is white. */
+static struct sgx_shader *sgx_fs_white(struct sgx_pipe_context *c,
+				       struct sgx_shader *sh)
+{
+	const struct sgx_shader *ks = sh->key_src ? sh->key_src : sh;
+	struct tgsi_insn *ins;
+	struct tgsi_io *io;
+	struct sgx_shader *v;
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+	unsigned i, k;
+	int ci;
+
+	if (sh->white && sh->white_gen == sh->gen)
+		return sh->white;
+	sgx_fs_drop_white(&c->ctx, sh);
+	if (sh->white_bad && sh->white_gen == sh->gen)
+		return NULL;
+	sh->white_gen = sh->gen;
+	sh->white_bad = 1;
+	ci = sgx_fs_colour_input(sh);
+	/* a split coordinate names an input by number */
+	if (ci < 0 || !sh->src_insns || sh->coord_split_in >= 0)
+		return NULL;
+	ins = malloc(sh->src_n * sizeof *ins);
+	io = malloc(sizeof *io);
+	v = calloc(1, sizeof *v);
+	if (!ins || !io || !v) {
+		free(ins);
+		free(io);
+		free(v);
+		return NULL;
+	}
+	memcpy(ins, sh->src_insns, sh->src_n * sizeof *ins);
+	for (i = 0; i < sh->src_n; i++)
+		for (k = 0; k < ins[i].nsrc; k++) {
+			struct tgsi_src *r = &ins[i].src[k];
+
+			if (r->file != TGSI_F_INPUT)
+				continue;
+			if (r->index == (unsigned)ci) {
+				r->file = TGSI_F_IMMEDIATE;
+				r->index = 0;
+				r->imm[0] = r->imm[1] = r->imm[2] =
+					r->imm[3] = 1.0f;
+			} else if (r->index > (unsigned)ci) {
+				r->index--;
+			}
+		}
+	*io = *sh->src_io;
+	for (i = (unsigned)ci; i + 1 < io->nin; i++) {
+		io->in_semantic[i] = io->in_semantic[i + 1];
+		io->in_index[i] = io->in_index[i + 1];
+	}
+	io->nin--;
+	sgx_shader_compile_lock();
+	sgx_fs_keys_set(ks);
+	sgx_fs_lend_keys(v, ks);
+	v->clamp_key = sh->clamp_key;
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, ins, sh->src_n,
+				     NULL, 0, io, cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_fs_return_keys(v);
+	sgx_fs_keys_clear();
+	sgx_shader_compile_unlock();
+	v->key_src = ks;
+	v->src_insns = ins;
+	v->src_n = sh->src_n;
+	v->src_io = io;
+	if (st != SGX_SHADER_OK || v->uses_kill != sh->uses_kill ||
+	    v->tex_preiterated != sh->tex_preiterated ||
+	    !sgx_fs_fits(v, cerr, sizeof cerr)) {
+		sgx_dbg("no white-colour build of program %p: %s\n",
+			(void *)sh, st != SGX_SHADER_OK ?
+			sgx_shader_status_name(st) :
+			"it differs from the program in form");
+		sgx_shader_fini(v);
+		free(v->src_insns);
+		free(v->src_io);
+		free(v->cls_key);
+		free(v->border_key);
+		free(v);
+		return NULL;
+	}
+	sh->white = v;
+	sh->white_bad = 0;
+	return v;
+}
+
 /* The build of a program for one pass of a half-float target: the same
  * source and keys, packing that pass's two channels as an f16 pair. Kept
  * until the program is rebuilt. */
@@ -6839,12 +6987,14 @@ static struct sgx_shader *sgx_fs_f16(struct sgx_context *ctx,
 		return NULL;
 	sgx_shader_compile_lock();
 	sgx_fs_keys_set(sh->key_src ? sh->key_src : sh);
+	sgx_fs_lend_keys(v, sh->key_src ? sh->key_src : sh);
 	sgx_shader_f16_out((int)pass + 1);
 	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, sh->src_insns,
 				     sh->src_n, NULL, 0, sh->src_io, cerr,
 				     sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
+	sgx_fs_return_keys(v);
 	sgx_shader_f16_out(0);
 	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
@@ -7555,6 +7705,171 @@ static int sgx_vs_colours_saturated(const nir_shader *nir)
 	return any;
 }
 
+/* Whether every vertex colour the draw reads is white: the vertex program
+ * copies it from an input, and that input's data is all ones over the
+ * draw's vertices. */
+static int sgx_draw_colour_white(struct sgx_pipe_context *c,
+				 const struct pipe_draw_info *info,
+				 const struct pipe_draw_start_count_bias *draws,
+				 unsigned num_draws)
+{
+	const struct sgx_pipe_vs *v = c->vs;
+	const struct sgx_pipe_rast *r = c->cur_rast;
+	const struct pipe_vertex_element *el;
+	const struct pipe_vertex_buffer *vb;
+	const unsigned char *p;
+	int64_t lo, hi, k;
+	size_t size, base, esz;
+	unsigned stride;
+	enum pipe_format f;
+
+	if (!v || v->colour_in < 0 || !c->velems || num_draws != 1 ||
+	    (unsigned)v->colour_in >= c->velems->n ||
+	    (r && r->pipe.light_twoside))
+		return 0;
+	el = &c->velems->el[v->colour_in];
+	if (el->instance_divisor || el->vertex_buffer_index >= c->nvb)
+		return 0;
+	vb = &c->vb[el->vertex_buffer_index];
+	p = vb->is_user_buffer ? vb->buffer.user :
+	    vb->buffer.resource ? sgx_pipe_resource_cpu(&c->base,
+							vb->buffer.resource) :
+	    NULL;
+	if (!p)
+		return 0;
+	size = !vb->is_user_buffer ? (size_t)vb->buffer.resource->width0 :
+				     SIZE_MAX;
+	if (info->index_size) {
+		if (!info->index_bounds_valid)
+			return 0;
+		lo = (int64_t)info->min_index + draws[0].index_bias;
+		hi = (int64_t)info->max_index + draws[0].index_bias;
+	} else {
+		if (!draws[0].count)
+			return 0;
+		lo = draws[0].start;
+		hi = (int64_t)draws[0].start + draws[0].count - 1;
+	}
+	stride = el->src_stride;
+	if (!stride)
+		lo = hi = 0;
+	f = el->src_format;
+	esz = f == PIPE_FORMAT_R8G8B8A8_UNORM ||
+	      f == PIPE_FORMAT_B8G8R8A8_UNORM ? 4u :
+	      f == PIPE_FORMAT_R8G8B8_UNORM ? 3u :
+	      f == PIPE_FORMAT_R32G32B32A32_FLOAT ? 16u :
+	      f == PIPE_FORMAT_R32G32B32_FLOAT ? 12u : 0u;
+	base = (size_t)vb->buffer_offset + el->src_offset;
+	if (!esz || lo < 0 || hi < lo ||
+	    base + (size_t)hi * stride + esz > size)
+		return 0;
+	for (k = lo; k <= hi; k++) {
+		const unsigned char *q = p + base + (size_t)k * stride;
+		unsigned j;
+
+		if (esz <= 4) {
+			for (j = 0; j < esz; j++)
+				if (q[j] != 0xffu)
+					return 0;
+		} else {
+			for (j = 0; j < esz / 4u; j++) {
+				float one;
+
+				memcpy(&one, q + j * 4u, 4);
+				if (one != 1.0f)
+					return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+/* The vertex input the primary colour output copies unchanged, saturated or
+ * not, or -1: a draw whose data there is all white then has a white colour */
+static int sgx_vs_colour_input(const nir_shader *nir)
+{
+	int in = -1, n = 0;
+
+	nir_foreach_function_impl(impl, nir) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				nir_intrinsic_instr *io;
+				const nir_intrinsic_instr *ld;
+				const nir_instr *pi;
+				const nir_def *d;
+				unsigned loc, wm, k;
+
+				if (instr->type != nir_instr_type_intrinsic)
+					continue;
+				io = nir_instr_as_intrinsic(instr);
+				if (io->intrinsic == nir_intrinsic_store_output) {
+					loc = nir_intrinsic_io_semantics(io).location;
+					wm = nir_intrinsic_write_mask(io) <<
+					     nir_intrinsic_component(io);
+					d = io->src[0].ssa;
+				} else if (io->intrinsic ==
+					   nir_intrinsic_store_deref) {
+					nir_variable *var =
+						nir_intrinsic_get_var(io, 0);
+
+					if (!var ||
+					    var->data.mode != nir_var_shader_out)
+						continue;
+					loc = (unsigned)var->data.location;
+					wm = nir_intrinsic_write_mask(io);
+					d = io->src[1].ssa;
+				} else {
+					continue;
+				}
+				if (loc != VARYING_SLOT_COL0)
+					continue;
+				n++;
+				if (wm != 0xfu || d->num_components != 4)
+					return -1;
+				pi = nir_def_instr_const(d);
+				if (pi->type == nir_instr_type_alu &&
+				    nir_instr_as_alu(pi)->op == nir_op_fsat) {
+					const nir_alu_instr *alu =
+						nir_instr_as_alu(pi);
+
+					for (k = 0; k < 4; k++)
+						if (alu->src[0].swizzle[k] != k)
+							return -1;
+					d = alu->src[0].src.ssa;
+					pi = nir_def_instr_const(d);
+				}
+				if (pi->type != nir_instr_type_intrinsic ||
+				    d->num_components != 4)
+					return -1;
+				ld = nir_instr_as_intrinsic(pi);
+				if (ld->intrinsic == nir_intrinsic_load_input) {
+					if (!nir_src_is_const(ld->src[0]) ||
+					    nir_src_as_uint(ld->src[0]) ||
+					    nir_intrinsic_component(ld))
+						return -1;
+					in = (int)nir_intrinsic_base(ld);
+				} else if (ld->intrinsic ==
+					   nir_intrinsic_load_deref) {
+					nir_deref_instr *dr =
+						nir_src_as_deref(ld->src[0]);
+					nir_variable *var =
+						nir_intrinsic_get_var(ld, 0);
+
+					if (!dr || dr->deref_type !=
+						   nir_deref_type_var ||
+					    !var ||
+					    var->data.mode != nir_var_shader_in)
+						return -1;
+					in = var->data.driver_location;
+				} else {
+					return -1;
+				}
+			}
+		}
+	}
+	return n == 1 ? in : -1;
+}
+
 static void *sgx_pipe_create_vs(struct pipe_context *pc,
 				const struct pipe_shader_state *st)
 {
@@ -7567,6 +7882,7 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 		free(v);
 		return NULL;
 	}
+	v->colour_in = -1;
 	/* The clone comes first. Both the draw module and nir_to_tgsi consume
 	 * the NIR they are handed, so compiling from the caller's after the
 	 * draw module has taken it reads a shader that is already gone -
@@ -7575,6 +7891,7 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 	pcopy = *st;
 	if (st->type == PIPE_SHADER_IR_NIR && st->ir.nir) {
 		v->colour_sat = sgx_vs_colours_saturated(st->ir.nir);
+		v->colour_in = sgx_vs_colour_input(st->ir.nir);
 		copy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
 		cloned = copy.ir.nir != NULL;
 		/* Both clones before the draw module takes the original, for
@@ -9717,19 +10034,30 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
 	}
 	/* A discard the bound constants cannot reach costs the draw hidden
-	 * surface removal for nothing: run the build without it, opaque. */
-	if (c->cur_fs && ((struct sgx_shader *)c->cur_fs)->uses_kill &&
-	    !SGX_ENVS("SGX_NO_KILLSPEC")) {
+	 * surface removal for nothing: run the build without it, opaque. And a
+	 * colour that is white at every vertex costs its iteration for
+	 * nothing: run the build that reads it as 1.0. */
+	if (c->cur_fs) {
 		struct sgx_shader *fs = (struct sgx_shader *)c->cur_fs;
-		const struct sgx_shader *want = fs;
+		struct sgx_shader *want = fs;
 
-		if (fs->src_insns &&
+		if (fs->uses_kill && !SGX_ENVS("SGX_NO_KILLSPEC") &&
+		    fs->src_insns &&
 		    !sgx_kill_possible(fs->src_insns, fs->src_n,
 				       c->ctx.fs_const, c->ctx.fs_const_dwords)) {
 			struct sgx_shader *v = sgx_fs_nokill(c, fs);
 
 			if (v) {
 				v->attribs.flatshade = fs->attribs.flatshade;
+				want = v;
+			}
+		}
+		if (!SGX_ENVS("SGX_NO_WHITE") && sgx_fs_colour_input(want) >= 0 &&
+		    sgx_draw_colour_white(c, info, draws, num_draws)) {
+			struct sgx_shader *v = sgx_fs_white(c, want);
+
+			if (v) {
+				v->attribs.flatshade = want->attribs.flatshade;
 				want = v;
 			}
 		}
