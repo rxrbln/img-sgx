@@ -2623,9 +2623,6 @@ int xpsb_tex_state(uint32_t *w0, uint32_t *w1,
 	return xpsb_tex_state_mode(w0, w1, s, XPSB_TEXCTL_CAPTURE);
 }
 
-int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d)
-{
-	unsigned bpp = xpsb_format_bpp(d->format);
 /* The pixel back end's pack mode for a target, EURASIA_PIXELBE2S0_PACKMODE
  * (sgxdefs.h), in the surface word's [31:28] as the vendor's 2D driver writes
  * it: a one-byte target is MONO8 (8). Without it every target was stored as
@@ -2635,6 +2632,9 @@ uint32_t xpsb_pbe_packmode(uint32_t fmt)
 	return fmt == XPSB_FMT_A8 ? 8u : 0u;
 }
 
+int xpsb_heap_set_dest(uint32_t *h, const struct xpsb_surface_desc *d)
+{
+	unsigned bpp = xpsb_format_bpp(d->format);
 
 	if (xpsb_surface_check(d) || !bpp) return -1;
 	/* The line stride counts pixels, as the vendor's 2D driver writes it
@@ -2970,9 +2970,6 @@ unsigned xpsb_gen_usse(uint32_t *u, uint32_t clear)
 	return XPSB_USSE_DW;
 }
 
-unsigned xpsb_usse_video(uint32_t *u, uint32_t fourcc)
-{
-	const uint32_t *prog;
 /* The end-of-tile emitpix2's state immediate, (srcsel << 6) | 0x204, spread
  * over both instruction words as the vendor's 2D driver writes it: srcsel is
  * the byte of the pixel a one-byte pack mode stores, 1 for a 16-bit one. */
@@ -2991,6 +2988,9 @@ void xpsb_usse_set_emit(uint32_t *u, unsigned srcsel)
 	}
 }
 
+unsigned xpsb_usse_video(uint32_t *u, uint32_t fourcc)
+{
+	const uint32_t *prog;
 	unsigned n = 0;
 
 	prog = xpsb_vidshader(fourcc, &n);
