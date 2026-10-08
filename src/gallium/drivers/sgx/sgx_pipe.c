@@ -4780,8 +4780,22 @@ static void *sgx_pipe_map_res_level(struct sgx_pipe_context *c,
 	    SGX_RESOURCE_OK)
 		return NULL;
 	*stride = ls ? ls : r->r.stride;
-	*fmt = pres->format;
+	/* a depth or stencil surface holds what the ISP stores, whatever it is called */
+	*fmt = util_format_is_depth_or_stencil(pres->format) ?
+	       SGX_DEPTH_SURF_FMT : pres->format;
 	return p;
+}
+
+static void sgx_res_level_size(const struct sgx_pipe_resource *r,
+			       unsigned level, int *w, int *h)
+{
+	if (r->r.nlevels && level < r->r.nlevels) {
+		*w = (int)r->r.level[level].width;
+		*h = (int)r->r.level[level].height;
+	} else {
+		*w = (int)r->r.width;
+		*h = (int)r->r.height;
+	}
 }
 
 static void *sgx_pipe_map_res(struct sgx_pipe_context *c,
@@ -5176,6 +5190,9 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	 * a surface copied to a surface like it, which is every window move
 	 * and every scroll.
 	 *
+	 * Not depth or stencil: the blitter writes those from the fragment
+	 * program, which the part does not, so the copy left nothing.
+	 *
 	 * in_blit stops the recursion: the blitter draws, the draw flushes,
 	 * and a flush can want a copy of its own. */
 	if (c->blitter && !c->in_blit && !SGX_ENVS("SGX_NO_GPU_COPY") &&
@@ -5183,6 +5200,7 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	    !((struct sgx_pipe_resource *)dst)->r.twiddled &&
 	    !((struct sgx_pipe_resource *)src)->r.twiddled &&
 	    dst->format == src->format &&
+	    !util_format_is_depth_or_stencil(dst->format) &&
 	    util_blitter_is_copy_supported(c->blitter, dst, src)) {
 		/* The caller's frame goes first. A frame carries one render
 		 * target and one set of state, and the blit is a draw into a
@@ -5336,6 +5354,36 @@ static int sgx_pipe_blit_gpu(struct sgx_pipe_context *c,
 	return 1;
 }
 
+/* One destination pixel of a linear blit: the four source texels around its
+ * centre, clamped to the source level as a sampler clamps to edge. */
+static void sgx_blit_linear_px(enum pipe_format df, void *dp, unsigned ds,
+			       int x, int y, enum pipe_format sf,
+			       const void *sp, unsigned ss, int sw, int sh,
+			       const struct pipe_box *sb,
+			       const struct pipe_box *db)
+{
+	unsigned bs = util_format_get_blocksize(sf);
+	double fx = sb->x + ((double)(x - db->x) + 0.5) * sb->width /
+		    db->width - 0.5;
+	double fy = sb->y + ((double)(y - db->y) + 0.5) * sb->height /
+		    db->height - 0.5;
+	int ix = (int)floor(fx), iy = (int)floor(fy), i, k;
+	float ax = (float)(fx - ix), ay = (float)(fy - iy), t[4][4], o[4];
+
+	for (i = 0; i < 4; i++) {
+		int tx = CLAMP(ix + (i & 1), 0, sw - 1);
+		int ty = CLAMP(iy + (i >> 1), 0, sh - 1);
+
+		util_format_unpack_rgba(sf, t[i], (const char *)sp +
+					(size_t)ty * ss + (size_t)tx * bs, 1);
+	}
+	for (k = 0; k < 4; k++)
+		o[k] = (t[0][k] * (1 - ax) + t[1][k] * ax) * (1 - ay) +
+		       (t[2][k] * (1 - ax) + t[3][k] * ax) * ay;
+	util_format_pack_rgba(df, (char *)dp + (size_t)y * ds +
+			      (size_t)x * util_format_get_blocksize(df), o, 1);
+}
+
 static void sgx_pipe_blit(struct pipe_context *pc,
 			  const struct pipe_blit_info *info)
 {
@@ -5359,8 +5407,8 @@ static void sgx_pipe_blit(struct pipe_context *pc,
 			info->mask, info->filter);
 	if (sgx_pipe_blit_gpu(c, info))
 		return;
-	if (info->src.box.width == info->dst.box.width &&
-	    info->src.box.height == info->dst.box.height) {
+	/* a plain copy only without scissor, mask, conversion or out-of-bounds boxes */
+	if (util_can_blit_via_copy_region(info, false, false)) {
 		sgx_pipe_resource_copy_region(pc, info->dst.resource,
 					      info->dst.level, info->dst.box.x,
 					      info->dst.box.y, info->dst.box.z,
@@ -5368,10 +5416,8 @@ static void sgx_pipe_blit(struct pipe_context *pc,
 					      info->src.level, &info->src.box);
 		return;
 	}
-	/* Scaled or flipped, so each destination pixel is sampled rather than
-	 * copied. Nearest only, which is what glGenerateMipmap gets: a box
-	 * filter would be the better reduction, but the state tracker only
-	 * asks for this when the caller declined to supply the level itself.
+	/* Scaled, flipped, clipped, masked or converting, so each destination
+	 * pixel is sampled rather than copied, nearest or bilinear as asked.
 	 * ioquake3's opengl2 renderer lands here every frame with its depth
 	 * buffer flipped upside down, 1280x-720: a translate per pixel made
 	 * that 2.6 s a frame, so a row whose width is unchanged goes in one. */
@@ -5388,27 +5434,80 @@ static void sgx_pipe_blit(struct pipe_context *pc,
 	}
 	{
 		const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
-		/* Destination extent, which the state tracker keeps positive */
-		int dw = db->width, dh = db->height;
+		struct sgx_pipe_resource *sr =
+			(struct sgx_pipe_resource *)info->src.resource;
+		struct sgx_pipe_resource *dr =
+			(struct sgx_pipe_resource *)info->dst.resource;
+		int zs = util_format_is_depth_or_stencil(info->dst.format);
+		/* the stored Z24S8 word: depth in [23:0], stencil above */
+		uint32_t zkeep = ((info->mask & PIPE_MASK_Z) ? 0u : 0x00ffffffu) |
+				 ((info->mask & PIPE_MASK_S) ? 0u : 0xff000000u);
+		enum pipe_format bdf = zs ? df : info->dst.format;
+		enum pipe_format bsf = zs ? sf : info->src.format;
+		int sw, sh, dw, dh, x0, y0, x1, y1;
+		int lin = info->filter == PIPE_TEX_FILTER_LINEAR && !zs &&
+			  (sb->width != db->width || sb->height != db->height) &&
+			  !util_format_is_pure_integer(bsf) &&
+			  util_format_get_blockwidth(bsf) == 1 &&
+			  util_format_get_blockheight(bsf) == 1;
 
-		for (y = 0; y < dh; y++) {
+		/* Mesa passes the unclipped boxes and clips with the scissor */
+		sgx_res_level_size(dr, info->dst.level, &dw, &dh);
+		sgx_res_level_size(sr, info->src.level, &sw, &sh);
+		x0 = MAX2(db->x, 0);
+		y0 = MAX2(db->y, 0);
+		x1 = MIN2(db->x + db->width, dw);
+		y1 = MIN2(db->y + db->height, dh);
+		if (info->scissor_enable) {
+			x0 = MAX2(x0, (int)info->scissor.minx);
+			y0 = MAX2(y0, (int)info->scissor.miny);
+			x1 = MIN2(x1, (int)info->scissor.maxx);
+			y1 = MIN2(y1, (int)info->scissor.maxy);
+		}
+		if (zs != util_format_is_depth_or_stencil(info->src.format) ||
+		    (zs && util_format_get_blocksize(df) !=
+			   util_format_get_blocksize(sf)))
+			x1 = x0;
+		for (y = y0; y < y1; y++) {
 			/* Pixel centres, so a flipped box starts at its last row */
-			int sy = sb->y + (int)floor(((double)y + 0.5) *
-						    sb->height / dh);
+			int sy = sb->y + (int)floor(((double)(y - db->y) + 0.5) *
+						    sb->height / db->height);
 
-			if (sb->width == dw) {
-				util_format_translate(df, dp, ds, db->x,
-						      db->y + y, sf, sp, ss,
-						      sb->x, sy, dw, 1);
+			if (sy < 0 || sy >= sh)
 				continue;
-			}
-			for (x = 0; x < dw; x++) {
-				int sx = sb->x + (int)floor(((double)x + 0.5) *
-							    sb->width / dw);
+			for (x = x0; x < x1; ) {
+				int sx = sb->x + (int)floor(((double)(x - db->x) +
+							     0.5) * sb->width /
+							    db->width);
+				int n = 1;
 
-				util_format_translate(df, dp, ds, db->x + x,
-						      db->y + y, sf, sp, ss,
-						      sx, sy, 1, 1);
+				if (sx < 0 || sx >= sw) {
+					x++;
+					continue;
+				}
+				/* unscaled: the whole run inside the source at once */
+				if (sb->width == db->width)
+					n = MIN2(x1 - x, sw - sx);
+				if (lin) {
+					sgx_blit_linear_px(bdf, dp, ds, x, y, bsf,
+							   sp, ss, sw, sh, sb, db);
+				} else if (zs) {
+					uint32_t *d = (uint32_t *)((char *)dp +
+						(size_t)y * ds) + x;
+					const uint32_t *sv =
+						(const uint32_t *)((const char *)sp +
+						(size_t)sy * ss) + sx;
+					int k;
+
+					for (k = 0; k < n; k++)
+						d[k] = (d[k] & zkeep) |
+						       (sv[k] & ~zkeep);
+				} else {
+					util_format_translate(bdf, dp, ds, x, y,
+							      bsf, sp, ss, sx,
+							      sy, n, 1);
+				}
+				x += n;
 			}
 		}
 	}
