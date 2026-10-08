@@ -7908,7 +7908,8 @@ static void ctx_fill_depth(struct sgx_context *ctx)
 		return;
 	d.u = ctx->clear_depth;
 	d.f = d.f < 0.0f ? 0.0f : d.f > 1.0f ? 1.0f : d.f;
-	w = (uint32_t)(d.f * 16777215.0f + 0.5f) |
+	/* in double: 1.0 * 0xffffff + 0.5 rounds to 2^24 in float */
+	w = (uint32_t)((double)d.f * 16777215.0 + 0.5) |
 	    (ctx->clear_stencil & 0xffu) << 24;
 	p = bo->map;
 	n = (size_t)(bo->size / 4u);
