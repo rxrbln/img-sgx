@@ -1,0 +1,67 @@
+From: René Rebe <rene@exactco.de>
+Subject: [PATCH] nir: count only the uniforms a program reads when lowering
+ constant arrays
+
+nir_lower_const_arrays_to_uniforms runs before the linker removes unused
+uniform variables, so in a compatibility profile every declared built-in
+state uniform is counted. A fragment shader with one int uniform counted 177
+components against a limit of 124; the unsigned subtraction wrapped, every
+constant array was lowered, and the link then failed with "Too many fragment
+shader default uniform block components" (piglit glsl-1.20
+fs-vec4-const-array-indirect-access-032..256-elements).
+
+Count the uniforms that are dereferenced and clamp the free space at zero.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: René Rebe <rene@exactco.de>
+---
+--- a/src/compiler/nir/nir_lower_const_arrays_to_uniforms.c
++++ b/src/compiler/nir/nir_lower_const_arrays_to_uniforms.c
+@@ -221,15 +221,33 @@ lower_const_array_to_uniform(nir_shader
+    return true;
+ }
+ 
++/* Only the uniforms the program reads: unused built-in state uniforms are
++ * still declared here and are removed after this pass.
++ */
+ static unsigned
+-count_uniforms(nir_shader *shader)
++count_uniforms(nir_function_impl *impl)
+ {
++   struct set *used = _mesa_pointer_set_create(NULL);
+    unsigned total = 0;
+ 
+-   nir_foreach_variable_with_modes(var, shader, nir_var_uniform) {
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_deref)
++            continue;
++
++         nir_deref_instr *deref = nir_instr_as_deref(instr);
++         if (deref->deref_type == nir_deref_type_var &&
++             deref->var->data.mode == nir_var_uniform)
++            _mesa_set_add(used, deref->var);
++      }
++   }
++
++   set_foreach(used, entry) {
++      const nir_variable *var = entry->key;
+       total += glsl_get_component_slots(var->type);
+    }
+ 
++   _mesa_set_destroy(used, NULL);
+    return total;
+ }
+ 
+@@ -247,8 +265,9 @@ nir_lower_const_arrays_to_uniforms(nir_s
+    }
+ 
+    bool progress = false;
+-   unsigned uniform_components = count_uniforms(shader);
+-   unsigned free_uni_components = max_uniform_components - uniform_components;
++   unsigned uniform_components = count_uniforms(impl);
++   unsigned free_uni_components = max_uniform_components > uniform_components ?
++                                  max_uniform_components - uniform_components : 0;
+    unsigned const_count = 0;
+ 
+    struct var_info *var_infos = ralloc_array(NULL, struct var_info, num_locals);
