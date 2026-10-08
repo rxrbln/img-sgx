@@ -488,6 +488,10 @@ int sgx_bo_map(struct sgx_winsys *ws, struct sgx_bo *bo)
 
 	if (!ws || !bo || !ws->ops.mmap)
 		return -EINVAL;
+	/* A buffer back from the cache keeps its mapping: mapping it again
+	 * leaked the first one, two per glBufferSubData under ioquake3 */
+	if (bo->map)
+		return 0;
 	memset(&a, 0, sizeof a);
 	a.handle = bo->handle;
 	ret = ws->ops.ioctl(ws->ops.dev, DRM_IOCTL_SGX_GEM_MAP, &a);
