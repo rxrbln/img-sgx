@@ -180,7 +180,8 @@ struct cg {
 	uint32_t *labelpc;
 	uint32_t reg_values;	/* registers the values themselves took */
 	uint8_t last_end;
-	struct { uint32_t at, target; uint8_t pred; } *fix;
+	/* direct: target is an address (a branch island), not a label */
+	struct { uint32_t at, target; uint8_t pred, direct; } *fix;
 	size_t nfix, fix_cap;
 };
 
@@ -3433,8 +3434,117 @@ static int branch_fixup(struct cg *c, uint32_t target, uint8_t pred)
 	 * emitted with has to survive here or a conditional branch is patched
 	 * into an unconditional one - every if taken, every loop endless. */
 	c->fix[c->nfix].pred = pred;
+	c->fix[c->nfix].direct = 0;
 	c->nfix++;
 	return 0;
+}
+
+static uint32_t fix_dest(const struct cg *c, size_t i)
+{
+	return c->fix[i].direct ? c->fix[i].target : c->labelpc[c->fix[i].target];
+}
+
+/* Open four slots at the even address p: br over them, nop, the island's br
+ * to dest, nop. An even count keeps every later pair as it was. */
+static void island_insert(struct cg *c, uint32_t p, uint32_t dest)
+{
+	struct usse_insn nop;
+	uint64_t w = 0;
+	const char *e = NULL;
+	uint32_t i;
+	size_t k;
+
+	if ((c->out && c->n + 4 > c->cap) || (c->listing && c->n + 4 > c->lcap)) {
+		fail(c, "output buffer holds %zu instructions, need more", c->cap);
+		return;
+	}
+	if (c->nfix + 2 > c->fix_cap) {
+		size_t nc = c->fix_cap * 2 + 2;
+		void *np = realloc(c->fix, nc * sizeof *c->fix);
+
+		if (!np) { fail(c, "out of memory"); return; }
+		c->fix = np;
+		c->fix_cap = nc;
+	}
+	if (c->out)
+		memmove(c->out + p + 4, c->out + p, (c->n - p) * sizeof *c->out);
+	if (c->listing)
+		memmove(c->listing + p + 4, c->listing + p,
+			(c->n - p) * sizeof *c->listing);
+	for (i = 0; i <= c->s->next_label; i++)
+		if (c->labelpc[i] != 0xffffffffu && c->labelpc[i] >= p)
+			c->labelpc[i] += 4;
+	for (k = 0; k < c->nfix; k++) {
+		if (c->fix[k].at >= p)
+			c->fix[k].at += 4;
+		if (c->fix[k].direct && c->fix[k].target >= p)
+			c->fix[k].target += 4;
+	}
+	for (k = 0; k < c->nlimm; k++)
+		if (c->limm[k].insn >= p)
+			c->limm[k].insn += 4;
+	if (c->pt && c->pt_phase1 >= p)
+		c->pt_phase1 += 4;
+	if (dest >= p)
+		dest += 4;
+	c->n += 4;
+
+	memset(&nop, 0, sizeof nop);
+	nop.op = USSE_NOP;
+	nop.skipinv = 1;
+	if (usse_encode(&nop, &w, &e) != 0) {
+		fail(c, "island: %s", e ? e : "encode failed");
+		return;
+	}
+	for (i = 0; i < 4; i++) {
+		if (c->out)
+			c->out[p + i] = w;
+		if (c->listing)
+			c->listing[p + i] = nop;
+	}
+	c->fix[c->nfix].at = p;
+	c->fix[c->nfix].target = p + 4;
+	c->fix[c->nfix].pred = 0;
+	c->fix[c->nfix].direct = 1;
+	c->fix[c->nfix + 1].at = p + 2;
+	c->fix[c->nfix + 1].target = dest;
+	c->fix[c->nfix + 1].pred = 0;
+	c->fix[c->nfix + 1].direct = 1;
+	c->nfix += 2;
+}
+
+/* A branch reaches 2048 instructions either way. One further away goes
+ * through an island half that far, so the islands inserted later between
+ * the two cannot push it out of reach; the island's own branch may need
+ * another. */
+static void branch_islands(struct cg *c)
+{
+	size_t i, nisl = 0;
+
+	for (i = 0; i < c->nfix && !c->failed; i++) {
+		uint32_t at = c->fix[i].at, dest, p;
+		long off;
+
+		if (!c->fix[i].direct && (c->fix[i].target > c->s->next_label ||
+		    c->labelpc[c->fix[i].target] == 0xffffffffu))
+			continue;
+		dest = fix_dest(c, i);
+		off = (long)dest - (long)at;
+		if (off >= -2048 && off <= 2047)
+			continue;
+		if (++nisl > c->n / 64u + 4u) {
+			fail(c, "branch islands do not converge");
+			break;
+		}
+		p = off > 0 ? (at + 1024u) & ~1u : (at - 1024u) & ~1u;
+		island_insert(c, p, dest);
+		if (c->failed)
+			break;
+		/* the branch, now past p or not, goes to the island */
+		c->fix[i].target = p + 2;
+		c->fix[i].direct = 1;
+		i = (size_t)-1;
+	}
 }
 
 /* Where a sampler's descriptor sits in the secondary bank. The register field
@@ -6960,6 +7070,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 	}
 
 	efo_pass(&c);
+	if (!c.failed)
+		branch_islands(&c);
 
 	/* Branch offsets are relative to the following instruction; the base is
 	 * an assumption, see README "what is not verified". */
@@ -6969,8 +7081,8 @@ int usse_codegen_ex(const struct uir_shader *s,
 		const char *e = NULL;
 		long off;
 
-		if (c.fix[i].target > s->next_label ||
-		    c.labelpc[c.fix[i].target] == 0xffffffffu) {
+		if (!c.fix[i].direct && (c.fix[i].target > s->next_label ||
+		    c.labelpc[c.fix[i].target] == 0xffffffffu)) {
 			fail(&c, "branch to undefined label %u",
 			     c.fix[i].target);
 			break;
@@ -6981,7 +7093,7 @@ int usse_codegen_ex(const struct uir_shader *s,
 		 * eleven times against two for pc + off + 1, and the clearest
 		 * case has pc + off + 1 landing on an instruction that depends
 		 * on the one the branch would have skipped. */
-		off = (long)c.labelpc[c.fix[i].target] - (long)c.fix[i].at;
+		off = (long)fix_dest(&c, i) - (long)c.fix[i].at;
 		memset(&b, 0, sizeof b);
 		b.op = USSE_BR;
 		b.skipinv = 1;
