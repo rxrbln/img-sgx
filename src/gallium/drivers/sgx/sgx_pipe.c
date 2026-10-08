@@ -3121,7 +3121,7 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 	    stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL) {
 		/* The JIT loads constants as aligned vectors, so an unaligned
 		 * base is not merely slow there. */
-		if (getenv("SGX_DUMP_CB"))
+		if (SGX_ENVS("SGX_DUMP_CB"))
 			fprintf(sgx_log(), "sgx: cb: stage %u slot %u p %p "
 				"align %u size %u off %u user %d res %u\n",
 				(unsigned)stage, index, p,
@@ -3135,7 +3135,7 @@ static void sgx_pipe_set_constant_buffer(struct pipe_context *pc,
 			 * does not. A matrix reading as zero is what w = 0 and an
 			 * infinite RHW look like. */
 			unsigned sz = size;
-			const char *e = getenv("SGX_CB_PAD");
+			const char *e = SGX_ENVS("SGX_CB_PAD");
 
 			/* What the stage may read, not what the state tracker says it
 			 * wrote. The JIT bounds-checks every constant read against this

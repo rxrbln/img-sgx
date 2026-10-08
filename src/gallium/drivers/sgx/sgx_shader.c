@@ -1637,6 +1637,7 @@ static unsigned smp_unit_slot(const struct sgx_shader *sh, unsigned unit,
 unsigned sgx_shader_smp_reg(const struct sgx_shader *sh, unsigned unit,
 			    unsigned chunk, unsigned nu, unsigned *nchunks)
 {
+	static int no_base = -1;
 	unsigned base;
 
 	if (nchunks)
@@ -1648,8 +1649,11 @@ unsigned sgx_shader_smp_reg(const struct sgx_shader *sh, unsigned unit,
 	 * its first block at sa0 - so what says the backend reported a
 	 * layout is that it laid slots down at all, not that the base is
 	 * non-zero. Deriving it here instead got ioquake3's menu wrong both
-	 * ways, and the float textures four registers wrong. */
-	if (sh->nsmp_slots && !getenv("SGX_NO_SMP_BASE"))
+	 * ways, and the float textures four registers wrong. A per-draw
+	 * path, so the switch is read once. */
+	if (no_base < 0)
+		no_base = getenv("SGX_NO_SMP_BASE") != NULL;
+	if (sh->nsmp_slots && !no_base)
 		base = sh->smp_base;
 	else if (sh->pool_base >= nu * 4u)
 		base = sh->pool_base - nu * 4u;
