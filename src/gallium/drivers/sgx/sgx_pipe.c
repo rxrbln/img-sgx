@@ -11187,6 +11187,9 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		struct sgx_border_unit bu[SGX_MAX_TEX_UNITS];
 		unsigned nb = sgx_border_key(c, bu);
 
+		/* A rebuild in place clears the attribs, the shade model too */
+		sgx_pipe_settle_flatshade(c);
+
 		if (!SGX_ENVS("SGX_NO_CSPEC"))
 			cs = sgx_fs_cspec(c, fs, bu, nb, info, draws,
 					  num_draws);
@@ -11210,6 +11213,7 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 					"wrap\n");
 				return;
 			}
+			sgx_pipe_settle_flatshade(c);
 			sgx_bind_fs(&c->ctx, fs);
 		}
 		if (want->uses_kill && !SGX_ENVS("SGX_NO_KILLSPEC") &&
