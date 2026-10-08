@@ -932,19 +932,6 @@ static const char *sgx_pipe_get_device_vendor(struct pipe_screen *ps)
  * The fragment caps are the hardware's, and every one of them carries where it
  * came from in sgx_screen.c.
  */
-/* Native integers, SGX_INTEGERS=1 until they are measured: the part builds
- * them from 16-bit multiply-adds and bitwise ops, see work/int32. */
-static int sgx_integers(void)
-{
-	static int on = -1;
-
-	if (on < 0) {
-		const char *e = SGX_ENVS("SGX_INTEGERS");
-
-		on = e && *e && *e != '0';
-	}
-	return on;
-}
 
 static void sgx_pipe_init_shader_caps(struct pipe_screen *ps)
 {
@@ -1155,6 +1142,9 @@ static void sgx_pipe_init_caps(struct pipe_screen *ps)
 	c->tile_raster_order = c->texture_barrier &&
 			       !SGX_ENVS("SGX_NO_TILE_ORDER");
 	c->npot_textures = sgx_screen_cap(SGX_CAP_NPOT_TEXTURES) != 0;
+	/* The texture unit takes normalised coordinates only: Mesa scales a
+	 * rectangle's by a size query, which the driver folds to constants. */
+	c->texrect = false;
 	/* The part counts: eight ISP visibility registers, armed per object
 	 * through ISP word B (sgxdefs.h:1435-1438), read back by the kernel
 	 * when the render ends. PIPE_QUERY_OCCLUSION_COUNTER is that count and
@@ -2165,6 +2155,7 @@ static void sgx_pipe_delete_fs(struct pipe_context *pc, void *state)
 	free(((struct sgx_shader *)state)->swz_key);
 	free(((struct sgx_shader *)state)->cls_key);
 	free(((struct sgx_shader *)state)->border_key);
+	free(((struct sgx_shader *)state)->txq_key);
 	free(((struct sgx_shader *)state)->cmp_key);
 	ralloc_free(((struct sgx_shader *)state)->src_nir);
 	free(state);
@@ -6529,6 +6520,7 @@ static int sgx_pipe_fs_rebuild_cmp(struct sgx_pipe_context *c,
 	free(sh->swz_key);
 	free(sh->cls_key);
 	free(sh->border_key);
+	free(sh->txq_key);
 	free(sh->cmp_key);
 	*sh = *fresh;
 	free(fresh);
@@ -7005,6 +6997,7 @@ static void sgx_fs_keys_set(const struct sgx_shader *sh)
 	sgx_shader_swz_units(sh->swz_key, sh->nswz_key);
 	sgx_shader_cls_units(sh->cls_key, sh->ncls_key);
 	sgx_shader_border_units(sh->border_key, sh->nborder_key);
+	sgx_shader_txq_sizes(sh->txq_key, sh->ntxq_key);
 }
 
 static void sgx_fs_keys_clear(void)
@@ -7016,6 +7009,7 @@ static void sgx_fs_keys_clear(void)
 	sgx_shader_swz_units(NULL, 0);
 	sgx_shader_cls_units(NULL, 0);
 	sgx_shader_border_units(NULL, 0);
+	sgx_shader_txq_sizes(NULL, 0);
 }
 
 /* Rebuild a fragment program for the units that wrap to a border colour. */
@@ -7043,6 +7037,37 @@ int sgx_shader_retarget_border(struct sgx_shader *sh,
 	if (st != SGX_SHADER_OK) {
 		fprintf(sgx_log(), "sgx: rebuilding for the border wrap "
 			"failed: %s%s%s\n", sgx_shader_status_name(st),
+			cerr[0] ? " - " : "", cerr);
+		return -1;
+	}
+	return sgx_fs_fits(sh, cerr, sizeof cerr) ? 0 : -1;
+}
+
+/* Rebuild a fragment program for the sizes of the views it queries. */
+int sgx_shader_retarget_txq(struct sgx_shader *sh, const float *sz,
+			    unsigned n)
+{
+	char cerr[256] = "";
+	enum sgx_shader_status st;
+
+	if (!sh || sh->stage != UIR_STAGE_FRAGMENT ||
+	    !sgx_shader_txq_differs(sh, sz, n))
+		return 0;
+	if (!sh->src_insns || !sh->src_io)
+		return -1;
+	sgx_shader_compile_lock();
+	sgx_fs_keys_set(sh);
+	sgx_shader_txq_sizes(sz, n);
+	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+	st = sgx_shader_from_tgsi_io(sh, UIR_STAGE_FRAGMENT, sh->src_insns,
+				     sh->src_n, NULL, 0, sh->src_io,
+				     cerr, sizeof cerr);
+	sgx_shader_prefer_preiterated(-1);
+	sgx_fs_keys_clear();
+	sgx_shader_compile_unlock();
+	if (st != SGX_SHADER_OK) {
+		fprintf(sgx_log(), "sgx: rebuilding for the queried texture "
+			"sizes failed: %s%s%s\n", sgx_shader_status_name(st),
 			cerr[0] ? " - " : "", cerr);
 		return -1;
 	}
@@ -7180,6 +7205,9 @@ static void sgx_fs_free_variant(struct sgx_context *ctx, struct sgx_shader *v)
 	free(v->src_insns);
 	free(v->src_io);
 	free(v->swz_key);
+	free(v->cls_key);
+	free(v->border_key);
+	free(v->txq_key);
 	free(v);
 }
 
@@ -7643,6 +7671,7 @@ static void sgx_fs_drop_white(struct sgx_context *ctx, struct sgx_shader *sh)
 	free(sh->white->src_io);
 	free(sh->white->cls_key);
 	free(sh->white->border_key);
+	free(sh->white->txq_key);
 	free(sh->white);
 	sh->white = NULL;
 }
@@ -7743,6 +7772,7 @@ static struct sgx_shader *sgx_fs_white(struct sgx_pipe_context *c,
 		free(v->src_io);
 		free(v->cls_key);
 		free(v->border_key);
+		free(v->txq_key);
 		free(v);
 		return NULL;
 	}
@@ -7880,6 +7910,32 @@ static void sgx_fs_before_rebuild(struct sgx_pipe_context *c, const char *why)
 /* What each unit that wraps to a border colour needs baked in: its axes,
  * its filter, the base level's size and the colour. Returns the count of
  * entries up to the last such unit. */
+/* The size of each bound view at its first level, as a texture size query
+ * answers it: width, height, depth and the levels the view has. */
+static unsigned sgx_txq_key(const struct sgx_pipe_context *c, float *out)
+{
+	unsigned u, n = 0;
+
+	memset(out, 0, SGX_MAX_TEX_UNITS * SGX_TXQ_DW * sizeof *out);
+	for (u = 0; u < SGX_MAX_TEX_UNITS; u++) {
+		const struct pipe_sampler_view *pv = c->cur_views[u];
+		const struct pipe_resource *t;
+		unsigned lvl;
+
+		if (!pv || !pv->texture)
+			continue;
+		t = pv->texture;
+		lvl = pv->u.tex.first_level;
+		out[u * SGX_TXQ_DW + 0] = (float)u_minify(t->width0, lvl);
+		out[u * SGX_TXQ_DW + 1] = (float)u_minify(t->height0, lvl);
+		out[u * SGX_TXQ_DW + 2] = (float)u_minify(t->depth0, lvl);
+		out[u * SGX_TXQ_DW + 3] = (float)(pv->u.tex.last_level -
+						  lvl + 1u);
+		n = u + 1;
+	}
+	return n;
+}
+
 static unsigned sgx_border_key(const struct sgx_pipe_context *c,
 			       struct sgx_border_unit *out)
 {
@@ -11285,6 +11341,27 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 			return;
 		}
 		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
+	}
+	/* And for the sizes of the views a size query reads: a rectangle's
+	 * coordinates are scaled by them (texrect is off). */
+	if (c->cur_fs && ((struct sgx_shader *)c->cur_fs)->txq_mask) {
+		struct sgx_shader *fs = (struct sgx_shader *)c->cur_fs;
+		float sz[SGX_MAX_TEX_UNITS * SGX_TXQ_DW];
+		unsigned nsz = sgx_txq_key(c, sz);
+
+		if (sgx_shader_txq_differs(fs, sz, nsz)) {
+			if (c->ctx.draws) {
+				sgx_perf_note("texture size rebuild");
+				sgx_flush(&c->ctx);
+				sgx_set_clear_enable(&c->ctx, 0);
+			}
+			if (sgx_shader_retarget_txq(fs, sz, nsz)) {
+				sgx_dbg("draw_vbo: no program for the queried "
+					"texture sizes\n");
+				return;
+			}
+			sgx_bind_fs(&c->ctx, fs);
+		}
 	}
 	/* A discard the bound constants cannot reach costs the draw hidden
 	 * surface removal for nothing: run the build without it, opaque. And a

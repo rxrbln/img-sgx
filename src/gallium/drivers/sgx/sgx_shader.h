@@ -88,6 +88,11 @@ struct sgx_shader {
 	 * unit has no working border mode for an arbitrary texture. */
 	struct sgx_border_unit *border_key;
 	unsigned nborder_key;
+	/* The view sizes a texture size query was folded to, SGX_TXQ_DW
+	 * floats a unit, and the units the program queries */
+	float *txq_key;
+	unsigned ntxq_key;
+	uint32_t txq_mask;
 	/* Per shadow sampler, the comparison the program was lowered with:
 	 * 0 for none, else the pipe function plus one, the view swizzle
 	 * above it (SGX_CMPKEY). The lowering is in NIR, ahead of the TGSI
@@ -405,6 +410,17 @@ int sgx_shader_border_differs(const struct sgx_shader *sh,
 			      const struct sgx_border_unit *b, unsigned n);
 int sgx_shader_retarget_border(struct sgx_shader *sh,
 			       const struct sgx_border_unit *b, unsigned n);
+
+/* A texture size query: width, height, depth and levels of a unit's view,
+ * folded into the program as constants and rebuilt when they change. */
+#define SGX_TXQ_DW 4u
+void sgx_shader_txq_sizes(const float *sz, unsigned n);
+int sgx_shader_txq_differs(const struct sgx_shader *sh, const float *sz,
+			   unsigned n);
+int sgx_shader_retarget_txq(struct sgx_shader *sh, const float *sz,
+			    unsigned n);
+/* Whether the stages have native integers (SGX_INTEGERS) */
+int sgx_integers(void);
 
 /* A shadow sampler's key: the comparison plus one in the low byte, the
  * view swizzle above it; zero for a unit with no comparison. */

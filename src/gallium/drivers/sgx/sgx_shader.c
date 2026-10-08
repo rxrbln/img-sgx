@@ -1468,6 +1468,111 @@ static const struct sgx_border_unit *border_site(const struct uir_insn *n,
 	return NULL;
 }
 
+/* Native integers, SGX_INTEGERS=1 until they are measured: the part builds
+ * them from 16-bit multiply-adds and bitwise ops, see work/int32. */
+int sgx_integers(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SGX_INTEGERS");
+
+		on = e && *e && *e != '0';
+	}
+	return on;
+}
+
+/* The view sizes a texture size query is folded to, held for the compile the
+ * same way: SGX_TXQ_DW floats a unit. */
+static float *sgx_txq_arr;
+static unsigned sgx_txq_n;
+
+void sgx_shader_txq_sizes(const float *sz, unsigned n)
+{
+	if (n > sgx_txq_n || !sgx_txq_arr) {
+		float *p = n ? realloc(sgx_txq_arr,
+				       n * SGX_TXQ_DW * sizeof *p) : NULL;
+
+		if (n && !p)
+			return;
+		if (p)
+			sgx_txq_arr = p;
+	}
+	sgx_txq_n = sz ? n : 0;
+	if (sgx_txq_n)
+		memcpy(sgx_txq_arr, sz, n * SGX_TXQ_DW * sizeof *sz);
+}
+
+static const float *txq_of_unit(const float *k, unsigned n, unsigned u)
+{
+	static const float none[SGX_TXQ_DW];
+
+	return u < n ? &k[u * SGX_TXQ_DW] : none;
+}
+
+int sgx_shader_txq_differs(const struct sgx_shader *sh, const float *sz,
+			   unsigned n)
+{
+	unsigned i;
+
+	if (!sh || !sh->txq_mask)
+		return 0;
+	for (i = 0; i < 32; i++)
+		if (((sh->txq_mask >> i) & 1u) &&
+		    memcmp(txq_of_unit(sz, n, i),
+			   txq_of_unit(sh->txq_key, sh->ntxq_key, i),
+			   SGX_TXQ_DW * sizeof *sz))
+			return 1;
+	return 0;
+}
+
+/* Each texture size query becomes a move of the queried unit's size at the
+ * level asked for; the units go to *mask. Returns the queries folded, or -1
+ * for a level that is not a constant. */
+static int sgx_txq_fold(struct uir_shader *s, const float *sz, unsigned nsz,
+			int ints, uint32_t *mask)
+{
+	size_t r;
+	int sites = 0;
+
+	*mask = 0;
+	for (r = 0; s && r < s->ninsns; r++) {
+		struct uir_insn *n = &s->insns[r];
+		const float *k;
+		unsigned j, u = 0, lod = 0, q;
+		float v[SGX_TXQ_DW];
+
+		if (n->op != UIR_TXQ)
+			continue;
+		for (j = 0; j < n->nsrc; j++)
+			if (n->src[j].cls == UIR_REG_SAMPLER)
+				u = n->src[j].index;
+		if (n->src[0].cls != UIR_REG_IMM || u >= 32)
+			return -1;
+		lod = ints ? n->src[0].immu[0] : (unsigned)n->src[0].imm[0];
+		k = txq_of_unit(sz, nsz, u);
+		for (q = 0; q < 3; q++) {
+			unsigned e = (unsigned)k[q] >> (lod < 32 ? lod : 31);
+
+			v[q] = (float)(k[q] > 0.0f && !e ? 1u : e);
+		}
+		v[3] = k[3];
+		*mask |= 1u << u;
+		n->op = UIR_MOV;
+		n->nsrc = 1;
+		n->src[0] = uir_imm4(v[0], v[1], v[2], v[3]);
+		if (ints) {
+			for (q = 0; q < SGX_TXQ_DW; q++)
+				n->src[0].immu[q] = (uint32_t)v[q];
+			n->type = UIR_I32;
+		} else {
+			n->type = UIR_F32;
+		}
+		sites++;
+	}
+	return sites;
+}
+
 /* Instructions a border site adds: the coordinate, the clamp, the per-axis
  * weight and its product, and the mix after the sample. */
 static unsigned border_cost(const struct uir_insn *n,
@@ -1938,6 +2043,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		unsigned keep_ncls = sh->ncls_key;
 		struct sgx_border_unit *keep_border = sh->border_key;
 		unsigned keep_nborder = sh->nborder_key;
+		float *keep_txq = sh->txq_key;
+		unsigned keep_ntxq = sh->ntxq_key;
 		uint32_t *keep_cmp = sh->cmp_key;
 		unsigned keep_ncmp = sh->ncmp_key;
 		void *keep_nir = sh->src_nir;
@@ -1955,6 +2062,8 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		sh->ncls_key = keep_ncls;
 		sh->border_key = keep_border;
 		sh->nborder_key = keep_nborder;
+		sh->txq_key = keep_txq;
+		sh->ntxq_key = keep_ntxq;
 		sh->cmp_key = keep_cmp;
 		sh->ncmp_key = keep_ncmp;
 		sh->src_nir = keep_nir;
@@ -1976,6 +2085,18 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 	if (sgx_border_n)
 		memcpy(sh->border_key, sgx_border_arr,
 		       sgx_border_n * sizeof *sgx_border_arr);
+	if (sgx_txq_n > sh->ntxq_key) {
+		float *p = realloc(sh->txq_key,
+				   sgx_txq_n * SGX_TXQ_DW * sizeof *p);
+
+		if (!p)
+			return SGX_SHADER_TRANSLATE_FAILED;
+		sh->txq_key = p;
+	}
+	sh->ntxq_key = sgx_txq_n;
+	if (sgx_txq_n)
+		memcpy(sh->txq_key, sgx_txq_arr,
+		       sgx_txq_n * SGX_TXQ_DW * sizeof *sgx_txq_arr);
 	/* And the texel classes, split into what the backend takes. */
 	if (sgx_cls_units_n > sh->ncls_key) {
 		unsigned char *p = realloc(sh->cls_key, sgx_cls_units_n);
@@ -2087,6 +2208,15 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			uir_shader_free(s);
 			return SGX_SHADER_TRANSLATE_FAILED;
 		}
+	}
+	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
+	    sgx_txq_fold(s, sgx_txq_arr, sgx_txq_n, sgx_integers(),
+			 &sh->txq_mask) < 0) {
+		if (err)
+			snprintf(err, errn, "a texture size query at a level "
+				 "that is not a constant");
+		uir_shader_free(s);
+		return SGX_SHADER_TRANSLATE_FAILED;
 	}
 	if (xs == TGSI_XLAT_OK && stage == UIR_STAGE_FRAGMENT &&
 	    sgx_border_n) {
