@@ -101,8 +101,10 @@ struct sgx_vbuf {
 
 	struct vertex_info vinfo;
 	int have_color, have_tex;
-	/* The fragment program vinfo was laid out for */
+	/* The fragment program vinfo was laid out for, and its compile: a
+	 * program freed and another built at the same address is not it */
 	const void *layout_fs;
+	unsigned layout_gen;
 
 	void *verts;			/* what the draw module fills */
 	size_t verts_size;
@@ -476,6 +478,7 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 	draw_compute_vertex_size(vi);
 	v->vertex_size = vi->size * 4;
 	v->layout_fs = v->ctx->fs;
+	v->layout_gen = v->ctx->fs ? v->ctx->fs->gen : 0u;
 	/* What the module is asked to emit, and from which shader output.
 	 * The JIT and the interpreter each build the post-vertex vertex
 	 * from this, so a position read as -nan under one and not the
@@ -507,7 +510,8 @@ void sgx_vbuf_revalidate(struct vbuf_render *r, struct draw_stage *stage)
 
 	/* the draw module re-lays out only on its own state changes, and a
 	 * program change can move the colour between a set and the packed slot */
-	if (v->layout_fs != v->ctx->fs)
+	if (v->layout_fs != v->ctx->fs ||
+	    (v->ctx->fs && v->layout_gen != v->ctx->fs->gen))
 		draw_set_rasterize_stage(v->draw, stage);
 }
 
