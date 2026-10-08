@@ -7864,6 +7864,28 @@ void sgx_perf_swap(void)
 /* Put back what a damaged frame moved: the surface addresses and the extent
  * the pixel back end may write. Both belong to the objects, not to the frame,
  * so every way out of sgx_flush() has to run this. */
+/* A frame with no draw stores no depth of its own, so a depth clear it
+ * carried is written here as the I24ZI8S word the ISP stores. */
+static void ctx_fill_depth(struct sgx_context *ctx)
+{
+	struct sgx_bo *bo = ctx->depth_bo;
+	union { uint32_t u; float f; } d;
+	uint32_t w, *p;
+	size_t i, n;
+
+	if (!bo || sgx_wait_idle(ctx->ws) || sgx_bo_map(ctx->ws, bo) || !bo->map)
+		return;
+	d.u = ctx->clear_depth;
+	d.f = d.f < 0.0f ? 0.0f : d.f > 1.0f ? 1.0f : d.f;
+	w = (uint32_t)(d.f * 16777215.0f + 0.5f) |
+	    (ctx->clear_stencil & 0xffu) << 24;
+	p = bo->map;
+	n = (size_t)(bo->size / 4u);
+	for (i = 0; i < n; i++)
+		p[i] = w;
+	sgx_ctx_dbg("zclear fill: %zu dword(s) of %08x\n", n, w);
+}
+
 static void ctx_damage_restore(struct sgx_context *ctx, uint64_t dmg_off,
 			       uint32_t dmg_extent)
 {
@@ -9122,6 +9144,9 @@ drop:
 	 * one rewrites the template the render reads, so it waits. */
 	if (ctx->pass_keep)
 		return sgx_wait_idle(ctx->ws);
+	if (!ctx->draws && ctx->zclear_on && !ctx->depth_discard &&
+	    !SGX_ENV("SGX_NO_ZCLEAR_FILL"))
+		ctx_fill_depth(ctx);
 	ctx->dmg_on = 0;
 	ctx->ndmg_span = 0;
 	ctx->dmg_span_bad = 0;
