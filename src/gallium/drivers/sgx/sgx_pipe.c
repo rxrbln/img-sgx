@@ -9241,6 +9241,16 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		on = 0;
 	}
 
+	/* A program with no input, uniform or constant - what a draw into a
+	 * stencil- or depth-only FBO binds - stalls the render on the part's
+	 * transform (fbo-stencil readpixels: 4 records, core recovered). */
+	if (on && fs && !fs->nprimattr && !fs->attribs.nset && !fs->nuniform &&
+	    !fs->pool_dwords && !SGX_ENVS("SGX_EMPTY_FS_HWTCL")) {
+		sgx_dbg("settle hwtcl: a program that reads nothing stops the "
+			"part\n");
+		on = 0;
+	}
+
 	sgx_pipe_settle_flatshade(c);
 
 	/* Not while anything is clipped. The scissor is enforced by cutting
