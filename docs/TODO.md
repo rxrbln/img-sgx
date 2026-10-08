@@ -13,6 +13,21 @@ Feature suite: **142 cases, 131 pass**, no stalls and no faults
 `make -C driver all`, `make -C tools/xpsb-open test`, `make -C tools/usse-cc
 check`.
 
+## Open, found 2026-10-08 (booklet, `test/q3view.sh` fixed view)
+
+- **`ddb3675` stalls the core in ioquake3 opengl2**: 34 stalls at the fixed
+  view against 0 for `0c3df99`, the floor near the spawn magenta. It is the
+  4 -> 11 fps change (fragment builds keyed by view swizzle); the cause is
+  being looked for in `work/q3-perf/`.
+- **Constant specialisation (`6d427c5`) loses a pickup and draws lines from
+  the screen corner**; `SGX_NO_CSPEC=1` is 103 pixels off llvmpipe.
+  `work/discard-twin/README.md`.
+- **Punch-through stalls when every surface is punch-through**
+  (`SGX_NO_KILLSPEC=1`): frames alternating TRANSPT and FASTPT records stall
+  one time in five. Not reached with the twin on. Same note.
+- The GPU lock must be taken with `flock -o`: a server started inside the
+  locked command inherits the lock and holds it after the command ends.
+
 ## Closed today
 
 Beyond the five vendor audits and their fixes, all of these were found and
