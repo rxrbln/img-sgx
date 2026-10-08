@@ -76,6 +76,7 @@ static void sgx_fs_drop_white(struct sgx_context *ctx, struct sgx_shader *sh);
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 /* getenv() is a linear scan of the environment and glibc's does a strncmp per
  * entry; these knobs sit in per-draw paths, and asking per draw measured at
@@ -6136,6 +6137,37 @@ static void sgx_dump_tgsi(int stage, const struct tgsi_insn *insns,
 	}
 }
 
+/* SGX_DUMP_FAILED=<dir>: what the backend was handed for a program it
+ * refused, for driver/test/sgx_tgsi_replay on the host. */
+static void sgx_dump_failed(int stage, const struct tgsi_insn *insns,
+			    unsigned n, const struct tgsi_io *io)
+{
+	static unsigned seq;
+	const char *dir = SGX_ENVS("SGX_DUMP_FAILED");
+	uint32_t hdr[6];
+	char path[512];
+	FILE *f;
+
+	if (!dir || !*dir)
+		return;
+	snprintf(path, sizeof path, "%s/fail-%d-%u-s%d.bin", dir, (int)getpid(),
+		 seq++, stage);
+	f = fopen(path, "wb");
+	if (!f)
+		return;
+	hdr[0] = 0x54584753u;	/* "SGXT" */
+	hdr[1] = 1;
+	hdr[2] = (uint32_t)stage;
+	hdr[3] = n;
+	hdr[4] = sizeof *insns;
+	hdr[5] = sizeof *io;
+	if (fwrite(hdr, sizeof hdr, 1, f) == 1 &&
+	    fwrite(insns, sizeof *insns, n, f) == n)
+		(void)fwrite(io, sizeof *io, 1, f);
+	fclose(f);
+	fprintf(sgx_log(), "sgx: stage %d program written to %s\n", stage, path);
+}
+
 /* Lay a sampled varying out as the record will carry it.
  *
  * A varying the unit samples and the program also reads is given one set of
@@ -6843,6 +6875,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 				"did not compile: %s%s%s\n", stage, n,
 				sgx_shader_status_name(st),
 				cerr[0] ? " - " : "", cerr);
+			sgx_dump_failed(stage, insns, n, &io);
 			sgx_shader_refuse(shst, why);
 			sgx_shader_fini(sh);
 			free(sh);
@@ -6896,6 +6929,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 
 		if (!sgx_fs_fits(sh, why, sizeof why)) {
 			sgx_dbg("stage %d: %s\n", stage, why);
+			sgx_dump_failed(stage, insns, n, &io);
 			sgx_shader_refuse(shst, why);
 			sgx_shader_fini(sh);
 			free(sh);
