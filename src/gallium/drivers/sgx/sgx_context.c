@@ -4326,9 +4326,21 @@ static int ctx_upload_vertices(struct sgx_context *ctx, unsigned count)
 		ctx->range[ctx->nrange].fs = ctx->fs;
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(), "sgx: range %u opens with fs %p, "
-				"%u set(s)\n", ctx->nrange,
+				"%u set(s), gen %u of %p, %u insn(s), pa %u, "
+				"temps %u, pool %u+%u, smp %u, preiter %u, "
+				"nuniform %u\n", ctx->nrange,
 				(const void *)ctx->fs,
-				ctx->fs ? ctx->fs->attribs.nset : 0);
+				ctx->fs ? ctx->fs->attribs.nset : 0,
+				ctx->fs ? ctx->fs->gen : 0,
+				ctx->fs ? (const void *)ctx->fs->key_src : NULL,
+				ctx->fs ? ctx->fs->ninsns : 0,
+				ctx->fs ? ctx->fs->nprimattr : 0,
+				ctx->fs ? ctx->fs->ntemps : 0,
+				ctx->fs ? ctx->fs->pool_base : 0,
+				ctx->fs ? ctx->fs->pool_dwords : 0,
+				ctx->fs ? ctx->fs->smp_base : 0,
+				ctx->fs ? ctx->fs->tex_preiterated : 0,
+				ctx->fs ? ctx->fs->nuniform : 0);
 		ctx->range[ctx->nrange].blend = ctx->blend_on ? ctx->blend_op :
 							       SGX_BLEND_NONE;
 		ctx->range[ctx->nrange].blend_desc = ctx->blend_desc;
