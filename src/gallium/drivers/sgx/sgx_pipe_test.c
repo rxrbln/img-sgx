@@ -80,7 +80,7 @@ static void ok(const char *what, long got, long want)
 /* A mock kernel, so the context tests need no device. Only the calls a screen
  * and a context make before submitting are answered. */
 static const struct { uint64_t start, size; } mwin[SGX_VM_COUNT] = {
-	{ 0x31000000ull, 0x0ee00000ull }, { 0x20010000ull, 0x00ff0000ull },
+	{ 0x31000000ull, 0x0ee00000ull }, { 0x20010000ull, 0x01ff0000ull },
 	{ 0x80000000ull, 0x20000000ull }, { 0x30000000ull, 0x01000000ull },
 	{ 0x40000000ull, 0x02000000ull },
 };
