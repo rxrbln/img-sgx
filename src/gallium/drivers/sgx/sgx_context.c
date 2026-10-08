@@ -4530,13 +4530,18 @@ int sgx_draw(struct sgx_context *ctx, unsigned vertex_count)
 	 * core rather than failing the frame. Refusing the draw is the only
 	 * thing that keeps a client that draws too much from taking the
 	 * machine with it. */
+	/* Triangles are counted by index: an indexed draw names more corners
+	 * than it uploads records */
 	if (ctx->max_prims &&
-	    (ctx->nidx + vertex_count) / 3u > ctx->max_prims) {
+	    (ctx->nidx + (ctx->draw_idx ? ctx->draw_nidx : vertex_count)) / 3u >
+	    ctx->max_prims) {
 		if (SGX_ENV("SGX_DEBUG"))
 			fprintf(sgx_log(),
 				"sgx: draw refused: %u triangles is past the "
 				"%u the parameter heap is sized for\n",
-				(ctx->nidx + vertex_count) / 3u, ctx->max_prims);
+				(ctx->nidx + (ctx->draw_idx ? ctx->draw_nidx :
+					      vertex_count)) / 3u,
+				ctx->max_prims);
 		return ctx_split("past the triangles the heap is sized for");
 	}
 	/* SGX_SPLIT_EVERY ends the frame at every draw that has one under it,

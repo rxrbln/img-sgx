@@ -134,6 +134,12 @@ struct sgx_vbuf {
 	 * MALLOC and a FREE on every draw_elements() and draw_arrays(). */
 	unsigned *order;
 	size_t order_cap;		/* in indices */
+	/* An indexed draw's indices onto the vertices it uploads, and the
+	 * ones the next sgx_draw() takes (NULL: sequential) */
+	uint16_t *ib;
+	size_t ib_cap;			/* in indices */
+	const uint16_t *draw_idx;
+	unsigned draw_nidx;
 	/* Which dword of the record carries gl_PointSize, or -1. The widening
 	 * reads it per vertex; the ISP reads it for a native point. */
 	int psize_dw;
@@ -871,6 +877,7 @@ static void sgx_vbuf_destroy(struct vbuf_render *r)
 	FREE(v->verts);
 	FREE(v->gather);
 	FREE(v->order);
+	free(v->ib);
 	free(v->clip);
 	free(v->clip_a);
 	free(v->clip_b);
@@ -1649,6 +1656,19 @@ static void sgx_vbuf_emit(struct sgx_vbuf *v, const void *data, unsigned count)
 		sgx_vbuf_emit_raw(v, v->clip, n);
 }
 
+/* sgx_draw() of count records, through the indices an indexed emit set */
+static int sgx_vbuf_draw(struct sgx_vbuf *v, unsigned count)
+{
+	int ret;
+
+	v->ctx->draw_idx = v->draw_idx;
+	v->ctx->draw_nidx = v->draw_nidx;
+	ret = sgx_draw(v->ctx, count);
+	v->ctx->draw_idx = NULL;
+	v->ctx->draw_nidx = 0;
+	return ret;
+}
+
 static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 			      unsigned count)
 {
@@ -1913,7 +1933,7 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 		}
 	}
 	{
-		int ret = sgx_draw(v->ctx, count);
+		int ret = sgx_vbuf_draw(v, count);
 		const float *p0 = (const float *)data;
 
 		if (sgx_vbuf_hud_trace() && sgx_vbuf_in_band(v, data, count)) {
@@ -1962,7 +1982,7 @@ static void sgx_vbuf_emit_raw(struct sgx_vbuf *v, const void *data,
 				sgx_update_vtx_floats(v->ctx);
 				if (!sgx_set_vertex_buffers(v->ctx, &vb, 1) &&
 				    !sgx_set_vertex_elements(v->ctx, ve, n))
-					ret = sgx_draw(v->ctx, count);
+					ret = sgx_vbuf_draw(v, count);
 				sgx_dbg("draw: split the frame, %d\n", ret);
 			}
 		}
@@ -2120,12 +2140,82 @@ static unsigned *sgx_vbuf_order_room(struct sgx_vbuf *v, unsigned nr)
 	return v->order;
 }
 
+/* Whether a triangle draw can go out as the module's own vertices and an
+ * index array, rather than a record per corner: nothing on the way to the
+ * frame rewrites it per triangle (SGX_NO_VBUF_INDEX turns it off) */
+static int sgx_vbuf_indexed_ok(const struct sgx_vbuf *v)
+{
+	static int off = -1;
+
+	if (off < 0)
+		off = getenv("SGX_NO_VBUF_INDEX") || getenv("SGX_PIXEL_WHO") ||
+		      getenv("SGX_DUMP_VERTS");
+	return !off && !sgx_vbuf_native_prim(v) && !sgx_vbuf_is_line(v) &&
+	       v->prim != MESA_PRIM_POINTS && !sgx_vbuf_scissoring(v) &&
+	       !sgx_vbuf_debug() && !sgx_vbuf_hud_trace();
+}
+
+/* The draw's indices, through order when there is one, rebased onto the
+ * lowest vertex they name; the vertices they span go out once each */
+static void sgx_vbuf_emit_indexed(struct sgx_vbuf *v, const uint16_t *indices,
+				  const unsigned *order, unsigned n)
+{
+	unsigned i, lo = 0xffffu, hi = 0;
+
+	if (n > v->ib_cap) {
+		uint16_t *p = realloc(v->ib, (size_t)n * sizeof *p);
+
+		if (!p) {
+			v->ctx->frame_invalid = 1;
+			return;
+		}
+		v->ib = p;
+		v->ib_cap = n;
+	}
+	for (i = 0; i < n; i++) {
+		unsigned x = indices[order ? order[i] : i];
+
+		v->ib[i] = (uint16_t)x;
+		if (x < lo)
+			lo = x;
+		if (x > hi)
+			hi = x;
+	}
+	if ((size_t)(hi + 1u) * v->vertex_size > v->verts_size) {
+		v->ctx->frame_invalid = 1;
+		return;
+	}
+	for (i = 0; i < n; i++)
+		v->ib[i] = (uint16_t)(v->ib[i] - lo);
+	v->draw_idx = v->ib;
+	v->draw_nidx = n;
+	sgx_vbuf_emit_raw(v, (const char *)v->verts +
+			  (size_t)lo * v->vertex_size, hi - lo + 1u);
+	v->draw_idx = NULL;
+	v->draw_nidx = 0;
+}
+
 static void sgx_vbuf_draw_elements(struct vbuf_render *r,
 				   const uint16_t *indices, unsigned nr)
 {
 	struct sgx_vbuf *v = (struct sgx_vbuf *)r;
 	unsigned *order, n, i;
 	float *g;
+
+	if (sgx_vbuf_indexed_ok(v)) {
+		order = NULL;
+		if (v->prim == MESA_PRIM_TRIANGLES) {
+			n = nr - nr % 3;
+		} else {
+			order = sgx_vbuf_order_room(v, nr);
+			if (!order)
+				return;
+			n = sgx_vbuf_tris(v, nr, order);
+		}
+		if (n)
+			sgx_vbuf_emit_indexed(v, indices, order, n);
+		return;
+	}
 
 	/* A triangle list expands into the identity, so the order pass and the
 	 * indirection through it are both skipped: the gather reads the
