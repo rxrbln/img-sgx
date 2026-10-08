@@ -7101,10 +7101,11 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 						ctx->range[k].fs;
 					int r2;
 
-					/* Both phases of a punch-through program
-					 * share the DOUTU's code base and 32 KiB
-					 * page, so it does not straddle one. */
-					if (pfs && pfs->pt_phase1) {
+					/* A program runs inside the DOUTU's code
+					 * base and 32 KiB page, both phases of a
+					 * punch-through one too: one straddling
+					 * the page ran on into the page's start. */
+					if (pfs && !SGX_ENVS("SGX_CODE_STRADDLE")) {
 						uint32_t need = (pfs->ninsns +
 							SGX_BLEND_MAX_INSNS + 4u) * 8u;
 						uint32_t u0 = 0, u1 = 0;
