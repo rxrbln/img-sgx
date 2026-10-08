@@ -28,6 +28,31 @@ check`.
 - The GPU lock must be taken with `flock -o`: a server started inside the
   locked command inherits the lock and holds it after the command ends.
 
+## Found 2026-10-09 on the host (target locked up, verification queued)
+
+- **Constant arrays lowered to uniforms past the limit** (Mesa): the pass
+  counted every declared compatibility built-in (177 components against
+  124), the subtraction wrapped and the link failed for
+  `fs-vec4-const-array-indirect-access-032..256`. Fixed by
+  `driver/mesa/patches/0001-*` (`e88e9e4`), applied by `sync.sh`. On the
+  part, 32+ elements now stay a temporary array indexed indirectly; whether
+  that fits the 96 temporaries is not yet run.
+- **Branches beyond 2048 instructions** failed codegen
+  (`glsl-vs-unroll-explosion`); branch islands, `eef4697`.
+- **piglit `rlimit` tests** (`*-inline-explosion`, `*-unroll-explosion`)
+  limit the address space to 256 MiB, and libLLVM maps 181 MiB of it; the
+  `std::bad_alloc` there is that, not the driver. Building without LLVM
+  would move the draw module's vertex fallback to the interpreter.
+- **Genuine bank overflows**: `glsl-1.10-built-in-matrix-state`,
+  `-built-in-uniform-state`, `gl_lightsource_indirect` need more than the 32
+  vec4 of the secondary bank; not supportable without memory-backed
+  constants.
+- **Vertex programs that do not compile** (out of temporaries, 106 of 96 and
+  similar) in about 30 piglit tests fall back to the draw module; most pass
+  that way, `interpolation-none-*` does not. `SGX_DUMP_FAILED=<dir>` writes
+  them out and `make -C driver tgsi-replay` compiles them on the host
+  (`a15519c`); the capture run is queued.
+
 ## Closed today
 
 Beyond the five vendor audits and their fixes, all of these were found and
