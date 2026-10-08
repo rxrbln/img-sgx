@@ -7086,6 +7086,22 @@ static void sgx_fs_lend_keys(struct sgx_shader *v, const struct sgx_shader *sh)
 	v->clamp_key = sh->clamp_key;
 }
 
+/* The swizzles a build of sh is compiled with, as an array of v's own: a
+ * swizzle build shares none with the program its other keys come from.
+ * Returns -1 when there is no memory for it. */
+static int sgx_fs_own_swz(struct sgx_shader *v, const struct sgx_shader *sh)
+{
+	v->swz_key = NULL;
+	v->nswz_key = sh->nswz_key;
+	if (!sh->nswz_key)
+		return 0;
+	v->swz_key = malloc(sh->nswz_key * sizeof *v->swz_key);
+	if (!v->swz_key)
+		return -1;
+	memcpy(v->swz_key, sh->swz_key, sh->nswz_key * sizeof *v->swz_key);
+	return 0;
+}
+
 static void sgx_fs_return_keys(struct sgx_shader *v)
 {
 	v->swz_key = NULL;
@@ -7672,6 +7688,7 @@ static void sgx_fs_drop_white(struct sgx_context *ctx, struct sgx_shader *sh)
 	free(sh->white->cls_key);
 	free(sh->white->border_key);
 	free(sh->white->txq_key);
+	free(sh->white->swz_key);
 	free(sh->white);
 	sh->white = NULL;
 }
@@ -7748,12 +7765,26 @@ static struct sgx_shader *sgx_fs_white(struct sgx_pipe_context *c,
 	sgx_shader_compile_lock();
 	sgx_fs_keys_set(ks);
 	sgx_fs_lend_keys(v, ks);
-	v->clamp_key = sh->clamp_key;
-	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
-	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, ins, sh->src_n,
-				     NULL, 0, io, cerr, sizeof cerr);
-	sgx_shader_prefer_preiterated(-1);
-	sgx_fs_return_keys(v);
+	if (sgx_fs_own_swz(v, sh)) {
+		v->swz_key = NULL;
+		st = SGX_SHADER_TRANSLATE_FAILED;
+	} else {
+		uint16_t *own;
+		unsigned nown;
+
+		sgx_shader_swz_units(v->swz_key, v->nswz_key);
+		v->clamp_key = sh->clamp_key;
+		sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+		st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, ins,
+					     sh->src_n, NULL, 0, io, cerr,
+					     sizeof cerr);
+		sgx_shader_prefer_preiterated(-1);
+		own = v->swz_key;
+		nown = v->nswz_key;
+		sgx_fs_return_keys(v);
+		v->swz_key = own;
+		v->nswz_key = nown;
+	}
 	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	v->key_src = ks;
@@ -7773,6 +7804,7 @@ static struct sgx_shader *sgx_fs_white(struct sgx_pipe_context *c,
 		free(v->cls_key);
 		free(v->border_key);
 		free(v->txq_key);
+		free(v->swz_key);
 		free(v);
 		return NULL;
 	}
@@ -7812,12 +7844,19 @@ static struct sgx_shader *sgx_fs_f16(struct sgx_context *ctx,
 	sgx_shader_compile_lock();
 	sgx_fs_keys_set(sh->key_src ? sh->key_src : sh);
 	sgx_fs_lend_keys(v, sh->key_src ? sh->key_src : sh);
-	sgx_shader_f16_out((int)pass + 1);
-	sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
-	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, sh->src_insns,
-				     sh->src_n, NULL, 0, sh->src_io, cerr,
-				     sizeof cerr);
-	sgx_shader_prefer_preiterated(-1);
+	if (sgx_fs_own_swz(v, sh)) {
+		v->swz_key = NULL;
+		st = SGX_SHADER_TRANSLATE_FAILED;
+	} else {
+		sgx_shader_swz_units(v->swz_key, v->nswz_key);
+		sgx_shader_f16_out((int)pass + 1);
+		sgx_shader_prefer_preiterated(sh->tex_preiterated ? 1 : 0);
+		st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT,
+					     sh->src_insns, sh->src_n, NULL, 0,
+					     sh->src_io, cerr, sizeof cerr);
+		sgx_shader_prefer_preiterated(-1);
+		free(v->swz_key);
+	}
 	sgx_fs_return_keys(v);
 	sgx_shader_f16_out(0);
 	sgx_fs_keys_clear();
