@@ -6982,6 +6982,7 @@ static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh)
 	sgx_shader_fini(sh->nokill);
 	free(sh->nokill->src_insns);
 	free(sh->nokill->src_io);
+	free(sh->nokill->swz_key);
 	free(sh->nokill);
 	sh->nokill = NULL;
 }
@@ -6990,19 +6991,35 @@ static void sgx_fs_drop_nokill(struct sgx_context *ctx, struct sgx_shader *sh)
  * with the keys the program has now, the border units bu (nb of them; -1
  * keeps the program's) and the laid-out coordinate cc (NULL, the program's);
  * NULL when it does not build. preiter is the form wanted, or -1 for the
- * program's own, which it then must have */
+ * program's own, which it then must have. swz (nswz units) are the view
+ * swizzles to build for, NULL for the program's; the build keeps its own. */
 static struct sgx_shader *sgx_fs_variant(struct sgx_shader *sh,
 					 struct tgsi_insn *ins, unsigned n,
 					 int preiter, int nb,
 					 const struct sgx_border_unit *bu,
 					 const unsigned char *cc,
+					 const uint16_t *swz, unsigned nswz,
 					 const char *what)
 {
 	struct sgx_shader *v = calloc(1, sizeof *v);
 	char cerr[256] = "";
 	enum sgx_shader_status st;
+	uint16_t *own_swz = NULL;
+	unsigned own_nswz;
 
-	if (!v) {
+	if (!swz) {
+		swz = sh->swz_key;
+		nswz = sh->nswz_key;
+	}
+	own_nswz = nswz;
+	if (v && nswz) {
+		own_swz = malloc(nswz * sizeof *own_swz);
+		if (own_swz && swz_less_cmp(sh, swz, nswz, own_swz) == swz)
+			memcpy(own_swz, swz, nswz * sizeof *own_swz);
+	}
+	if (!v || (nswz && !own_swz)) {
+		free(v);
+		free(own_swz);
 		free(ins);
 		return NULL;
 	}
@@ -7010,13 +7027,20 @@ static struct sgx_shader *sgx_fs_variant(struct sgx_shader *sh,
 	sgx_fs_keys_set(sh);
 	if (nb >= 0)
 		sgx_shader_border_units(bu, (unsigned)nb);
+	sgx_shader_swz_units(own_swz, own_nswz);
 	sgx_fs_lend_keys(v, sh);
+	v->swz_key = own_swz;
+	v->nswz_key = own_nswz;
 	sgx_shader_prefer_preiterated(preiter >= 0 ? preiter :
 				      sh->tex_preiterated ? 1 : 0);
 	st = sgx_shader_from_tgsi_io(v, UIR_STAGE_FRAGMENT, ins, n, NULL, 0,
 				     sh->src_io, cerr, sizeof cerr);
 	sgx_shader_prefer_preiterated(-1);
+	own_swz = v->swz_key;
+	own_nswz = v->nswz_key;
 	sgx_fs_return_keys(v);
+	v->swz_key = own_swz;
+	v->nswz_key = own_nswz;
 	sgx_fs_keys_clear();
 	sgx_shader_compile_unlock();
 	/* Kept, like any program's, so its own builds can follow it */
@@ -7037,6 +7061,7 @@ static struct sgx_shader *sgx_fs_variant(struct sgx_shader *sh,
 		sgx_shader_fini(v);
 		free(v->src_insns);
 		free(v->src_io);
+		free(v->swz_key);
 		free(v);
 		return NULL;
 	}
@@ -7055,6 +7080,7 @@ static void sgx_fs_free_variant(struct sgx_context *ctx, struct sgx_shader *v)
 	sgx_shader_fini(v);
 	free(v->src_insns);
 	free(v->src_io);
+	free(v->swz_key);
 	free(v);
 }
 
@@ -7079,7 +7105,7 @@ static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
 		return NULL;
 	v = sgx_fs_variant(sh, ins, sgx_strip_kills(sh->src_insns, sh->src_n,
 						     ins), -1, -1, NULL, NULL,
-			   "kill-free");
+			   NULL, 0, "kill-free");
 	if (v && v->uses_kill) {
 		sgx_fs_free_variant(&c->ctx, v);
 		v = NULL;
@@ -7091,12 +7117,15 @@ static struct sgx_shader *sgx_fs_nokill(struct sgx_pipe_context *c,
 	return v;
 }
 
-/* One build of a constant specialisation, for the border units it emulates */
+/* One build of a constant specialisation, for the border units it emulates
+ * and the swizzles of the views its units sample */
 struct sgx_cspec_build {
 	struct sgx_cspec_build *next;
 	struct sgx_shader *v;
 	unsigned nb;
 	struct sgx_border_unit *bu;
+	unsigned nswz;
+	uint16_t *swz;
 };
 
 /* One constant specialisation: the constant dwords and values it holds for,
@@ -7135,6 +7164,7 @@ static void sgx_fs_drop_cspec(struct sgx_context *ctx, struct sgx_shader *sh)
 			if (b->v)
 				sgx_fs_free_variant(ctx, b->v);
 			free(b->bu);
+			free(b->swz);
 			free(b);
 		}
 		free(e->kidx);
@@ -7315,13 +7345,26 @@ static struct sgx_shader *sgx_fs_cspec(struct sgx_pipe_context *c,
 	const uint32_t *k = c->ctx.fs_const;
 	unsigned nk = c->ctx.fs_const_dwords, dw = (nk + 31u) / 32u, i, m;
 	struct sgx_border_unit eff[SGX_MAX_TEX_UNITS];
-	unsigned neff = 0, dropped = 0;
+	unsigned neff = 0, dropped = 0, nswz = 0, swzd = 0;
+	uint16_t swz[SGX_MAX_TEX_UNITS];
 	struct sgx_cspec_build *b;
 	struct sgx_cspec *e;
 	struct tgsi_insn *ins;
 	uint32_t *key;
 
 	if (!sh->src_insns || !sh->src_io)
+		return NULL;
+	/* The bound views' swizzles on the units the program samples: a build
+	 * per swizzle, so an X8 view beside an A8 one costs no rebuild */
+	for (i = 0; i < SGX_MAX_TEX_UNITS && (sh->sampler_mask >> i); i++) {
+		swz[i] = (sh->sampler_mask >> i) & 1u && i < c->nswz ?
+			 c->swz[i] : SGX_SWZ_IDENTITY;
+		if (swz[i] != SGX_SWZ_IDENTITY)
+			nswz = i + 1u;
+	}
+	if (!SGX_ENVS("SGX_NO_SWZ_BUILD"))
+		swzd = sgx_shader_swz_differs(sh, swz, nswz);
+	else if (sgx_shader_swz_differs(sh, swz, nswz))
 		return NULL;
 	if (sh->cspec_gen != sh->gen) {
 		sgx_fs_drop_cspec(&c->ctx, sh);
@@ -7409,11 +7452,13 @@ static struct sgx_shader *sgx_fs_cspec(struct sgx_pipe_context *c,
 		eff[i] = bu[i];
 		neff = i + 1;
 	}
-	if (!e->ins && !dropped)
+	if (!e->ins && !dropped && !swzd)
 		return NULL;
 	for (b = e->builds; b; b = b->next)
 		if (b->nb == neff &&
-		    (!neff || !memcmp(b->bu, eff, neff * sizeof *eff)))
+		    (!neff || !memcmp(b->bu, eff, neff * sizeof *eff)) &&
+		    b->nswz == nswz &&
+		    (!nswz || !memcmp(b->swz, swz, nswz * sizeof *swz)))
 			return b->v;
 	if (e->nbuilds >= SGX_CSPEC_MAX)
 		return NULL;
@@ -7421,9 +7466,13 @@ static struct sgx_shader *sgx_fs_cspec(struct sgx_pipe_context *c,
 	ins = malloc((e->ins ? e->n : sh->src_n) * sizeof *ins);
 	if (b && neff)
 		b->bu = malloc(neff * sizeof *b->bu);
-	if (!b || !ins || (neff && !b->bu)) {
-		if (b)
+	if (b && nswz)
+		b->swz = malloc(nswz * sizeof *b->swz);
+	if (!b || !ins || (neff && !b->bu) || (nswz && !b->swz)) {
+		if (b) {
 			free(b->bu);
+			free(b->swz);
+		}
 		free(b);
 		free(ins);
 		return NULL;
@@ -7431,6 +7480,9 @@ static struct sgx_shader *sgx_fs_cspec(struct sgx_pipe_context *c,
 	b->nb = neff;
 	if (neff)
 		memcpy(b->bu, eff, neff * sizeof *eff);
+	b->nswz = nswz;
+	if (nswz)
+		memcpy(b->swz, swz, nswz * sizeof *swz);
 	memcpy(ins, e->ins ? e->ins : sh->src_insns,
 	       (e->ins ? e->n : sh->src_n) * sizeof *ins);
 	/* The fetch before the program runs first, then the program's own
@@ -7446,6 +7498,7 @@ static struct sgx_shader *sgx_fs_cspec(struct sgx_pipe_context *c,
 			b->v = sgx_fs_variant(sh, copy, e->ins ? e->n :
 					      sh->src_n, 1, neff, eff,
 					      e->laid ? e->coord_c : NULL,
+					      swz, nswz,
 					      "pre-iterated specialised");
 		}
 	}
@@ -7454,7 +7507,7 @@ static struct sgx_shader *sgx_fs_cspec(struct sgx_pipe_context *c,
 	else
 		b->v = sgx_fs_variant(sh, ins, e->ins ? e->n : sh->src_n, -1,
 				      neff, eff, e->laid ? e->coord_c : NULL,
-				      "constant-specialised");
+				      swz, nswz, "constant-specialised");
 	sgx_dbg("program %p: build for %u border unit(s), %u dropped: %u USSE "
 		"instructions, preiterated %d\n", (void *)sh, neff, dropped,
 		b->v ? b->v->ninsns : 0, b->v ? (int)b->v->tex_preiterated : -1);
@@ -10820,6 +10873,50 @@ static unsigned sgx_pipe_order_bounce(struct sgx_pipe_context *c,
 
 /* Timed as a whole - the transform the draw module runs for a program the part
  * cannot take is inside here, and the report has no other way to see it. */
+/* Whether a view swizzle selects a build of the program rather than
+ * rebuilding it in place (SGX_NO_SWZ_BUILD, or SGX_NO_CSPEC, restore that) */
+static int sgx_swz_by_build(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = !getenv("SGX_NO_SWZ_BUILD") && !getenv("SGX_NO_CSPEC");
+	return on;
+}
+
+/* Rebuild the bound program in place for the views' swizzles.
+ *
+ * Rebuilding replaces the code the frame's records were built from, so
+ * the frame ends first - the records already in it name the old
+ * program, and leaving them to run against the new one stalled the
+ * render on every frame of the ideas scene. */
+static int sgx_fs_swz_rebuild(struct sgx_pipe_context *c)
+{
+	if (!sgx_shader_swz_differs((struct sgx_shader *)c->cur_fs,
+				    c->swz, c->nswz))
+		return 0;
+	if (c->ctx.draws) {
+		unsigned nd = c->ctx.draws;
+
+		sgx_perf_note("texture swizzle rebuild");
+		sgx_flush(&c->ctx);
+		sgx_set_clear_enable(&c->ctx, 0);
+		sgx_dbg("draw_vbo: sent %u draw(s) before rebuilding "
+			"for the texture swizzles\n", nd);
+	}
+	if (sgx_shader_retarget_swz((struct sgx_shader *)c->cur_fs,
+				    c->swz, c->nswz)) {
+		sgx_dbg("draw_vbo: no program for the bound texture "
+			"swizzles\n");
+		return -1;
+	}
+	/* The context holds what the old form declared - register
+	 * counts and the secondary layout among it - so the rebuilt
+	 * program has to be installed again. */
+	sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
+	return 0;
+}
+
 static void sgx_pipe_draw_vbo(struct pipe_context *pc,
 			      const struct pipe_draw_info *info,
 			      unsigned drawid_offset,
@@ -10969,35 +11066,11 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 	}
 	/* And the same for what the views make of the channels they fetched.
 	 * An alpha-only view reads (0,0,0,a), which this part cannot do in the
-	 * texture unit, so the program carries it.
-	 *
-	 * Rebuilding replaces the code the frame's records were built from, so
-	 * the frame ends first - the records already in it name the old
-	 * program, and leaving them to run against the new one stalled the
-	 * render on every frame of the ideas scene. */
-	if (c->cur_fs &&
-	    sgx_shader_swz_differs((struct sgx_shader *)c->cur_fs,
-				   c->swz, c->nswz)) {
-		if (c->ctx.draws) {
-			unsigned nd = c->ctx.draws;
-
-			sgx_perf_note("texture swizzle rebuild");
-			sgx_flush(&c->ctx);
-			sgx_set_clear_enable(&c->ctx, 0);
-			sgx_dbg("draw_vbo: sent %u draw(s) before rebuilding "
-				"for the texture swizzles\n", nd);
-		}
-		if (sgx_shader_retarget_swz((struct sgx_shader *)c->cur_fs,
-					    c->swz, c->nswz)) {
-			sgx_dbg("draw_vbo: no program for the bound texture "
-				"swizzles\n");
-			return;
-		}
-		/* The context holds what the old form declared - register
-		 * counts and the secondary layout among it - so the rebuilt
-		 * program has to be installed again. */
-		sgx_bind_fs(&c->ctx, (const struct sgx_shader *)c->cur_fs);
-	}
+	 * texture unit, so the program carries it. A build per swizzle is
+	 * made with the constant-specialised ones below. */
+	if (c->cur_fs && !sgx_swz_by_build() &&
+	    sgx_fs_swz_rebuild(c))
+		return;
 	/* And for the winding a program reading gl_FrontFacing was built
 	 * for: glFrontFace changes it, and the answer is compiled in. */
 	if (c->cur_fs && c->cur_rast &&
@@ -11117,6 +11190,14 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		if (!SGX_ENVS("SGX_NO_CSPEC"))
 			cs = sgx_fs_cspec(c, fs, bu, nb, info, draws,
 					  num_draws);
+		/* No build for the swizzles: the program is rebuilt for them */
+		if (!cs && sgx_swz_by_build() &&
+		    sgx_shader_swz_differs(fs, c->swz, c->nswz)) {
+			if (sgx_fs_swz_rebuild(c))
+				return;
+			cs = sgx_fs_cspec(c, fs, bu, nb, info, draws,
+					  num_draws);
+		}
 		if (cs) {
 			want = cs;
 			want->attribs.flatshade = fs->attribs.flatshade;
