@@ -3807,6 +3807,9 @@ from_tgsi_io(struct sgx_shader *sh, int stage, const struct tgsi_insn *insns,
 	sh->uses_kill = res.uses_kill;
 	sh->pt_phase1 = res.pt_phase1;
 	sh->pt_pool_dw = res.pt_pool_dw;
+	sh->end_fold = res.end_fold;
+	sh->end_fold_reg = res.end_fold_reg;
+	sh->end_fold_word = res.end_fold_word;
 	/* Only a program that discards took the form; and PCOEFF's reads are
 	 * raw words the backend's count does not see. */
 	if (!sh->pt_phase1)

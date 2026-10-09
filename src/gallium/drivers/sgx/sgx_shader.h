@@ -159,6 +159,9 @@ struct sgx_shader {
 	 * starts, in instructions, and the pool dword the two feedback words
 	 * go in. Zero phase 1 is the old single-phase form. */
 	unsigned pt_phase1, pt_pool_dw;
+	/* the last instruction carries the closing move (uir_codegen_result) */
+	unsigned end_fold, end_fold_reg;
+	uint64_t end_fold_word;
 	/* A sample in this program packs its coordinate to f16 in a
 	 * temporary, which the unit ignores - every pixel reads texel
 	 * (0,0). Reported so a flat fill is a line in the log rather than

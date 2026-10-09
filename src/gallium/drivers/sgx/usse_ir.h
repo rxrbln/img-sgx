@@ -427,6 +427,10 @@ struct uir_codegen_result {
 	 * of the pool the two feedback words go in. */
 	uint32_t pt_phase1;
 	uint32_t pt_pool_dw;
+	/* The closing move folded into the last instruction: that
+	 * instruction as it was, writing end_fold_reg, for a blend to splice */
+	uint32_t end_fold, end_fold_reg;
+	uint64_t end_fold_word;
 	uint32_t nsecattr;	/* sa registers the driver must provide   */
 	uint32_t ninsns;
 

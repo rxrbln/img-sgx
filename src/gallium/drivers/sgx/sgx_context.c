@@ -6028,11 +6028,12 @@ static int ctx_blend_f16(const struct sgx_blend_desc *d, uint32_t constant,
 	return b.err;
 }
 
-static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
-			     const struct sgx_blend_desc *d, uint32_t constant,
-			     int have_insn, uint64_t *out, unsigned cap,
-			     unsigned *n, unsigned *ntemps, unsigned logicop,
-			     unsigned logicop_func)
+static int ctx_blend_program_body(const struct sgx_shader *fs,
+				  enum sgx_blend_op op,
+				  const struct sgx_blend_desc *d, uint32_t constant,
+				  int have_insn, uint64_t *out, unsigned cap,
+				  unsigned *n, unsigned *ntemps, unsigned logicop,
+				  unsigned logicop_func)
 {
 	struct sgx_blend_desc over;
 	uint64_t ins[SGX_BLEND_MAX_INSNS];
@@ -6260,6 +6261,53 @@ static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
 	 * the list staged past the program's own temporaries. */
 	*ntemps = tmp + used;
 	return 0;
+}
+
+/* A program whose closing move was folded into the instruction before it is
+ * handed over unfolded: that instruction as compiled, then the move. */
+static int ctx_blend_program(const struct sgx_shader *fs, enum sgx_blend_op op,
+			     const struct sgx_blend_desc *d, uint32_t constant,
+			     int have_insn, uint64_t *out, unsigned cap,
+			     unsigned *n, unsigned *ntemps, unsigned logicop,
+			     unsigned logicop_func)
+{
+	struct sgx_shader unf;
+	struct usse_insn mv;
+	uint64_t *code;
+	int r;
+
+	if (!fs || !fs->end_fold || !fs->ninsns ||
+	    sgx_insn_is_pixel_move(fs->code[fs->ninsns - 1u]))
+		return ctx_blend_program_body(fs, op, d, constant, have_insn,
+					      out, cap, n, ntemps, logicop,
+					      logicop_func);
+	code = malloc((fs->ninsns + 1u) * sizeof *code);
+	if (!code)
+		return -ENOMEM;
+	memcpy(code, fs->code, fs->ninsns * sizeof *code);
+	code[fs->ninsns - 1u] = fs->end_fold_word;
+	memset(&mv, 0, sizeof mv);
+	mv.op = USSE_MOV;
+	mv.mask = 1;
+	mv.skipinv = 1;
+	mv.end = 1;
+	mv.dst.bank = USSE_OUT;
+	mv.src[1].bank = USSE_TEMP;
+	mv.src[1].num = (uint8_t)fs->end_fold_reg;
+	if (usse_encode(&mv, &code[fs->ninsns], NULL)) {
+		free(code);
+		return -EINVAL;
+	}
+	unf = *fs;
+	unf.code = code;
+	unf.ninsns = fs->ninsns + 1u;
+	/* the fold dropped the output register from the count */
+	if (unf.ntemps < fs->end_fold_reg + 1u)
+		unf.ntemps = fs->end_fold_reg + 1u;
+	r = ctx_blend_program_body(&unf, op, d, constant, have_insn, out, cap,
+				   n, ntemps, logicop, logicop_func);
+	free(code);
+	return r;
 }
 
 /* Put one group's fragment program in the slot it will be named at. */

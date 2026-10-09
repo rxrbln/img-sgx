@@ -180,6 +180,10 @@ struct cg {
 	uint32_t *labelpc;
 	uint32_t reg_values;	/* registers the values themselves took */
 	uint8_t last_end;
+	struct usse_insn last_in;	/* the last instruction emitted */
+	uint8_t end_folded;		/* the closing move went into it */
+	uint32_t ntemps_prev;		/* ntemps before the last one */
+	uint64_t end_fold_word;		/* and that instruction unfolded */
 	/* direct: target is an address (a branch island), not a label */
 	struct { uint32_t at, target; uint8_t pred, direct; } *fix;
 	size_t nfix, fix_cap;
@@ -420,6 +424,7 @@ static void emit(struct cg *c, struct usse_insn *in)
 	 * reach, up to three registers short. */
 	slots = usse_op_srcs(in->op);
 	span = insn_span(in);
+	c->ntemps_prev = c->ntemps;
 	if (span) {
 		struct usse_operand o = in->dst;
 
@@ -533,6 +538,7 @@ static void emit(struct cg *c, struct usse_insn *in)
 		return;
 	}
 	c->last_op = (uint8_t)in->op;
+	c->last_in = *in;
 	c->n++;
 }
 
@@ -3360,6 +3366,50 @@ static void emit_pt_phase1(struct cg *c)
 	emit(c, &in);
 }
 
+/* The instruction that computed the fragment's colour writes o0 and ends the
+ * program itself, saving the move a pixel - when it wrote the whole register
+ * unpredicated and nothing branches past it. */
+static int end_fold(struct cg *c)
+{
+	struct usse_insn in = c->last_in;
+	const char *e = NULL;
+	uint32_t i;
+	uint64_t w;
+
+	if (!c->n || getenv("SGX_NO_END_FOLD") || in.pred || in.end ||
+	    in.dst.bank != USSE_TEMP || in.dst.num != c->fragout ||
+	    in.repeat > 1)
+		return 0;
+	if (!((in.op == USSE_SOPWM && in.sop_wmask == 0xfu) ||
+	      (in.op == USSE_MOV && in.mask == 1) || in.op == USSE_LIMM))
+		return 0;
+	for (i = 0; c->labelpc && c->s && i <= c->s->next_label; i++)
+		if (c->labelpc[i] == (uint32_t)c->n)
+			return 0;
+	if (usse_encode(&c->last_in, &c->end_fold_word, &e) != 0)
+		return 0;
+	in.dst.bank = USSE_OUT;
+	in.dst.num = 0;
+	in.end = 1;
+	if (usse_encode(&in, &w, &e) != 0)
+		return 0;
+	/* its old destination no longer counts, its sources still do */
+	c->ntemps = c->ntemps_prev;
+	for (i = 0; i < 3; i++)
+		if ((usse_op_srcs(in.op) >> i) & 1)
+			note_use(c, &in.src[i]);
+	if (c->out && c->n <= c->cap)
+		c->out[c->n - 1] = w;
+	if (c->listing && c->n - 1 < c->lcap)
+		c->listing[c->n - 1] = in;
+	if (c->efo && c->slist)
+		c->slist[c->n - 1] = in;
+	c->last_in = in;
+	c->last_end = 1;
+	c->end_folded = 1;
+	return 1;
+}
+
 static void emit_frag_tail(struct cg *c)
 {
 	struct usse_insn proto;
@@ -3392,6 +3442,8 @@ static void emit_frag_tail(struct cg *c)
 		return;
 	}
 
+	if (!c->uses_kill && end_fold(c))
+		return;
 	/* Without .end the USSE runs on into whatever follows it in memory. */
 	memset(&proto, 0, sizeof proto);
 	proto.op = USSE_MOV;
@@ -4202,6 +4254,22 @@ static void u8_build(struct cg *c, const struct u8_prod *src,
 	if (c->opts.frag_out_reverse || c->frag_out_rgba) {
 		fail(c, "the 8-bit form packs in the pixel's own order");
 		return;
+	}
+	/* Every channel a constant: the packed dword is known */
+	if (chmask == 0xfu) {
+		uint32_t v = 0;
+
+		for (ch = 0; ch < 4; ch++) {
+			if (src[ch].n > 1 ||
+			    (src[ch].n && src[ch].f[0].kind != U8F_IMM))
+				break;
+			v |= (uint32_t)(src[ch].n ? src[ch].f[0].byte : 0xffu)
+			     << (8u * u8888_byte[ch]);
+		}
+		if (ch == 4) {
+			ilimm(c, dst, v);
+			return;
+		}
 	}
 	for (ch = 0; ch < 4; ch++) {
 		/* Channels not asked for count as done */
@@ -5985,6 +6053,7 @@ static void reset_emit(struct cg *c)
 	c->last_op = 0;
 	c->pairfix = 0;
 	c->nfix = 0;
+	c->end_folded = 0;
 	/* The pool is not cleared: scan() built it from the shader, and it is
 	 * the same for every emit pass. Rebuilding it here would drop the
 	 * spill marks alloc_regs() made against these very indices. */
@@ -7197,6 +7266,9 @@ static int codegen_once(const struct uir_shader *s,
 		res->nlimm = c.nlimm;
 		res->uses_kill = (uint32_t)c.uses_kill;
 		res->coord_f16 = c.coord_f16;
+		res->end_fold = c.end_folded;
+		res->end_fold_word = c.end_fold_word;
+		res->end_fold_reg = c.fragout;
 	}
 	if (lay) {
 		for (i = 0; i < c.npool; i++) {
