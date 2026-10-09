@@ -1574,7 +1574,9 @@ static int sgx_txq_fold(struct uir_shader *s, const float *sz, unsigned nsz,
 				u = n->src[j].index;
 		if (n->src[0].cls != UIR_REG_IMM || u >= 32)
 			return -1;
-		lod = ints ? n->src[0].immu[0] : (unsigned)n->src[0].imm[0];
+		/* the level is the channel the operand's swizzle selects */
+		q = n->src[0].swizzle & 3u;
+		lod = ints ? n->src[0].immu[q] : (unsigned)n->src[0].imm[q];
 		k = txq_of_unit(sz, nsz, u);
 		for (q = 0; q < 3; q++) {
 			unsigned e = (unsigned)k[q] >> (lod < 32 ? lod : 31);
@@ -1582,6 +1584,10 @@ static int sgx_txq_fold(struct uir_shader *s, const float *sz, unsigned nsz,
 			v[q] = (float)(k[q] > 0.0f && !e ? 1u : e);
 		}
 		v[3] = k[3];
+		if (getenv("SGX_DEBUG"))
+			fprintf(sgx_log(), "sgx: txq: unit %u level %u folds "
+				"to %g %g %g %g\n", u, lod, v[0], v[1], v[2],
+				v[3]);
 		*mask |= 1u << u;
 		n->op = UIR_MOV;
 		n->nsrc = 1;
