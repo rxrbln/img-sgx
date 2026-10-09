@@ -76,15 +76,26 @@ execution) **31 fixed, 0 regressed**. Full run with `m10` in progress.
   their series and no NIR parabola (`defa8d9`, `glsl-fs-tan-2`); the
   vertex transform clamps vertex colours (`291dee0`,
   `glsl-clamp-vertex-color`, which passed with `SGX_HWTCL=0`).
-- **Open, unexplained**: `glsl-derivs-abs`/`-abs-sign` draw (0, 1, 0)
-  everywhere, `vs-output-array-*-index-wr` (4), and `glsl-fs-shadow2D*`
-  (5) - every comparison 0 although the draw-time rebuild has the bound
-  function; none changes with `SGX_NO_CSPEC=1` or `SGX_HWTCL=0`.
-- **ioquake3 opengl1 render time is per pixel**: 29 ms at 1280x720, 7.2 ms
-  at 640x360; `r_picmip 2` and `r_texturebits 16` change nothing, and one
-  submit per swap (`SGX_PERF=1`). The packed colour (`SGX_U8_COLOUR=1`)
-  is 27.6 against 26.5 fps. What else a pixel costs is being measured
-  (`SGX_NO_BGLOAD`, `SGX_NO_MODULATE`, background-load count).
+- **Fixed later on 10-09**: `max-samplers` (the dead-move scan dropped moves
+  an IF tested, `4037b9a`); `glsl-fs-shadow2d*` (the comparison read the
+  texel for the coordinate it had sampled, `4c42e4f`); the rectangle shadow
+  size query (`b240ea6`); helper lanes for derivatives (`aa16428`, the feature
+  suite's case). `vs-output-array-float-index-wr` passes on `m19`.
+- **Open**: `glsl-derivs-abs`/`-abs-sign` differ only at the kink of abs(),
+  consistent with fdsx being a central difference (`work/smp-perf/`).
+- **ioquake3 opengl1 is GPU-bound at 27.2-27.7 fps**: setup 0.6, tiler 4.6
+  and render 29-31 ms a frame, serial, nearly the whole 36.8 ms. Overlapping
+  the tiler with the render (`sgx_ctx_overlap=1`) grows the render by the
+  tiler's time (27.6/27.7 against 27.4 interleaved): they share a unit.
+  Switched off one at a time (`m23`): vertex lighting 32.9 fps (the
+  lightmap is the second texture), `r_fastsky 1` 30.4, no dynamic lights
+  27.7, multitexture off 22.1, no world 56.2; the texture filter and the
+  lightmap-only mode change nothing. The end fold (`26132ac`) took an
+  instruction off every common program for no change: not ALU-bound.
+- **A second texture sample a pixel costs ~35 ns** at any texture size
+  (16x16 too), with either filter, iterated or shader-issued, whenever the
+  two read different addresses (`work/smp-perf/`); the PDS program is the
+  vendor's byte for byte, so this is the part. 5.6 ms of opengl1's frame.
 - **ioquake3 opengl2 renders correctly** (2026-10-09, `m14`): with
   `r_hdr 0` the screenshot matches llvmpipe to 2.5 % (statue, gate, pickup,
   no stray lines), and with the defaults the window back buffers dumped per
