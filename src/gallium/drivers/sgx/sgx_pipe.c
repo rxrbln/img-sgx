@@ -6098,7 +6098,7 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 {
 	const struct tgsi_src *c = &insns[at].src[0];
 	unsigned char s0, s1, s2;
-	unsigned i;
+	unsigned i, depth = 0;
 	int in = -1;
 	unsigned writes = 0;
 	/* A volume or cube sample reads a third component, which the move
@@ -6132,13 +6132,35 @@ static int sgx_fs_coord_src(const struct tgsi_insn *insns, unsigned at,
 	while (i--) {
 		const struct tgsi_insn *w = &insns[i];
 
-		/* Which write reaches a read is not a question this can answer
-		 * across a branch. */
-		if (sgx_fs_is_cf(w->opcode))
+		/* A whole IF/ENDIF between the write and the read is stepped
+		 * over when nothing in it writes the coordinate, and so is the
+		 * IF the read sits in: ioquake3's alpha test puts one between
+		 * every lightall sample and its move, and those programs all
+		 * went to the shader-issued path. Loops, and an ELSE that
+		 * opens the read's own branch, are still not answered. */
+		if (sgx_fs_is_cf(w->opcode)) {
+			if (w->opcode == 78u) {
+				depth++;
+				continue;
+			}
+			if ((w->opcode == 74u || w->opcode == 75u) && depth) {
+				depth--;
+				continue;
+			}
+			if (w->opcode == 74u || w->opcode == 75u)
+				continue;
+			if (w->opcode == 77u && depth)
+				continue;
 			return -1;
+		}
 		if (w->dst.file != TGSI_F_TEMPORARY ||
 		    w->dst.index != c->index)
 			continue;
+		/* Inside a block stepped over the write may not happen */
+		if (depth && !(skip_unread &&
+			       !(w->dst.writemask & ((1u << s0) | (1u << s1) |
+						     (three ? 1u << s2 : 0u)))))
+			return -1;
 		/* A write to the other channels - the level or bias a TXB
 		 * or TXL carries in w - is not the coordinate's. */
 		if (skip_unread &&
@@ -6370,6 +6392,7 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 	for (i = 0; i < n; i++) {
 		int dead = insns[i].opcode == 1 &&
 			   insns[i].dst.file == TGSI_F_TEMPORARY;
+		int depth = 0;
 
 		/* Forward to the first read or the first overwrite, not
 		 * "is this register named anywhere". A sample writes its
@@ -6380,6 +6403,19 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 		 * one of these moves alive, and with it the read of the
 		 * varying that forces the slow path. */
 		for (j = i + 1; j < n && dead; j++) {
+			/* Into and out of IF blocks, where a read still keeps
+			 * the move and an overwrite that may not run does not
+			 * end it; a loop can read it on its next pass. */
+			if (insns[j].opcode == 74u || insns[j].opcode == 75u) {
+				depth++;
+				continue;
+			}
+			if (insns[j].opcode == 78u) {
+				depth--;
+				continue;
+			}
+			if (insns[j].opcode == 77u)
+				continue;
 			if (sgx_fs_is_cf(insns[j].opcode)) {
 				dead = 0;
 				break;
@@ -6393,7 +6429,8 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 				}
 			if (!dead)
 				break;
-			if (insns[j].dst.file == TGSI_F_TEMPORARY &&
+			if (depth <= 0 &&
+			    insns[j].dst.file == TGSI_F_TEMPORARY &&
 			    insns[j].dst.index == insns[i].dst.index &&
 			    (insns[j].dst.writemask &
 			     insns[i].dst.writemask) ==
