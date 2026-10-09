@@ -10404,7 +10404,9 @@ static int hwtcl_resolve_elem(struct sgx_pipe_context *c, unsigned e,
 	const char *p = vb->is_user_buffer ? vb->buffer.user :
 		sgx_pipe_resource_cpu_cached(&c->base, vb->buffer.resource);
 
-	if (!p || !el->src_stride)
+	/* A stride of zero is a constant attribute, glColor's: every vertex
+	 * reads the same value */
+	if (!p)
 		return -EINVAL;
 	if (!vb->is_user_buffer && !vb->buffer.resource)
 		return -EINVAL;

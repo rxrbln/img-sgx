@@ -359,9 +359,19 @@ static int frag_in_is_packed_colour(const struct tgsi_insn *insns, unsigned n)
 
 	for (i = 0; i < n; i++) {
 		const struct tgsi_insn *in = &insns[i];
+		int smp = in->opcode == 52 || in->opcode == 54 ||
+			  in->opcode == 68 || in->opcode == 72;
+		unsigned k;
 
-		if (in->dst.file != TGSI_F_OUTPUT)
+		/* An input computed with elsewhere needs its floats: fp-kil's
+		 * negative coordinate came over clamped to zero and never
+		 * killed. A sample's coordinate is a set of its own. */
+		if (in->dst.file != TGSI_F_OUTPUT) {
+			for (k = smp ? 1u : 0u; k < in->nsrc && k < 4u; k++)
+				if (in->src[k].file == TGSI_F_INPUT)
+					return 0;
 			continue;
+		}
 		if (in->opcode != 1 || in->nsrc != 1 ||
 		    in->src[0].file != TGSI_F_INPUT)
 			return 0;
