@@ -28,59 +28,53 @@ check`.
 - The GPU lock must be taken with `flock -o`: a server started inside the
   locked command inherits the lock and holds it after the command ends.
 
-## Found 2026-10-09 on the host (target locked up, verification queued)
+## 2026-10-09: host findings, verified on the part where marked
 
-- **Constant arrays lowered to uniforms past the limit** (Mesa): the pass
-  counted every declared compatibility built-in (177 components against
-  124), the subtraction wrapped and the link failed for
-  `fs-vec4-const-array-indirect-access-032..256`. Fixed by
-  `driver/mesa/patches/0001-*` (`e88e9e4`), applied by `sync.sh`. On the
-  part, 32+ elements now stay a temporary array indexed indirectly; whether
-  that fits the 96 temporaries is not yet run.
-- **Branches beyond 2048 instructions** failed codegen
-  (`glsl-vs-unroll-explosion`); branch islands, `eef4697`.
-- **piglit `rlimit` tests** (`*-inline-explosion`, `*-unroll-explosion`)
-  limit the address space to 256 MiB, and libLLVM maps 181 MiB of it; the
-  `std::bad_alloc` there is that, not the driver. Building without LLVM
-  would move the draw module's vertex fallback to the interpreter.
+Subsets on the booklet against the 10-08 run: `dlev2` 43 fixed, 2
+regressed; `ilv` (interpolation, flat, two-side, all of glsl-1.10
+execution) **31 fixed, 0 regressed**. Full run with `m10` in progress.
+
+- **Verified**: `e195351` (all 21 `interpolation-none-*` including the
+  clipped ones, `glsl-fs-flat-color`, `gl-1.0-dlist-shademodel`),
+  `e88e9e4` (`fs-vec4-const-array-indirect-access-032..256`), the min-quad
+  secondary program (`vs-*-main-return`), `fs-atan-float-float` passes.
+- **Depth clear 1.0 wrote stencil 1** (`b0ba4a7`, found unmerged in an old
+  agent worktree): the fill computed `1.0 * 0xffffff + 0.5` in float, which
+  is 2^24. That is `stencil-wrap` (the wrap squares count from 1) and
+  `depthstencil-default_fb-clear samples=2`; bisected on the part to
+  between `base` and `page`. Not yet rerun.
+- **ARB programs** (`2e9d7b2`): a zero-stride element (glColor, a
+  shader_test constant) made the hardware path drop the draw (`fp-abs-01`,
+  `fogcoord-*`); `fp-kil`'s computed-with input went over the 8-bit packed
+  colour and its negative coordinate arrived as zero. Not yet rerun.
+- **Nested-loop indexing** (`cf5a446`): the rename of hazard results ran a
+  loop four registers past the 96; such a program is compiled again
+  without it. Replayed from the part's dump.
+- **Vertex records no single fetch describes** (`fcfda19`): 17, 34 and
+  similar widths had no DMA control word; padded. ioquake3 opengl2 no
+  longer reports the seven-set program as not fitting (`pad-1`, `pad-2`).
+- **`test/q3view.sh` shows the loading screen** in every run today, the
+  `base` library included, so it is the run and not a build; a timing
+  diagnostic (`com_speeds`) is queued. The camera also differs between
+  runs that did draw.
+- **ioquake3 opengl1, 27.2 fps**: setup 0.6 + tiler 4.5 + render 29-31 ms,
+  serialised. `f1a4360` makes the kernel overlap path fire only the tiler
+  over a running render; with `sgx_ctx_overlap=Y` it ran 27.7 fps with 4
+  stalls and 2 recoveries and the counter says 0 overlapped, because the
+  library already waits for the render before building the next frame
+  (`ctx_build_frame`, see below). Off by default. The world program is 6
+  USSE instructions in the 8-bit form (`sgx-tgsi-replay -c -l`), so the
+  render time is not the shader's length; `SGX_TWIDDLE_1` 27.4 against
+  27.2. Where it scales (pixels, `r_picmip`, `r_texturebits`) is queued.
+- **Tools**: `SGX_DUMP_ALL=<dir>` (`c69355a`), `make -C driver tgsi-text`
+  compiles a driver log's TGSI text on the host (`4173d73`).
 - **Genuine bank overflows**: `glsl-1.10-built-in-matrix-state`,
   `-built-in-uniform-state`, `gl_lightsource_indirect` need more than the 32
   vec4 of the secondary bank; not supportable without memory-backed
-  constants.
-- **Vertex programs that do not compile** (out of temporaries, 106 of 96 and
-  similar) in about 30 piglit tests fall back to the draw module; most pass
-  that way, `interpolation-none-*` does not. `SGX_DUMP_FAILED=<dir>` writes
-  them out and `make -C driver tgsi-replay` compiles them on the host
-  (`a15519c`); the capture run is queued.
-- **`interpolation-none-*` (21) are not the vertex fallback**: under
-  `glShadeModel(GL_FLAT)` the MTE and the iterator flattened whatever rode
-  on the packed colour, a generic varying too, and a program writing only
-  `gl_BackColor` drew the default white (the draw module copies a back
-  colour only over a front one). `e195351` flattens by each input's TGSI
-  interpolation and takes the back colour for an unwritten front one, as
-  softpipe does. The clipped cases (`-fixed`, `-vertex`) drew the flat
-  colour scaled by 0.2 already on 09-25: open. Queued (`ilv`).
-- **`fs-atan-float-float`** regressed between 09-25 and 10-08 at one probe,
-  `atan(1.0, 1e-10)`; the neighbours `atan(0.1, 1e-10)` and
-  `atan(10, 1e-10)` pass. Not explained by reading; the program's TGSI is
-  queued (`tgsidump.sh`).
-- **ARB programs**: `fp-abs-01` draws 0.5 grey for both programs,
-  `fp-kil` keeps what it should discard, `fogcoord-dp3/4/h` draw white;
-  TGSI and driver logs queued.
-- **Vertex records no single fetch describes** (`fcfda19`): the DMA moves a
-  record as up to sixteen equal bursts of up to sixteen dwords, so 17, 34 and
-  similar widths had no control word, the program was refused and the frame
-  kept the template's iterators. ioquake3 opengl2's seven sets after a UV
-  pair are 34 floats ("primary PDS program for 7 set(s) and 3 sampled
-  unit(s) does not fit"). Records are now padded at the end; queued (`pad`).
-- **`test/q3view.sh` is noisy**: of 38 saved views, six (`page`, `page3`,
-  `gen`, `fit-3`, `max28`, `nopt5`) are the loading screen, the same library
-  draws the map in other runs, and the camera position differs between
-  runs that drew it, so a pixel count alone does not compare two builds.
-- **ioquake3 opengl1 is serialised on the GPU**: setup 0.7 + tiler 4.7 +
-  render 31.5 ms is the whole 36.7 ms frame. `sgx_ctx_overlap=Y` ran 2.0 fps
-  (0.49 s a frame) and the core was locked up afterwards; being compared
-  against the vendor's `psb_schedule.c`.
+  constants. **piglit `rlimit` tests** (`*-explosion`) limit the address
+  space to 256 MiB, of which libLLVM maps 181 MiB.
+- **On the booklet `sh` is dash**: `exec 9>lock; flock 9` takes no lock (the
+  descriptor is close-on-exec); `flock -o <file> <cmd>` does.
 
 ## Closed today
 
