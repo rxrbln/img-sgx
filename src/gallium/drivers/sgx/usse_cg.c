@@ -6843,14 +6843,14 @@ void uir_codegen_result_fini(struct uir_codegen_result *res)
 	res->smp_slot = NULL;
 }
 
-int usse_codegen_ex(const struct uir_shader *s,
-		    const struct uir_codegen_opts *opts,
-		    uint64_t *out, size_t out_cap,
-		    struct uir_codegen_result *res,
-		    struct usse_layout *lay,
-		    struct usse_insn *listing, size_t listing_cap,
-		    int allow_unlowered,
-		    char *err, size_t errn)
+static int codegen_once(const struct uir_shader *s,
+			const struct uir_codegen_opts *opts,
+			uint64_t *out, size_t out_cap,
+			struct uir_codegen_result *res,
+			struct usse_layout *lay,
+			struct usse_insn *listing, size_t listing_cap,
+			int allow_unlowered, int no_rename, int *renamed,
+			char *err, size_t errn)
 {
 	struct cg c;
 	struct uir_shader *split = NULL, *propped = NULL;
@@ -6984,11 +6984,12 @@ int usse_codegen_ex(const struct uir_shader *s,
 				int d = usse_ir_dot_scalarise(cp);
 				/* Before the copies: their removal marks a dead
 				 * move with the first unused virtual */
-				int h = getenv("SGX_NO_RENAME") ? 0 :
-					usse_ir_rename_hazards(cp);
+				int h = getenv("SGX_NO_RENAME") || no_rename ?
+					0 : usse_ir_rename_hazards(cp);
 				int k = usse_ir_copy_prop(cp);
 
-				(void)h;
+				if (renamed)
+					*renamed = h > 0;
 
 				if (getenv("SGX_IR_TRACE"))
 					fprintf(stderr, "sgx: ir: %d dot(s) "
@@ -7232,6 +7233,35 @@ int usse_codegen_ex(const struct uir_shader *s,
 	free(c.fix);
 	free(c.slist);
 	free(c.smoe);
+	return rc;
+}
+
+/* Renaming a hazard's result gives it a register of its own, which a loop
+ * holding both names live can no longer afford: the nested-loop indexing
+ * program ran four past the 96. It is an optimisation, so such a program
+ * is compiled again without it. */
+int usse_codegen_ex(const struct uir_shader *s,
+		    const struct uir_codegen_opts *opts,
+		    uint64_t *out, size_t out_cap,
+		    struct uir_codegen_result *res,
+		    struct usse_layout *lay,
+		    struct usse_insn *listing, size_t listing_cap,
+		    int allow_unlowered,
+		    char *err, size_t errn)
+{
+	int renamed = 0;
+	int rc = codegen_once(s, opts, out, out_cap, res, lay, listing,
+			      listing_cap, allow_unlowered, 0, &renamed,
+			      err, errn);
+
+	if (rc && renamed) {
+		uir_codegen_result_fini(res);
+		if (err && errn)
+			err[0] = 0;
+		rc = codegen_once(s, opts, out, out_cap, res, lay, listing,
+				  listing_cap, allow_unlowered, 1, NULL,
+				  err, errn);
+	}
 	return rc;
 }
 
