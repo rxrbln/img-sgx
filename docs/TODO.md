@@ -99,7 +99,7 @@ execution) **31 fixed, 0 regressed**. Full run with `m10` in progress.
   IF blocks). The rest have one genuinely computed coordinate (a shadow map
   at gl_FragCoord), which puts every sample of the program on the
   shader-issued path: iterating per sampler instead of per program is the
-  next step (`tmp/smpperf` notes: sample batching, temporaries, store size).
+  next step (`work/smp-perf/`: sample batching, temporaries, store size).
 - **ioquake3 opengl2 is 0.6 fps**, which is why `q3view.sh` shots are the
   loading screen: 9.6 submits a swap (render target 144, front face 128,
   flush_resource 128 per 64 swaps), 1.6 s a swap in flush and 0.8 s in
