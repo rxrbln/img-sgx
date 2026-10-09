@@ -68,6 +68,10 @@ static inline void sgx_set_vopt(const struct sgx_kick_env *e, u8 *vopt)
 /* Xpsb_sgx_initialize at 0x3820. Returns the USE control word the kick
  * sequences need, which is why it is a return value rather than a side
  * effect - sgx_kick.h takes it as an argument. */
+/* The USE temporary store: 384 registers as sgxinit.c's default, or the
+ * 512 its USETmpRegCount apphint allows; attributes start above it */
+static unsigned int sgx_hw_temp_regs = 384;
+
 static inline u32 sgx_hw_init(const struct sgx_kick_env *e, const u8 *vopt)
 {
 	u32 use_ctrl = 0xffff;
@@ -82,8 +86,11 @@ static inline u32 sgx_hw_init(const struct sgx_kick_env *e, const u8 *vopt)
 	/* 384 temporaries, attributes from chunk 12 as sgxinit.c places
 	 * them; a DOUT that times out leaves its registers unwritten and the
 	 * task runs on stale data, so the timeout is off as sgxinit.c has it */
-	e->wr(e->priv, SGX_I_USE_TMPREG, 0x44);
-	e->wr(e->priv, SGX_I_PDS, 0x0c | SGX_I_PDS_DOUT_TIMEOUT_DISABLE);
+	/* granularity 16: 24 blocks at init 8, all 32 at init 0 */
+	e->wr(e->priv, SGX_I_USE_TMPREG,
+	      sgx_hw_temp_regs >= 512 ? 0x04 : 0x44);
+	e->wr(e->priv, SGX_I_PDS, (sgx_hw_temp_regs >= 512 ? 0x10 : 0x0c) |
+	      SGX_I_PDS_DOUT_TIMEOUT_DISABLE);
 	if (vopt[SGX_VOPT_CLKGATE])
 		use_ctrl = 0x100ffff;
 	sgx_wrb(e, SGX_I_CACHE_CTRL, use_ctrl);

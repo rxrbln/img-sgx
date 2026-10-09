@@ -1535,7 +1535,19 @@ int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat,
 /* The whole temporary region, EURASIA_USE_GLOBAL_TEMP_REG_LIMIT: sgxinit.c
  * programs EUR_CR_USE_TMPREG from it and the part reads back 0x44, which is
  * that arithmetic exactly - granularity 4, 24 initialised, 384 registers. */
-#define XPSB_DMS_TEMP_TOTAL	384u	/* EURASIA_USE_GLOBAL_TEMP_REG_LIMIT */
+#define XPSB_DMS_TEMP_TOTAL	xpsb_dms_temp_total()
+/* SGX_TEMP_STORE=512 when the kernel was loaded with sgx_temp_regs=512 */
+static unsigned xpsb_dms_temp_total(void)
+{
+	static unsigned n;
+
+	if (!n) {
+		const char *e = getenv("SGX_TEMP_STORE");
+
+		n = e && atoi(e) >= 512 ? 512u : 384u;
+	}
+	return n;
+}
 #define XPSB_DMS_OUT_PARTITION	64u	/* EURASIA_OUTPUT_PARTITION_SIZE   */
 #define XPSB_DMS_OUT_PARTITIONS	6u	/* EURASIA_USSE_NUM_OUTPUT_PARTITIONS */
 #define XPSB_DMS_UKERNEL_SA	XPSB_DMS_CHUNK
