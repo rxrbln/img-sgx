@@ -85,6 +85,21 @@ execution) **31 fixed, 0 regressed**. Full run with `m10` in progress.
   submit per swap (`SGX_PERF=1`). The packed colour (`SGX_U8_COLOUR=1`)
   is 27.6 against 26.5 fps. What else a pixel costs is being measured
   (`SGX_NO_BGLOAD`, `SGX_NO_MODULATE`, background-load count).
+- **ioquake3 opengl2 renders correctly** (2026-10-09, `m14`): with
+  `r_hdr 0` the screenshot matches llvmpipe to 2.5 % (statue, gate, pickup,
+  no stray lines), and with the defaults the window back buffers dumped per
+  submit (`SGX_DUMP_SUBMIT`) hold the right picture. The black or
+  loading-screen `screenshot` is ioquake3 reading the back buffer at the
+  start of the next frame, after a DRI3 flip has rotated it - undefined in
+  GL, kept by llvmpipe's copy swap. `sgx_egl_f16target` now also reads the
+  half-float target back as RGBA and RGB bytes: correct.
+- **opengl2's time is the HDR scene, twice**: the scene renders into an
+  RGBA16F target, one plane a pass, about 1.1 s each, with 40 programs
+  still sampling for themselves (from 64; `24987bd` folds coordinates over
+  IF blocks). The rest have one genuinely computed coordinate (a shadow map
+  at gl_FragCoord), which puts every sample of the program on the
+  shader-issued path: iterating per sampler instead of per program is the
+  next step (`tmp/smpperf` notes: sample batching, temporaries, store size).
 - **ioquake3 opengl2 is 0.6 fps**, which is why `q3view.sh` shots are the
   loading screen: 9.6 submits a swap (render target 144, front face 128,
   flush_resource 128 per 64 swaps), 1.6 s a swap in flush and 0.8 s in
