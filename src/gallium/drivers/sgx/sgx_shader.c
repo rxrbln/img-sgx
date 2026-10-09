@@ -594,6 +594,21 @@ static unsigned frag_in_outside(const struct tgsi_insn *insns, unsigned n,
 	return used & ~((1u << c0) | (1u << c1));
 }
 
+/* Whether the program reads the sampled coordinate's own components as
+ * values: a sampled set reaches the unit only, so they never arrive (the
+ * shadow comparison reads its reference out of the coordinate). */
+static int frag_in_coord_read(const struct tgsi_insn *insns, unsigned n,
+			      unsigned in)
+{
+	unsigned char c0 = 0, c1 = 1;
+
+	if (getenv("SGX_NO_COORD_READ"))
+		return 0;
+	frag_coord_comps(insns, n, in, &c0, &c1);
+	return (frag_input_used(insns, n, in) &
+		((1u << c0) | (1u << c1))) != 0;
+}
+
 static int frag_tex_is_iterated(const struct tgsi_insn *insns, unsigned n)
 {
 	unsigned i;
@@ -2694,7 +2709,8 @@ from_tgsi_io(struct sgx_shader *sh, int stage, const struct tgsi_insn *insns,
 		for (q = 0; q < io_nin && q < 16; q++)
 			if (((sh->tex_inputs >> q) & 1) &&
 			    sh->tex_units[q] <= 1 &&
-			    frag_in_outside(insns, n, q, 1))
+			    (frag_in_outside(insns, n, q, 1) ||
+			     frag_in_coord_read(insns, n, q)))
 				break;
 		smp_and_read = q < io_nin && q < 16;
 		/* Two different pairs sampled from one varying, which is
