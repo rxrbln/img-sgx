@@ -9266,13 +9266,14 @@ drop:
 	 * re-stored, what it left empty kept the depth already there. */
 	if (ctx->depth_discard)
 		ctx->depth_stored = 0;
-	else if (ctx->clear_on || ctx->zclear_on)
+	else if (ctx->clear_on || ctx->zclear_on || ctx->clear_object)
 		ctx->depth_stored = 1;
 	else if (dmg_off)
 		ctx->depth_stored = 0;
 	if (ctx->depth_bo)
 		ctx->depth_bo->zs_valid = (unsigned)ctx->depth_stored;
 	ctx->depth_discard = 0;
+	ctx->clear_object = 0;
 	sgx_context_drop_frame(ctx);
 	ctx->flushes++;
 	ctx_pipeline_next(ctx);

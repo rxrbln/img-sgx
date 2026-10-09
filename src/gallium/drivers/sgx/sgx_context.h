@@ -515,6 +515,7 @@ struct sgx_context {
 	int blend_translucent;
 	int clear_on;		/* the frame begins by clearing colour and depth */
 	int zclear_on;		/* ... or depth alone, for a depth-only clear */
+	int clear_object;	/* a clearing object covered the surface */
 	uint32_t clear_depth;	/* glClearDepth, as float bits */
 	unsigned clear_stencil;	/* glClearStencil, eight bits */
 	/* Whether the depth buffer holds every tile of the picture, which is

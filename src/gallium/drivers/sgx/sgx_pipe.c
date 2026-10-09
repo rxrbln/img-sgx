@@ -2654,6 +2654,8 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 			util_blitter_clear(c->blitter, c->fb.width,
 					   c->fb.height, 1, PIPE_CLEAR_STENCIL,
 					   NULL, 0.0, stencil, false);
+			/* every tile is stored, so the buffer is whole */
+			c->ctx.clear_object = 1;
 			buffers &= ~PIPE_CLEAR_STENCIL;
 		} else {
 			sgx_unsupported("a stencil clear that keeps the depth "
