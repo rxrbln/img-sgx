@@ -1672,7 +1672,10 @@ static int sgx_scene_ensure(struct drm_device *dev, struct sgx_file *sf,
 			scene_size);
 		return -ENOSPC;
 	}
-	if (!sc->obj || sc->size != PAGE_ALIGN(scene_size)) {
+	/* Kept while it is large enough: a client that renders to targets of
+	 * several sizes - ioquake3 opengl2's shadow and post passes - freed
+	 * and allocated the scene on every submit, 78 ms of setup each. */
+	if (!sc->obj || sc->size < PAGE_ALIGN(scene_size)) {
 		sgx_scene_unmap(sc);
 		sgx_drop_object(sf, &sc->obj, sc->va, sc->size);
 		ret = sgx_own_object(dev, sf, va, PAGE_ALIGN(scene_size),
