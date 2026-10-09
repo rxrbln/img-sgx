@@ -5287,8 +5287,16 @@ static void sgx_pipe_resource_copy_region(struct pipe_context *pc,
 	 * glyph - and then copied it to the screen with a CopyArea, which
 	 * lands here. The glyphs were still pending, so what reached the
 	 * screen was the background fill that had been flushed earlier. */
-	sgx_pipe_submit_pending_why(c, "upload: sgx_pipe_resource_copy_region");
-	sgx_wait_idle(c->ctx.ws);
+	/* Not between two buffers: every draw takes its vertices, indices and
+	 * constants out of them on the CPU when it is made, and no render
+	 * reads one, so neither the frame nor the part has anything to finish.
+	 * ioquake3 opengl1 copied a buffer 255 times in 319 frames, and each
+	 * drained the render the overlapped tiler was meant to hide. */
+	if (dst->target != PIPE_BUFFER || src->target != PIPE_BUFFER) {
+		sgx_pipe_submit_pending_why(c,
+			"upload: sgx_pipe_resource_copy_region");
+		sgx_wait_idle(c->ctx.ws);
+	}
 	dp = sgx_pipe_map_res_level(c, dst, dst_level, &ds, &df);
 	sp = sgx_pipe_map_res_level(c, src, src_level, &ss, &sf);
 	sgx_dbg("copy: level %u->%u, %dx%d from %d,%d to %u,%u, stride %u->%u, "
