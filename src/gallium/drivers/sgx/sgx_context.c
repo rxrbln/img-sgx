@@ -8112,7 +8112,7 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	const char *step = "building the frame";
 	unsigned nh = 0, i;
 	int fence = -1;
-	int z_load = 0;
+	int z_load = 0, zfill;
 	int ret;
 
 	if (ctx && SGX_ENV("SGX_CHECK_TEX"))
@@ -8294,8 +8294,15 @@ static int sgx_flush_inner(struct sgx_context *ctx)
 	 * xpsb_ta_raster_set_z_load emits the ZLSCTL load enable and clears the
 	 * background object's mask plane, which together make the load survive -
 	 * every case of driver/test/sgx_egl_depth.c renders. */
-	z_load = ctx->depth_stored && !ctx->clear_on && !ctx->zclear_on &&
-		 !SGX_ENV("SGX_NO_ZLOAD");
+	/* A clear to anything but 1.0 under draws: the background object
+	 * leaves those tiles at 1.0 (depthrange-clear), so the value is
+	 * filled as a frame without draws has it and loaded */
+	zfill = ctx->zclear_on && ctx->draws && ctx->depth_bo &&
+		ctx->clear_depth != 0x3f800000u && !SGX_ENV("SGX_NO_ZFILL");
+	if (zfill)
+		ctx_fill_depth(ctx);
+	z_load = (zfill || (ctx->depth_stored && !ctx->clear_on &&
+			    !ctx->zclear_on)) && !SGX_ENV("SGX_NO_ZLOAD");
 	xpsb_ta_raster_set_z_load(cmd + XPSB_TA_CMD_OFF / 4, nta_ras, z_load);
 	xpsb_ta_raster_set_z_store(cmd + XPSB_TA_CMD_OFF / 4, nta_ras,
 				   !ctx->depth_discard && !ctx->pass_keep);

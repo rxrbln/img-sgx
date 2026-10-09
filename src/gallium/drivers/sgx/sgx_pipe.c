@@ -2615,6 +2615,13 @@ static void sgx_pipe_clear(struct pipe_context *pc, unsigned buffers,
 				"every channel");
 	sgx_dbg("clear: buffers 0x%x, colour %s, depth %g, stencil %u\n",
 		buffers, color ? "given" : "none", depth, stencil);
+	/* After draws the frame's own clear would land beneath them, as it
+	 * starts the frame: they go out first, and the clear opens the next.
+	 * A clearing object instead runs through the depth range and fails
+	 * on a multisampled surface. A stencil-only clear keeps its own. */
+	if (c->ctx.draws && (buffers & (PIPE_CLEAR_COLOR | PIPE_CLEAR_DEPTH)) &&
+	    !SGX_ENVS("SGX_NO_CLEAR_SPLIT"))
+		sgx_pipe_submit_pending_why(c, "a clear after draws");
 	/* Depth is its own request: the two used to share one flag, so a
 	 * glClear(GL_DEPTH_BUFFER_BIT) with no colour returned here and the
 	 * depth buffer kept the previous frame's values. */
