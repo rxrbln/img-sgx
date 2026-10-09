@@ -2912,6 +2912,7 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	unsigned int noom = 0;
 	u32 rca = 0;
 	u64 heap_va;
+	bool overlapped = false;
 	int ret;
 
 	if (!sgx_flags_ok(args->flags, SGX_SUBMIT_NO_PRESENT |
@@ -3016,12 +3017,21 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * is not in, and belongs to the same file, so nothing per device moves
 	 * under it. sgx_ctx_take() below still refuses if no context is free,
 	 * and the wait then happens where it always did. */
-	if (!(sgx_ctx_overlap && sgx->pend.active && sgx->pend.sf == sf &&
+	/* Only the tiler may overlap: the render this frame fires waits for
+	 * the one in flight below, as psb_schedule_raster() does. The DPM
+	 * table registers of SGX_CTX_MODE_TABLES are not per context. */
+	if (!(sgx_ctx_overlap && sgx_scene_ctx == SGX_CTX_MODE_TWO &&
+	      sgx->pend.active && sgx->pend.sf == sf &&
 	      sgx_ctx_free_other(&sgx->ctx, sgx->pend.ctx))) {
 		ret = sgx_render_wait(dev, sgx);
 		if (ret)
 			goto unlock_early;
 	} else {
+		/* psb_schedule.c:298-300 holds the tiler while 2D is busy */
+		ret = sgx_twod_drain(dev, sgx);
+		if (ret)
+			goto unlock_early;
+		overlapped = true;
 		sgx->ctx.overlaps++;
 	}
 
@@ -3168,7 +3178,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 			ret);
 		goto unlock;
 	}
-	sgx_mmu_arm(sgx, &sf->mmu);
+	/* Overlapped, the BIF already holds this file's directory and VM_BIND
+	 * invalidated for its own changes; no BIF pause under a live render. */
+	if (!overlapped)
+		sgx_mmu_arm(sgx, &sf->mmu);
 	if (sgx_pte_watch) {
 		u64 tva = sgx_windows[SGX_VM_SURFACE].start;
 		unsigned int pde = sgx_mmu_pde_of(tva);
@@ -3314,7 +3327,9 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	 * in memory before the frame was built, which faults nowhere and shows
 	 * up as a frame that simply never finishes. */
 	wmb();
-	sgx_fault_clear(sgx);
+	/* A fault the running render latched stays for its own wait to report */
+	if (!overlapped)
+		sgx_fault_clear(sgx);
 	/* The clean bind about to run clears the DPM's state and control
 	 * tables for this context at the addresses the registers already hold,
 	 * and the only path that ever programs them is an out-of-memory
@@ -3359,6 +3374,13 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 				noom - 1);
 			ret = -ENOSPC;
 			break;
+		}
+		/* The partial render needs the 3D core the overlapped render
+		 * still holds: psb_ta_done() queues it behind that raster. */
+		if (overlapped && sgx->pend.active) {
+			ret = sgx_render_wait_only(dev, sgx);
+			if (ret)
+				goto unlock;
 		}
 		ret = sgx_oom_cycle(dev, sgx, sf, sc, ras,
 				    args->raster_stream_count, oom,
@@ -3457,6 +3479,14 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 	}
 
 	if (args->raster_stream_count) {
+		/* One render at a time, started once the last has ended and
+		 * freed its pages (psb_schedule.c:345, 848); its END_RENDER is
+		 * taken before the arm below can drop it. */
+		if (overlapped && sgx->pend.active) {
+			ret = sgx_render_wait_only(dev, sgx);
+			if (ret)
+				goto unlock;
+		}
 		wmb();
 		/* The fault register latches, and the tiler phase above may
 		 * have left one in it - so without this the render's fault
