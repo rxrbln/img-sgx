@@ -66,6 +66,31 @@ execution) **31 fixed, 0 regressed**. Full run with `m10` in progress.
   USSE instructions in the 8-bit form (`sgx-tgsi-replay -c -l`), so the
   render time is not the shader's length; `SGX_TWIDDLE_1` 27.4 against
   27.2. Where it scales (pixels, `r_picmip`, `r_texturebits`) is queued.
+- **Full run with `m10`: 223 not passing (303 on 10-08)**, 90 fixed, 10
+  new failures, all a depth of zero after a clear to 1.0; `b0ba4a7` fixed
+  them (rerun `m11`), and `1ebfc73` keeps the float fill the ISP's EQUAL
+  agrees with (0.75 -> 12582912) while clamping 1.0 off the stencil.
+- **Fixed on the host, queued on the part (`m12`, `m13`)**: integer
+  division rounds its reciprocal up (`0079fee`, `fs-op-div-ivec3/4`); a
+  lowered opcode keeps `_SAT` (`d3341c4`, `fs-saturate-pow`); SIN/COS by
+  their series and no NIR parabola (`defa8d9`, `glsl-fs-tan-2`); the
+  vertex transform clamps vertex colours (`291dee0`,
+  `glsl-clamp-vertex-color`, which passed with `SGX_HWTCL=0`).
+- **Open, unexplained**: `glsl-derivs-abs`/`-abs-sign` draw (0, 1, 0)
+  everywhere, `vs-output-array-*-index-wr` (4), and `glsl-fs-shadow2D*`
+  (5) - every comparison 0 although the draw-time rebuild has the bound
+  function; none changes with `SGX_NO_CSPEC=1` or `SGX_HWTCL=0`.
+- **ioquake3 opengl1 render time is per pixel**: 29 ms at 1280x720, 7.2 ms
+  at 640x360; `r_picmip 2` and `r_texturebits 16` change nothing, and one
+  submit per swap (`SGX_PERF=1`). The packed colour (`SGX_U8_COLOUR=1`)
+  is 27.6 against 26.5 fps. What else a pixel costs is being measured
+  (`SGX_NO_BGLOAD`, `SGX_NO_MODULATE`, background-load count).
+- **ioquake3 opengl2 is 0.6 fps**, which is why `q3view.sh` shots are the
+  loading screen: 9.6 submits a swap (render target 144, front face 128,
+  flush_resource 128 per 64 swaps), 1.6 s a swap in flush and 0.8 s in
+  draw calls; 43 % of the CPU is LLVM compiling draw-module vertex
+  variants, 37 % the kernel (page attribute changes, zstd page cache,
+  busy delays). `DRAW_USE_LLVM=0` and memory are being measured.
 - **Tools**: `SGX_DUMP_ALL=<dir>` (`c69355a`), `make -C driver tgsi-text`
   compiles a driver log's TGSI text on the host (`4173d73`).
 - **Genuine bank overflows**: `glsl-1.10-built-in-matrix-state`,
