@@ -74,6 +74,9 @@ struct cg {
 	int failed, allow_unlowered, fragment, frag_out_packed;
 	int frag_out_rgba;
 	int frag_tex_preiterated, frag_tex_pa_base;
+	/* Invalid instances of a quad compute too: a derivative or a sample's
+	 * level differences across all four */
+	int helpers;
 	unsigned char frag_tex_slot[32];
 	int frag_tex_slot_set;
 	int vtx_uniform_pa_base, vtx_no_pool, vtx_limm, frag_in_bases;
@@ -413,7 +416,8 @@ static void emit(struct cg *c, struct usse_insn *in)
 	 * with no fault to explain it. The vendor's own output carries no
 	 * .skipinv on a sample either. */
 	if (in->op != USSE_SMP)
-		in->skipinv = 1;
+		in->skipinv = !c->helpers || in->dst.bank == USSE_OUT ||
+			      in->dst.bank == USSE_PA;
 	/* Whether the program as emitted so far terminates. */
 	c->last_end = in->end;
 
@@ -6956,6 +6960,18 @@ static int codegen_once(const struct uir_shader *s,
 	c.pt = c.uses_kill && opts && opts->frag_pt && opts->frag_pt_pa >= 1u &&
 	       opts->frag_pt_pa + 2u < 128u;
 	c.frag_tex_preiterated = opts && opts->frag_tex_preiterated;
+	if (c.fragment && !getenv("SGX_SKIPINV_ALL")) {
+		size_t k;
+
+		for (k = 0; k < s->ninsns && !c.helpers; k++) {
+			enum uir_op o = s->insns[k].op;
+
+			c.helpers = o == UIR_DDX || o == UIR_DDY ||
+				    (!c.frag_tex_preiterated &&
+				     (o == UIR_TEX || o == UIR_TEXPROJ ||
+				      o == UIR_TEXBIAS));
+		}
+	}
 	/* Zero is a real base, not "unset": the texel registers are handed out
 	 * in issue order, so a program whose every set is a sampled coordinate
 	 * - no iterated colour in front of them - has its first texel in pa0.
