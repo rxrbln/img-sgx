@@ -2013,11 +2013,157 @@ static int sgx_vs_colour_bgra(struct uir_shader *s, uint32_t out_index)
 	return 0;
 }
 
+/* Whether temporary t, channel mask m, is read by a MUL whose result reaches
+ * a TRUNC or FLR: an integer division the front end lowered to a*rcp(b). */
+static int div_rcp_use(const struct tgsi_insn *in, unsigned n, unsigned from,
+		       unsigned t, unsigned m)
+{
+	unsigned i, j, k, q;
+
+	for (i = from; i < n; i++) {
+		if (in[i].opcode != 7 || in[i].dst.file != TGSI_F_TEMPORARY)
+			continue;
+		for (j = 0; j < in[i].nsrc && j < 4; j++) {
+			const struct tgsi_src *r = &in[i].src[j];
+			int reads = 0;
+
+			if (r->file != TGSI_F_TEMPORARY || r->index != t)
+				continue;
+			for (q = 0; q < 4; q++)
+				if ((in[i].dst.writemask >> q) & 1)
+					reads |= m >> ((r->swizzle >> (2 * q)) & 3) & 1;
+			if (!reads)
+				continue;
+			for (k = i + 1; k < n; k++)
+				if ((in[k].opcode == 86 || in[k].opcode == 26) &&
+				    in[k].src[0].file == TGSI_F_TEMPORARY &&
+				    in[k].src[0].index == in[i].dst.index)
+					return 1;
+		}
+	}
+	return 0;
+}
+
+/* An integer division without integers is trunc(a * rcp(b)), and a
+ * reciprocal at or below 1/b truncates an exact quotient one short: 59/59
+ * came out 0 (fs-op-div-ivec3). Such a reciprocal gets a Newton step and is
+ * nudged up two ulps, so the product lands on or just above the quotient.
+ * Returns a new array, or NULL when the program has no such division. */
+static struct tgsi_insn *div_rcp_refine(const struct tgsi_insn *in, unsigned n,
+					unsigned *nout)
+{
+	struct tgsi_insn *o;
+	unsigned i, k = 0, hits = 0, scratch = 0;
+
+	for (i = 0; i < n; i++) {
+		unsigned j;
+
+		if (in[i].dst.file == TGSI_F_TEMPORARY &&
+		    in[i].dst.index >= scratch)
+			scratch = in[i].dst.index + 1;
+		for (j = 0; j < in[i].nsrc && j < 4; j++)
+			if (in[i].src[j].file == TGSI_F_TEMPORARY &&
+			    in[i].src[j].index >= scratch)
+				scratch = in[i].src[j].index + 1;
+	}
+	for (i = 0; i < n; i++)
+		if (in[i].opcode == 3 && in[i].dst.file == TGSI_F_TEMPORARY &&
+		    !(i + 1 < n && in[i + 1].opcode == 16 &&
+		      in[i + 1].dst.index == scratch) &&
+		    div_rcp_use(in, n, i + 1, in[i].dst.index,
+				in[i].dst.writemask))
+			hits++;
+	if (!hits || getenv("SGX_NO_DIV_RCP"))
+		return NULL;
+	o = calloc(n + 3u * 4u * hits, sizeof *o);
+	if (!o)
+		return NULL;
+	for (i = 0; i < n; i++) {
+		unsigned c;
+
+		o[k++] = in[i];
+		if (in[i].opcode != 3 || in[i].dst.file != TGSI_F_TEMPORARY ||
+		    !div_rcp_use(in, n, i + 1, in[i].dst.index,
+				 in[i].dst.writemask))
+			continue;
+		for (c = 0; c < 4; c++) {
+			struct tgsi_insn m;
+			unsigned char rep = (unsigned char)(c * 0x55u);
+
+			if (!((in[i].dst.writemask >> c) & 1))
+				continue;
+			/* e = 1 - b*r */
+			memset(&m, 0, sizeof m);
+			m.opcode = 16;
+			m.nsrc = 3;
+			m.dst.file = TGSI_F_TEMPORARY;
+			m.dst.index = scratch;
+			m.dst.writemask = (unsigned char)(1u << c);
+			m.src[0] = in[i].src[0];
+			m.src[0].negate = !m.src[0].negate;
+			m.src[1].file = TGSI_F_TEMPORARY;
+			m.src[1].index = in[i].dst.index;
+			m.src[1].swizzle = rep;
+			m.src[2].file = TGSI_F_IMMEDIATE;
+			m.src[2].swizzle = 0xe4;
+			m.src[2].imm[0] = m.src[2].imm[1] = 1.0f;
+			m.src[2].imm[2] = m.src[2].imm[3] = 1.0f;
+			o[k++] = m;
+			/* r = r + r*e */
+			m.dst.index = in[i].dst.index;
+			m.src[0] = m.src[1];
+			m.src[1].index = scratch;
+			m.src[2] = m.src[0];
+			o[k++] = m;
+			/* two ulps up */
+			memset(&m.src[1], 0, sizeof m.src[1]);
+			m.opcode = 7;
+			m.nsrc = 2;
+			m.src[1].file = TGSI_F_IMMEDIATE;
+			m.src[1].swizzle = 0xe4;
+			{
+				uint32_t b = 0x3f800002u;
+				float f;
+
+				memcpy(&f, &b, sizeof f);
+				m.src[1].imm[0] = m.src[1].imm[1] = f;
+				m.src[1].imm[2] = m.src[1].imm[3] = f;
+			}
+			memset(&m.src[2], 0, sizeof m.src[2]);
+			o[k++] = m;
+		}
+	}
+	*nout = k;
+	return o;
+}
+
+static enum sgx_shader_status
+from_tgsi_io(struct sgx_shader *sh, int stage, const struct tgsi_insn *insns,
+	     unsigned n, const struct uir_binding *bindings,
+	     unsigned nbindings, const struct tgsi_io *io, char *err,
+	     unsigned errn);
+
 enum sgx_shader_status
 sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			const struct tgsi_insn *insns, unsigned n,
 			const struct uir_binding *bindings, unsigned nbindings,
 			const struct tgsi_io *io, char *err, unsigned errn)
+{
+	unsigned rn = 0;
+	struct tgsi_insn *r = insns && n ? div_rcp_refine(insns, n, &rn) : NULL;
+	enum sgx_shader_status st;
+
+	st = from_tgsi_io(sh, stage, r ? r : insns, r ? rn : n, bindings,
+			  nbindings, io, err, errn);
+	free(r);
+	return st;
+}
+
+static enum sgx_shader_status
+from_tgsi_io(struct sgx_shader *sh, int stage, const struct tgsi_insn *insns,
+	     unsigned n, const struct uir_binding *bindings,
+	     unsigned nbindings, const struct tgsi_io *io, char *err,
+	     unsigned errn)
 {
 	struct uir_shader *s;
 	uint32_t tex_smp[16];
@@ -3639,7 +3785,9 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 		memcpy(sh->smp_slot, res.smp_slot, res.nsamp);
 	}
 	sh->nuniform = res.nuniform;
-	sh->attribs.no_dummy = stage == UIR_STAGE_FRAGMENT &&
+	/* Only without the one-quad secondary program ctx_sec_pds() gives */
+	sh->attribs.no_dummy = getenv("SGX_NO_MIN_SEC") &&
+			       stage == UIR_STAGE_FRAGMENT &&
 			       sh->attribs.nset && !sh->pool_dwords &&
 			       !sh->nuniform && !sh->pool_base;
 	free(sh->uni_base);
