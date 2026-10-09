@@ -465,7 +465,9 @@ static void sgx_core_restart(struct sgx_device *sgx);
 static void sgx_dpm_reset(struct sgx_device *sgx);
 static void sgx_stall_recover(struct sgx_device *sgx, struct sgx_file *sf,
 			      const char *what);
-static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx);
+static int sgx_render_wait_at(struct drm_device *dev, struct sgx_device *sgx,
+			      unsigned int line);
+#define sgx_render_wait(dev, sgx) sgx_render_wait_at(dev, sgx, __LINE__)
 static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx);
 static int sgx_twod_drain(struct drm_device *dev, struct sgx_device *sgx);
 
@@ -2478,9 +2480,21 @@ static int sgx_signalled_fence_fd(struct sgx_device *sgx, __s32 *out)
  * The 2D job first, and not because the two can both be outstanding - they
  * cannot, since a submit drains both before it fires and a job drains the
  * render before it pushes - but because it is the cheaper test. */
-static int sgx_render_wait(struct drm_device *dev, struct sgx_device *sgx)
+static int sgx_render_wait_at(struct drm_device *dev, struct sgx_device *sgx,
+			      unsigned int line)
 {
-	int t = sgx_twod_drain(dev, sgx);
+	unsigned int i;
+	int t;
+
+	/* Counted only when there was a render to drain: that is the wait
+	 * which keeps the next frame's tiler off the running render */
+	for (i = 0; sgx->pend.active && i < ARRAY_SIZE(sgx->drain); i++)
+		if (!sgx->drain[i].line || sgx->drain[i].line == line) {
+			sgx->drain[i].line = (u16)line;
+			sgx->drain[i].n++;
+			break;
+		}
+	t = sgx_twod_drain(dev, sgx);
 	int r = sgx_render_wait_only(dev, sgx);
 
 	return r ? r : t;
@@ -2597,6 +2611,19 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 				 sgx_async ? "deferred" : "in-line",
 				 (unsigned long long)(sgx->recoveries - sgx->t_rec0),
 				 (unsigned long long)(sgx->ctx.overlaps - sgx->t_ovl0));
+			{
+				char d[160] = "";
+				unsigned int i, o = 0;
+
+				for (i = 0; i < ARRAY_SIZE(sgx->drain) &&
+					    sgx->drain[i].line; i++)
+					o += scnprintf(d + o, sizeof(d) - o,
+						       " %u:%u", sgx->drain[i].line,
+						       sgx->drain[i].n);
+				if (o)
+					drm_info(dev, "renders drained by line:%s\n", d);
+				memset(sgx->drain, 0, sizeof(sgx->drain));
+			}
 			/* Per window: both counters run for the life of the device. */
 			sgx->t_rec0 = sgx->recoveries;
 			sgx->t_ovl0 = sgx->ctx.overlaps;

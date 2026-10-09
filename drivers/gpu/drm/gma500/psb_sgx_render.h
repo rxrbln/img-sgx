@@ -37,6 +37,8 @@ struct sgx_device {
 	 * interleaved would each program the DPM out from under the other. */
 	struct mutex fire_lock;
 	struct sgx_scene_env scene;
+	/* Which call sites drained a pending render, per timing window */
+	struct { u16 line; u32 n; } drain[16];
 
 	u8 vopt[SGX_VOPT_N];	/* the core's errata workarounds */
 	u32 use_ctrl;		/* what sgx_hw_init() settled on */
