@@ -33,6 +33,9 @@ struct sgx_bo {
 	unsigned busy_gen;
 	/* written through the CPU mapping since it was last bound */
 	unsigned cpu_dirty;
+	/* A depth/stencil surface holds what was stored or written into it,
+	 * so a frame rendering to it loads it back */
+	unsigned zs_valid;
 };
 
 /* Every ioctl the winsys makes, so a test can supply its own. */

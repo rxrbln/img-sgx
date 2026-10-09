@@ -2811,6 +2811,9 @@ int sgx_use_depth(struct sgx_context *ctx, struct sgx_bo *bo, uint64_t need)
 	}
 	ctx->depth_bo = bo;
 	ctx->bo[SGX_CTX_BO_DEPTH] = *bo;
+	/* Whether there is depth to load is the surface's, not the context's */
+	if (!SGX_ENV("SGX_NO_ZS_VALID"))
+		ctx->depth_stored = (int)bo->zs_valid;
 	if (SGX_ENV("SGX_DEBUG"))
 		fprintf(sgx_log(), "sgx: bind depth bo %p -> 0x%llx, %llu "
 			"byte(s) for %llu\n", (void *)bo,
@@ -5206,13 +5209,27 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 	uint32_t *heap = ctx->bo[SGX_CTX_BO_HEAP].map;
 	const struct sgx_shader *fs = sgx_frame_fs(ctx);
 	uint32_t ctl, *dms;
-	unsigned n;
+	unsigned n, min_quad;
 
 	/* Not only uniforms and constants: a program that samples for itself
 	 * reads the unit's state out of this bank too, and pool_base already
 	 * counts the quad the backend reserves for each sampler. */
 	ctx->sec_sa_dwords = 0;
-	if (!heap || !fs || (!fs->pool_dwords && !fs->nuniform && !fs->pool_base))
+	/* A program iterating a set with nothing in the bank still gets a
+	 * secondary program of one quad: with its dummy texture issue and no
+	 * secondary data the core stopped, without the issue its varyings
+	 * read zero (bfe5f53); the same list with a literal renders. */
+	min_quad = 0;
+	if (!SGX_ENV("SGX_NO_MIN_SEC")) {
+		unsigned q;
+
+		min_quad = fs && fs->attribs.nset;
+		for (q = 0; !min_quad && q < ctx->nrange; q++)
+			min_quad = ctx->range[q].fs &&
+				   ctx->range[q].fs->attribs.nset;
+	}
+	if (!heap || !fs || (!fs->pool_dwords && !fs->nuniform &&
+			     !fs->pool_base && !min_quad))
 		return 0;
 	/* One transfer for the whole block, from sa0: the uniforms the caller
 	 * set, whatever the frame writes over the sampler slots, and the
@@ -5284,6 +5301,8 @@ static unsigned ctx_sec_pds(struct sgx_context *ctx)
 				}
 			}
 		}
+		if (!n && min_quad)
+			n = 4u;
 		/* Rounded to a quad so the descriptor's block count has a
 		 * divisor - a prime dword count has none. */
 		n = (n + 3u) & ~3u;
@@ -9196,6 +9215,8 @@ drop:
 		ctx->depth_stored = 1;
 	else if (dmg_off)
 		ctx->depth_stored = 0;
+	if (ctx->depth_bo)
+		ctx->depth_bo->zs_valid = (unsigned)ctx->depth_stored;
 	ctx->depth_discard = 0;
 	sgx_context_drop_frame(ctx);
 	ctx->flushes++;

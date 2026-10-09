@@ -902,6 +902,58 @@ uint32_t sgx_resource_depth_bytes(uint32_t w, uint32_t h, unsigned samples)
 }
 
 enum sgx_resource_status
+sgx_resource_create_depth_levels(struct sgx_resource *r, struct sgx_winsys *ws,
+				 uint32_t w, uint32_t h, unsigned bind,
+				 uint32_t nlevels)
+{
+	uint64_t off = 0;
+	uint32_t l;
+	int window;
+
+	if (!r || !ws || !w || !h || !nlevels || nlevels > SGX_MAX_LEVELS)
+		return SGX_RESOURCE_BAD_SIZE;
+	if (!(bind & SGX_BIND_DEPTH_STENCIL) ||
+	    w > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE) ||
+	    h > (uint32_t)sgx_screen_cap(SGX_CAP_MAX_TEXTURE_SIZE))
+		return SGX_RESOURCE_BAD_SIZE;
+	window = sgx_resource_window(bind);
+	if (window < 0)
+		return SGX_RESOURCE_BAD_BIND;
+	memset(r, 0, sizeof(*r));
+	r->format = SGX_FMT_NONE;
+	r->width = w;
+	r->height = h;
+	r->samples = 1;
+	r->bind = bind;
+	r->nlevels = nlevels;
+	for (l = 0; l < nlevels; l++) {
+		uint32_t lw = w >> l ? w >> l : 1u, lh = h >> l ? h >> l : 1u;
+		uint32_t bytes = sgx_resource_depth_bytes(lw, lh, 1);
+
+		if (!bytes)
+			return SGX_RESOURCE_BAD_SIZE;
+		r->level[l].offset = (uint32_t)off;
+		r->level[l].width = lw;
+		r->level[l].height = lh;
+		r->level[l].depth = 1;
+		r->level[l].stride = 4u * ((lw + 31u) & ~31u);
+		off = (off + bytes + 4095u) & ~(uint64_t)4095u;
+		if (off > SGX_RESOURCE_MAX_BYTES)
+			return SGX_RESOURCE_BAD_SIZE;
+	}
+	r->stride = r->level[0].stride;
+	r->size = (uint32_t)off;
+	if (sgx_bo_new(ws, &r->bo, r->size, 0))
+		return SGX_RESOURCE_NOMEM;
+	if (sgx_bo_bind(ws, &r->bo, (uint32_t)window)) {
+		sgx_bo_free(ws, &r->bo);
+		return SGX_RESOURCE_NOMEM;
+	}
+	r->bound = 1;
+	return SGX_RESOURCE_OK;
+}
+
+enum sgx_resource_status
 sgx_resource_create_ms(struct sgx_resource *r, struct sgx_winsys *ws,
 		       enum sgx_format fmt, uint32_t w, uint32_t h,
 		       unsigned bind, unsigned samples)

@@ -165,6 +165,12 @@ uint32_t sgx_resource_depth_bytes(uint32_t w, uint32_t h, unsigned samples);
 /* Create a 2D resource. Buffers - no format, height 1 - are allowed and are
  * laid out linearly, because nothing reads them through a surface descriptor. */
 /* The multisampled form. samples is 1 or 4; anything else is refused. */
+/* A depth surface with a mip chain: each level the padded surface one level
+ * gets, page aligned, so a frame renders into a level at its offset. */
+enum sgx_resource_status
+sgx_resource_create_depth_levels(struct sgx_resource *r, struct sgx_winsys *ws,
+				 uint32_t w, uint32_t h, unsigned bind,
+				 uint32_t nlevels);
 enum sgx_resource_status
 sgx_resource_create_ms(struct sgx_resource *r, struct sgx_winsys *ws,
 		       enum sgx_format fmt, uint32_t w, uint32_t h,
