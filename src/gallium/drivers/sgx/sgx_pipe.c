@@ -506,6 +506,7 @@ struct sgx_pipe_vs {
 	/* Every colour the program writes is clamped to [0,1], as the state
 	 * tracker's clamp lowering leaves them. */
 	int colour_sat;
+	int colour_out, colour_hw_clamped;
 	/* The input the primary colour output copies unchanged, or -1 */
 	int colour_in;
 	/* Output components that copy a vertex input's, by TGSI semantic */
@@ -8586,6 +8587,12 @@ static struct sgx_shader *sgx_pipe_compile_vs(struct pipe_context *pc,
 
 	if (!st)
 		return NULL;
+	/* Vertex colours are clamped, which the draw module does under the
+	 * rasterizer's flag and the part's transform did not at all
+	 * (glsl-clamp-vertex-color); sgx_hwtcl_can() keeps the other case. */
+	if (st->type == PIPE_SHADER_IR_NIR && st->ir.nir &&
+	    st->ir.nir->info.io_lowered)
+		nir_lower_clamp_color_outputs(st->ir.nir);
 	sh = sgx_pipe_create_shader(pc, st, UIR_STAGE_VERTEX);
 	if (!sh)
 		return NULL;
@@ -8654,9 +8661,11 @@ static int sgx_nir_in_unit_range(const nir_def *d, int depth)
 	}
 }
 
-static int sgx_vs_colours_saturated(const nir_shader *nir)
+static int sgx_vs_colours_saturated(const nir_shader *nir, int *writes)
 {
 	int any = 0;
+
+	*writes = 0;
 
 	nir_foreach_function_impl(impl, nir) {
 		nir_foreach_block(block, impl) {
@@ -8688,6 +8697,7 @@ static int sgx_vs_colours_saturated(const nir_shader *nir)
 				    loc != VARYING_SLOT_BFC0 &&
 				    loc != VARYING_SLOT_BFC1)
 					continue;
+				*writes = 1;
 				if (!sgx_nir_in_unit_range(io->src[io->intrinsic ==
 					    nir_intrinsic_store_deref ? 1 : 0].ssa,
 					    0))
@@ -9031,7 +9041,11 @@ static void *sgx_pipe_create_vs(struct pipe_context *pc,
 			      BITSET_TEST(sv, SYSTEM_VALUE_BASE_VERTEX) ||
 			      BITSET_TEST(sv, SYSTEM_VALUE_FIRST_VERTEX) ||
 			      BITSET_TEST(sv, SYSTEM_VALUE_DRAW_ID);
-		v->colour_sat = sgx_vs_colours_saturated(st->ir.nir);
+		v->colour_sat = sgx_vs_colours_saturated(st->ir.nir,
+							 &v->colour_out);
+		/* sgx_pipe_compile_vs() clamps lowered colour outputs */
+		v->colour_hw_clamped = v->colour_sat ||
+				       st->ir.nir->info.io_lowered;
 		v->colour_in = sgx_vs_colour_input(st->ir.nir);
 		v->npass = sgx_vs_passthrough(st->ir.nir, &v->pass);
 		copy.ir.nir = nir_shader_clone(NULL, st->ir.nir);
@@ -10230,6 +10244,20 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 				"slots 8..13 hold the viewport; SGX_MTE_VP)" :
 				"");
 		return 0;
+	}
+	/* The hardware program clamps its colours or it does not; a draw
+	 * asking for the other goes through the draw module, which follows
+	 * the flag. */
+	if (v->colour_out && c->cur_rast) {
+		const struct sgx_pipe_rast *r = c->cur_rast;
+
+		if (r->pipe.clamp_vertex_color ? !v->colour_hw_clamped :
+		    v->colour_hw_clamped && !v->colour_sat) {
+			sgx_dbg("hwtcl: refused - vertex colour clamp %d, the "
+				"program's %d\n", r->pipe.clamp_vertex_color,
+				v->colour_hw_clamped);
+			return 0;
+		}
 	}
 	if (info->instance_count > 1 || info->index_size > 4) {
 		sgx_dbg("hwtcl: refused - %u instance(s), index size %u\n",
