@@ -543,6 +543,17 @@ module_param_named(sgx_scene_ctx_log, sgx_scene_ctx_log, bool, 0644);
  * locks the part. */
 static bool sgx_ctx_overlap;
 module_param_named(sgx_ctx_overlap, sgx_ctx_overlap, bool, 0644);
+
+/* The 3D phase's performance counters (DDK sgx535defs.h): EUR_CR_PERF picks
+ * one of sixteen groups of nine, and the EMU block counts cycles and memory
+ * traffic. Read before each render is fired and after it ends, averaged
+ * beside the timing line; sgx_perf_rotate steps the group every window. */
+static int sgx_perf_group = -1;
+module_param_named(sgx_perf_group, sgx_perf_group, int, 0644);
+MODULE_PARM_DESC(sgx_perf_group, "performance counter group to sample per render, 0..15 (-1 off)");
+static bool sgx_perf_rotate;
+module_param_named(sgx_perf_rotate, sgx_perf_rotate, bool, 0644);
+MODULE_PARM_DESC(sgx_perf_rotate, "step the counter group every timing window");
 MODULE_PARM_DESC(sgx_ctx_overlap,
 		 "start a frame in the free scene context while the previous render finishes (same file only)");
 MODULE_PARM_DESC(sgx_scene_ctx_log,
@@ -2500,6 +2511,34 @@ static int sgx_render_wait_at(struct drm_device *dev, struct sgx_device *sgx,
 	return r ? r : t;
 }
 
+#define SGX_CR_PERF		0x0040
+#define SGX_CR_PERF_COUNTER0	0x0044
+/* EMU_3D_CYCLE, TA_OR_3D_CYCLE, MEM_READ, MEM_WRITE */
+static const u16 sgx_perf_emu[4] = { 0x0e90, 0x0eb8, 0x0eb4, 0x0ebc };
+
+static void sgx_perf_read(struct sgx_device *sgx, u32 *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < 9; i++)
+		v[i] = readl(sgx->regs + SGX_CR_PERF_COUNTER0 + 4u * i);
+	for (i = 0; i < 4; i++)
+		v[9 + i] = readl(sgx->regs + sgx_perf_emu[i]);
+}
+
+/* Select the group with a clear, as the vendor's UpdateHWPerfRegs does */
+static void sgx_perf_select(struct sgx_device *sgx)
+{
+	int g = sgx_perf_rotate ? (int)(sgx->perf_win % 16u) : sgx_perf_group;
+
+	if (g == sgx->perf_sel)
+		return;
+	writel(((u32)g << 9) | 0x1ffu, sgx->regs + SGX_CR_PERF);
+	writel((u32)g << 9, sgx->regs + SGX_CR_PERF);
+	sgx->perf_sel = g;
+	memset(sgx->perf_sum, 0, sizeof(sgx->perf_sum));
+}
+
 static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 {
 	struct sgx_file *sf = sgx->pend.sf;
@@ -2589,6 +2628,14 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 		sgx->t_pre += ktime_us_delta(t_ta, t_in);
 		sgx->t_ta += ktime_us_delta(t_ras, t_ta);
 		sgx->t_ras += r;
+		if (sgx->perf_sel >= 0 && (sgx_perf_group >= 0 || sgx_perf_rotate)) {
+			u32 v[13];
+			unsigned int i;
+
+			sgx_perf_read(sgx, v);
+			for (i = 0; i < 13; i++)
+				sgx->perf_sum[i] += v[i] - sgx->pend.perf0[i];
+		}
 		/* An average over submits of two different jobs - a
 		 * client's scene and the server's composite of it -
 		 * hides which one costs. */
@@ -2623,6 +2670,26 @@ static int sgx_render_wait_only(struct drm_device *dev, struct sgx_device *sgx)
 				if (o)
 					drm_info(dev, "renders drained by line:%s\n", d);
 				memset(sgx->drain, 0, sizeof(sgx->drain));
+			}
+			if (sgx->perf_sel >= 0 &&
+			    (sgx_perf_group >= 0 || sgx_perf_rotate)) {
+				char d[256] = "";
+				unsigned int i, o = 0;
+				u64 px = (u64)width * height;
+
+				/* per render, and per thousand pixels */
+				for (i = 0; i < 13; i++)
+					o += scnprintf(d + o, sizeof(d) - o,
+						" %llu/%llu",
+						div_u64(sgx->perf_sum[i], sgx->t_n),
+						px ? div64_u64(sgx->perf_sum[i] *
+							       1000u,
+							       px * sgx->t_n) :
+						0ull);
+				drm_info(dev, "perf group %d (c0..c8, emu 3d ta|3d rd wr):%s\n",
+					 sgx->perf_sel, d);
+				memset(sgx->perf_sum, 0, sizeof(sgx->perf_sum));
+				sgx->perf_win++;
 			}
 			/* Per window: both counters run for the life of the device. */
 			sgx->t_rec0 = sgx->recoveries;
@@ -3526,6 +3593,10 @@ static int sgx_ioctl_submit(struct drm_device *dev, void *data,
 		 * handler leaves has to be empty when the event that fills it
 		 * is raised, and a render can finish inside the fire. */
 		sgx_event_arm(sgx, SGX_F_EV_END_RENDER);
+		if (sgx_timing && (sgx_perf_group >= 0 || sgx_perf_rotate)) {
+			sgx_perf_select(sgx);
+			sgx_perf_read(sgx, sgx->pend.perf0);
+		}
 		ret = sgx_fire_raster(&sgx->scene, (unsigned int)sc->ctx, ras,
 				      args->raster_stream_count, cookie,
 				      (u32)heap_va, oom,
@@ -4750,6 +4821,7 @@ int psb_sgx_init(struct drm_device *dev)
 	/* The hardware scene contexts, all free, as psb_scheduler_init() does. */
 	INIT_LIST_HEAD(&sgx->files);
 	sgx->pend.ctx = -1;
+	sgx->perf_sel = -1;
 	if (WARN_ON(sgx_ctx_pool_init(&sgx->ctx,
 				      sgx_scene_ctx == SGX_CTX_MODE_ONE ?
 				      1u : SGX_CTX_COUNT)))

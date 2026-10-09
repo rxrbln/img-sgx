@@ -142,7 +142,14 @@ struct sgx_device {
 		 * visibility counters, so the wait harvests them. */
 		bool vistest;
 		u32 seq;		/* its number among all renders fired */
+		/* sgx_perf_group: the counters as the render was fired */
+		u32 perf0[13];
 	} pend;
+	/* The counter deltas summed over the timing window, and the group
+	 * EUR_CR_PERF selects */
+	u64 perf_sum[13];
+	int perf_sel;
+	u32 perf_win;
 	/* Renders fired, and the last one known to have ended - advanced by
 	 * the interrupt as well as by a wait, so a display flip can ask from
 	 * interrupt context whether the buffer it shows is finished. */
