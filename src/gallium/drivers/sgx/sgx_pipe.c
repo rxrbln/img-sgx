@@ -6167,20 +6167,22 @@ static void sgx_dump_tgsi(int stage, const struct tgsi_insn *insns,
 }
 
 /* SGX_DUMP_FAILED=<dir>: what the backend was handed for a program it
- * refused, for driver/test/sgx_tgsi_replay on the host. */
-static void sgx_dump_failed(int stage, const struct tgsi_insn *insns,
-			    unsigned n, const struct tgsi_io *io)
+ * refused, for driver/test/sgx_tgsi_replay on the host; SGX_DUMP_ALL=<dir>
+ * writes every program that compiled as well. */
+static void sgx_dump_prog(const char *env, const char *tag, int stage,
+			  const struct tgsi_insn *insns, unsigned n,
+			  const struct tgsi_io *io)
 {
 	static unsigned seq;
-	const char *dir = SGX_ENVS("SGX_DUMP_FAILED");
+	const char *dir = SGX_ENVS(env);
 	uint32_t hdr[6];
 	char path[512];
 	FILE *f;
 
 	if (!dir || !*dir)
 		return;
-	snprintf(path, sizeof path, "%s/fail-%d-%u-s%d.bin", dir, (int)getpid(),
-		 seq++, stage);
+	snprintf(path, sizeof path, "%s/%s-%d-%u-s%d.bin", dir, tag,
+		 (int)getpid(), seq++, stage);
 	f = fopen(path, "wb");
 	if (!f)
 		return;
@@ -6195,6 +6197,12 @@ static void sgx_dump_failed(int stage, const struct tgsi_insn *insns,
 		(void)fwrite(io, sizeof *io, 1, f);
 	fclose(f);
 	fprintf(sgx_log(), "sgx: stage %d program written to %s\n", stage, path);
+}
+
+static void sgx_dump_failed(int stage, const struct tgsi_insn *insns,
+			    unsigned n, const struct tgsi_io *io)
+{
+	sgx_dump_prog("SGX_DUMP_FAILED", "fail", stage, insns, n, io);
 }
 
 /* Lay a sampled varying out as the record will carry it.
@@ -6911,6 +6919,7 @@ static void *sgx_pipe_create_shader(struct pipe_context *pc,
 			free(insns);
 			return NULL;
 		}
+		sgx_dump_prog("SGX_DUMP_ALL", "prog", stage, insns, n, &io);
 	}
 	if (sh->coord_split_in >= 0) {
 		unsigned q;
