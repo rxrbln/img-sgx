@@ -83,6 +83,14 @@ execution) **31 fixed, 0 regressed**. Full run with `m10` in progress.
   suite's case). `vs-output-array-float-index-wr` passes on `m19`.
 - **Open**: `glsl-derivs-abs`/`-abs-sign` differ only at the kink of abs(),
   consistent with fdsx being a central difference (`work/smp-perf/`).
+- **Open, narrowed**: `arb_fragment_program_shadow` (tex-/txp-shadow1d,
+  -2d, -2drect, masked) fail only through the hardware transform: with
+  `SGX_HWTCL=0` tex-shadow2d passes (`m25`). Same fragment code as the
+  passing GLSL program, same attribs and issue word (itr 0fd00900, stride
+  12), texture coordinates correct when output directly, w = 1 does not
+  help. The record is 14 dwords where the program writes o0..o15 and the
+  log says 12 - the next suspect. (A `SGX_HWTCL=0` run through nested
+  `ssh sh -c` quoting did not reach the driver: use a script.)
 - **ioquake3 opengl1 is GPU-bound at 27.2-27.7 fps**: setup 0.6, tiler 4.6
   and render 29-31 ms a frame, serial, nearly the whole 36.8 ms. Overlapping
   the tiler with the render (`sgx_ctx_overlap=1`) grows the render by the
