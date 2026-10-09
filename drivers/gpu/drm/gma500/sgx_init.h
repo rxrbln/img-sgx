@@ -71,6 +71,8 @@ static inline void sgx_set_vopt(const struct sgx_kick_env *e, u8 *vopt)
 /* The USE temporary store: 384 registers as sgxinit.c's default, or the
  * 512 its USETmpRegCount apphint allows; attributes start above it */
 static unsigned int sgx_hw_temp_regs = 384;
+/* An override of the DMS control word, 0 for sgxinit.c's own */
+static unsigned int sgx_hw_dms_ctrl;
 
 static inline u32 sgx_hw_init(const struct sgx_kick_env *e, const u8 *vopt)
 {
@@ -80,7 +82,7 @@ static inline u32 sgx_hw_init(const struct sgx_kick_env *e, const u8 *vopt)
 	e->wr(e->priv, SGX_I_PDS_CACHE_HOST_ENABLE, 0);
 	e->wr(e->priv, SGX_I_USE_G0, 0);
 	sgx_wrb(e, SGX_I_USE_G1, 0);
-	e->wr(e->priv, SGX_I_DMS_CTRL,
+	e->wr(e->priv, SGX_I_DMS_CTRL, sgx_hw_dms_ctrl ? sgx_hw_dms_ctrl :
 	      vopt[SGX_VOPT_DMS_CTRL] ? 0x5021900u : 0x5188200u);
 	sgx_wrb(e, SGX_I_DMS_AGE, 0);
 	/* 384 temporaries, attributes from chunk 12 as sgxinit.c places

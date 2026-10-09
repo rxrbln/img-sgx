@@ -550,6 +550,8 @@ module_param_named(sgx_ctx_overlap, sgx_ctx_overlap, bool, 0644);
  * beside the timing line; sgx_perf_rotate steps the group every window. */
 module_param_named(sgx_temp_regs, sgx_hw_temp_regs, uint, 0444);
 MODULE_PARM_DESC(sgx_temp_regs, "USE temporary store, 384 (default) or 512; userspace must agree (SGX_TEMP_STORE)");
+module_param_named(sgx_dms_ctrl, sgx_hw_dms_ctrl, uint, 0444);
+MODULE_PARM_DESC(sgx_dms_ctrl, "DMS control word override, 0 (default) for sgxinit.c's");
 static int sgx_perf_group = -1;
 module_param_named(sgx_perf_group, sgx_perf_group, int, 0644);
 MODULE_PARM_DESC(sgx_perf_group, "performance counter group to sample per render, 0..15 (-1 off)");
