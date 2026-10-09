@@ -33,6 +33,7 @@
 #include <xf86drm.h>
 #include <drm_fourcc.h>
 #include <fcntl.h>
+#include <limits.h>
 #include "util/u_math.h"
 #include "util/u_prim.h"
 #include "draw/draw_context.h"
@@ -6392,7 +6393,9 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 	for (i = 0; i < n; i++) {
 		int dead = insns[i].opcode == 1 &&
 			   insns[i].dst.file == TGSI_F_TEMPORARY;
-		int depth = 0;
+		/* depth relative to the move, the shallowest seen since, and
+		 * the depth of an ELSE arm the move is not on (or INT_MAX) */
+		int depth = 0, mind = 0, alt = INT_MAX;
 
 		/* Forward to the first read or the first overwrite, not
 		 * "is this register named anywhere". A sample writes its
@@ -6406,16 +6409,30 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 			/* Into and out of IF blocks, where a read still keeps
 			 * the move and an overwrite that may not run does not
 			 * end it; a loop can read it on its next pass. */
+			/* an IF's condition is a read like any other */
 			if (insns[j].opcode == 74u || insns[j].opcode == 75u) {
+				for (k = 0; k < insns[j].nsrc; k++)
+					if (insns[j].src[k].file ==
+						    TGSI_F_TEMPORARY &&
+					    insns[j].src[k].index ==
+						    insns[i].dst.index)
+						dead = 0;
 				depth++;
 				continue;
 			}
 			if (insns[j].opcode == 78u) {
 				depth--;
+				if (depth < mind)
+					mind = depth;
+				if (depth < alt)
+					alt = INT_MAX;
 				continue;
 			}
-			if (insns[j].opcode == 77u)
+			if (insns[j].opcode == 77u) {
+				if (depth == mind && alt == INT_MAX)
+					alt = depth;
 				continue;
+			}
 			if (sgx_fs_is_cf(insns[j].opcode)) {
 				dead = 0;
 				break;
@@ -6429,7 +6446,8 @@ static unsigned sgx_fs_drop_dead_moves(struct tgsi_insn *insns, unsigned n)
 				}
 			if (!dead)
 				break;
-			if (depth <= 0 &&
+			/* Only an overwrite every path from the move runs */
+			if (depth == mind && alt == INT_MAX &&
 			    insns[j].dst.file == TGSI_F_TEMPORARY &&
 			    insns[j].dst.index == insns[i].dst.index &&
 			    (insns[j].dst.writemask &
