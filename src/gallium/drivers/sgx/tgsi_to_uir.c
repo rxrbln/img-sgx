@@ -532,6 +532,12 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 		case TGSI_TEX_BUFFER: case TGSI_TEX_1D: case TGSI_TEX_2D:
 		case TGSI_TEX_3D: case TGSI_TEX_RECT: case TGSI_TEX_CUBE:
 			break;
+		/* a size query left on a lowered shadow sampler's target */
+		case TGSI_TEX_SHADOW1D: case TGSI_TEX_SHADOW2D:
+		case TGSI_TEX_SHADOWRECT:
+			if (in->opcode == T_TXQ)
+				break;
+			return TGSI_XLAT_UNSUPPORTED_TARGET;
 		default:
 			return TGSI_XLAT_UNSUPPORTED_TARGET;
 		}
