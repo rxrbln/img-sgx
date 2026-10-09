@@ -876,6 +876,14 @@ static bool sgx_pipe_format_answer(struct pipe_screen *ps,
 		    format != PIPE_FORMAT_R8_UNORM &&
 		    format != PIPE_FORMAT_R8G8_UNORM)
 			return false;
+		/* Drawn 565 and 5551 lose their red (fbo-clear-formats,
+		 * -blending-formats): only a window keeps them, an object
+		 * takes 8888 instead */
+		if ((format == PIPE_FORMAT_B5G6R5_UNORM ||
+		     format == PIPE_FORMAT_B5G5R5A1_UNORM) &&
+		    !(bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT)) &&
+		    !SGX_ENVS("SGX_RT16"))
+			return false;
 		need |= SGX_FMT_BIND_RENDER;
 	}
 	if (!need)
