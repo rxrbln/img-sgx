@@ -270,6 +270,13 @@ static void sgx_vbuf_layout(struct sgx_vbuf *v)
 			int at = draw_find_shader_output(v->draw, fsem[i],
 							 fidx[i]);
 
+			/* A program writing only the back colour: the draw
+			 * module's two-sided stage has nothing to copy it to */
+			if (at < 0 && fsem[i] == TGSI_SEMANTIC_COLOR)
+				at = draw_find_shader_output(v->draw,
+							     TGSI_SEMANTIC_BCOLOR,
+							     fidx[i]);
+
 			/* A fragment input the vertex program does not write
 			 * still takes its place, so input n stays found[n]. */
 			found[nfound++] = at;

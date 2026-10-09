@@ -202,6 +202,8 @@ struct sgx_shader {
 	 * the same order, which nothing requires. */
 	unsigned char in_sem[16];
 	unsigned char in_sem_idx[16];
+	/* TGSI_PARSE_INTERP_* per input, 0 where undeclared */
+	unsigned char in_interp[16];
 	unsigned nin;
 	/* The texture unit iterates the coordinate and hands over a texel;
 	 * clear when the program samples for itself, which needs the unit's

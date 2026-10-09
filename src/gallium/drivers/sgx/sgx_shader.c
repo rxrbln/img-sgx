@@ -2733,6 +2733,7 @@ sgx_shader_from_tgsi_io(struct sgx_shader *sh, int stage,
 			for (q = 0; q < sh->nin; q++) {
 				sh->in_sem[q] = io->in_semantic[q];
 				sh->in_sem_idx[q] = io->in_index[q];
+				sh->in_interp[q] = io->in_interp[q];
 			}
 		}
 		memset(&sh->attribs, 0, sizeof sh->attribs);

@@ -2238,14 +2238,43 @@ static void *sgx_pipe_create_rast(struct pipe_context *pc,
  * samples, not on which slot the colour arrived in - so both shapes settle
  * here. The decomposition already puts GL's provoking vertex at the corner
  * sgx_raster_word() names, so every unit names the same one. */
+/* Whether input i takes the provoking vertex's value: a flat qualifier, or a
+ * colour under the flat shade model. A generic varying never does. */
+static int sgx_fs_in_flat(const struct sgx_pipe_context *c,
+			  const struct sgx_shader *sh, int i)
+{
+	if (i < 0 || (unsigned)i >= sh->nin)
+		return 0;
+	if (sh->in_interp[i] == TGSI_PARSE_INTERP_CONSTANT)
+		return 1;
+	return c->ctx.rast.flatshade &&
+	       (sh->in_interp[i] == TGSI_PARSE_INTERP_COLOR ||
+		(!sh->in_interp[i] && sh->in_sem[i] == SGX_SEM_COLOR));
+}
+
+static void sgx_fs_settle_flat(struct sgx_pipe_context *c,
+			       struct sgx_shader *sh)
+{
+	unsigned s, packed_flat = 0;
+
+	if (!sh)
+		return;
+	sh->attribs.flat_sets = 0;
+	for (s = 0; s < sh->attribs.nset && s < XPSB_NSET_MAX; s++)
+		if (sgx_fs_in_flat(c, sh, sh->set_varying[s]))
+			sh->attribs.flat_sets |= 1u << s;
+	if (sh->attribs.colour)
+		packed_flat = (unsigned)sgx_fs_in_flat(c, sh, sh->packed_in);
+	sh->attribs.colour_smooth = sh->attribs.colour && !packed_flat;
+	sh->attribs.flatshade = sh->attribs.flat_sets || packed_flat ||
+				(c->ctx.rast.flatshade &&
+				 sh->attribs.colour_set) ?
+		(c->ctx.rast.flatshade_first ? 1u : 3u) : 0u;
+}
+
 static void sgx_pipe_settle_flatshade(struct sgx_pipe_context *c)
 {
-	struct sgx_shader *fs = (struct sgx_shader *)c->cur_fs;
-
-	if (!fs || !(fs->attribs.colour_set || fs->attribs.colour))
-		return;
-	fs->attribs.flatshade = c->ctx.rast.flatshade ?
-		(c->ctx.rast.flatshade_first ? 1u : 3u) : 0u;
+	sgx_fs_settle_flat(c, (struct sgx_shader *)c->cur_fs);
 }
 
 static void sgx_pipe_bind_rast(struct pipe_context *pc, void *state)
@@ -11462,7 +11491,6 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		}
 		if (cs) {
 			want = cs;
-			want->attribs.flatshade = fs->attribs.flatshade;
 		} else if (sgx_shader_border_differs(fs, bu, nb)) {
 			/* The program itself runs: rebuilt for the units
 			 * that wrap to a border colour. Usually none. */
@@ -11481,20 +11509,18 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 				       c->ctx.fs_const, c->ctx.fs_const_dwords)) {
 			struct sgx_shader *v = sgx_fs_nokill(c, want);
 
-			if (v) {
-				v->attribs.flatshade = want->attribs.flatshade;
+			if (v)
 				want = v;
-			}
 		}
 		if (!SGX_ENVS("SGX_NO_WHITE") && sgx_fs_colour_input(want) >= 0 &&
 		    sgx_draw_colour_white(c, info, draws, num_draws)) {
 			struct sgx_shader *v = sgx_fs_white(c, want);
 
-			if (v) {
-				v->attribs.flatshade = want->attribs.flatshade;
+			if (v)
 				want = v;
-			}
 		}
+		/* Each build has its own sets, so its own flat ones */
+		sgx_fs_settle_flat(c, want);
 		if (c->ctx.fs != want)
 			sgx_bind_fs(&c->ctx, want);
 	}

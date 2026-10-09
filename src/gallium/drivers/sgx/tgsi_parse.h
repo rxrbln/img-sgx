@@ -51,8 +51,15 @@ struct tgsi_io {
 	uint8_t in_index[TGSI_PARSE_MAX_IO];
 	uint8_t out_semantic[TGSI_PARSE_MAX_IO];
 	uint8_t out_index[TGSI_PARSE_MAX_IO];
+	/* 1 + an input's TGSI_INTERPOLATE_*, 0 where none was declared */
+	uint8_t in_interp[TGSI_PARSE_MAX_IO];
 	unsigned nin, nout;
 };
+
+#define TGSI_PARSE_INTERP_CONSTANT	1
+#define TGSI_PARSE_INTERP_LINEAR	2
+#define TGSI_PARSE_INTERP_PERSPECTIVE	3
+#define TGSI_PARSE_INTERP_COLOR		4
 
 /* Decode a token stream. Immediates are resolved into the instructions that
  * use them, because the decoded form carries values rather than indices.

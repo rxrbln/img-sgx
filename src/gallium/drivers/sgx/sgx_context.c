@@ -1782,6 +1782,13 @@ static void ctx_isp_for_record(const struct sgx_context *ctx, unsigned k,
 static void ctx_cull_word(const struct sgx_context *ctx, uint32_t *rw, int *on)
 {
 	*rw = ctx->raster_word;
+	/* The MTE flattens the base colour, which may carry a generic varying:
+	 * the shade model stays only for a program with a flat input */
+	if (ctx->fs && !ctx->fs->attribs.flatshade) {
+		*rw &= ~SGX_MTE_SHADE_MASK;
+		if (*rw == 1u << 16)
+			*rw = 0;
+	}
 	*on = *rw != 0;
 	/* Under hardware transform the vertices have NOT been transformed on
 	 * the CPU, so bit 16 has to go - and the group has to be there at

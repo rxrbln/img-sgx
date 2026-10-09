@@ -80,6 +80,7 @@ static int tgsi_probe(void)
 #define DCL_LAST(w)	F(w, 16, 16)
 #define SEM_NAME(w)	F(w, 0, 8)
 #define SEM_INDEX(w)	F(w, 8, 16)
+#define INTERP_MODE(w)	F(w, 0, 4)
 #define TGSI_FILE_IN	2
 #define TGSI_FILE_OUT	3
 #define TGSI_FILE_SV	8
@@ -366,6 +367,16 @@ enum tgsi_parse_status tgsi_parse_tokens_io(const uint32_t *tokens,
 						DCL_LAST(tokens[i + 1]),
 						SEM_NAME(tokens[at]),
 						SEM_INDEX(tokens[at]));
+				if (at < i + nrtok && io && DCL_INTERP(t) &&
+				    DCL_FILE(t) == TGSI_FILE_IN) {
+					unsigned r, ip = INTERP_MODE(
+						tokens[i + 2 + DCL_DIM(t)]);
+
+					for (r = DCL_FIRST(tokens[i + 1]);
+					     r <= DCL_LAST(tokens[i + 1]) &&
+					     r < TGSI_PARSE_MAX_IO; r++)
+						io->in_interp[r] = (uint8_t)(ip + 1u);
+				}
 			}
 			i += nrtok;
 			continue;

@@ -1224,6 +1224,10 @@ struct xpsb_attribs {
 	 * workaround takes the colour off EURASIA_MTE_BASE and onto a texture
 	 * coordinate set (opengles1/fftnlgles.c:900-975). */
 	unsigned colour_set;
+	/* The sets flatshade reaches (bit per set), and the packed colour
+	 * kept interpolated when it carries a varying that is not a colour */
+	uint32_t flat_sets;
+	unsigned colour_smooth;
 };
 /* Which base this program's frame uses: the captured slot while the issue
  * list fits in it, the free block above the video constants when it does not.

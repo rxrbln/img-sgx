@@ -700,10 +700,12 @@ static unsigned attrib_issues(const struct xpsb_attribs *a,
 	if (!a->flatshade)
 		return n;
 	for (i = 0; i < n; i++) {
-		unsigned u = out[i].useissue;
+		unsigned u = out[i].useissue, s = out[i].useset;
+		int set = s < XPSB_NSET_MAX && s < a->nset;
 
-		if (u == XPSB_DOUTI_COLOUR0 ||
-		    (a->colour_set && u == a->colour_set - 1u))
+		if ((u == XPSB_DOUTI_COLOUR0 && !set && !a->colour_smooth) ||
+		    (a->colour_set && u == a->colour_set - 1u) ||
+		    (set && ((a->flat_sets >> s) & 1u)))
 			out[i].flatshade = (uint8_t)a->flatshade;
 	}
 	return n;
