@@ -485,6 +485,12 @@ static int lower_sysvals(struct uir_shader *s, const struct tgsi_insn *in,
 	return done;
 }
 
+static enum tgsi_xlat_status xlat_lowered(struct uir_shader *s,
+					  struct tgsi_xlat_ctx *ctx,
+					  const struct tgsi_insn *in);
+static enum tgsi_xlat_status sat_move(struct uir_shader *s,
+				      const struct tgsi_insn *in);
+
 enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 					   struct tgsi_xlat_ctx *ctx,
 					   const struct tgsi_insn *in)
@@ -558,6 +564,46 @@ enum tgsi_xlat_status tgsi_insn_to_uir_ctx(struct uir_shader *s,
 			out->tex_dim = (uint8_t)tgsi_tex_coord_dim(in->tex_target);
 		return TGSI_XLAT_OK;
 	}
+
+	{
+		enum tgsi_xlat_status st = xlat_lowered(s, ctx, in);
+
+		/* A lowered sequence ends in whichever instruction it ends in,
+		 * and most of them did not carry the clamp: POW_SAT came out
+		 * unclamped (fs-saturate-pow). One saturating move does. */
+		if (st == TGSI_XLAT_OK && in->saturate &&
+		    (in->dst.file == TGSI_F_TEMPORARY ||
+		     (in->dst.file == TGSI_F_OUTPUT &&
+		      s->stage == UIR_STAGE_FRAGMENT)) &&
+		    in->opcode != T_SGT && in->opcode != T_SLE)
+			st = sat_move(s, in);
+		return st;
+	}
+}
+
+static enum tgsi_xlat_status sat_move(struct uir_shader *s,
+				      const struct tgsi_insn *in)
+{
+	struct uir_insn *m = uir_emit(s, UIR_MOV);
+
+	if (!m)
+		return TGSI_XLAT_BAD_OPERANDS;
+	m->type = UIR_F32;
+	m->saturate = 1;
+	m->writemask = in->dst.writemask ? in->dst.writemask : 0xf;
+	if (map_dst(s, &in->dst, &m->dst) || map_dst(s, &in->dst, &m->src[0]))
+		return TGSI_XLAT_UNSUPPORTED_FILE;
+	m->src[0].swizzle = UIR_SWZ_XYZW;
+	m->nsrc = 1;
+	return TGSI_XLAT_OK;
+}
+
+static enum tgsi_xlat_status xlat_lowered(struct uir_shader *s,
+					  struct tgsi_xlat_ctx *ctx,
+					  const struct tgsi_insn *in)
+{
+	struct uir_insn *out;
+	unsigned i, j;
 
 	/* TXL samples at the level in the coordinate's w, TXB at the level
 	 * the unit computes plus that w. UIR carries the value as a third
