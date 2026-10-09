@@ -1038,7 +1038,9 @@ static const nir_shader_compiler_options sgx_fs_nir_options = {
    .lower_fdph = true,
    .lower_flrp32 = true,
    .lower_fmod = true,
-   .lower_sincos = true,
+   /* SIN and COS go to the backend's series: NIR's parabola was a
+    * thousandth off and folded constants with it (glsl-fs-tan-2) */
+   .lower_sincos = false,
    .lower_uniforms_to_ubo = true,
    .force_indirect_unrolling = nir_var_all,
    .force_indirect_unrolling_sampler = true,
@@ -1464,6 +1466,21 @@ sgx_pipe_resource_create(struct pipe_screen *ps,
 			if (st != SGX_RESOURCE_OK) {
 				sgx_dbg("resource: %ux%ux%u volume refused: "
 					"%s\n", w, h, templ->depth0,
+					sgx_resource_status_name(st));
+				FREE(r);
+				return NULL;
+			}
+		} else if (nl > 1 && (bind & SGX_BIND_DEPTH_STENCIL) &&
+			   templ->nr_samples <= 1) {
+			/* A depth chain: a padded surface a level, which a
+			 * frame renders into at the level's offset */
+			enum sgx_resource_status st =
+				sgx_resource_create_depth_levels(&r->r, s->ws,
+					w, h, bind, nl);
+
+			if (st != SGX_RESOURCE_OK) {
+				sgx_dbg("resource: %ux%u depth in %u level(s) "
+					"refused: %s\n", w, h, nl,
 					sgx_resource_status_name(st));
 				FREE(r);
 				return NULL;
@@ -2490,6 +2507,13 @@ static void sgx_pipe_set_framebuffer(struct pipe_context *pc,
 							 f.samples);
 		int ret = z->r.bo.handle ?
 			  sgx_use_depth(&c->ctx, &z->r.bo, need) : -EINVAL;
+		unsigned zl = fb->zsbuf.level;
+
+		/* The frame stores the level it renders, at its offset */
+		if (!ret && c->ctx.depth_bo == &z->r.bo)
+			c->ctx.bo[SGX_CTX_BO_DEPTH].gpu_va = z->r.bo.gpu_va +
+				(z->r.nlevels > 1 && zl < z->r.nlevels ?
+				 z->r.level[zl].offset : 0u);
 
 		if (ret) {
 			fprintf(sgx_log(), "sgx: the depth attachment (%ux%u, "
@@ -4327,12 +4351,21 @@ static void sgx_pipe_texture_unmap(struct pipe_context *pc,
 	if (r && r->zfmt != PIPE_FORMAT_NONE && r->zstage && r->r.map &&
 	    r->zrow && (unsigned)r->zbox.width <= r->zrow_n &&
 	    (pt->usage & PIPE_MAP_WRITE)) {
+		struct sgx_pipe_context *zc = (struct sgx_pipe_context *)pc;
+
+		/* What was written is what the next frame loads */
+		r->r.bo.zs_valid = 1;
+		if (zc->ctx.depth_bo == &r->r.bo)
+			zc->ctx.depth_stored = 1;
 		unsigned bs = util_format_get_blocksize(r->zfmt);
-		uint32_t stride = r->r.stride ? r->r.stride : r->r.width * 4u;
+		unsigned zl = r->r.nlevels > 1 && r->zlevel < r->r.nlevels ?
+			      r->zlevel : 0u;
+		uint32_t stride = r->r.level[zl].stride ? r->r.level[zl].stride :
+				  r->r.stride ? r->r.stride : r->r.width * 4u;
 		int y;
 
 		for (y = 0; y < r->zbox.height; y++) {
-			char *dst = (char *)r->r.map +
+			char *dst = (char *)r->r.map + r->r.level[zl].offset +
 				(size_t)(r->zbox.y + y) * stride +
 				(size_t)r->zbox.x * 4u;
 

@@ -603,7 +603,6 @@ static enum tgsi_xlat_status xlat_lowered(struct uir_shader *s,
 					  const struct tgsi_insn *in)
 {
 	struct uir_insn *out;
-	unsigned i, j;
 
 	/* TXL samples at the level in the coordinate's w, TXB at the level
 	 * the unit computes plus that w. UIR carries the value as a third
@@ -723,10 +722,8 @@ static enum tgsi_xlat_status xlat_lowered(struct uir_shader *s,
 	 * sin(x + pi/2) and pi/2 is a quarter turn - so the two differ by one
 	 * constant and share everything else.
 	 *
-	 * Then the usual degree-two-plus-correction fit, which is accurate to
-	 * about a thousandth over the whole circle:
-	 *   y = x * (B + C*|x|),  B = 4/pi, C = -4/pi^2
-	 *   r = P * (y*|y| - y) + y,  P = 0.225
+	 * Then the sine series on the reduced angle. The parabola fit this
+	 * used, a thousandth over the circle, drew trig visibly off.
 	 *
 	 * TGSI's SIN and COS are scalar: the source's x is used and the result
 	 * replicated across the destination mask, which is what the swizzles
@@ -735,10 +732,7 @@ static enum tgsi_xlat_status xlat_lowered(struct uir_shader *s,
 		static const float k_inv2pi = 0.15915494309189535f;
 		static const float k_2pi = 6.28318530717958648f;
 		static const float k_pi = 3.14159265358979324f;
-		static const float k_b = 1.27323954473516269f;
-		static const float k_c = -0.40528473456935109f;
-		static const float k_p = 0.225f;
-		struct uir_insn *i0, *i1, *i2, *i3, *i4, *i5, *i6, *i7;
+		struct uir_insn *i0, *i1, *i2, *i3, *i4, *i5, *i7;
 		uint32_t t = uir_alloc_virt(s);
 		uint32_t y = uir_alloc_virt(s);
 		struct uir_ref tx, yx;
@@ -785,48 +779,54 @@ static enum tgsi_xlat_status xlat_lowered(struct uir_shader *s,
 		i2->src[2] = uir_imm1(-k_pi);
 		i2->nsrc = 3;
 
-		/* y = x' * (C*|x'| + B) */
-		SIN_SCALAR(i3, UIR_MAD);
+		/* sin(x') by its series to x'^15 on z = x'^2, Horner from the top:
+		 * at most pi^17/17! (8e-7) from the truncation over [-pi, pi]. */
+		SIN_SCALAR(i3, UIR_MUL);
 		i3->dst.index = y;
 		i3->src[0] = tx;
-		i3->src[0].absolute = 1;
-		i3->src[1] = uir_imm1(k_c);
-		i3->src[2] = uir_imm1(k_b);
-		i3->nsrc = 3;
+		i3->src[1] = tx;
+		i3->nsrc = 2;
+		{
+			static const double fact[] = { 1.0, 6.0, 120.0, 5040.0,
+				362880.0, 39916800.0, 6227020800.0,
+				1307674368000.0 };
+			int k;
 
-		SIN_SCALAR(i4, UIR_MUL);
-		i4->dst.index = y;
-		i4->src[0] = tx;
-		i4->src[1] = yx;
-		i4->nsrc = 2;
+			/* p = c15 * z + c13, then p = p * z + c(k) */
+			SIN_SCALAR(i4, UIR_MAD);
+			i4->dst.index = uir_alloc_virt(s);
+			{
+				uint32_t pv = i4->dst.index;
+				struct uir_ref px = tx;
 
-		/* r = P * (y*|y| - y) + y */
-		SIN_SCALAR(i5, UIR_MUL);
-		i5->dst.index = t;
-		i5->src[0] = yx;
-		i5->src[1] = yx;
-		i5->src[1].absolute = 1;
-		i5->nsrc = 2;
-
-		SIN_SCALAR(i6, UIR_ADD);
-		i6->dst.index = t;
-		i6->src[0] = tx;
-		i6->src[1] = yx;
-		i6->src[1].negate = 1;
-		i6->nsrc = 2;
+				px.index = pv;
+				i4->src[0] = yx;
+				i4->src[1] = uir_imm1((float)(-1.0 / fact[7]));
+				i4->src[2] = uir_imm1((float)(1.0 / fact[6]));
+				i4->nsrc = 3;
+				for (k = 5; k >= 0; k--) {
+					SIN_SCALAR(i5, UIR_MAD);
+					i5->dst.index = pv;
+					i5->src[0] = px;
+					i5->src[1] = yx;
+					i5->src[2] = uir_imm1((float)((k & 1 ? -1.0 :
+								1.0) / fact[k]));
+					i5->nsrc = 3;
+				}
 #undef SIN_SCALAR
-
-		i7 = uir_emit(s, UIR_MAD);
-		if (!i7)
-			return TGSI_XLAT_BAD_OPERANDS;
-		i7->type = UIR_F32;
-		if (map_dst(s, &in->dst, &i7->dst))
-			return TGSI_XLAT_UNSUPPORTED_FILE;
-		i7->writemask = in->dst.writemask;
-		i7->src[0] = tx;
-		i7->src[1] = uir_imm1(k_p);
-		i7->src[2] = yx;
-		i7->nsrc = 3;
+				/* r = p * x' */
+				i7 = uir_emit(s, UIR_MUL);
+				if (!i7)
+					return TGSI_XLAT_BAD_OPERANDS;
+				i7->type = UIR_F32;
+				if (map_dst(s, &in->dst, &i7->dst))
+					return TGSI_XLAT_UNSUPPORTED_FILE;
+				i7->writemask = in->dst.writemask;
+				i7->src[0] = px;
+				i7->src[1] = tx;
+				i7->nsrc = 2;
+			}
+		}
 		return TGSI_XLAT_OK;
 	}
 
