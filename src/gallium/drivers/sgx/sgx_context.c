@@ -1449,15 +1449,16 @@ void sgx_update_vtx_floats(struct sgx_context *ctx)
 	if (sgx_sprite_uv_set(ctx)) {
 		struct xpsb_attribs spr;
 
-		ctx->vtx_floats = xpsb_attrib_stride(
+		ctx->vtx_floats = xpsb_record_floats(xpsb_attrib_stride(
 			ctx_sprite_attribs(ctx->fs ? &ctx->fs->attribs : NULL,
 					   &spr)) +
-			sgx_record_extra_dwords(ctx);
+			sgx_record_extra_dwords(ctx));
 		return;
 	}
-	ctx->vtx_floats = ((ctx->fs && ctx->fs->attribs.nset) ?
+	ctx->vtx_floats = xpsb_record_floats(((ctx->fs &&
+					       ctx->fs->attribs.nset) ?
 			   xpsb_attrib_stride(&ctx->fs->attribs) :
-			   SGX_VTX_FLOATS) + sgx_record_extra_dwords(ctx);
+			   SGX_VTX_FLOATS) + sgx_record_extra_dwords(ctx));
 }
 
 unsigned sgx_fs_vary_floats(const struct sgx_context *ctx)
@@ -2029,10 +2030,14 @@ static unsigned ctx_hwtcl_record_floats(const struct sgx_context *ctx,
 	/* input i is fetched into pa[4 * i] */
 	if (ctx->vs_inputs * 4u > w)
 		w = ctx->vs_inputs * 4u;
-	if (!fs || !fs->attribs.nset)
-		return w;
-	need = xpsb_attrib_stride(&fs->attribs);
-	return need > w ? need : w;
+	if (fs && fs->attribs.nset) {
+		need = xpsb_attrib_stride(&fs->attribs);
+		if (need > w)
+			w = need;
+	}
+	/* A width no single fetch describes is padded at the end */
+	need = xpsb_record_floats(w);
+	return need ? need : w;
 }
 
 static int ctx_emit_samplers(struct sgx_context *ctx,
@@ -2296,8 +2301,9 @@ static int ctx_emit_samplers(struct sgx_context *ctx,
 		 * floats), so that width goes back over the eight the sets
 		 * alone add up to. */
 		if (a->nset)
-			ctx->vtx_floats = xpsb_attrib_stride(a) +
-					  sgx_record_extra_dwords(ctx);
+			ctx->vtx_floats = xpsb_record_floats(
+				xpsb_attrib_stride(a) +
+				sgx_record_extra_dwords(ctx));
 		else
 			xpsb_heap_set_record_width(heap, ctx->vtx_floats, 0);
 		/* xpsb_heap_set_attribs() programs the stride from the sets

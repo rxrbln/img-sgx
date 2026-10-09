@@ -164,6 +164,10 @@ static inline uint32_t xpsb_vdm_idx_word(uint32_t w, unsigned flatshade)
  * when no burst size divides it. */
 uint32_t xpsb_dma_ctl(unsigned d, unsigned ao);
 
+/* The narrowest record of at least n floats one DOUTD can fetch: 17, 34 and
+ * other counts no burst divides are padded at the end. 0 past the largest. */
+unsigned xpsb_record_floats(unsigned n);
+
 /* Describe the vertex record as nfloat floats wide, in every field that says
  * so. */
 int xpsb_heap_set_record_width(uint32_t *h, unsigned nfloat,

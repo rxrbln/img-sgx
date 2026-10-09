@@ -10265,6 +10265,8 @@ static int sgx_hwtcl_can(struct sgx_pipe_context *c,
 		if (fs && fs->attribs.nset &&
 		    xpsb_attrib_stride(&fs->attribs) > need)
 			need = xpsb_attrib_stride(&fs->attribs);
+		if (xpsb_record_floats(need) > need)
+			need = xpsb_record_floats(need);
 		if (need > SGX_HWTCL_PA_DEPTH) {
 			sgx_dbg("hwtcl: refused, the record needs %u dwords "
 				"and the fetch takes %u\n", need,

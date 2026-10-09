@@ -1335,6 +1335,16 @@ uint32_t xpsb_dma_ctl(unsigned d, unsigned ao)
 	       (bs - 1u) | (ao << 8);
 }
 
+unsigned xpsb_record_floats(unsigned n)
+{
+	unsigned m;
+
+	for (m = n ? n : 1u; m <= 16u * 16u; m++)
+		if (xpsb_dma_ctl(m, 0))
+			return m;
+	return 0;
+}
+
 void xpsb_heap_set_ntex(uint32_t *h, unsigned ntex)
 {
 	unsigned nfloat = xpsb_vtx_stride(ntex);
@@ -2010,7 +2020,7 @@ int xpsb_heap_set_attribs(uint32_t *h, const struct xpsb_attribs *a,
 	if (pri_dwords)
 		*pri_dwords = nd;
 
-	nfloat = xpsb_attrib_stride(a);
+	nfloat = xpsb_record_floats(xpsb_attrib_stride(a));
 	if (xpsb_heap_set_record_width(h, nfloat,
 				       xpsb_attrib_set_base(a) > 8u))
 		return -1;
