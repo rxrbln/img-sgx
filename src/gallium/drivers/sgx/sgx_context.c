@@ -6532,7 +6532,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 	uint32_t usse_next;
 	unsigned k, nrec = 0;
 	unsigned nsa_short = 0, nsplit_short = 0, nbase_off = 0;
-	unsigned base_mine = 0, base_frame = 0;
+	unsigned base_mine = 0, base_frame = 0, bm = 0, bf = 0;
+	int bdiff;
 	int only, upto, skip;
 
 	/* One record still needs writing when it is bound to a copy of the
@@ -6702,10 +6703,8 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 		 * otherwise - its constants come from whatever the bank held,
 		 * or its task cannot fit its share of the register file. */
 		ctx_check_record_fits(ctx, k, &nsa_short, &nsplit_short);
-		if (ctx_record_bases_differ(ctx->range[k].fs,
-					    sgx_frame_fs(ctx), &base_mine,
-					    &base_frame))
-			nbase_off++;
+		bdiff = ctx_record_bases_differ(ctx->range[k].fs,
+						sgx_frame_fs(ctx), &bm, &bf);
 		memcpy(r, tmpl, sizeof tmpl);
 		r[2] = sgx_ctx_draw_cmd_for(ctx, ctx->range[k].objtype,
 					     ctx->range[k].count);
@@ -6863,6 +6862,12 @@ static int ctx_emit_draw_records(struct sgx_context *ctx)
 					fprintf(sgx_log(), "sgx: record %u: "
 						"%u set(s) REFUSED\n", k,
 						ctx->range[k].fs->attribs.nset);
+			}
+			/* Only a record left on the frame's iterators reads
+			 * them; one with its own program is laid out for it */
+			if (bdiff && !rec_pri_dwords && !nbase_off++) {
+				base_mine = bm;
+				base_frame = bf;
 			}
 			/* The frame's window is the same 256 bytes for every
 			 * record, and the heap is write-combining: reading it
