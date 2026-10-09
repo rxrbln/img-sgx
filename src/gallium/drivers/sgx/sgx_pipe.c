@@ -222,6 +222,8 @@ struct sgx_pipe_context {
 	 * part cannot take turns the transform off for the rest of the frame,
 	 * and this is what turns it back on for the next one. */
 	int hwtcl_want, hwtcl_rearm;
+	/* whether the scissor clipped when the transform was last settled */
+	int hwtcl_scissor;
 	unsigned split_every, draws_seen;
 	float vs_const[SGX_HWTCL_MAX_UNI_LIMM];
 	unsigned vs_const_n;
@@ -9466,6 +9468,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 	 * by the render and not by the transform. */
 	int sampled = 0;
 
+	c->hwtcl_scissor = sgx_scissor_clips(&c->ctx);
 	if (fs) {
 		unsigned q;
 
@@ -9556,8 +9559,7 @@ static void sgx_pipe_settle_hwtcl(struct sgx_pipe_context *c)
 		on = 0;
 	}
 
-	if (on && sgx_scissor_clips(&c->ctx) &&
-	    !SGX_ENVS("SGX_HWTCL_SCISSOR")) {
+	if (on && c->hwtcl_scissor && !SGX_ENVS("SGX_HWTCL_SCISSOR")) {
 		sgx_dbg("settle hwtcl: a scissor is in force and only the "
 			"draw module applies one\n");
 		on = 0;
@@ -11391,6 +11393,15 @@ static void sgx_pipe_draw_vbo_inner(struct pipe_context *pc,
 		sgx_pipe_apply_vs(c);
 		sgx_dbg("draw_vbo: a new frame, so the part's transform is "
 			"back on\n");
+	}
+	/* The box and its enable change without a program bind, which is
+	 * where the transform is otherwise settled; only the draw module
+	 * applies a scissor */
+	if (c->hwtcl_scissor != sgx_scissor_clips(&c->ctx)) {
+		sgx_pipe_settle_hwtcl(c);
+		sgx_pipe_apply_vs(c);
+		sgx_dbg("draw_vbo: the scissor changed, transform settled "
+			"again\n");
 	}
 	sgx_pipe_settle_borders(c);
 	/* A shadow sampler's comparison is lowered into the program ahead of
