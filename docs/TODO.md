@@ -67,6 +67,20 @@ check`.
 - **ARB programs**: `fp-abs-01` draws 0.5 grey for both programs,
   `fp-kil` keeps what it should discard, `fogcoord-dp3/4/h` draw white;
   TGSI and driver logs queued.
+- **Vertex records no single fetch describes** (`fcfda19`): the DMA moves a
+  record as up to sixteen equal bursts of up to sixteen dwords, so 17, 34 and
+  similar widths had no control word, the program was refused and the frame
+  kept the template's iterators. ioquake3 opengl2's seven sets after a UV
+  pair are 34 floats ("primary PDS program for 7 set(s) and 3 sampled
+  unit(s) does not fit"). Records are now padded at the end; queued (`pad`).
+- **`test/q3view.sh` is noisy**: of 38 saved views, six (`page`, `page3`,
+  `gen`, `fit-3`, `max28`, `nopt5`) are the loading screen, the same library
+  draws the map in other runs, and the camera position differs between
+  runs that drew it, so a pixel count alone does not compare two builds.
+- **ioquake3 opengl1 is serialised on the GPU**: setup 0.7 + tiler 4.7 +
+  render 31.5 ms is the whole 36.7 ms frame. `sgx_ctx_overlap=Y` ran 2.0 fps
+  (0.49 s a frame) and the core was locked up afterwards; being compared
+  against the vendor's `psb_schedule.c`.
 
 ## Closed today
 
