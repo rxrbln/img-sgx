@@ -52,6 +52,21 @@ check`.
   that way, `interpolation-none-*` does not. `SGX_DUMP_FAILED=<dir>` writes
   them out and `make -C driver tgsi-replay` compiles them on the host
   (`a15519c`); the capture run is queued.
+- **`interpolation-none-*` (21) are not the vertex fallback**: under
+  `glShadeModel(GL_FLAT)` the MTE and the iterator flattened whatever rode
+  on the packed colour, a generic varying too, and a program writing only
+  `gl_BackColor` drew the default white (the draw module copies a back
+  colour only over a front one). `e195351` flattens by each input's TGSI
+  interpolation and takes the back colour for an unwritten front one, as
+  softpipe does. The clipped cases (`-fixed`, `-vertex`) drew the flat
+  colour scaled by 0.2 already on 09-25: open. Queued (`ilv`).
+- **`fs-atan-float-float`** regressed between 09-25 and 10-08 at one probe,
+  `atan(1.0, 1e-10)`; the neighbours `atan(0.1, 1e-10)` and
+  `atan(10, 1e-10)` pass. Not explained by reading; the program's TGSI is
+  queued (`tgsidump.sh`).
+- **ARB programs**: `fp-abs-01` draws 0.5 grey for both programs,
+  `fp-kil` keeps what it should discard, `fogcoord-dp3/4/h` draw white;
+  TGSI and driver logs queued.
 
 ## Closed today
 
