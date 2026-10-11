@@ -1,0 +1,147 @@
+From: René Rebe <rene@exactco.de>
+Date: Sun, 11 Oct 2026 19:41:05 +0200
+Subject: [PATCH] gallium: build and load the sgx driver
+
+Register the sgx Gallium driver with the build and the loaders: the
+'sgx' gallium-drivers option, src/gallium/drivers/sgx in the Gallium
+build, its screen constructor and DRM driver descriptor (also as gma500,
+the kernel module's name), the pipe-loader table, the dril entry points
+and the dri target. What driver/mesa/hook.py applied; made against Mesa
+26.2.4.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+---
+ meson.build                                              |  1 +
+ meson.options                                            |  1 +
+ src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c      |  2 ++
+ src/gallium/auxiliary/target-helpers/drm_helper.h        | 19 +++++++++++++++++++
+ src/gallium/auxiliary/target-helpers/drm_helper_public.h |  2 ++
+ src/gallium/meson.build                                  |  5 +++++
+ src/gallium/targets/dri/meson.build                      |  2 +-
+ src/gallium/targets/dril/dril_target.c                   |  2 ++
+ 8 files changed, 33 insertions(+), 1 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index b8e1b86..9bdf363 100644
+--- a/meson.build
++++ b/meson.build
+@@ -228,6 +228,7 @@ with_gallium_tegra = gallium_drivers.contains('tegra')
+ with_gallium_crocus = gallium_drivers.contains('crocus')
+ with_gallium_iris = gallium_drivers.contains('iris')
+ with_gallium_i915 = gallium_drivers.contains('i915')
++with_gallium_sgx = gallium_drivers.contains('sgx')
+ with_gallium_svga = gallium_drivers.contains('svga')
+ with_gallium_virgl = gallium_drivers.contains('virgl')
+ with_gallium_lima = gallium_drivers.contains('lima')
+diff --git a/meson.options b/meson.options
+index 93a60e3..d76b9a1 100644
+--- a/meson.options
++++ b/meson.options
+@@ -86,6 +86,7 @@ option(
+   choices : [
+     'all', 'auto',
+     'asahi', 'crocus', 'd3d12', 'ethosu', 'etnaviv', 'freedreno', 'i915', 'iris',
++    'sgx',
+     'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
+     'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
+   ],
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+index dc631b4..12b883e 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -68,6 +68,8 @@ static const struct pipe_loader_ops pipe_loader_drm_ops;
+ 
+ static const struct drm_driver_descriptor *driver_descriptors[] = {
+    &i915_driver_descriptor,
++   &sgx_driver_descriptor,
++   &gma500_driver_descriptor,
+    &iris_driver_descriptor,
+    &crocus_driver_descriptor,
+    &nouveau_driver_descriptor,
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper.h b/src/gallium/auxiliary/target-helpers/drm_helper.h
+index 65481b3..4ddfb91 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
+@@ -55,6 +55,25 @@ const struct drm_driver_descriptor descriptor_name = {         \
+ #undef GALLIUM_ETHOSU
+ #endif
+ 
++
++#ifdef GALLIUM_SGX
++#include "sgx/sgx_public.h"
++
++static struct pipe_screen *
++pipe_sgx_create_screen(int fd, const struct pipe_screen_config *config)
++{
++   struct pipe_screen *screen;
++
++   (void)config;
++   screen = sgx_screen_create(fd);
++   return screen ? debug_screen_wrap(screen) : NULL;
++}
++DRM_DRIVER_DESCRIPTOR(sgx, NULL, 0)
++DRM_DRIVER_DESCRIPTOR_ALIAS(sgx, gma500, NULL, 0)
++#else
++DRM_DRIVER_DESCRIPTOR_STUB(sgx)
++DRM_DRIVER_DESCRIPTOR_STUB(gma500)
++#endif
+ #ifdef GALLIUM_I915
+ #include "i915/drm/i915_drm_public.h"
+ #include "i915/i915_public.h"
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper_public.h b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+index fe0e122..878f00d 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper_public.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+@@ -5,6 +5,8 @@ struct pipe_screen;
+ struct pipe_screen_config;
+ 
+ extern const struct drm_driver_descriptor i915_driver_descriptor;
++extern const struct drm_driver_descriptor sgx_driver_descriptor;
++extern const struct drm_driver_descriptor gma500_driver_descriptor;
+ extern const struct drm_driver_descriptor iris_driver_descriptor;
+ extern const struct drm_driver_descriptor crocus_driver_descriptor;
+ extern const struct drm_driver_descriptor nouveau_driver_descriptor;
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index 67011f5..8d29d88 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -160,6 +160,11 @@ if with_gallium_i915
+ else
+   driver_i915 = declare_dependency()
+ endif
++if with_gallium_sgx
++  subdir('drivers/sgx')
++else
++  driver_sgx = declare_dependency()
++endif
+ if with_gallium_svga
+   if not with_platform_windows
+      subdir('winsys/svga/drm')
+diff --git a/src/gallium/targets/dri/meson.build b/src/gallium/targets/dri/meson.build
+index c526ffe..1895ae6 100644
+--- a/src/gallium/targets/dri/meson.build
++++ b/src/gallium/targets/dri/meson.build
+@@ -59,7 +59,7 @@ libgallium_dri = shared_library(
+     dep_libdrm, dep_llvm, dep_thread, idep_xmlconfig, idep_mesautil,
+     driver_swrast, driver_r300, driver_r600, driver_radeonsi, driver_nouveau,
+     driver_kmsro, driver_v3d, driver_vc4, driver_freedreno, driver_etnaviv,
+-    driver_tegra, driver_i915, driver_svga, driver_virgl,
++    driver_tegra, driver_i915, driver_sgx, driver_svga, driver_virgl,
+     driver_panfrost, driver_iris, driver_lima, driver_zink, driver_d3d12,
+     driver_asahi, driver_crocus, driver_rocket, driver_ethosu
+   ],
+diff --git a/src/gallium/targets/dril/dril_target.c b/src/gallium/targets/dril/dril_target.c
+index b5ba518..a1f184f 100644
+--- a/src/gallium/targets/dril/dril_target.c
++++ b/src/gallium/targets/dril/dril_target.c
+@@ -631,6 +631,8 @@ PUBLIC const __DRIextension **__driDriverGetExtensions_kms_swrast(void)
+ }
+ 
+ DEFINE_LOADER_DRM_ENTRYPOINT(i915)
++DEFINE_LOADER_DRM_ENTRYPOINT(gma500)
++DEFINE_LOADER_DRM_ENTRYPOINT(sgx)
+ DEFINE_LOADER_DRM_ENTRYPOINT(iris)
+ DEFINE_LOADER_DRM_ENTRYPOINT(crocus)
+ DEFINE_LOADER_DRM_ENTRYPOINT(nouveau)
+-- 
+2.54.0

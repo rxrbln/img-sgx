@@ -9,6 +9,29 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 Reference machine: Sony VAIO P (`sony-vaiop`, 192.168.1.196), Ubuntu 9.10,
 kernel 2.6.31, SGX core id `0x01130000` — SGX535 revision 1.2.1.
 
+## This tree
+
+The two drivers, extracted with their development history from the reverse
+engineering repository the rest of this README describes - so the paths it
+names below (`driver/`, `tools/`, `work/`, `test/`) are that repository's, not
+this one's. Here everything sits where it goes upstream:
+
+| Path | What it is |
+| --- | --- |
+| `drivers/gpu/drm/gma500/` | the gma500 kernel module with the SGX535 render interface built in (`psb_sgx_render.c`, `sgx_*.h`) |
+| `include/uapi/drm/sgx_drm.h` | the render interface's uapi header |
+| `src/gallium/drivers/sgx/` | the Gallium driver, its winsys, the USSE shader compiler and the frame generators it builds; the headers it shares with the kernel (`sgx_cookie.h`, `sgx_check.h`, `sgx_twod.h`, `sgx_drm.h`) are symlinks to the kernel's copies |
+| `mesa-*.patch` | the changes the driver needs outside its own directory in Mesa (made against 26.2.4, `-p1`) |
+| `docs/` | `GL-IMPLEMENTATION.md`, the reverse engineering notes (`FROM-SCRATCH-RE.md`, `BINARY-STACK-INVENTORY.md`, `gl-re/`), the driver notes and `TODO.md` |
+
+No Linux patch is needed: the module replaces `drivers/gpu/drm/gma500` and
+builds out of tree against the kernel's own build system,
+`make -C <linux> M=$PWD/drivers/gpu/drm/gma500 modules`.
+
+For Mesa, copy `src/gallium/drivers/sgx` into the Mesa tree following the
+symlinks (`cp -rL`), apply the patches in order with `patch -p1`, and configure
+with `-Dgallium-drivers=sgx`.
+
 ## Where to start
 
 | Document | What it answers |
