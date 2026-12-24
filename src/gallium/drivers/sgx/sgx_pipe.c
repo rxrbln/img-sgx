@@ -1712,7 +1712,7 @@ static void sgx_pipe_replace_buffer_storage(struct pipe_context *pc,
 					    struct pipe_resource *dst,
 					    struct pipe_resource *src,
 					    unsigned num_rebinds,
-					    uint32_t rebind_mask,
+					    uint64_t rebind_mask,
 					    uint32_t delete_buffer_id)
 {
 	struct sgx_pipe_resource *d = (struct sgx_pipe_resource *)dst;
@@ -5732,7 +5732,7 @@ static bool sgx_pipe_generate_mipmap(struct pipe_context *pc,
 		sgx_blitter_save(c);
 		util_blitter_generate_mipmap(c->blitter, pres, format,
 					     base_level, last_level,
-					     first_layer, last_layer);
+					     first_layer, last_layer, 1);
 		c->in_blit = 0;
 		sgx_dbg("genmip: levels %u..%u of %ux%u on the part\n",
 			base_level + 1u, last_level, r->r.width, r->r.height);
@@ -12266,17 +12266,6 @@ struct pipe_context *sgx_context_create(struct pipe_screen *screen,
 	c->base.set_debug_callback = sgx_pipe_set_debug_callback;
 	c->base.resource_copy_region = sgx_pipe_resource_copy_region;
 	c->base.blit = sgx_pipe_blit;
-	/* glPolygonStipple: the part has no stipple, so the draw module's
-	 * stage does it in the fragment program - a 32x32 A8 texture on one
-	 * more sampler unit, sampled at gl_FragCoord / 32, and a discard
-	 * (nir_draw_helpers.c nir_lower_pstipple_fs). It wraps the shader and
-	 * sampler entries of the table above, so it goes in after them, and
-	 * its variant of a program is built through sgx_pipe_create_fs()
-	 * like any other - which is where one that would need a fourth unit
-	 * is refused. */
-	if (!draw_install_pstipple_stage(c->draw, &c->base))
-		fprintf(sgx_log(), "sgx: no polygon stipple stage; "
-			"glPolygonStipple will draw unstippled\n");
 	/* Outermost, so the program the caller bound is known as the caller
 	 * sees it. */
 	c->stage_bind_fs = c->base.bind_fs_state;
