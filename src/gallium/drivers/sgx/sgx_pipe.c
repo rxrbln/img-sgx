@@ -1712,7 +1712,7 @@ static void sgx_pipe_replace_buffer_storage(struct pipe_context *pc,
 					    struct pipe_resource *dst,
 					    struct pipe_resource *src,
 					    unsigned num_rebinds,
-					    uint32_t rebind_mask,
+					    uint64_t rebind_mask,
 					    uint32_t delete_buffer_id)
 {
 	struct sgx_pipe_resource *d = (struct sgx_pipe_resource *)dst;
